@@ -104,6 +104,7 @@ PAGE = r"""<!DOCTYPE html>
   <div class="tabs">
     <button id="t1" class="on" onclick="tab(0)">脱敏</button>
     <button id="t2" onclick="tab(1)">还原</button>
+    <button id="t3" onclick="tab(2)">复核</button>
   </div>
 
   <!-- ===================== 脱敏 ===================== -->
@@ -223,18 +224,52 @@ PAGE = r"""<!DOCTYPE html>
 
     <div id="resultR"></div>
   </div>
+
+  <!-- ===================== 复核（r102） ===================== -->
+  <div id="p3" style="display:none">
+    <div class="card">
+      <div class="sec-title">复核台说明</div>
+      <div class="hint">复核台依赖落盘映射表：仅当「脱敏」页勾选「生成映射表与报告原文节选」并跑出 .map 后，这里才能载入条目复核；默认不生成映射表时此处无数据可载（与「默认不可还原」口径一致）。复核稿从源文件重跑生成，仅被改动的条目使用新值，其余与正常脱敏一致；含敏感信息的复核记录/产物须本机保管、不得随脱敏稿外发。</div>
+    </div>
+    <div class="card">
+      <div class="sec-title">1. 上传映射表并载入条目</div>
+      <div class="row">
+        <label>映射表(.map) <input id="rvMap" type="file" accept=".map"></label>
+        <label>口令 <input id="rvPassword" type="password" style="min-width:160px;"></label>
+        <button id="rvLoad" type="button">载入条目</button>
+      </div>
+      <div class="hint" id="rvLoadHint"></div>
+    </div>
+    <div class="card">
+      <div class="sec-title">2. 人工决策（保留 / 授权回填恢复原文 / 修改假名）</div>
+      <div id="rvTable" class="hint">（请先载入条目）</div>
+      <div class="row" style="margin-top:10px;">
+        <button id="rvAllKeep" type="button">全部设为保留</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="sec-title">3. 选择源文件与导出复核稿</div>
+      <div class="row">
+        <input id="rvSource" type="text" placeholder="原始待脱敏源（本机文件夹或文件路径），用于重跑生成复核稿">
+        <button id="rvExport" class="primary" type="button">导出复核稿</button>
+      </div>
+      <div class="hint">源文件须与映射表对应的那次脱敏输入一致；复核重跑沿用默认设置，若与原脱敏设置不同，未改条目可能略有差异。</div>
+      <span id="rvStatus"></span>
+      <div class="bar"><i id="rvBar"></i></div>
+    </div>
+    <div id="rvResult"></div>
+  </div>
 </div>
 
 <script>
 const files = [];
 const rfiles = [];
 function tab(i){
-  document.getElementById('p1').style.display = i ? 'none' : '';
-  document.getElementById('p2').style.display = i ? '' : 'none';
-  document.getElementById('t1').classList.toggle('on', !i);
-  document.getElementById('t2').classList.toggle('on', !!i);
-  document.getElementById('result').style.display = 'none';
-  document.getElementById('resultR').style.display = 'none';
+  ['p1','p2','p3'].forEach((id,k)=>{
+    document.getElementById(id).style.display = (k===i) ? '' : 'none';
+    document.getElementById('t'+(k+1)).classList.toggle('on', k===i);
+  });
+  ['result','resultR','rvResult'].forEach(id=>document.getElementById(id).style.display='none');
 }
 
 function bindDrop(ids, store){
@@ -371,6 +406,83 @@ runR.addEventListener('click', async () => {
 
 function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => (
   {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+// ---------------- 复核台（r102） ----------------
+let rvPairs = [];
+function rvLoad(){
+  const mapFile = document.getElementById('rvMap').files[0];
+  const pw = document.getElementById('rvPassword').value;
+  const hint = document.getElementById('rvLoadHint');
+  if(!mapFile){ hint.innerHTML='<span class="bad">请上传映射表 .map</span>'; return; }
+  hint.textContent='载入中…';
+  const fd = new FormData();
+  fd.append('mapping', mapFile, mapFile.name);
+  fd.append('password', pw);
+  fetch('/api/review_map', {method:'POST', body: fd})
+    .then(r=>r.json()).then(d=>{
+      if(!d.ok){ hint.innerHTML='<span class="bad">失败：'+htmlEscape(d.error||'')+'</span>'; return; }
+      rvPairs = d.pairs;
+      hint.innerHTML='<span class="ok">已载入 '+d.pairs.length+' 条</span>';
+      rvRenderTable();
+    }).catch(e=>{ hint.innerHTML='<span class="bad">请求出错：'+htmlEscape(String(e))+'</span>'; });
+}
+function rvRenderTable(){
+  const t = document.getElementById('rvTable');
+  if(!rvPairs.length){ t.textContent='（无条目）'; return; }
+  let h = '<table style="width:100%; border-collapse:collapse; font-size:13px;">'
+       + '<tr style="text-align:left;color:#6b7280;">'
+       + '<th>类型</th><th>原文</th><th>默认假名</th><th>决策</th><th>自定义值</th></tr>';
+  rvPairs.forEach((p,i)=>{
+    h += '<tr>'
+       + '<td>'+htmlEscape(p.type_label)+'</td>'
+       + '<td>'+htmlEscape(p.original)+'</td>'
+       + '<td>'+htmlEscape(p.pseudonym)+'</td>'
+       + '<td><select data-i="'+i+'">'
+       +   '<option value="keep">保留</option>'
+       +   '<option value="restore">授权回填（恢复原文）</option>'
+       +   '<option value="custom">修改假名</option>'
+       + '</select></td>'
+       + '<td><input data-ci="'+i+'" type="text" style="min-width:160px;" placeholder="选修改假名后填写"></td>'
+       + '</tr>';
+  });
+  h += '</table>';
+  t.innerHTML = h;
+}
+function rvAllKeep(){
+  document.querySelectorAll('#rvTable select').forEach(s=>s.value='keep');
+}
+document.getElementById('rvLoad').addEventListener('click', rvLoad);
+document.getElementById('rvAllKeep').addEventListener('click', rvAllKeep);
+document.getElementById('rvExport').addEventListener('click', ()=>{
+  const mapFile = document.getElementById('rvMap').files[0];
+  const pw = document.getElementById('rvPassword').value;
+  const source = document.getElementById('rvSource').value.trim();
+  const st = document.getElementById('rvStatus');
+  const bar = document.getElementById('rvBar');
+  if(!mapFile){ st.innerHTML='<span class="bad">请上传映射表 .map</span>'; return; }
+  if(!source){ st.innerHTML='<span class="bad">请填写源文件路径</span>'; return; }
+  if(!rvPairs.length){ st.innerHTML='<span class="bad">请先载入条目</span>'; return; }
+  const decisions = rvPairs.map((p,i)=>({
+    i: i,
+    decision: (document.querySelector('#rvTable select[data-i="'+i+'"]')||{}).value || 'keep',
+    custom: (document.querySelector('#rvTable input[data-ci="'+i+'"]')||{}).value || ''
+  }));
+  const fd = new FormData();
+  fd.append('mapping', mapFile, mapFile.name);
+  fd.append('password', pw);
+  fd.append('source', source);
+  fd.append('decisions', JSON.stringify(decisions));
+  const btn = document.getElementById('rvExport');
+  btn.disabled = true; st.textContent='导出中…'; bar.style.width='8%';
+  fetch('/api/review_export', {method:'POST', body: fd})
+    .then(r=>r.json()).then(d=>{
+      bar.style.width='100%';
+      if(!d.ok){ st.innerHTML='<span class="bad">失败：'+htmlEscape(d.error||'')+'</span>'; btn.disabled=false; return; }
+      st.innerHTML='<span class="ok">完成。</span>';
+      showResult('p3', st, document.getElementById('rvResult'), d);
+    }).catch(e=>{ bar.style.width='100%'; st.innerHTML='<span class="bad">请求出错：'+htmlEscape(String(e))+'</span>'; btn.disabled=false; })
+    .finally(()=>{ btn.disabled=false; });
+});
 </script>
 </body>
 </html>"""
@@ -628,6 +740,117 @@ def _process_restore(parts: List[Tuple[Optional[str], Optional[str], bytes]], op
             "download": f"/api/download?job={job_id}"}
 
 
+def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) -> dict:
+    """复核台：载入 .map，返回可复核条目列表（r102）。"""
+    from . import review as review_mod
+
+    tmp = tempfile.mkdtemp(prefix="redact_web_reviewmap_")
+    map_path = os.path.join(tmp, "m.map")
+    password = ""
+    for name, filename, body in parts:
+        if filename and (name == "mapping" or filename.lower().endswith(".map")):
+            with open(map_path, "wb") as fh:
+                fh.write(body)
+        elif name == "password":
+            try:
+                password = body.decode("utf-8", "ignore")
+            except Exception:
+                password = ""
+    if not os.path.isfile(map_path):
+        return {"ok": False, "error": "请上传映射表 .map"}
+    try:
+        pairs = review_mod.load_review_pairs(map_path, password)
+    except Exception as exc:
+        return {"ok": False, "error": f"映射表载入失败：{exc}"}
+    return {"ok": True, "pairs": [
+        {"i": i, "type": p.type, "type_label": ENTITY_LABELS.get(p.type, p.type),
+         "original": p.original, "pseudonym": p.pseudonym}
+        for i, p in enumerate(pairs)]}
+
+
+def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict) -> dict:
+    """复核台：载入 .map + 源路径 + 决策，从源重跑导出复核稿 zip（r102）。
+
+    复用 apply_review：把决策改写为映射值后从源重跑，仅被改动的条目使用新值。
+    """
+    from . import pipeline, review as review_mod
+    from .review import ReviewDecision
+
+    tmp = tempfile.mkdtemp(prefix="redact_web_review_")
+    map_path = os.path.join(tmp, "review_map.map")
+    source = ""
+    decisions_raw = "[]"
+    password = opts.get("password") or ""
+    for name, filename, body in parts:
+        if filename and (name == "mapping" or filename.lower().endswith(".map")):
+            with open(map_path, "wb") as fh:
+                fh.write(body)
+        elif name == "password":
+            try:
+                password = body.decode("utf-8", "ignore")
+            except Exception:
+                password = ""
+        elif name == "source":
+            try:
+                source = body.decode("utf-8", "ignore").strip()
+            except Exception:
+                source = ""
+        elif name == "decisions":
+            try:
+                decisions_raw = body.decode("utf-8", "ignore") or "[]"
+            except Exception:
+                decisions_raw = "[]"
+    if not os.path.isfile(map_path):
+        return {"ok": False, "error": "请上传映射表 .map"}
+    password = opts.get("password") or ""
+    try:
+        all_pairs = review_mod.load_review_pairs(map_path, password)
+    except Exception as exc:
+        return {"ok": False, "error": f"映射表载入失败：{exc}"}
+    try:
+        decs = json.loads(decisions_raw) or []
+    except Exception as exc:
+        return {"ok": False, "error": f"决策数据解析失败：{exc}"}
+    if not source or not (os.path.isfile(source) or os.path.isdir(source)):
+        return {"ok": False, "error": "请填写有效的源文件路径"}
+    decisions: List[review_mod.ReviewPair] = []
+    for d in decs:
+        idx = int(d.get("i", -1))
+        if idx < 0 or idx >= len(all_pairs):
+            continue
+        base = all_pairs[idx]
+        decision = d.get("decision", "keep")
+        custom = (d.get("custom") or "").strip()
+        if decision == ReviewDecision.CUSTOM and not custom:
+            return {"ok": False, "error": "「修改假名」的条目必须填写自定义值"}
+        decisions.append(review_mod.ReviewPair(
+            type=base.type, original=base.original, pseudonym=base.pseudonym,
+            decision=decision,
+            custom_pseudonym=custom if decision == ReviewDecision.CUSTOM else ""))
+    cfg = _build_cfg({})
+    cfg.write_mapping = True
+    cfg.password = password
+    if os.path.isdir(source):
+        out_root = source + "_复核"
+    else:
+        out_root = os.path.join(os.path.dirname(source),
+                                os.path.splitext(os.path.basename(source))[0] + "_脱敏_复核")
+    try:
+        report = review_mod.apply_review(
+            map_path, source, decisions, cfg, out_root_override=out_root)
+    except Exception as exc:
+        import traceback as _tb
+        return {"ok": False, "error": f"{exc}\n{_tb.format_exc()}"}
+    job_id = base64.urlsafe_b64encode(os.urandom(9)).decode("ascii").rstrip("=")
+    zip_bytes = _zip_dir(out_root) if os.path.isdir(out_root) else b""
+    with _JOBS_LOCK:
+        _JOBS[job_id] = (zip_bytes, report.render(), out_root)
+    return {"ok": True, "job_id": job_id, "out_dir": out_root,
+            "stats": _stats_of(report),
+            "report": report.render(),
+            "download": f"/api/download?job={job_id}"}
+
+
 # ---------------------------------------------------------------- HTTP 处理
 
 class _Handler(BaseHTTPRequestHandler):
@@ -694,6 +917,22 @@ class _Handler(BaseHTTPRequestHandler):
                     self._send(400, json.dumps({"ok": False, "error": "路径不存在"}).encode("utf-8"))
                     return
                 data = _process_local(path, opts)
+            elif parsed.path == "/api/review_map":
+                ctype = self.headers.get("Content-Type", "")
+                m = re.search(r"boundary=([^;]+)", ctype)
+                if not m:
+                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    return
+                parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
+                data = _review_load_pairs(parts)
+            elif parsed.path == "/api/review_export":
+                ctype = self.headers.get("Content-Type", "")
+                m = re.search(r"boundary=([^;]+)", ctype)
+                if not m:
+                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    return
+                parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
+                data = _process_review(parts, {})
             else:
                 self._send(404, b'{"ok":false,"error":"not found"}')
                 return

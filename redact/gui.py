@@ -42,6 +42,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -186,6 +188,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._build_redact_tab(), "脱敏")
         tabs.addTab(self._build_restore_tab(), "还原")
         tabs.addTab(self._build_audit_tab(), "审计（r77）")
+        tabs.addTab(self._build_review_tab(), "复核（r102）")
         self.setCentralWidget(tabs)
 
     # ------------------------------------------------------------ 脱敏页
@@ -800,6 +803,269 @@ class MainWindow(QMainWindow):
                                 f"通过={report.passed}，真泄漏={report.total_true}，"
                                 f"重扫描遗漏={report.re_scan_hits}")
         self.btn_audit.setEnabled(True)
+
+    # ------------------------------------------------------------ 复核页（r102）
+
+    def _build_review_tab(self) -> QWidget:
+        """交互式人工复核工作台（r102）。
+
+        仅当「脱敏」页勾选「生成映射表」并跑出 .map 后可载入条目复核；
+        默认不生成映射表时此处无数据可载，与 r93「默认不可还原」口径一致。
+        复核稿从【源文件】重跑生成，仅被改动的条目使用新值，其余与正常脱敏一致。
+        """
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
+
+        tip = QLabel(
+            "复核台依赖落盘映射表：仅当「脱敏」页勾选「生成映射表」并跑出 .map 后，"
+            "这里才能载入条目复核。\n"
+            "默认不生成映射表时此处无数据可载（与「默认不可还原」口径一致）。\n"
+            "复核稿从【源文件】重跑生成，仅被改动的条目使用新值，其余与正常脱敏一致；"
+            "含敏感信息的复核记录/产物须本机保管、不得随脱敏稿外发。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(tip)
+
+        g = QGroupBox("复核设置")
+        f = QFormLayout(g)
+        self.ed_review_map = QLineEdit()
+        self.ed_review_map.setPlaceholderText("选择脱敏输出的 脱敏映射表.map")
+        b_map = QPushButton("选择…")
+        b_map.clicked.connect(self._pick_review_map)
+        row_map = QHBoxLayout()
+        row_map.addWidget(self.ed_review_map, 1)
+        row_map.addWidget(b_map)
+        f.addRow("映射表：", row_map)
+
+        self.ed_review_pwd = QLineEdit()
+        self.ed_review_pwd.setEchoMode(QLineEdit.Password)
+        f.addRow("映射表密码：", self.ed_review_pwd)
+
+        self.ed_review_source = QLineEdit()
+        self.ed_review_source.setPlaceholderText("原始待脱敏源（文件夹或文件），用于重跑生成复核稿")
+        b_src = QPushButton("浏览文件夹…")
+        b_src.clicked.connect(self._pick_review_source_dir)
+        b_src_file = QPushButton("浏览文件…")
+        b_src_file.clicked.connect(self._pick_review_source_file)
+        row_src = QHBoxLayout()
+        row_src.addWidget(self.ed_review_source, 1)
+        row_src.addWidget(b_src)
+        row_src.addWidget(b_src_file)
+        f.addRow("源文件：", row_src)
+        v.addWidget(g)
+
+        hb = QHBoxLayout()
+        self.btn_review_load = QPushButton("载入映射表")
+        self.btn_review_load.clicked.connect(self._review_load)
+        self.btn_review_all_keep = QPushButton("全部设为保留")
+        self.btn_review_all_keep.clicked.connect(self._review_all_keep)
+        self.btn_review_record = QPushButton("导出复核记录")
+        self.btn_review_record.clicked.connect(self._review_export_record)
+        self.btn_review_export = QPushButton("导出复核稿")
+        self.btn_review_export.clicked.connect(self._review_export)
+        hb.addWidget(self.btn_review_load)
+        hb.addWidget(self.btn_review_all_keep)
+        hb.addStretch(1)
+        hb.addWidget(self.btn_review_record)
+        hb.addWidget(self.btn_review_export)
+        v.addLayout(hb)
+
+        self.review_table = QTableWidget(0, 5)
+        self.review_table.setHorizontalHeaderLabels(
+            ["类型", "原文（归一化）", "默认假名", "决策", "自定义值"])
+        self.review_table.horizontalHeader().setStretchLastSection(True)
+        self.review_table.setColumnWidth(0, 90)
+        self.review_table.setColumnWidth(1, 200)
+        self.review_table.setColumnWidth(2, 160)
+        self.review_table.setColumnWidth(3, 120)
+        v.addWidget(self.review_table, 1)
+
+        self.review_log = QTextEdit()
+        self.review_log.setReadOnly(True)
+        self.review_log.setFont(QFont("Consolas", 9))
+        self.review_log.setMaximumHeight(140)
+        v.addWidget(self.review_log)
+
+        self.review_progress = QProgressBar()
+        self.review_progress.setTextVisible(True)
+        self.review_progress.setFormat("%p%")
+        v.addWidget(self.review_progress)
+
+        self.review_pairs: list = []      # 当前载入的原始 ReviewPair 列表
+        self.review_rows: list = []       # 每行控件：(combo, custom_edit)
+        return w
+
+    def _pick_review_map(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(
+            self, "选择脱敏映射表", filter="映射表 (*.map);;所有文件 (*.*)")
+        if p:
+            self.ed_review_map.setText(p)
+
+    def _pick_review_source_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择源文件夹")
+        if d:
+            self.ed_review_source.setText(d)
+
+    def _pick_review_source_file(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(
+            self, "选择源文件",
+            filter="文档 (*.doc *.docx *.wps *.pdf *.xlsx *.txt *.md *.csv *.ofd);;所有文件 (*.*)")
+        if p:
+            self.ed_review_source.setText(p)
+
+    def _review_log(self, msg: str) -> None:
+        self.review_log.append(msg)
+
+    def _review_load(self) -> None:
+        from . import review as review_mod
+        from .review import ReviewDecision
+
+        map_path = self.ed_review_map.text().strip()
+        if not map_path or not os.path.isfile(map_path):
+            QMessageBox.information(self, "提示", "请先选择有效的脱敏映射表 .map")
+            return
+        try:
+            pairs = review_mod.load_review_pairs(map_path, self.ed_review_pwd.text())
+        except Exception as exc:
+            QMessageBox.critical(self, "载入失败", str(exc))
+            return
+        if not pairs:
+            QMessageBox.information(self, "提示", "该映射表没有可复核条目。")
+            return
+        self.review_pairs = pairs
+        self.review_table.setRowCount(len(pairs))
+        self.review_rows = []
+        counts: dict = {}
+        for i, p in enumerate(pairs):
+            counts[p.type] = counts.get(p.type, 0) + 1
+            self.review_table.setItem(i, 0, QTableWidgetItem(ENTITY_LABELS.get(p.type, p.type)))
+            self.review_table.setItem(i, 1, QTableWidgetItem(p.original))
+            self.review_table.setItem(i, 2, QTableWidgetItem(p.pseudonym))
+            combo = QComboBox()
+            combo.addItem("保留", ReviewDecision.KEEP)
+            combo.addItem("授权回填（恢复原文）", ReviewDecision.RESTORE)
+            combo.addItem("修改假名", ReviewDecision.CUSTOM)
+            combo.setCurrentIndex(0)
+            custom = QLineEdit()
+            custom.setEnabled(False)
+            custom.setPlaceholderText("选「修改假名」后填写")
+            combo.currentIndexChanged.connect(
+                lambda idx, c=custom, cb=combo: c.setEnabled(
+                    cb.itemData(idx) == ReviewDecision.CUSTOM))
+            self.review_table.setCellWidget(i, 3, combo)
+            self.review_table.setCellWidget(i, 4, custom)
+            self.review_rows.append((combo, custom))
+        self._review_log(
+            "已载入 %d 条；类型分布：" % len(pairs)
+            + "，".join("%s %d" % (ENTITY_LABELS.get(t, t), n) for t, n in counts.items()))
+
+    def _review_all_keep(self) -> None:
+        for combo, _ in self.review_rows:
+            combo.setCurrentIndex(0)
+
+    def _review_decisions(self):
+        from . import review as review_mod
+        from .review import ReviewDecision
+
+        out = []
+        for p, (combo, custom) in zip(self.review_pairs, self.review_rows):
+            decision = combo.currentData()
+            custom_val = custom.text().strip()
+            out.append(review_mod.ReviewPair(
+                type=p.type, original=p.original, pseudonym=p.pseudonym,
+                decision=decision,
+                custom_pseudonym=custom_val if decision == ReviewDecision.CUSTOM else ""))
+        return out
+
+    def _review_export_record(self) -> None:
+        from . import review as review_mod
+
+        if not self.review_pairs:
+            QMessageBox.information(self, "提示", "请先载入映射表。")
+            return
+        decisions = self._review_decisions()
+        map_path = self.ed_review_map.text().strip()
+        out_root = os.path.dirname(os.path.abspath(map_path)) if map_path else ""
+        default_rec = os.path.join(out_root or ".", "复核记录.json")
+        rec_path, _ = QFileDialog.getSaveFileName(
+            self, "导出复核记录", default_rec, filter="JSON (*.json)")
+        if not rec_path:
+            return
+        review_mod.export_review_record(
+            decisions, rec_path, source_root=self.ed_review_source.text().strip(),
+            output_root=out_root)
+        QMessageBox.information(self, "完成", f"复核记录已导出：{rec_path}")
+
+    def _review_export(self) -> None:
+        from . import review as review_mod
+        from .review import ReviewDecision
+
+        map_path = self.ed_review_map.text().strip()
+        source = self.ed_review_source.text().strip()
+        if not map_path or not os.path.isfile(map_path):
+            QMessageBox.information(self, "提示", "请先选择有效的映射表。")
+            return
+        if not source or not (os.path.isfile(source) or os.path.isdir(source)):
+            QMessageBox.information(self, "提示", "请选择原始待脱敏源（文件夹或文件）。")
+            return
+        decisions = self._review_decisions()
+        if any(d.decision == ReviewDecision.CUSTOM and not d.custom_pseudonym
+               for d in decisions):
+            QMessageBox.information(self, "提示", "「修改假名」的条目必须填写自定义值。")
+            return
+        # 复核重跑沿用「脱敏」页当前设置（策略/跳过开关等）；若与原脱敏设置不同，
+        # 未改条目可能略有差异——此处强制生成映射表，保持与「可用复核台」口径一致。
+        cfg = self._config_from_ui()
+        cfg.write_mapping = True
+        cfg.password = self.ed_review_pwd.text()
+        out_root_override = os.path.dirname(os.path.abspath(map_path)) + "_复核"
+        if self._worker is not None:
+            return
+        self.btn_review_export.setEnabled(False)
+        self.btn_run.setEnabled(False)
+        self.review_log.clear()
+        self.review_progress.setValue(0)
+
+        def fn(log, progress, cancel, page_progress=None):
+            return review_mod.apply_review(
+                map_path, source, decisions, cfg, log=log,
+                out_root_override=out_root_override)
+
+        self._worker = Worker(fn)
+        self._worker.logLine.connect(self._review_log)
+        self._worker.progress.connect(self._review_on_progress)
+        self._worker.finishedWith.connect(self._review_on_done)
+        self._worker.failed.connect(self._review_on_failed)
+        self._worker.start()
+
+    def _review_on_progress(self, done: int, total: int, name: str) -> None:
+        if total > 0:
+            self.review_progress.setValue(int(done * 100 / total))
+
+    def _review_on_done(self, report) -> None:
+        self._worker = None
+        self.btn_review_export.setEnabled(True)
+        self.btn_run.setEnabled(True)
+        self.review_progress.setValue(100)
+        self.review_log.append("")
+        self.review_log.append(report.render())
+        out_dir = os.path.dirname(os.path.abspath(
+            self.ed_review_map.text().strip())) + "_复核"
+        QMessageBox.information(
+            self, "复核稿完成",
+            f"处理文件：{len(report.results)}（成功 {report.ok_count}）\n"
+            f"替换实体：{report.replaced_total} 处\n"
+            f"复核稿已写入：{out_dir}\n"
+            f"（含改写后的映射表；敏感信息须本机保管、不得随脱敏稿外发）")
+
+    def _review_on_failed(self, tb: str) -> None:
+        self._worker = None
+        self.btn_review_export.setEnabled(True)
+        self.btn_run.setEnabled(True)
+        self.review_log.append(tb)
+        QMessageBox.critical(self, "出错", "导出复核稿异常，详见日志。")
 
     # ------------------------------------------------------------ 槽函数
 
