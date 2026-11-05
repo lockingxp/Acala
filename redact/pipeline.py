@@ -69,30 +69,43 @@ def _degraded_ocr_frames() -> int:
 # r85（用户指令）：脱敏日志要保存在「脱敏工具目录下的 log 文件夹」。
 # GUI 与 CLI 共用 pipeline.run，在此统一 tee：每条日志既走原 log 回调
 # （GUI 显示 / CLI 控制台），也追加到 log/脱敏日志_YYYYMMDD_HHMMSS.txt。
-# 一次运行一个文件；多 worker 线程用锁保证字节完整。失败静默——
-# 日志落盘不得影响脱敏主流程。
+# 一次运行一个文件；多 worker 线程用锁保证字节完整。
+# r94：旧实现每条日志都重算 time.strftime，跨秒就新建文件 —— 一次 30s
+# 的批处理会裂成几十个碎片文件（实测 log/ 已积 1081 个），且每条重复
+# abspath / makedirs / strftime。改为路径缓存：一次批处理只解析一次。
 _LOG_LOCK = threading.Lock()
+_LOG_PATH: Optional[str] = None
+
+
+def _log_path() -> str:
+    """解析并缓存本次批处理的日志文件路径（调用方持有 _LOG_LOCK）。"""
+    global _LOG_PATH
+    if _LOG_PATH is not None:
+        return _LOG_PATH
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    d = os.path.join(base, "log")
+    os.makedirs(d, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    _LOG_PATH = os.path.join(d, "脱敏日志_%s.txt" % stamp)
+    return _LOG_PATH
 
 
 def _append_log_file(msg: str) -> None:
-    """把一条日志追加到工具目录下 log/ 文件夹的当日日志文件。
+    """把一条日志追加到本次批处理的日志文件。
 
     Args:
         msg: 日志正文（不含时间戳，与 log 回调收到的原始消息一致）。
     """
     try:
-        if getattr(sys, "frozen", False):
-            base = os.path.dirname(os.path.abspath(sys.executable))
-        else:
-            base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        d = os.path.join(base, "log")
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        path = os.path.join(d, "脱敏日志_%s.txt" % stamp)
         with _LOG_LOCK:
-            os.makedirs(d, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as fh:
+            with open(_log_path(), "a", encoding="utf-8") as fh:
                 fh.write(msg + "\n")
-    except Exception:
+    except OSError:
+        # 唯一允许静默的边界：日志落盘失败不得影响脱敏主流程；
+        # 只收窄到 IO 类异常，不再吞掉所有 Exception。
         pass
 
 
@@ -504,19 +517,30 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
         elif kind == "word_ole":
             if cfg.use_com and ole_handler.try_com_convert(src, dst + ".tmp.docx", log):
                 tmp_docx = dst + ".tmp.docx"
-                n = docx_handler.redact_docx(tmp_docx, dst + ".tmp2.docx", engine, mapping, cfg, log)
-                if ole_handler.try_com_convert_back(dst + ".tmp2.docx", dst, log):
-                    res.replaced = n
-                    res.ok = True
-                    res.notes.append("经本机 WPS/Word 转换处理")
-                else:
-                    os.replace(dst + ".tmp2.docx", dst)
-                    res.replaced = n
-                    res.ok = True
-                    res.notes.append("转换回 .doc 失败，已输出 .docx 内容（请改扩展名为 .docx）")
-                for p in (tmp_docx, dst + ".tmp2.docx"):
-                    if os.path.isfile(p):
-                        os.remove(p)
+                tmp_out = dst + ".tmp2.docx"
+                try:
+                    n = docx_handler.redact_docx(
+                        tmp_docx, tmp_out, engine, mapping, cfg, log)
+                    if ole_handler.try_com_convert_back(tmp_out, dst, log):
+                        res.replaced = n
+                        res.ok = True
+                        res.notes.append("经本机 WPS/Word 转换处理")
+                    else:
+                        os.replace(tmp_out, dst)
+                        res.replaced = n
+                        res.ok = True
+                        res.notes.append(
+                            "转换回 .doc 失败，已输出 .docx 内容（请改扩展名为 .docx）")
+                finally:
+                    # r94：异常路径也必须清理。tmp_docx 是转换后的原始
+                    # .docx，含未脱敏原文，残留会污染输出目录并泄露原文。
+                    for p in (tmp_docx, tmp_out):
+                        try:
+                            if os.path.isfile(p):
+                                os.remove(p)
+                        except OSError as exc:
+                            res.notes.append(
+                                f"临时文件清理失败：{os.path.basename(p)}（{exc}）")
             else:
                 n, notes = ole_handler.redact_ole(src, dst, engine, mapping, cfg, log)
                 res.replaced = n
@@ -630,6 +654,10 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         max_workers: Optional[int] = None,
         page_progress_callback: Optional[Callable[[int, int, str], None]] = None) -> BatchReport:
     """执行批处理。"""
+    global _LOG_PATH
+    # r94：每次批处理重置日志路径缓存，保证「一次运行一个日志文件」。
+    with _LOG_LOCK:
+        _LOG_PATH = None
     # r87：每次批处理开始时清零 OCR 降级计数（跨次运行不得累积）
     try:
         from .formats import ocr as _ocr_mod

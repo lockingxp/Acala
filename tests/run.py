@@ -2099,6 +2099,153 @@ def test_no_mapping_by_default():
     check("GUI 完成弹窗按开关区分文案", "map_note" in gui_src)
 
 
+def test_r94_speed_round_fixes():
+    print("\n=== 29. 速度轮审查修复：KDF 降级 / 日志碎片 / .doc 临时文件（r94）===")
+    import base64
+    import json
+    import shutil
+    from unittest.mock import patch
+
+    from redact import mapping as m
+    from redact.formats import classify, docx_handler, ole_handler
+
+    # ---- A. 映射表加密：严禁静默降级 KDF ----
+    store = MappingStore("pw-r94")
+    store.get_or_create("PERSON", "张伟", lambda t, p, i: "李某")
+    content = store.dumps()
+    check("加密映射表带 MAGIC 头", content.startswith(m.MAGIC))
+    back = MappingStore.loads(content, "pw-r94")
+    check("加密映射表往返一致", back.get("PERSON", "张伟") == "李某")
+
+    try:
+        MappingStore.loads(content, "wrong-pw")
+        wrong_ok = False
+    except ValueError as exc:
+        wrong_ok = "密码错误" in str(exc)
+    check("错误密码给出明确提示", wrong_ok)
+
+    def _scrypt_boom(*args, **kwargs):
+        raise ValueError("memory limit exceeded")
+
+    with patch("hashlib.scrypt", _scrypt_boom):
+        try:
+            MappingStore("pw-r94-fallback").dumps()
+            refused = False
+        except RuntimeError as exc:
+            refused = "拒绝静默降级" in str(exc)
+    check("scrypt 不可用时明确失败，不静默产出 PBKDF2 映射表", refused)
+
+    # 兼容历史降级文件：手工构造一份 PBKDF2 加密的映射表
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        legacy = MappingStore("legacy-r94")
+        legacy.get_or_create("PERSON", "张伟", lambda t, p, i: "李某")
+        payload = json.dumps(legacy.to_plain_dict(), ensure_ascii=False).encode("utf-8")
+        key = m._derive_key("legacy-r94", m.SALT, m.KDF_PBKDF2_LEGACY)
+        nonce = os.urandom(12)
+        blob = nonce + AESGCM(key).encrypt(nonce, payload, None)
+        legacy_text = m.MAGIC + "\n" + base64.b64encode(blob).decode("ascii")
+        legacy_back = MappingStore.loads(legacy_text, "legacy-r94")
+        check("历史 PBKDF2 降级文件仍可解开",
+              legacy_back.get("PERSON", "张伟") == "李某")
+    except ImportError:
+        skip("历史 PBKDF2 降级文件兼容", "未安装 cryptography")
+
+    # ---- B. 日志：一次运行一个文件，路径缓存后不再重算时间戳 ----
+    log_dir = tempfile.mkdtemp(prefix="redact_r94_log_")
+    sentinel = os.path.join(log_dir, "one.log")
+    old_path = pipeline._LOG_PATH
+    try:
+        pipeline._LOG_PATH = sentinel
+
+        def _strftime_boom(*args, **kwargs):
+            raise AssertionError("缓存生效后不应再调用 strftime")
+
+        touched = False
+        try:
+            with patch.object(pipeline.time, "strftime", _strftime_boom):
+                for i in range(3):
+                    pipeline._append_log_file(f"line-{i}")
+        except AssertionError:
+            touched = True
+        with open(sentinel, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        check("缓存生效后不再逐条重算时间戳", not touched)
+        check("一次运行只产生 1 个日志文件",
+              len([p for p in os.listdir(log_dir) if p.endswith(".log")]) == 1)
+        check("3 条日志完整落在同一文件",
+              lines == ["line-0", "line-1", "line-2"], str(lines))
+    finally:
+        pipeline._LOG_PATH = old_path
+        shutil.rmtree(log_dir, ignore_errors=True)
+
+    # run() 开头必须重置缓存，保证「一次批处理一个文件」
+    txt_dir = tempfile.mkdtemp(prefix="redact_r94_run_")
+    try:
+        pipeline._LOG_PATH = "NOT_A_REAL_PATH_SENTINEL"
+        src = os.path.join(txt_dir, "笔录.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("当事人：张伟，联系电话 13800138000。")
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        pipeline.run([src], cfg, log=lambda msg: None)
+        check("run 开头重置日志路径缓存",
+              pipeline._LOG_PATH != "NOT_A_REAL_PATH_SENTINEL"
+              and os.path.isfile(pipeline._LOG_PATH or ""))
+    finally:
+        shutil.rmtree(txt_dir, ignore_errors=True)
+
+    # ---- C. .doc 转换异常时不得残留含原文临时文件 ----
+    doc_dir = tempfile.mkdtemp(prefix="redact_r94_doc_")
+    try:
+        src_doc = os.path.join(doc_dir, "笔录.doc")
+        with open(src_doc, "wb") as fh:
+            fh.write(bytes.fromhex("D0CF11E0A1B11AE1") + b"\x00" * 64)
+        dst_doc = os.path.join(doc_dir, "笔录_脱敏.doc")
+        cfg_doc = RedactConfig(use_com=True, use_ner="off")
+        check("测试样本被识别为 word_ole", classify(src_doc) == "word_ole",
+              classify(src_doc))
+
+        def _fake_convert(s, d, log=None):
+            with open(d, "wb") as fh:
+                fh.write(b"PK\x03\x04converted-original")
+            return True
+
+        def _docx_boom(*args, **kwargs):
+            raise RuntimeError("注入的转换失败")
+
+        with patch.object(ole_handler, "try_com_convert", _fake_convert), \
+             patch.object(docx_handler, "redact_docx", _docx_boom):
+            res = pipeline._dispatch(src_doc, dst_doc, None, MappingStore(),
+                                     cfg_doc, None)
+        check("转换异常被标记为失败", res.ok is False)
+        check("异常路径清理 .tmp.docx（含原文）",
+              not os.path.isfile(dst_doc + ".tmp.docx"))
+        check("异常路径不残留 .tmp2.docx",
+              not os.path.isfile(dst_doc + ".tmp2.docx"))
+        check("异常原因写进备注而非静默吞掉",
+              any("注入的转换失败" in n for n in res.notes), str(res.notes))
+
+        # 正常路径同样清理
+        def _docx_ok(s, d, engine, mapping, cfg, log):
+            with open(d, "wb") as fh:
+                fh.write(b"PK\x03\x04redacted")
+            return 3
+
+        with patch.object(ole_handler, "try_com_convert", _fake_convert), \
+             patch.object(docx_handler, "redact_docx", _docx_ok), \
+             patch.object(ole_handler, "try_com_convert_back",
+                          lambda s, d, log=None: True):
+            res_ok = pipeline._dispatch(src_doc, dst_doc, None, MappingStore(),
+                                        cfg_doc, None)
+        check("正常路径标记成功", res_ok.ok is True and res_ok.replaced == 3)
+        check("正常路径也清理全部临时文件",
+              not os.path.isfile(dst_doc + ".tmp.docx")
+              and not os.path.isfile(dst_doc + ".tmp2.docx"))
+    finally:
+        shutil.rmtree(doc_dir, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -2135,6 +2282,7 @@ def main() -> int:
     test_report_disclosure_notice()
     test_seal_detection()
     test_no_mapping_by_default()
+    test_r94_speed_round_fixes()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

@@ -37,6 +37,9 @@ dist/_r8*.py
 dist/_r9*.py
 # 资料库 doc 编辑的一次性动作文件（含日志正文，不入库）
 dist/*_actions.json
+# r94 性能测量产物（数据已写进收口报告与迭代日志，不入库）
+dist/_r94_bench_*.json
+dist/_r94_profile.txt
 dist/_tmp*
 dist/*.png
 
