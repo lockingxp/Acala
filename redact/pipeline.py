@@ -195,6 +195,44 @@ def _count_face_notes(results: Sequence) -> tuple[int, int]:
     return regions, masked
 
 
+def _attach_output_audit(grp: "BatchReport", mapping,
+                         cfg: RedactConfig) -> None:
+    """r97：一个输出根的全部文件写盘完成后统一自检。
+
+    刻意放在 group 循环末尾而不是 _dispatch 里：① 避免并发遍历
+    MappingStore.entries；② 看到的是全部产物写入后的最终状态；
+    ③ 不动脱敏热路径，spans / 映射表 / 产物字节全部零变化。
+    """
+    from .formats.output_audit import AuditResult, audit_output
+
+    buckets = {
+        "pass": "audit_pass",
+        "residual": "audit_residual",
+        "suspect": "audit_suspect",
+        "skipped": "audit_skipped",
+        "error": "audit_errors",
+        "no_text_layer": "audit_no_text",
+    }
+    for res in grp.results:
+        if not res.ok or res.skipped or not res.output:
+            continue
+        try:
+            outcome = audit_output(res.output, classify(res.source),
+                                   mapping, cfg)
+        except (OSError, ValueError, RuntimeError) as exc:
+            # 自检自身异常也是可见失败，绝不静默算「通过」。
+            outcome = AuditResult("error", 0,
+                                  f"自检异常：{type(exc).__name__}")
+        res.audit_status = outcome.status
+        res.audit_hits = outcome.hits
+        res.audit_note = outcome.note
+        attr = buckets.get(outcome.status, "audit_errors")
+        setattr(grp, attr, getattr(grp, attr) + 1)
+        if outcome.status in ("residual", "error"):
+            # 醒目告警进备注；note 只有固定文案与计数，绝不含原文。
+            res.notes.append(f"⚠ 产物自检：{outcome.note}")
+
+
 @dataclass
 class BatchReport:
     """一次批处理的汇总。"""
@@ -222,6 +260,13 @@ class BatchReport:
     # 默认 True 只为兼容直接 BatchReport() 构造报告对象的既有测试/调用；
     # 产品路径一律经 pipeline.run()，会按 cfg.write_mapping 显式覆盖。
     write_mapping: bool = True
+    # r97：产物残留自检汇总（只计数，不存任何原文片段）。
+    audit_pass: int = 0
+    audit_residual: int = 0
+    audit_suspect: int = 0
+    audit_skipped: int = 0
+    audit_errors: int = 0
+    audit_no_text: int = 0
     started: float = 0.0
     elapsed: float = 0.0
 
@@ -366,10 +411,38 @@ class BatchReport:
         lines.append("  以上均属去标识化 / 假名化处理，不等于《个人信息保护法》")
         lines.append("  第 73 条意义上「无法识别且不能复原」的匿名化；产物仍可能")
         lines.append("  被关联识别，对外公示或提供前须人工复核并按本单位制度审批。")
+        lines.append("  个人信息匿名化相关国家标准尚在制定 / 批准过程中，本声明不构成合规认定。")
+        lines.append("")
+        lines.append("--- 产物残留自检（写盘后只读复核）---")
+        audited = (self.audit_pass + self.audit_residual + self.audit_suspect
+                   + self.audit_skipped + self.audit_errors
+                   + self.audit_no_text)
+        if audited == 0:
+            lines.append("  本次未执行（自检已关闭，或没有成功产出的文件）。")
+        else:
+            lines.append(
+                f"  已检查 {audited} 个产物：通过 {self.audit_pass}、"
+                f"高置信疑似残留 {self.audit_residual}、低置信疑似 {self.audit_suspect}、"
+                f"无文本层 {self.audit_no_text}、跳过 {self.audit_skipped}、"
+                f"抽取失败 {self.audit_errors}。")
+            if self.audit_residual:
+                lines.append(f"  ⚠ 有 {self.audit_residual} 个产物疑似仍含已替换原文，")
+                lines.append("     请回到源文件逐页人工复核后再对外提供（自检只记数量，不写原文）。")
+            if self.audit_errors:
+                lines.append(f"  ⚠ 有 {self.audit_errors} 个产物文本抽取失败，自检未覆盖，")
+                lines.append("     须人工打开确认；失败未静默按「通过」计。")
+            lines.append("  短键 / 结构词保留 / 归一化拼接可能误报，低置信疑似只计数；")
+            lines.append("  请以源文件人工复核为准，自检不替代人工审核。")
+            lines.append("  覆盖 PDF / OOXML / OFD / TXT 的文本层（含元数据）；")
+            lines.append("  图片与扫描页是像素涂黑，无文本层，不在自检范围；")
+            lines.append("  overlay 模式底层文本按设计保留、raster 后可能无文本层可抽，")
+            lines.append("  二者均记为跳过而非失败。自检命中不写原文、不改产物。")
         lines.append("")
         lines.append("--- 公示场景注意（对外公开时适用）---")
-        lines.append("  1. 本工具不处理肖像 / 人脸：含照片、人像的材料须人工面部打码。")
-        lines.append("  2. 本工具不自动隐去印章：公安机关印章或工作专用章须人工隐去。")
+        lines.append("  1. 肖像 / 人脸：本工具提供可选的疑似人脸检测（默认关闭），")
+        lines.append("     只定位不识别；含照片、人像的材料仍须人工逐页复核或面部打码。")
+        lines.append("  2. 印章：可开启疑似红色印章计数提示（默认关、只提示不遮罩）；")
+        lines.append("     公安机关印章或工作专用章仍须人工隐去。")
         lines.append("  3. 公示口径要求自然人姓名「保留姓氏、名字以某替代」，")
         lines.append("     可在脱敏策略中选择「公示隐名」；依法可公开项请自行甄别。")
         if self.write_mapping:
@@ -844,6 +917,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         grp.seal_regions = _count_seal_notes(grp.results)
         grp.face_mode = getattr(cfg, "face_mode", "off")
         grp.face_regions, grp.face_masked = _count_face_notes(grp.results)
+        # r97：该输出根的 futures 已全部完成，映射表稳定，此处做产物自检。
+        _attach_output_audit(grp, mapping, cfg)
         grp.elapsed = time.time() - report.started
         per_group[root] = grp
         for k, v in engine.stats.items():
@@ -858,6 +933,14 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         report.groups.append(root)
 
     report.strategy = cfg.strategy
+    # r97：把各输出根的自检计数汇总到总报告（分报告在 grp.render() 里各自呈现）。
+    for _grp in per_group.values():
+        report.audit_pass += _grp.audit_pass
+        report.audit_residual += _grp.audit_residual
+        report.audit_suspect += _grp.audit_suspect
+        report.audit_skipped += _grp.audit_skipped
+        report.audit_errors += _grp.audit_errors
+        report.audit_no_text += _grp.audit_no_text
     report.seal_regions = _count_seal_notes(report.results)
     report.face_mode = getattr(cfg, "face_mode", "off")
     report.face_regions, report.face_masked = _count_face_notes(report.results)

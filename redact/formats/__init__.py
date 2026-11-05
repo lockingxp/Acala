@@ -28,6 +28,10 @@ class FileResult:
     replaced: int = 0
     pages: int = 0
     notes: List[str] = field(default_factory=list)
+    # r97：产物残留自检（全部写盘完成后回填，_dispatch 热路径不碰）。
+    audit_status: str = ""
+    audit_hits: int = 0
+    audit_note: str = ""
 
 
 def classify(path: str) -> str:

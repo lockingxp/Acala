@@ -2514,6 +2514,178 @@ def test_r95_ofd_and_faces() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r97_output_audit() -> None:
+    """第 31 节（r97）：产物残留自检 + 报告口径修正守护。"""
+    import json
+    import shutil
+    import tempfile
+    import zipfile
+    from pathlib import Path
+
+    from redact.config import save_config_template
+    from redact.formats import FileResult, classify
+    from redact.formats import output_audit as oa
+    from redact.textnorm import normalize_for_key
+
+    print("\n=== 31. 产物残留自检与报告口径（r97）===")
+    tmp = Path(tempfile.mkdtemp(prefix="redact_r97_"))
+    plain = tmp / "plain.txt"
+    clean = tmp / "clean.txt"
+    empty = tmp / "empty.txt"
+    plain.write_text("当事人张骏良，身份证110101199001011237。", encoding="utf-8")
+    clean.write_text("当事人李某，身份证110101199001019999。", encoding="utf-8")
+    empty.write_text("", encoding="utf-8")
+
+    mapping = MappingStore()
+    mapping.entries[("PERSON", normalize_for_key("张骏良"))] = "李某"
+    mapping.entries[("ID_CARD", normalize_for_key("110101199001011237"))] = (
+        "110101199001019999")
+    cfg = RedactConfig(use_ner="off")
+
+    try:
+        check("OutputAuditError 是 RuntimeError 子类",
+              issubclass(oa.OutputAuditError, RuntimeError))
+        check("verify_output 默认开启", RedactConfig().verify_output is True)
+        tpl = tmp / "config.json"
+        save_config_template(str(tpl))
+        check("配置模板含 verify_output 开关",
+              "verify_output" in json.loads(tpl.read_text(encoding="utf-8")))
+        check("txt 归类为 text（自检支持该格式）",
+              classify(str(clean)) == "text")
+
+        check("txt 文本抽取拿到原文",
+              "张骏良" in oa.extract_output_text(str(plain), "text"))
+        keys = oa.original_keys(mapping)
+        check("原文键已归一化且长键优先",
+              len(keys) == 2 and keys[0] == normalize_for_key("110101199001011237"))
+        m2 = MappingStore()
+        m2.entries[("PERSON", "张")] = "某"
+        check("单字键被过滤，避免正文合法单字造成误报",
+              oa.original_keys(m2) == ())
+        check("空映射表明确返回无可比对键", oa.original_keys(MappingStore()) == ())
+
+        passed = oa.audit_output(str(clean), "text", mapping, cfg)
+        check("干净产物判通过", passed.status == "pass")
+        residual = oa.audit_output(str(plain), "text", mapping, cfg)
+        check("含原文产物判疑似残留并计数",
+              residual.status == "residual" and residual.hits >= 1)
+        check("自检备注绝不写原文片段",
+              "张骏良" not in residual.note and "110101" not in residual.note)
+
+        # r97：真实案卷上出现的是「短地址键 + 假名同在」的低置信误报，
+        # 必须与长键真残留分级，避免默认每批都弹醒目告警。
+        mixed = tmp / "mixed.txt"
+        mixed.write_text("当事人李某，住辛店一村与某某某村。", encoding="utf-8")
+        m3 = MappingStore()
+        m3.entries[("ADDRESS", normalize_for_key("辛店一村"))] = "某某某村"
+        low = oa.audit_output(str(mixed), "text", m3, cfg)
+        check("短键且假名同在归为低置信疑似（不制造默认噪音）",
+              low.status == "suspect" and low.hits == 1)
+        check("低置信备注同样不写原文", "辛店一村" not in low.note)
+        long_out = tmp / "long.txt"
+        long_out.write_text("身份证110101199001011237与110101199001019999。",
+                            encoding="utf-8")
+        m4 = MappingStore()
+        m4.entries[("ID_CARD", normalize_for_key("110101199001011237"))] = (
+            "110101199001019999")
+        check("长键即使假名同在仍判高置信残留",
+              oa.audit_output(str(long_out), "text", m4, cfg).status
+              == "residual")
+
+        off = RedactConfig(use_ner="off", verify_output=False)
+        check("关闭开关直接跳过",
+              oa.audit_output(str(plain), "text", mapping, off).status == "skipped")
+        check("图片不做文本自检",
+              oa.audit_output(str(plain), "image", mapping, cfg).status == "skipped")
+        check("surname 策略（不写映射表）记为无可比对键",
+              "无可比对" in oa.audit_output(
+                  str(plain), "text", MappingStore(), cfg).note)
+        ov = RedactConfig(use_ner="off", pdf_mode="overlay")
+        ovr = oa.audit_output(str(tmp / "not_exist.pdf"), "pdf", mapping, ov)
+        check("overlay 模式不判残留（不把已知行为当 bug）",
+              ovr.status == "skipped" and "覆盖层" in ovr.note)
+        check("抽取失败可见、不静默算通过",
+              oa.audit_output(str(tmp / "missing.txt"), "text",
+                              mapping, cfg).status == "error")
+        check("无文本层单独记为不可判定",
+              oa.audit_output(str(empty), "text", mapping, cfg).status
+              == "no_text_layer")
+
+        docx = tmp / "a.docx"
+        with zipfile.ZipFile(docx, "w") as z:
+            z.writestr(
+                "word/document.xml",
+                '<?xml version="1.0"?><w:document '
+                'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/'
+                '2006/main"><w:body><w:p><w:r><w:t>张骏良</w:t>'
+                '</w:r></w:p></w:body></w:document>')
+        check("OOXML 容器 XML 文本层可抽取",
+              "张骏良" in oa.extract_output_text(str(docx), "word_zip"))
+        check("OOXML 产物残留能被抓到",
+              oa.audit_output(str(docx), "word_zip", mapping, cfg).status
+              == "residual")
+
+        ofd = tmp / "a.ofd"
+        with zipfile.ZipFile(ofd, "w") as z:
+            z.writestr(
+                "Doc_0/Pages/Page_0/Content.xml",
+                '<?xml version="1.0"?><ofd:Page '
+                'xmlns:ofd="http://www.ofdspec.org/2016"><ofd:TextObject>'
+                '<ofd:TextCode X="0" Y="0" DeltaX="5 5 5">张骏良'
+                '</ofd:TextCode></ofd:TextObject></ofd:Page>')
+        check("OFD 容器 TextCode 可抽取",
+              "张骏良" in oa.extract_output_text(str(ofd), "ofd"))
+        check("OFD 产物残留能被抓到",
+              oa.audit_output(str(ofd), "ofd", mapping, cfg).status
+              == "residual")
+
+        bad_pdf = tmp / "bad.pdf"
+        bad_pdf.write_bytes(b"this is not a pdf")
+        check("损坏 PDF 记为抽取失败而非通过",
+              oa.audit_output(str(bad_pdf), "pdf", mapping, cfg).status
+              == "error")
+
+        grp = pipeline.BatchReport()
+        grp.results.append(FileResult(source=str(clean), output=str(clean),
+                                      ok=True, replaced=1))
+        grp.results.append(FileResult(source=str(plain), output=str(plain),
+                                      ok=True, replaced=1))
+        pipeline._attach_output_audit(grp, mapping, cfg)
+        check("分组自检计数汇总正确",
+              grp.audit_pass == 1 and grp.audit_residual == 1)
+        check("残留文件带醒目备注且不含原文",
+              any("产物自检" in n for n in grp.results[1].notes)
+              and all("张骏良" not in n for n in grp.results[1].notes))
+
+        rep = pipeline.BatchReport(write_mapping=False)
+        rep.audit_pass = 1
+        rep.audit_residual = 1
+        rep.audit_suspect = 2
+        rendered = rep.render()
+        check("报告含产物残留自检节", "--- 产物残留自检" in rendered)
+        check("报告区分高置信与低置信疑似",
+              "高置信疑似残留 1" in rendered and "低置信疑似 2" in rendered)
+        check("报告写明低置信可能误报", "可能误报" in rendered)
+        check("报告不再声称「本工具不处理肖像 / 人脸」",
+              "本工具不处理肖像 / 人脸" not in rendered)
+        check("报告写明可选的疑似人脸检测",
+              "可选的疑似人脸检测" in rendered)
+        check("报告自检节不写原文", "张骏良" not in rendered)
+
+        sample = "当事人张骏良，身份证110101199001011237。"
+
+        def _sig(verify: bool):
+            c = RedactConfig(use_ner="off", verify_output=verify)
+            e = RedactionEngine(c, logger=lambda m: None)
+            return [(s.f_start, s.f_end, s.type, s.replacement)
+                    for s in e.find(FoldedText(sample), MappingStore())]
+
+        check("自检开关不影响 spans（识别层零变化）",
+              _sig(True) == _sig(False) and bool(_sig(True)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -2552,6 +2724,7 @@ def main() -> int:
     test_no_mapping_by_default()
     test_r94_speed_round_fixes()
     test_r95_ofd_and_faces()
+    test_r97_output_audit()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

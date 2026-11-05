@@ -54,6 +54,8 @@ FILE_IMPACT: Dict[str, set] = {
     "redact/formats/docx_handler.py": {"fast"},
     "redact/formats/ooxml_text.py": {"fast"},
     "redact/formats/ofd_handler.py": {"fast"},
+    "redact/formats/output_audit.py": {"fast"},
+    "redact/formats/__init__.py": {"fast"},
     "redact/formats/pdf_handler.py": {"fast", "heavy_ocr"},
     "redact/formats/xlsx_handler.py": {"fast"},
     "redact/formats/txt_handler.py": {"fast"},
