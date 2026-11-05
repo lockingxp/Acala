@@ -44,7 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="连日期/金额/账号一起脱敏（会让脱敏稿失去案情要素，慎用）")
     r.add_argument("--mask-char", default="＊", help="遮罩字符，默认 ＊")
     r.add_argument("--detect-seals", action="store_true",
-                   help="报告疑似红色印章区域数量（只提示、不改动图像；不做人脸检测）")
+                   help="报告疑似红色印章区域数量（只提示、不改动图像）")
+    r.add_argument("--face-mode", default="off",
+                   choices=["off", "report", "mask"],
+                   help="人脸处理：off=关闭(默认)；report=只报告疑似人脸区域；"
+                        "mask=报告并在输出副本上像素级涂黑（不可逆，可能盖住正文）")
     r.add_argument("--mask-keep-head", type=int, default=None,
                    help="遮罩保留头部字符数（覆盖各类型默认）")
     r.add_argument("--mask-keep-tail", type=int, default=None,
@@ -181,6 +185,7 @@ def _run_redact(args) -> int:
     cfg = RedactConfig()
     cfg.strategy = args.strategy
     cfg.detect_seals = args.detect_seals
+    cfg.face_mode = args.face_mode
     cfg.write_mapping = args.write_mapping
     cfg.enabled = _parse_entities(args.entities, args.all_entities)
     cfg.mask_char = (args.mask_char or "＊")[:1] or "＊"

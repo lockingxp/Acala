@@ -53,6 +53,25 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         except Exception as exc:  # 可选增强失败不阻断脱敏，显式写进备注
             notes.append(f"印章检测跳过：{type(exc).__name__}: {exc}")
 
+    # r95：可选人脸疑似区域处理。与印章一样放在所有 OCR 早退分支之前，
+    # 保证未启用 OCR、或图片原样复制的路径也能给出肖像提示 / 打码。
+    face_mode = getattr(cfg, "face_mode", "off")
+    if face_mode in ("report", "mask"):
+        try:
+            from .face_detect import detect_faces, mask_face_regions
+
+            faces = detect_faces(img)
+            notes.append(
+                f"疑似人脸区域：{len(faces)} 处（仅疑似，须人工逐页复核）")
+            if face_mode == "mask" and faces:
+                n = mask_face_regions(img, faces)
+                notes.append(
+                    f"疑似人脸区域已像素级涂黑 {n} 处（不可逆，可能覆盖相邻正文）")
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            # 不静默：模型缺失/损坏/推理失败必须显式出现在报告里，
+            # 否则用户会把「没提示」误读成「没有人脸」。
+            notes.append(f"人脸检测跳过：{type(exc).__name__}: {exc}")
+
     if not cfg.use_ocr:
         notes.append("未启用 OCR，图片原样复制，需人工处理")
         img.save(dst)

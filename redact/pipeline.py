@@ -174,6 +174,27 @@ def _count_seal_notes(results: Sequence) -> int:
     return total
 
 
+def _count_face_notes(results: Sequence) -> tuple[int, int]:
+    """汇总「疑似人脸区域：N 处」与「已像素级涂黑 N 处」（r95）。
+
+    Returns:
+        (疑似框总数, 实际涂黑总数)。检测失败写的是「人脸检测跳过」，
+        不含计数，故不会被误算成 0 处。
+    """
+    regions = 0
+    masked = 0
+    for r in results:
+        for note in getattr(r, "notes", ()) or ():
+            text = str(note)
+            m = re.search(r"疑似人脸区域：(\d+) 处", text)
+            if m:
+                regions += int(m.group(1))
+            m = re.search(r"已像素级涂黑 (\d+) 处", text)
+            if m:
+                masked += int(m.group(1))
+    return regions, masked
+
+
 @dataclass
 class BatchReport:
     """一次批处理的汇总。"""
@@ -193,6 +214,10 @@ class BatchReport:
     # r92：产物性质口径（本次策略）与疑似印章区域计数
     strategy: str = "pseudonym"
     seal_regions: int = 0
+    # r95：肖像处理口径与计数（默认 off 时报告不显示该节，避免噪音）。
+    face_mode: str = "off"
+    face_regions: int = 0
+    face_masked: int = 0
     # r93：本次是否写出可还原凭据（映射表 + 报告原文节选）。
     # 默认 True 只为兼容直接 BatchReport() 构造报告对象的既有测试/调用；
     # 产品路径一律经 pipeline.run()，会按 cfg.write_mapping 显式覆盖。
@@ -357,6 +382,14 @@ class BatchReport:
             lines.append("--- ⚠ 疑似印章区域（仅提示，未改动图像）---")
             lines.append(f"  共检测到 {self.seal_regions} 处疑似红色印章区域；")
             lines.append("  颜色阈值检测会有误报，请人工核对后决定是否隐去。")
+            lines.append("")
+        if self.face_mode != "off":
+            lines.append("--- ⚠ 疑似人脸区域（肖像）---")
+            lines.append(f"  本次模式：{self.face_mode}；检测到疑似 {self.face_regions} 处，"
+                         f"已像素级涂黑 {self.face_masked} 处。")
+            lines.append("  仅检测定位、不做身份识别；结果为「疑似」，可能漏检也可能误报，")
+            lines.append("  「0 处」不代表没有肖像。人脸框可能压在正文上，涂黑不可逆；")
+            lines.append("  对外公示前必须人工逐页复核，并按本单位制度审批。")
             lines.append("")
         lines.append("--- 合规提醒 ---")
         lines.append("  1. 任何工具识别率都不是 100%，导出前请逐项人工复核。")
@@ -809,6 +842,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         grp.strategy = cfg.strategy
         grp.write_mapping = should_write
         grp.seal_regions = _count_seal_notes(grp.results)
+        grp.face_mode = getattr(cfg, "face_mode", "off")
+        grp.face_regions, grp.face_masked = _count_face_notes(grp.results)
         grp.elapsed = time.time() - report.started
         per_group[root] = grp
         for k, v in engine.stats.items():
@@ -824,6 +859,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
 
     report.strategy = cfg.strategy
     report.seal_regions = _count_seal_notes(report.results)
+    report.face_mode = getattr(cfg, "face_mode", "off")
+    report.face_regions, report.face_masked = _count_face_notes(report.results)
     report.elapsed = time.time() - report.started
 
     # 每个输出根各写一份报告

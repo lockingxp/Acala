@@ -20,6 +20,16 @@ from ..engine import apply_spans_to_chars
 from ..textnorm import FoldedText
 
 
+class LengthMismatchError(ValueError):
+    """替换串与原文不等长。
+
+    docx / xlsx / OFD 的版式依赖「字符数不变」：OFD 的 TextCode 逐字定位、
+    DeltaX 字间距数组都不会重算。旧实现把变长替换直接写进 chars，随后按
+    原长度切回各节点 —— 不报错，但字符会落进错误节点或尾部丢失，静默产出
+    坏文件。宁可明确失败，也不能把这种文件当成脱敏成功。
+    """
+
+
 def nearest_ancestor(el, tags: Sequence[str]):
     """向上找最近的、tag 在 tags 里的祖先。"""
     anc = el.getparent()
@@ -80,15 +90,30 @@ def redact_blocks(blocks: Iterable[Sequence], engine, mapping) -> int:
             continue
 
         chars = list(joined)
+        original_len = len(chars)
         n = apply_spans_to_chars(folded, spans, chars)
         if not n:
             continue
 
+        # r95：等长硬断言。apply_spans_to_chars 的 rebuild_with_blank_pattern
+        # 兜底不保证等长，一旦 chars 变长/变短，下面的按原长度切回就会错位。
+        if len(chars) != original_len:
+            raise LengthMismatchError(
+                f"替换串长度变化（{original_len} -> {len(chars)}）："
+                "等长是版式与 OFD DeltaX 坐标不变的前提，拒绝写入")
+
         pos = 0
         for e, orig in pairs:
             ln = len(orig)
-            e.text = "".join(chars[pos: pos + ln])
+            new_text = "".join(chars[pos: pos + ln])
+            if len(new_text) != ln:
+                raise LengthMismatchError(
+                    f"文本节点写回长度变化（{ln} -> {len(new_text)}）")
+            e.text = new_text
             pos += ln
+        if pos != original_len:
+            raise LengthMismatchError(
+                f"切回总长度不符（{original_len} -> {pos}）")
         total += n
     return total
 
@@ -99,7 +124,9 @@ def process_xml(data: bytes, text_tags: Sequence[str], block_tags: Sequence[str]
     try:
         parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
         root = etree.fromstring(data, parser)
-    except Exception:
+    except etree.XMLSyntaxError:
+        # docx/xlsx 的部件解析失败：保留原部件由调用方决定是否重试。
+        # OFD 走 _process_ofd_xml 的严格路径，不经过这里。
         return data, 0
 
     blocks = collect_blocks(root, text_tags, block_tags)
