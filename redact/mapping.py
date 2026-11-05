@@ -84,6 +84,11 @@ class MappingStore:
         self.password = password
         self.entries: Dict[Tuple[str, str], str] = {}     # (type, key) -> 假名
         self.order: List[Tuple[str, str]] = []
+        # r104：人工补录漏项——entries 中由复核人显式补入的键集合。
+        # 引擎重跑时对 manual_keys 里的键在文本中主动检索：识别器漏掉的出现
+        # 会被补上替换（填缝隙语义，与自动 span 重叠则跳过）。
+        # 序列化时以 "manual": 1 标记随 pair 落盘，往返无损。
+        self.manual_keys: set = set()
         self._meta: Dict[str, str] = {}
 
     # ------------------------------------------------------------ 查询/创建
@@ -113,13 +118,17 @@ class MappingStore:
     # ------------------------------------------------------------ 序列化
 
     def to_plain_dict(self) -> dict:
+        pairs = []
+        for (t, o) in self.order:
+            item = {"type": t, "original": o, "pseudonym": self.entries[(t, o)]}
+            # r104：人工补录标记随条目落盘（复核稿映射表保留补录来源）
+            if (t, o) in self.manual_keys:
+                item["manual"] = 1
+            pairs.append(item)
         return {
             "magic": MAGIC,
             "encrypted": False,
-            "pairs": [
-                {"type": t, "original": o, "pseudonym": v}
-                for (t, o), v in ((k, self.entries[k]) for k in self.order)
-            ],
+            "pairs": pairs,
         }
 
     def dumps(self) -> str:
@@ -158,6 +167,9 @@ class MappingStore:
             key = (item["type"], normalize_for_key(item["original"]))
             store.entries[key] = item["pseudonym"]
             store.order.append(key)
+            # r104：重建人工补录标记（旧版文件无此字段 -> 空集合，兼容）
+            if item.get("manual"):
+                store.manual_keys.add(key)
         return store
 
     @classmethod
