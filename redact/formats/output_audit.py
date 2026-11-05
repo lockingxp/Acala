@@ -60,13 +60,53 @@ class AuditResult:
     note: str = ""
 
 
+@dataclass(frozen=True)
+class AuditContext:
+    """r98：一个输出根共享的自检索引（只构建一次）。
+
+    keys   —— 已归一化、去单字、长键优先的原文键；
+    pseudos—— 每个键对应的**全部**假名（同一归一化原文可能属于多个实体
+              类型、对应多个不同假名）。
+
+    旧实现每个产物都重新遍历 MappingStore.entries 构建这两者
+    （O(产物数 × 映射条目)），且 pseudos 以 key 作单值字典，后写入的假名
+    会覆盖先写入的：若同文件只出现了被覆盖掉的那个假名，短键会被误升级
+    成高置信 residual。这里一次构建并用集合保留全部假名。
+    """
+
+    keys: tuple[str, ...]
+    pseudos: dict[str, frozenset[str]]
+
+
+def build_audit_context(mapping) -> AuditContext:
+    """从 MappingStore 一次性构建自检索引；entries 结构为 (类型, 键)→假名。"""
+    entries = getattr(mapping, "entries", {})
+    keys: set[str] = set()
+    pseudos: dict[str, set[str]] = {}
+    for (_etype, key), value in entries.items():
+        if not isinstance(key, str) or len(key) < _MIN_KEY_LEN:
+            continue
+        keys.add(key)
+        if isinstance(value, str) and value:
+            pseudos.setdefault(key, set()).add(normalize_for_key(value))
+    return AuditContext(
+        tuple(sorted(keys, key=len, reverse=True)),
+        {key: frozenset(values) for key, values in pseudos.items()},
+    )
+
+
 def _read_pdf(path: str) -> str:
-    """抽取 PDF 文本层（pypdf 已是工程既有依赖，不新增依赖）。"""
+    """抽取 PDF 文本层（pypdf 已是工程既有依赖，不新增依赖）。
+
+    r98：用 PdfReader 的上下文管理器，退出时释放解析缓存与 BytesIO 流，
+    避免大批量 PDF 产物自检时解析对象一直存活推高峰值内存。
+    """
     from pypdf import PdfReader
 
     try:
-        reader = PdfReader(path)
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        with PdfReader(path) as reader:
+            return "\n".join(page.extract_text() or ""
+                             for page in reader.pages)
     except Exception as exc:
         # 第三方解析器可能抛 PdfReadError / FileNotDecryptedError / ValueError
         # 等多种类型；统一转成**可见**的自检失败，不吞掉、不假装通过。
@@ -128,17 +168,20 @@ def original_keys(mapping) -> tuple[str, ...]:
     ``normalize_for_key`` 完全一致，所以产物文本整体归一化后可直接子串比对。
     r92 的 ``surname`` 策略不写 MappingStore，此时返回空元组 → 自检明确
     记为「无可比对原文键」，绝不假装通过。
+
+    r98：保留这个公共函数供既有调用方 / 测试使用，实现委托给
+    :func:`build_audit_context`，避免两套口径漂移。
     """
-    entries = getattr(mapping, "entries", {})
-    keys = {
-        key for (_etype, key) in entries
-        if isinstance(key, str) and len(key) >= _MIN_KEY_LEN
-    }
-    return tuple(sorted(keys, key=len, reverse=True))
+    return build_audit_context(mapping).keys
 
 
-def audit_output(dst: str, kind: str, mapping, cfg) -> AuditResult:
-    """对一个已写盘的产物做残留自检；任何失败都返回可见的 error/skipped。"""
+def audit_output(dst: str, kind: str, mapping, cfg,
+                 context: AuditContext | None = None) -> AuditResult:
+    """对一个已写盘的产物做残留自检；任何失败都返回可见的 error/skipped。
+
+    ``context`` 由 pipeline 在一个输出根里构建一次后复用；不传时自行构建，
+    保持单文件 / 测试调用方式的兼容（结论完全一致）。
+    """
     if not getattr(cfg, "verify_output", True):
         return AuditResult("skipped", 0, "已按设置关闭产物自检")
     if kind not in SUPPORTED_KINDS:
@@ -147,7 +190,8 @@ def audit_output(dst: str, kind: str, mapping, cfg) -> AuditResult:
     if kind == "pdf" and mode == "overlay":
         return AuditResult("skipped", 0, "覆盖层模式底层文本按设计保留，自检不判定")
 
-    keys = original_keys(mapping)
+    ctx = context if context is not None else build_audit_context(mapping)
+    keys = ctx.keys
     if not keys:
         return AuditResult(
             "skipped", 0,
@@ -172,15 +216,12 @@ def audit_output(dst: str, kind: str, mapping, cfg) -> AuditResult:
 
     # 假名同在 = 该文件确实发生过该实体的替换，短键复现更可能是结构词
     # 保留 / 归一化拼接 / 同址另一处写法；长键或假名不在则优先当真残留。
-    entries = getattr(mapping, "entries", {})
-    pseudos = {
-        key: normalize_for_key(value)
-        for (_etype, key), value in entries.items()
-        if isinstance(key, str) and isinstance(value, str) and value
-    }
+    # r98：同一 key 可能对应多个假名，只要**任一**假名出现就算「同在」，
+    # 不再因单值字典覆盖而误升级为醒目告警。
     high = [key for key in hits
             if len(key) >= _HIGH_CONFIDENCE_KEY_LEN
-            or not pseudos.get(key) or pseudos[key] not in folded]
+            or not any(pseudo in folded
+                       for pseudo in ctx.pseudos.get(key, ()))]
     if high:
         # 只回数量与固定文案：原文片段绝不进入报告 / 日志 / 映射表。
         return AuditResult("residual", len(high),
