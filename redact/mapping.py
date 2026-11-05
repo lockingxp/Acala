@@ -25,6 +25,12 @@ from .textnorm import normalize_for_key, rebuild_with_blank_pattern
 MAGIC = "REDACT-MAP-1"
 SALT = b"redaction-tool-mapping-v1"
 
+# r94：密钥派生算法必须显式、可追溯。旧版 _derive_key 在 scrypt 抛异常时
+# 静默切到 PBKDF2，两个算法派生出的密钥完全不同 —— 加密方降级、解密方
+# 未降级（或反之）时映射表永久解不开，报错还会被误判成「密码错误」。
+KDF_SCRYPT = "scrypt"
+KDF_PBKDF2_LEGACY = "pbkdf2-legacy"
+
 
 def restore_text(text: str, mapping: "MappingStore") -> str:
     """
@@ -44,15 +50,31 @@ def restore_text(text: str, mapping: "MappingStore") -> str:
     return text
 
 
-def _derive_key(password: str, salt: bytes) -> bytes:
-    """scrypt 派生 32 字节密钥。"""
+def _derive_key(password: str, salt: bytes,
+                kdf: str = KDF_SCRYPT) -> bytes:
+    """按**指定** KDF 派生 32 字节密钥（r94：写路径禁止隐式降级）。
+
+    scrypt 与 PBKDF2 派生结果不同。r93 起映射表是唯一还原凭据，宁可明确
+    失败，也不能静默产出一个跨机器解不开的文件。写路径只用 scrypt 且失败
+    即抛；读路径按 scrypt -> legacy 依次尝试，以兼容历史降级文件。
+    """
+    pwd = password.encode("utf-8")
+    if kdf == KDF_PBKDF2_LEGACY:
+        return hashlib.pbkdf2_hmac("sha256", pwd, salt, 200000, 32)
+    if kdf != KDF_SCRYPT:
+        raise ValueError(f"未知 KDF：{kdf}")
     try:
+        # maxmem 显式放宽到 64MiB：OpenSSL 默认上限 32MiB 在部分环境会
+        # 抛 "memory limit exceeded"，正是旧版静默降级的触发源。
         return hashlib.scrypt(
-            password.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1, dklen=32
+            pwd, salt=salt, n=2 ** 14, r=8, p=1, dklen=32,
+            maxmem=64 * 1024 * 1024,
         )
-    except Exception:
-        # 极简兜底：迭代 PBKDF2
-        return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200000, 32)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(
+            "本机 scrypt 不可用，拒绝静默降级生成可能无法解密的映射表；"
+            "请更换运行环境，或留空密码以明文保存（仅限本机保管）"
+        ) from exc
 
 
 class MappingStore:
@@ -175,13 +197,27 @@ def _encrypt(payload: bytes, password: str) -> bytes:
 
 def _decrypt(blob: bytes, password: str) -> bytes:
     if blob[:4] == b"XOR1":
-        key = _derive_key(password, SALT)
+        # 弱保护分支无认证标签，无法反推 KDF；仅在本机 scrypt 不可用时回退。
+        try:
+            key = _derive_key(password, SALT)
+        except RuntimeError:
+            key = _derive_key(password, SALT, KDF_PBKDF2_LEGACY)
         stream = _keystream(key, len(blob) - 4)
         return bytes(a ^ b for a, b in zip(blob[4:], stream))
+
+    from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    key = _derive_key(password, SALT)
-    return AESGCM(key).decrypt(blob[:12], blob[12:], None)
+    nonce, ct = blob[:12], blob[12:]
+    last_exc = None
+    # 兼容旧版静默降级产出的 PBKDF2 文件；新文件一律 scrypt，格式未变。
+    for kdf in (KDF_SCRYPT, KDF_PBKDF2_LEGACY):
+        try:
+            key = _derive_key(password, SALT, kdf)
+            return AESGCM(key).decrypt(nonce, ct, None)
+        except (InvalidTag, ValueError, TypeError, RuntimeError) as exc:
+            last_exc = exc
+    raise ValueError("密码错误，或映射表已损坏") from last_exc
 
 
 def _keystream(key: bytes, length: int) -> bytes:
