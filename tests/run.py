@@ -3203,6 +3203,149 @@ def test_review_workbench() -> None:
     check("r102 复核记录含 RESTORE 决策", any(p["decision"] == "restore" for p in rec["pairs"]))
 
 
+def test_review_edge_cases() -> None:
+    """第 36 节（r102 补测）：复核台纯函数与长度不一致安全网。
+
+    覆盖：reviewed_value / is_valid 矩阵；build_patched_store 深拷贝不污染入参、
+    CUSTOM 改写、未知键不注入幽灵映射；derive_source_root 三态；加密映射表载入
+    （正确密码 / 错误密码 / 缺密码）；自定义假名比原文长或短时 rebuild 不崩且
+    不泄漏原文。
+    """
+    import json
+    import tempfile
+
+    from redact import review as review_mod
+    from redact.mapping import MappingStore
+    from redact.review import ReviewDecision
+
+    print("\n=== 36. 复核台边界与长度安全（r102 补测）===")
+
+    # ---- 1) reviewed_value 三分支 ----
+    p_keep = review_mod.ReviewPair(type="PERSON", original="张伟", pseudonym="李四")
+    p_restore = review_mod.ReviewPair(type="PERSON", original="张伟", pseudonym="李四",
+                                      decision=ReviewDecision.RESTORE)
+    p_custom = review_mod.ReviewPair(type="PERSON", original="张伟", pseudonym="李四",
+                                     decision=ReviewDecision.CUSTOM, custom_pseudonym="王五")
+    check("r102 reviewed_value KEEP=默认假名", p_keep.reviewed_value == "李四")
+    check("r102 reviewed_value RESTORE=原文", p_restore.reviewed_value == "张伟")
+    check("r102 reviewed_value CUSTOM=自定义值", p_custom.reviewed_value == "王五")
+
+    # ---- 2) is_valid 矩阵 ----
+    check("r102 is_valid KEEP 合法", p_keep.is_valid())
+    check("r102 is_valid RESTORE 合法", p_restore.is_valid())
+    check("r102 is_valid CUSTOM 有值合法", p_custom.is_valid())
+    check("r102 is_valid CUSTOM 空值非法", not review_mod.ReviewPair(
+        type="PERSON", original="张伟", pseudonym="李四",
+        decision=ReviewDecision.CUSTOM, custom_pseudonym="").is_valid())
+    check("r102 is_valid 未知决策非法", not review_mod.ReviewPair(
+        type="PERSON", original="张伟", pseudonym="李四", decision="随便").is_valid())
+
+    # ---- 3) build_patched_store：深拷贝不污染 + CUSTOM 改写 + 未知键不注入 ----
+    base = MappingStore()
+    base.get_or_create("PERSON", "张伟", lambda t, o, s: "李四")
+    base.get_or_create("ID_CARD", "510104198801011234", lambda t, o, s: "A1")
+    before = dict(base.entries)
+    before_order = list(base.order)
+    patched = review_mod.build_patched_store(base, [
+        p_custom,
+        review_mod.ReviewPair(type="ORG", original="不存在公司", pseudonym="X",
+                              decision=ReviewDecision.RESTORE),
+    ])
+    check("r102 build_patched_store 不改入参 entries", dict(base.entries) == before)
+    check("r102 build_patched_store 不改入参 order", list(base.order) == before_order)
+    check("r102 build_patched_store 返回新对象", patched is not base)
+    check("r102 build_patched_store CUSTOM 写入自定义值",
+          patched.entries[("PERSON", "张伟")] == "王五")
+    check("r102 build_patched_store 未决策条目保持原值",
+          patched.entries[("ID_CARD", "510104198801011234")] == "A1")
+    check("r102 build_patched_store 未知键不新增（防幽灵映射）",
+          ("ORG", "不存在公司") not in patched.entries
+          and len(patched.entries) == len(before))
+
+    # ---- 4) derive_source_root 三态 ----
+    check("r102 derive_source_root 去后缀",
+          review_mod.derive_source_root(os.path.join("data", "案卷_脱敏"))
+          == os.path.join("data", "案卷"))
+    check("r102 derive_source_root 无后缀原样返回",
+          review_mod.derive_source_root(os.path.join("data", "别的"))
+          == os.path.join("data", "别的"))
+    check("r102 derive_source_root 容忍尾部分隔符",
+          review_mod.derive_source_root(os.path.join("data", "案卷_脱敏") + os.sep)
+          == os.path.join("data", "案卷"))
+
+    # ---- 5) 加密映射表载入（复核台密码上下文）----
+    enc = MappingStore(password="pw123")
+    enc.get_or_create("PERSON", "张伟", lambda t, o, s: "李四")
+    tmp = tempfile.mkdtemp(prefix="redact_r102edge_")
+    enc_path = os.path.join(tmp, "加密.map")
+    enc.save(enc_path)
+    enc_pairs = review_mod.load_review_pairs(enc_path, "pw123")
+    check("r102 加密映射表凭密码载入",
+          len(enc_pairs) == 1 and enc_pairs[0].original == "张伟")
+    raised = False
+    try:
+        review_mod.load_review_pairs(enc_path, "wrong-password")
+    except ValueError:
+        raised = True
+    check("r102 加密映射表错密拒绝", raised)
+    raised2 = False
+    try:
+        review_mod.load_review_pairs(enc_path)
+    except ValueError:
+        raised2 = True
+    check("r102 加密映射表缺密码拒绝", raised2)
+
+    # ---- 6) 自定义假名与原文长度不一致：重跑不崩、不泄漏原文 ----
+    from redact.config import RedactConfig as _RC
+    id_card = _valid_id_18("510104198801011234")
+    src = os.path.join(tmp, "长度.txt")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(f"当事人张伟，身份证号{id_card}。")
+    cfg = _RC()
+    cfg.use_ner = "off"
+    cfg.write_mapping = True
+    rep = pipeline.run([src], cfg, log=lambda m: None)
+    map_path = review_mod.find_mapping_for_output(
+        os.path.dirname(os.path.abspath(rep.results[0].output)))
+    check("r102 长度场景已生成映射表", bool(map_path))
+    person = next(p for p in review_mod.load_review_pairs(map_path)
+                  if p.type == "PERSON" and p.original == "张伟")
+
+    # 6a) 自定义值更长（4 字 > 原文 2 字）：rebuild 截断到原文长度
+    long_pair = review_mod.ReviewPair(
+        type=person.type, original=person.original, pseudonym=person.pseudonym,
+        decision=ReviewDecision.CUSTOM, custom_pseudonym="诸葛孔明")
+    rep_long = review_mod.apply_review(map_path, src, [long_pair], cfg,
+                                       log=lambda m: None)
+    body_long = open(rep_long.results[0].output, encoding="utf-8").read()
+    check("r102 长自定义值被截断到原文长度", "诸葛" in body_long
+          and "诸葛孔明" not in body_long, body_long[:60])
+    check("r102 长自定义值不泄漏原文", "张伟" not in body_long and id_card not in body_long)
+
+    # 6b) 自定义值更短（1 字 < 原文 2 字）：rebuild 用「＊」补齐
+    short_pair = review_mod.ReviewPair(
+        type=person.type, original=person.original, pseudonym=person.pseudonym,
+        decision=ReviewDecision.CUSTOM, custom_pseudonym="王")
+    rep_short = review_mod.apply_review(map_path, src, [short_pair], cfg,
+                                        log=lambda m: None)
+    body_short = open(rep_short.results[0].output, encoding="utf-8").read()
+    check("r102 短自定义值用＊补齐", "王＊" in body_short, body_short[:60])
+    check("r102 短自定义值不泄漏原文", "张伟" not in body_short and id_card not in body_short)
+
+    # 6c) 复核记录 JSON 结构完整（CUSTOM 条目 reviewed_value 落地）
+    rec_path = os.path.join(tmp, "边界复核记录.json")
+    review_mod.export_review_record([long_pair, short_pair], rec_path,
+                                    source_root=src, output_root=map_path or "")
+    rec = json.load(open(rec_path, encoding="utf-8"))
+    check("r102 复核记录 CUSTOM reviewed_value 落地",
+          any(p["decision"] == "custom" and p["reviewed_value"] == "诸葛孔明"
+              for p in rec["pairs"]))
+    check("r102 复核记录条目数字段齐备",
+          all(set(p) >= {"type", "original", "default_pseudonym",
+                         "decision", "custom_pseudonym", "reviewed_value"}
+              for p in rec["pairs"]))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -3247,6 +3390,7 @@ def main() -> int:
     test_r100_cnfont()
     test_review_workbench()
     test_webgui_review()
+    test_review_edge_cases()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

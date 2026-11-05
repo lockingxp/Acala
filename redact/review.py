@@ -86,6 +86,10 @@ def build_patched_store(store: MappingStore,
         if p.decision == ReviewDecision.KEEP:
             continue
         key = (p.type, normalize_for_key(p.original))
+        if key not in patched.entries:
+            # 决策对应的条目不在映射表中（正常流程不会产生：复核台条目即来源此表）。
+            # 跳过，避免向复核稿映射表注入永远不会命中的「幽灵映射」。
+            continue
         if p.decision == ReviewDecision.RESTORE:
             patched.entries[key] = p.original
         elif p.decision == ReviewDecision.CUSTOM:
