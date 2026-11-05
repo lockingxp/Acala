@@ -81,6 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--officers", default="",
                    help="执法人员姓名，逗号分隔；这些姓名在任何位置都强制脱敏")
     r.add_argument("--whitelist", default="", help="白名单词，逗号分隔，不脱敏")
+    r.add_argument("--no-verify-output", action="store_true",
+                   help="关闭产物残留自检（默认开启：写盘后重新抽文本核对原文是否残留）")
     r.add_argument("--write-mapping", action="store_true",
                    help="生成脱敏映射表，并在报告中写入「原文 -> 替换值」节选"
                         "（默认关闭：产物不可还原，也不另存一份原文清单）")
@@ -200,6 +202,7 @@ def _run_redact(args) -> int:
     cfg.use_com = args.use_com
     cfg.pdf_mode = args.pdf_mode
     cfg.pdf_dpi = args.pdf_dpi
+    cfg.verify_output = not args.no_verify_output
     cfg.officer_names = [x.strip() for x in args.officers.split(",") if x.strip()]
     cfg.whitelist = [x.strip() for x in args.whitelist.split(",") if x.strip()]
     cfg.password = args.password

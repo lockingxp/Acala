@@ -202,6 +202,10 @@ class RedactConfig:
     # 内存里的 MappingStore 不受影响——它负责跨文件「同原文 -> 同假名」
     # 一致性，关掉会改变识别结果。开启后「还原」与原文残留审计才有凭据。
     write_mapping: bool = False
+    # r97：产物写盘后重新抽取文本、比对本批已替换原文是否残留（只读）。
+    # 默认开；命中只记数量不记原文；图片/扫描页与 overlay 模式按设计跳过。
+    # 关掉它不会改变脱敏结果，只少一层「看似成功但含原文」的防线。
+    verify_output: bool = True
 
     # PDF 处理模式：
     #   clean   —— 真清洗（默认）。删除原文本绘制指令 + 重绘脱敏文本，
@@ -284,6 +288,7 @@ def save_config_template(path: str) -> None:
         "detect_seals": False,
         "face_mode": "off",
         "write_mapping": False,
+        "verify_output": True,
         "pdf_mode": "clean",
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,
