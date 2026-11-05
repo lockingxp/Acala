@@ -3,7 +3,8 @@
 云端口径（迭代日志 1104 追加段）：五项核对 + 环境主包/分卷扩展项，共六项：
   1. 本地 __version__ / WHATSNEW 头 / dist 补丁 / dist/archive 归档四者一致
   2. 云端最新补丁版本 == 本地 __version__
-  3. 云端迭代日志最新轮次跟上本地轮次（且含当前版本号）
+  3. 云端迭代日志与本地快照轮次一致、不落后于版本轮次，且正文含当前版本号
+     （搜索轮不打补丁、不 bump 版本，日志轮次可领先 WHATSNEW 头的版本轮次）
   4. 本地归档补丁全部有对应云端 drive 节点
   5. tests 工具链同步包：包内 MANIFEST 与当前 tests/ 一致，云端版本与本地包一致
   6. 环境主包 MANIFEST / 33 个 wheel 哈希 / 5 个分卷齐备且 ≤100 MiB，云端节点齐备
@@ -214,19 +215,32 @@ def check_cloud_patch(nodes: list[dict[str, Any]], log: str) -> tuple[bool, str]
 
 
 def check_cloud_log(nodes: list[dict[str, Any]], log: str) -> tuple[bool, str]:
-    """3. 云端日志最新轮次跟上本地轮次，且正文含当前版本号。"""
-    local_round = whatsnew_head()[1]
+    """3. 云端日志与本地快照轮次一致、不落后于版本轮次，且正文含当前版本号。
+
+    r91 修：原先断言「云端日志最大轮次 == WHATSNEW 头的版本轮次」，
+    隐含假设是每轮都会打补丁并 bump 版本。但搜索轮 / 纯调研轮按 r81 先例
+    不打补丁、不改 WHATSNEW，日志轮次必然领先版本轮次，旧断言会误判为未对齐。
+    真正需要防的失配是两类：版本已 bump 但日志没跟上；云端写了但本地快照没写。
+    """
+    ver_round = whatsnew_head()[1]  # 版本轮次，如 r90
     rounds = [int(x) for x in re.findall(r"第(\d+)轮", log)]
     latest = max(rounds) if rounds else -1
     ver = local_version()
-    ok = f"第{local_round[1:]}轮" in log and latest == int(local_round[1:]) and ver in log
-    # 本地快照也要同步刷新，否则下一轮读到的仍是旧日志。
-    # 快照文件名不含日期（2026-11-05 用户指令去掉日期），内容倒序（最新轮在前）。
+
+    # 快照倒序（最新轮在前），只按二级标题取轮次，避免正文里提及的历史轮次干扰。
     snapshot = ALIGN_DIR / "脱敏引擎迭代日志.md"
-    snap_ok = snapshot.is_file() and f"第{local_round[1:]}轮" in snapshot.read_text(encoding="utf-8")
-    return ok and snap_ok, (
-        f"云端最大轮次 r{latest} / 本地 {local_round}；正文含 {ver}，"
-        f"本地快照已刷新={snap_ok}"
+    snap_text = snapshot.read_text(encoding="utf-8") if snapshot.is_file() else ""
+    snap_rounds = [int(x) for x in re.findall(r"^## 第(\d+)轮", snap_text, re.M)]
+    snap_latest = max(snap_rounds) if snap_rounds else -1
+
+    not_behind = latest >= int(ver_round[1:])
+    has_ver_round = f"第{ver_round[1:]}轮" in log
+    has_ver = ver in log
+    synced = latest > 0 and latest == snap_latest
+    ok = not_behind and has_ver_round and has_ver and synced
+    return ok, (
+        f"云端日志 r{latest} / 本地快照 r{snap_latest} / 版本轮次 {ver_round}；"
+        f"正文含 {ver}；日志不落后于版本={not_behind}、云端本地同步={synced}"
     )
 
 
