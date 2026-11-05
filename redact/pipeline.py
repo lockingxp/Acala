@@ -1,0 +1,830 @@
+"""
+批处理管线：输入遍历、输出命名、分组一致性、报告产出。
+
+输出命名规则（按需求）：
+  * 单文件   D:\\案卷\\询问笔录.docx      ->  D:\\案卷\\询问笔录_脱敏.docx
+  * 文件夹   D:\\案卷\\2026张三案          ->  D:\\案卷\\2026张三案\\2026张三案_脱敏\\
+             内含 D:\\案卷\\2026张三案\\附件\\照片1.jpg
+                ->  D:\\案卷\\2026张三案\\2026张三案_脱敏\\附件\\照片1_脱敏.jpg
+    （输出文件夹建在**原文件夹下**，内部镜像子目录结构；扫描时自动排除输出目录，
+      避免自己吃自己。）
+
+一致性分组：
+    同一个「输出根」下的所有文件共用一个映射表 -> 同一当事人的假名全案一致；
+    不同案件不同输出根 -> 天然独立，不串号。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from .config import (
+    MAPPING_FILENAME,
+    OUT_DIR_SUFFIX,
+    OUT_FILE_SUFFIX,
+    REPORT_FILENAME,
+    RedactConfig,
+    SUPPORTED_EXT,
+)
+from .engine import RedactionEngine
+from .formats import FileResult, classify
+from .mapping import MappingStore, restore_text
+
+
+# 疑似类型的显示名（不注册进 ENTITY_LABELS：它不是可脱敏类型，
+# 只是「格式像但校验不过」的提示标签，注册进去会在 GUI/CLI 类型列表
+# 里多出一个无意义的选项）。
+SUSPECT_LABELS: Dict[str, str] = {
+    "ID_CARD_SUSPECT": "疑似身份证号",
+}
+
+
+def _last_ner_info() -> dict:
+    """取最近一次自适应档的决策信息（r88），供报告展示。"""
+    try:
+        from . import ner as _ner_mod
+        return dict(getattr(_ner_mod, "last_auto_info", lambda: {})())
+    except Exception:
+        return {}
+
+
+def _degraded_ocr_frames() -> int:
+    """取 OCR 降级识别计数（r87）。模块缺失时按 0 处理，不影响主流程。"""
+    try:
+        from .formats import ocr as _ocr_mod
+        return int(getattr(_ocr_mod, "degraded_frames", lambda: 0)())
+    except Exception:
+        return 0
+
+
+# ---------------------------------------------------------------- 脱敏日志落盘
+#
+# r85（用户指令）：脱敏日志要保存在「脱敏工具目录下的 log 文件夹」。
+# GUI 与 CLI 共用 pipeline.run，在此统一 tee：每条日志既走原 log 回调
+# （GUI 显示 / CLI 控制台），也追加到 log/脱敏日志_YYYYMMDD_HHMMSS.txt。
+# 一次运行一个文件；多 worker 线程用锁保证字节完整。失败静默——
+# 日志落盘不得影响脱敏主流程。
+_LOG_LOCK = threading.Lock()
+
+
+def _append_log_file(msg: str) -> None:
+    """把一条日志追加到工具目录下 log/ 文件夹的当日日志文件。
+
+    Args:
+        msg: 日志正文（不含时间戳，与 log 回调收到的原始消息一致）。
+    """
+    try:
+        if getattr(sys, "frozen", False):
+            base = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        d = os.path.join(base, "log")
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(d, "脱敏日志_%s.txt" % stamp)
+        with _LOG_LOCK:
+            os.makedirs(d, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(msg + "\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 重识别风险评估
+#
+# 借鉴 NIST SP 800-188《De-Identifying Government Datasets》与 Sweeney 的
+# k-anonymity 研究：单字段脱敏并不等于「已去标识」——姓名/地址/出生日期等
+# 「准标识符（quasi-identifier）」单独不构成身份，但相互组合（再叠加身份证/
+# 统一社会信用代码等「直接标识符」）即可唯一锁定个人。执法案卷天然富集这类组合，
+# 故在报告里显式给出重识别风险等级与处置建议，提醒操作员核对映射表保管与脱敏完整性。
+#
+# 直接标识符：仅凭自身即可定位个人。
+# 准标识符：自身不能、但组合后可重识别。
+_DIRECT_IDENTIFIERS = frozenset({
+    "ID_CARD", "USCC", "PHONE", "EMAIL", "BANK_CARD", "PASSPORT",
+    "OFFICER_ID", "PLATE", "IP_ADDR", "ACCOUNT", "URL", "DOC_NO", "SOCIAL",
+})
+_QUASI_IDENTIFIERS = frozenset({
+    "PERSON", "OFFICER_NAME", "ADDRESS", "DATE", "CASE_NO", "ORG",
+})
+
+
+def assess_reidentification_risk(stats: Dict[str, int]):
+    """根据一次批处理命中的实体类型分布，估计重识别风险等级与建议。
+
+    返回 (等级, 建议文案) 或 None（无任何敏感实体时）。
+    """
+    present = {t for t in stats if stats.get(t, 0) > 0}
+    direct = present & _DIRECT_IDENTIFIERS
+    quasi = present & _QUASI_IDENTIFIERS
+    if not (direct or quasi):
+        return None
+    if direct and len(quasi) >= 2:
+        level = "高"
+        advice = (
+            "直接标识符（身份证/统一社会信用代码/电话等）与多个准标识符"
+            "（姓名/地址/出生日期等）共存，组合后可唯一锁定个人，重识别风险高。"
+            "请确认所有实体均已脱敏，且映射表已加密、专人保管，不得随稿外发。"
+        )
+    elif direct and quasi:
+        level = "中"
+        advice = (
+            "存在直接标识符与准标识符的组合，重识别风险中等。"
+            "请复核脱敏是否完整，映射表是否妥善保管。"
+        )
+    elif len(quasi) >= 2:
+        level = "中"
+        advice = (
+            "本文含多个准标识符（如姓名+地址），单独不构成身份但组合可提升重识别风险，"
+            "对外提供前请人工复核。"
+        )
+    else:
+        level = "低"
+        advice = "敏感实体较孤立，重识别风险较低；对外提供前仍建议人工复核。"
+    return (level, advice)
+
+
+@dataclass
+class BatchReport:
+    """一次批处理的汇总。"""
+
+    groups: List[str] = field(default_factory=list)
+    results: List[FileResult] = field(default_factory=list)
+    stats: Dict[str, int] = field(default_factory=dict)
+    detected: Dict[str, List[Tuple[str, str, str, float]]] = field(default_factory=dict)
+    review: Dict[str, List[Tuple[str, str, float, str]]] = field(default_factory=dict)
+    # r86：疑似敏感信息（校验位不过的身份证号等）——未替换，待人工确认
+    suspect: Dict[str, List[Tuple[str, float]]] = field(default_factory=dict)
+    # r87：因资源不足而降级识别的图片张数（>0 表示可能漏脱，需人工复核）
+    degraded_ocr: int = 0
+    # r88：本次自适应档的决策信息（档位 / 理由 / 机器画像）
+    ner_info: dict = field(default_factory=dict)
+    mapping_files: List[str] = field(default_factory=list)
+    started: float = 0.0
+    elapsed: float = 0.0
+
+    @property
+    def ok_count(self) -> int:
+        return sum(1 for r in self.results if r.ok)
+
+    @property
+    def replaced_total(self) -> int:
+        return sum(r.replaced for r in self.results)
+
+    def render(self) -> str:
+        from .config import ENTITY_LABELS
+
+        lines: List[str] = []
+        lines.append("=" * 60)
+        lines.append("执法案卷脱敏报告")
+        lines.append("=" * 60)
+        lines.append(f"处理文件数：{len(self.results)}（成功 {self.ok_count}）")
+        lines.append(f"替换实体数：{self.replaced_total}")
+        lines.append(f"耗时：{self.elapsed:.1f} 秒")
+        lines.append("")
+        if self.stats:
+            lines.append("--- 按类型统计 ---")
+            for t, n in sorted(self.stats.items(), key=lambda kv: -kv[1]):
+                lines.append(f"  {ENTITY_LABELS.get(t, t):<12} {n}")
+            lines.append("")
+        if self.detected:
+            # 识别依据链（借鉴 Presidio return_decision_process）：
+            # 每条命中标注来源（规则校验位 / NER）与置信度，便于审计追溯。
+            lines.append("--- 原文 -> 替换值（节选，含识别依据）---")
+            for t, items in self.detected.items():
+                lines.append(f"  [{ENTITY_LABELS.get(t, t)}]")
+                for item in items[:20]:
+                    if len(item) >= 4:
+                        src, dst, source, score = item[0], item[1], item[2], item[3]
+                        where = "规则/校验位" if source == "rule" else "NER"
+                        lines.append(
+                            f"    {src}  ->  {dst}   （依据：{where}，置信度 {score:.2f}）"
+                        )
+                    else:
+                        lines.append(f"    {item[0]}  ->  {item[1]}")
+                if len(items) > 20:
+                    lines.append(f"    …… 另有 {len(items) - 20} 条，详见映射表")
+            lines.append("")
+        lines.append("--- 映射表 ---")
+        for path in self.mapping_files:
+            lines.append(f"  {path}")
+        lines.append("")
+        lines.append("--- 需人工复核项 ---")
+        flagged = [r for r in self.results if r.notes or r.skipped or not r.ok]
+        if not flagged:
+            lines.append("  无")
+        for r in flagged:
+            lines.append(f"  {r.source}")
+            if r.skipped:
+                lines.append("    跳过：不支持的格式")
+            if not r.ok and not r.skipped:
+                lines.append(f"    失败：{'; '.join(r.notes) or '未知原因'}")
+            for note in r.notes:
+                lines.append(f"    提示：{note}")
+        lines.append("")
+        if self.review:
+            lines.append("--- ⚠ 低置信度命中（建议人工复核）---")
+            lines.append("  以下命中置信度低于阈值，识别可能不准，导出前请人工核对：")
+            for t, items in self.review.items():
+                lines.append(f"  [{ENTITY_LABELS.get(t, t)}]  共 {len(items)} 处")
+                for plain, value, score, source in items[:20]:
+                    src = "NER" if source == "ner" else "规则"
+                    lines.append(f"    {plain}  ->  {value}   (置信度 {score:.2f}, {src})")
+                if len(items) > 20:
+                    lines.append(f"    …… 另有 {len(items) - 20} 处")
+            lines.append("")
+        if self.suspect:
+            lines.append("--- ⚠ 疑似敏感信息（未自动替换，请人工确认）---")
+            lines.append("  以下号码格式接近身份证但校验位不符（可能是笔误/历史录入错误，")
+            lines.append("  也可能是订单号等长数字），已按设计保持原文不动，请人工核对：")
+            for t, items in self.suspect.items():
+                lines.append(f"  [{SUSPECT_LABELS.get(t, t)}]  共 {len(items)} 处")
+                for plain, score in items[:20]:
+                    lines.append(f"    {plain}   (置信度 {score:.2f}, 未替换)")
+                if len(items) > 20:
+                    lines.append(f"    …… 另有 {len(items) - 20} 处")
+            lines.append("")
+        if self.ner_info:
+            lines.append("--- 本机能力与 NER 档位选择 ---")
+            lines.append("  可用提交额度：%d MB ｜ CPU：%s"
+                         % (self.ner_info.get("commit_mib", 0),
+                            self.ner_info.get("cpu", "")))
+            lines.append("  本次采用：%s"
+                         % ("仅内置词典" if self.ner_info.get("combo") == "dict"
+                            else "词典 + thulac"))
+            lines.append("  理由：%s" % self.ner_info.get("reason", ""))
+            lines.append("")
+        if self.degraded_ocr:
+            lines.append("--- ⚠ 资源受限提示（有图因内存不足降级识别，可能漏脱）---")
+            lines.append(f"  本次有 {self.degraded_ocr} 张图因内存不足被迫降分辨率识别，")
+            lines.append("  这些图上的小字可能未被识别。请核对原件，或在内存充裕的机器上重跑。")
+            lines.append("")
+        lines.append("--- 合规提醒 ---")
+        lines.append("  1. 任何工具识别率都不是 100%，导出前请逐项人工复核。")
+        lines.append("  2. 映射表是还原的唯一凭据，请本机妥善保管；加密映射表丢失密码无法恢复。")
+        lines.append("  3. 脱敏稿件对外提供须按本单位保密与案件管理制度执行。")
+        lines.append("")
+        # 重识别风险（准标识符组合）：基于本次批处理的实体类型分布给出等级与建议。
+        risk = assess_reidentification_risk(self.stats)
+        if risk:
+            level, advice = risk
+            lines.append("--- 重识别风险提醒（准标识符组合，NIST SP 800-188）---")
+            lines.append(f"  风险等级：{level}")
+            lines.append(f"  {advice}")
+            lines.append("  说明：单字段脱敏≠已去标识；姓名/地址/出生日期等准标识符组合"
+                         "可唯一锁定个人，请核对脱敏完整性与映射表保管。")
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 输出规划
+
+
+def out_root_for(src: str) -> str:
+    """文件夹输入时的输出根目录：<源文件夹的父目录>/<源文件夹名>_脱敏。
+
+    r80 变更：从「建在源文件夹**内**」（<源>/<源名>_脱敏）改为「建在源文件夹
+    **同级**（父目录下），避免脱敏产物和原件混在同一目录、也避免递归扫描时
+    把刚生成的输出又吃进来。内部子目录树保持不变（见 plan()）。
+    """
+    src = src.rstrip(os.sep)
+    parent = os.path.dirname(src) or "."
+    name = os.path.basename(src) or "output"
+    return os.path.join(parent, name + OUT_DIR_SUFFIX)
+
+
+def _norm(value: str) -> str:
+    """路径规整，便于比较（Windows 上统一分隔符与大小写）。"""
+    return os.path.normcase(os.path.normpath(os.path.abspath(value)))
+
+
+def out_name_for(filename: str, suffix: str = OUT_FILE_SUFFIX) -> str:
+    """文件名加后缀：询问笔录.docx -> 询问笔录_脱敏.docx"""
+    stem, ext = os.path.splitext(filename)
+    return stem + suffix + ext
+
+
+def collect_files(root: str, recursive: bool, exclude_dirs: Optional[Sequence[str]] = None):
+    """遍历目录下的文件，跳过 exclude_dirs（用于排除输出目录）。
+
+    额外跳过任何路径中含脱敏标记（OUT_DIR_SUFFIX / OUT_FILE_SUFFIX，即「_脱敏」）
+    的文件/目录——既排除本批刚生成的输出，也排除源目录里**历史遗留**的已脱敏产物，
+    否则会出现「二次脱敏」：引擎把上一轮假名（如某某市某某区农业农村局）当成原文再次
+    识别、污染映射表，并让泄漏审计误报「真泄漏」（见 leak_check 审计结论）。
+    正常源文件绝不会含「_脱敏」字样，故此排除零误伤。
+    """
+    exclude = {_norm(d) for d in (exclude_dirs or [])}
+    # 跳过本工具自身的产物文件名（报告 / 映射表），避免把上一轮残留的
+    # 脱敏报告（其正文充满假名）当成原文二次脱敏、污染映射表并误报泄漏。
+    _skip_names = {REPORT_FILENAME, MAPPING_FILENAME}
+    found: List[str] = []
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames
+                           if _norm(os.path.join(dirpath, d)) not in exclude
+                           and OUT_DIR_SUFFIX not in d]
+            for fn in filenames:
+                if OUT_FILE_SUFFIX in fn or fn in _skip_names:
+                    continue
+                found.append(os.path.join(dirpath, fn))
+    else:
+        for fn in os.listdir(root):
+            p = os.path.join(root, fn)
+            if os.path.isfile(p) and OUT_FILE_SUFFIX not in fn and fn not in _skip_names:
+                found.append(p)
+    return sorted(found)
+
+
+def plan(inputs: Sequence[str], recursive: bool = True) -> List[Tuple[str, str, str]]:
+    """
+    规划输出。返回 [(源文件, 输出文件, 输出根), ...]。
+    输出根决定一致性分组（同一输出根共用一个映射表）。
+
+    输出位置（r80 变更）：
+      * 单文件   D:\\案卷\\询问笔录.docx      ->  D:\\案卷\\询问笔录_脱敏.docx
+                （保持原地，与源文件同目录）
+      * 文件夹   D:\\案卷\\2026张三案          ->  D:\\案卷\\2026张三案_脱敏\\
+                （建在**源文件夹同级**，即父目录下；内部镜像子目录树）
+                D:\\案卷\\2026张三案\\附件\\照片1.jpg
+                  ->  D:\\案卷\\2026张三案_脱敏\\附件\\照片1_脱敏.jpg
+    """
+    pairs: List[Tuple[str, str, str]] = []
+    for raw in inputs:
+        src = os.path.abspath(raw)
+        if os.path.isfile(src):
+            # 单文件：输出在源文件同目录，命名为 `<名>_脱敏.<ext>`（r80：保持原地）
+            parent = os.path.dirname(src)
+            dst = os.path.join(parent, out_name_for(os.path.basename(src)))
+            pairs.append((src, dst, parent))
+        elif os.path.isdir(src):
+            # 文件夹：输出根建在源文件夹**同级**（父目录下），内部镜像子目录树
+            root = out_root_for(src)
+            for f in collect_files(src, recursive, exclude_dirs=[root]):
+                rel = os.path.relpath(f, src)
+                parts = list(os.path.split(rel))
+                parts[-1] = out_name_for(parts[-1])
+                dst = os.path.join(root, *parts)
+                pairs.append((f, dst, root))
+        else:
+            if not os.path.exists(src):
+                pairs.append((src, "", ""))
+    return pairs
+
+
+# ---------------------------------------------------------------- 执行
+
+
+def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
+              page_progress=None) -> FileResult:
+    """按类型分发到具体处理器。
+
+    Args:
+        src/dst: 源/目标路径。
+        engine/mapping/cfg/log: 引擎、映射表、配置、日志回调。
+        page_progress: 可选逐页进度回调（仅 PDF 使用），签名见 redact_pdf。
+    """
+    from .formats import docx_handler, image_handler, ole_handler
+    from .formats import ofd_handler, pdf_handler, txt_handler, xlsx_handler
+
+    kind = classify(src)
+    res = FileResult(source=src, output=dst)
+
+    # r80：忽略图片 / 忽略 PDF 开关——直接跳过，不脱敏也不报错，
+    # 视作「用户主动排除」，在备注里记一笔便于回溯。
+    if kind == "image" and getattr(cfg, "skip_images", False):
+        res.skipped = True
+        res.notes.append("已按设置忽略图片文件")
+        return res
+    if kind == "ofd" and getattr(cfg, "skip_ofd", False):
+        res.skipped = True
+        res.notes.append("按设置忽略 OFD 文件")
+        return res
+    if kind == "pdf" and getattr(cfg, "skip_pdf", False):
+        res.skipped = True
+        res.notes.append("已按设置忽略 PDF 文件")
+        return res
+
+    if kind == "unknown":
+        res.skipped = True
+        res.notes.append("不支持的文件类型")
+        return res
+
+    try:
+        if kind == "word_zip":
+            res.replaced = docx_handler.redact_docx(src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "word_ole":
+            if cfg.use_com and ole_handler.try_com_convert(src, dst + ".tmp.docx", log):
+                tmp_docx = dst + ".tmp.docx"
+                n = docx_handler.redact_docx(tmp_docx, dst + ".tmp2.docx", engine, mapping, cfg, log)
+                if ole_handler.try_com_convert_back(dst + ".tmp2.docx", dst, log):
+                    res.replaced = n
+                    res.ok = True
+                    res.notes.append("经本机 WPS/Word 转换处理")
+                else:
+                    os.replace(dst + ".tmp2.docx", dst)
+                    res.replaced = n
+                    res.ok = True
+                    res.notes.append("转换回 .doc 失败，已输出 .docx 内容（请改扩展名为 .docx）")
+                for p in (tmp_docx, dst + ".tmp2.docx"):
+                    if os.path.isfile(p):
+                        os.remove(p)
+            else:
+                n, notes = ole_handler.redact_ole(src, dst, engine, mapping, cfg, log)
+                res.replaced = n
+                res.notes.extend(notes)
+                res.ok = True
+        elif kind == "sheet":
+            # .xlsx 走 XML 直改；.xlsm 含宏，保留宏部件（vbaProject）不处理
+            res.replaced = xlsx_handler.redact_xlsx(src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "pdf":
+            n, notes = pdf_handler.redact_pdf(
+                src, dst, engine, mapping, cfg, log,
+                page_progress=page_progress)
+            res.replaced = n
+            res.notes.extend(notes)
+            res.ok = True
+        elif kind == "image":
+            n, notes = image_handler.redact_image(src, dst, engine, mapping, cfg, log)
+            res.replaced = n
+            res.notes.extend(notes)
+            res.ok = True
+        elif kind == "ofd":
+            # r89：OFD（GB/T 33190-2016 版式文档）——原地等长替换，
+            # 字符数不变故版式与坐标不变；无文本层（扫描件）会替换 0 处。
+            res.replaced = ofd_handler.redact_ofd(
+                src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "text":
+            n, notes = txt_handler.redact_text(src, dst, engine, mapping, cfg, log)
+            res.replaced = n
+            res.notes.extend(notes)
+            res.ok = True
+    except Exception as exc:
+        res.ok = False
+        res.notes.append(f"{type(exc).__name__}: {exc}")
+
+    return res
+
+
+# ---------------------------------------------------------------- 并行支持
+#
+# 文件级并行（r64）：同一「输出根」下的文件共享一个映射表，必须保证
+# 「同原文 -> 同假名」跨文件一致。检测（candidates/arbitrate）是纯函数、
+# 不依赖映射状态，因此 spans 与并行与否无关；但 engine.find 会写入
+# mapping / pseudo._used / stats / detected / review。把 find 用一把锁串行化，
+# 文件 I/O 与 OCR（session.run 释放 GIL）在锁外并行，即可在不改脱敏结果的
+# 前提下让多个文件的 OCR 真正重叠。假名的「分配顺序」在不同运行间可能不同，
+# 但组内始终是一一映射；测试套件只校验 spans 与结构，不依赖具体假名值。
+
+class _ThreadSafeEngine:
+    """把 RedactionEngine.find 串行化，使共享同一映射表的并发文件处理安全。"""
+
+    def __init__(self, engine: "RedactionEngine"):
+        self._engine = engine
+        self._lock = threading.Lock()
+
+    def find(self, folded, mapping):
+        with self._lock:
+            return self._engine.find(folded, mapping)
+
+    # 报告阶段只读访问底层引擎的累计状态（find 已串行化，故无竞争）
+    @property
+    def stats(self):
+        return self._engine.stats
+
+    @property
+    def detected(self):
+        return self._engine.detected
+
+    @property
+    def review(self):
+        return self._engine.review
+
+    @property
+    def suspect(self):
+        return self._engine.suspect
+
+
+def _apply_ort_thread_tuning(workers: int) -> None:
+    """限制 ORT 单会话 intra-op 线程，避免并行 OCR 抢占全部 CPU 反而变慢。
+
+    设 intra = max(1, 核数 // workers)：N 个 OCR 并发、每个用 intra 核，
+    总占用约 N*intra ≈ 核数，既并行又不过量订阅。可通过环境变量
+    RCS_ORT_INTRA 强制指定（含 0 表示不调，走 ORT 默认）。
+    """
+    env = os.environ.get("RCS_ORT_INTRA", "")
+    if env != "":
+        intra = int(env)
+        if intra <= 0:
+            return
+    else:
+        intra = max(1, (os.cpu_count() or 1) // max(1, workers))
+    try:
+        os.environ["OMP_NUM_THREADS"] = str(intra)
+        os.environ["MKL_NUM_THREADS"] = str(intra)
+    except Exception:
+        pass
+    try:
+        import onnxruntime as ort
+        if hasattr(ort, "set_default_intra_op_num_threads"):
+            ort.set_default_intra_op_num_threads(intra)
+    except Exception:
+        pass
+
+
+def run(inputs: Sequence[str], cfg: RedactConfig,
+        log: Optional[Callable[[str], None]] = None,
+        progress: Optional[Callable[[int, int, str], None]] = None,
+        mapping_path: Optional[str] = None,
+        cancel: Optional[Callable[[], bool]] = None,
+        max_workers: Optional[int] = None,
+        page_progress_callback: Optional[Callable[[int, int, str], None]] = None) -> BatchReport:
+    """执行批处理。"""
+    # r87：每次批处理开始时清零 OCR 降级计数（跨次运行不得累积）
+    try:
+        from .formats import ocr as _ocr_mod
+        _ocr_mod.reset_degraded()
+    except Exception:
+        pass
+
+    def _log(msg: str) -> None:
+        if log:
+            # 每条脱敏进度/日志都带「自批处理开始的耗时」，便于逐条追溯时间线
+            _el = time.time() - report.started
+            log(f"[{_el:7.2f}s] {msg}")
+        _append_log_file(msg)
+
+    report = BatchReport(started=time.time())
+    pairs = plan(inputs, cfg.recursive)
+    per_group: Dict[str, BatchReport] = {}
+
+    # 按输出根分组
+    groups: Dict[str, List[Tuple[str, str]]] = {}
+    for src, dst, root in pairs:
+        if not src or not os.path.isfile(src):
+            r = FileResult(source=src)
+            r.skipped = True
+            r.notes.append("路径不存在或不是文件")
+            report.results.append(r)
+            continue
+        groups.setdefault(root, []).append((src, dst))
+
+    total_files = sum(len(v) for v in groups.values())
+    done = 0
+    ext_stats: Dict[str, int] = {}
+
+    for root, items in groups.items():
+        # 每个输出根一份映射表 —— 同一案件全卷一致
+        if mapping_path and os.path.isfile(mapping_path):
+            try:
+                mapping = MappingStore.load(mapping_path, cfg.password)
+                _log(f"已载入历史映射表：{mapping_path}（{len(mapping)} 条）")
+            except Exception as exc:
+                _log(f"映射表载入失败，改用新建：{exc}")
+                mapping = MappingStore(cfg.password)
+        else:
+            mapping = MappingStore(cfg.password)
+
+        ner = None
+        if cfg.use_ner != "off":
+            try:
+                from . import ner as ner_mod
+
+                ner = ner_mod.get_ner(cfg.use_ner, logger=_log)
+            except Exception as exc:
+                _log(f"NER 初始化失败，仅用规则识别：{exc}")
+
+        engine = RedactionEngine(cfg, ner=ner, logger=_log)
+        grp = BatchReport(started=report.started)
+        grp.groups = [root]
+
+        # 文件级并行：同一输出根下的文件共享映射表，需保证「同原文->同假名」。
+        # 检测是纯函数、不依赖映射状态，故 spans 与并行无关；仅 engine.find 写
+        # 共享状态，用 _ThreadSafeEngine 串行化 find，OCR 在锁外真正并行。
+        # 默认并发上限 3：实测 4 核机上 W=4 会因 GIL 争用（栅格化/规则是 GIL 密集）
+        # 与 ORT 超订反而变慢（26s→52s）；W=3 为实测最优且稳定。更大机器也按 3 封顶，
+        # 安全优先；用户可显式传 max_workers 自行权衡。
+        workers = max_workers if max_workers is not None else min(os.cpu_count() or 1, 3)
+        parallel = workers > 1 and len(items) > 1
+        if parallel:
+            _apply_ort_thread_tuning(workers)
+        safe_engine = _ThreadSafeEngine(engine) if parallel else engine
+        _state_lock = threading.Lock()
+        todo = list(items)
+
+        def _process_one(src: str, dst: str, eng) -> FileResult:
+            nonlocal done
+            with _state_lock:
+                done += 1
+                cur = done
+                ext = os.path.splitext(src)[1].lower()
+                ext_stats[ext] = ext_stats.get(ext, 0) + 1
+            if progress:
+                progress(cur, total_files, os.path.basename(src))
+            _log(f"[{cur}/{total_files}] {os.path.basename(src)}")
+            res = _dispatch(src, dst, eng, mapping, cfg, log,
+                           page_progress=page_progress_callback)
+            with _state_lock:
+                report.results.append(res)
+                grp.results.append(res)
+            if res.replaced:
+                _log(f"    替换 {res.replaced} 处")
+            for note in res.notes:
+                _log(f"    · {note}")
+            return res
+
+        if parallel:
+            with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as _ex:
+                futures = []
+                for src, dst in todo:
+                    if cancel and cancel():
+                        _log("已取消（剩余任务不再提交）")
+                        break
+                    futures.append(_ex.submit(_process_one, src, dst, safe_engine))
+                # r85：取消的第二检查点。900 文件场景下提交循环毫秒级跑完，
+                # 用户点取消时全部任务往往已 submit 入队——原来的实现然后直接
+                # f.result() 等全部完成，取消形同虚设。这里在进入等待前再查一次：
+                # 撤回未启动的 future，已启动（running）的等其处理完当前文件，
+                # 最坏情况只多跑 workers 个文件后即收。
+                if futures and cancel and cancel():
+                    _log("收到取消：撤回未开始的任务，等待运行中的文件处理完毕…")
+                    for _f in futures:
+                        _f.cancel()
+                for f in futures:
+                    # 被撤回（从未启动）的 future，result() 会抛 CancelledError；
+                    # 已启动并完成的 future 正常取结果（_process_one 自吞异常）。
+                    if f.cancelled():
+                        continue
+                    f.result()
+        else:
+            for src, dst in todo:
+                if cancel and cancel():
+                    _log("已取消")
+                    report.elapsed = time.time() - report.started
+                    return report
+                _process_one(src, dst, engine)
+
+        # 落盘映射表
+        try:
+            if mapping_path:
+                target = mapping_path
+            else:
+                target = os.path.join(root, MAPPING_FILENAME)
+            saved = mapping.save(target)
+            report.mapping_files.append(saved)
+            grp.mapping_files.append(saved)
+        except Exception as exc:
+            _log(f"映射表保存失败：{exc}")
+
+        grp.degraded_ocr = _degraded_ocr_frames()
+        grp.ner_info = _last_ner_info()
+        grp.stats = dict(engine.stats)
+        grp.detected = {k: list(v) for k, v in engine.detected.items()}
+        grp.review = {k: list(v) for k, v in engine.review.items()}
+        grp.suspect = {k: list(v) for k, v in engine.suspect.items()}
+        grp.elapsed = time.time() - report.started
+        per_group[root] = grp
+        for k, v in engine.stats.items():
+            report.stats[k] = report.stats.get(k, 0) + v
+        for k, v in engine.detected.items():
+            report.detected.setdefault(k, []).extend(v)
+        for k, v in engine.review.items():
+            report.review.setdefault(k, []).extend(v)
+        for k, v in engine.suspect.items():
+            report.suspect.setdefault(k, []).extend(v)
+        report.degraded_ocr = max(report.degraded_ocr, grp.degraded_ocr)
+        report.groups.append(root)
+
+    report.elapsed = time.time() - report.started
+
+    # 每个输出根各写一份报告
+    for root, grp in per_group.items():
+        try:
+            path = os.path.join(root, REPORT_FILENAME)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(grp.render())
+            _log(f"报告已写入：{path}")
+        except Exception as exc:
+            _log(f"报告写入失败：{exc}")
+
+    return report
+
+
+# ---------------------------------------------------------------- 还原
+
+
+def run_restore(inputs: Sequence[str], cfg: RedactConfig, mapping_path: str,
+                log: Optional[Callable[[str], None]] = None,
+                out_suffix: str = "_还原") -> BatchReport:
+    """
+    按映射表把脱敏稿还原回原文。
+
+    用途是**内部核对**（确认某份脱敏稿对应哪份原件）。
+    产物就是原文，绝不可以当脱敏稿外发。
+    """
+    def _log(msg: str) -> None:
+        if log:
+            log(msg)
+
+    report = BatchReport(started=time.time())
+    mapping = MappingStore.load(mapping_path, cfg.password)
+    _log(f"已载入映射表：{mapping_path}（{len(mapping)} 条）")
+
+    for raw in inputs:
+        root = os.path.abspath(raw)
+        files = [root] if os.path.isfile(root) else collect_files(root, True)
+
+        for f in files:
+            ext = os.path.splitext(f)[1].lower()
+            res = FileResult(source=f)
+
+            if ext not in SUPPORTED_EXT:
+                res.skipped = True
+                res.notes.append("不支持的文件类型")
+                report.results.append(res)
+                continue
+
+            stem = os.path.splitext(os.path.basename(f))[0]
+            if stem.endswith(OUT_FILE_SUFFIX):
+                stem = stem[: -len(OUT_FILE_SUFFIX)]
+            dst = os.path.join(os.path.dirname(f), stem + out_suffix + ext)
+
+            try:
+                if ext in (".txt", ".md", ".csv"):
+                    raw = _read_text(f)
+                    new = restore_text(raw, mapping)
+                    _write_text(dst, new)
+                    count = 0 if new == raw else 1
+                elif ext in (".docx", ".wps"):
+                    count = _restore_docx(f, dst, mapping)
+                elif ext == ".xlsx":
+                    count = _restore_xlsx(f, dst, mapping)
+                elif ext == ".pdf":
+                    from .formats import pdf_handler
+
+                    n, pnotes = pdf_handler.restore_pdf(f, dst, mapping, cfg, log)
+                    count = n
+                    res.notes.extend(pnotes)
+                else:
+                    res.skipped = True
+                    res.notes.append(
+                        "doc / 图片 / 扫描件为不可逆脱敏（遮罩或像素级涂黑），"
+                        "不支持自动还原；请保留原始文件用于核对"
+                    )
+                    report.results.append(res)
+                    continue
+
+                res.output = dst
+                res.replaced = count
+                res.ok = True
+            except Exception as exc:
+                res.ok = False
+                res.notes.append(f"{type(exc).__name__}: {exc}")
+            report.results.append(res)
+
+    report.elapsed = time.time() - report.started
+    return report
+
+
+def _restore_docx(src: str, dst: str, mapping) -> int:
+    """对 docx 包内含 w:t 的 XML 部件做反向替换（覆盖层之外的真替换）。"""
+    import zipfile
+
+    from lxml import etree
+
+    from .formats.docx_handler import BLOCK_TAGS, TEXT_TAGS
+    from .formats.ooxml_text import collect_blocks
+
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        for name in zin.namelist():
+            info, data = zin.getinfo(name), zin.read(name)
+            if name.lower().endswith(".xml") and b"<w:t" in data:
+                parser = etree.XMLParser(remove_blank_text=False,
+                                         remove_comments=False)
+                root = etree.fromstring(data, parser)
+                for els in collect_blocks(root, TEXT_TAGS, BLOCK_TAGS):
+                    texts = [(e, e.text or "") for e in els]
+                    joined = "".join(t for _, t in texts)
+                    if not joined.strip():
+                        continue
+                    new = restore_text(joined, mapping)
+                    if new == joined or len(new) != len(joined):
+                        continue
+                    pos = 0
+                    for e, orig in texts:
+                        ln = len(orig)
+                        e.text = new[pos: pos + ln]
+                        pos += ln
+                    count += 1
+                data = etree.tostring(root, xml_declaration=True,
+                                      encoding="UTF-8", standalone=True)
+            zout.writestr(info, data)
+    return count

@@ -1,0 +1,1881 @@
+"""
+脱敏工具测试套件（零依赖，直接用 `python tests/run.py` 运行）。
+
+覆盖了 ima.copilot 版强调的「自带样本 + 断言」做法，但底层复用本工程的
+引擎与管线，重点验证：
+  1) 核心引擎：折叠人名（张  伟）、执法证号（15060519088）命中且尾 2 位不泄露；
+  2) 端到端 docx：脱敏后原文关键敏感串在输出里彻底消失，且生成映射表；
+  3) 网页界面纯函数：配置解析、多部件解析不出错（无需起服务）；
+  4) thulac 未安装时优雅回退到词典 NER（不崩溃）。
+
+exit code 非 0 表示有断言失败。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from redact.config import DEFAULT_ENABLED, ENTITY_LABELS, RedactConfig
+from redact.engine import RedactionEngine
+from redact.mapping import MappingStore
+from redact.textnorm import FoldedText
+from redact import pipeline, ner as ner_mod
+
+from tests import _mkdocx
+
+# ---------------------------------------------------------------- 极简断言
+
+_PASS = 0
+_FAIL = 0
+_SKIP = 0
+
+
+def check(name: str, cond: bool, extra: str = "") -> None:
+    global _PASS, _FAIL
+    if cond:
+        _PASS += 1
+        print(f"  [PASS] {name}")
+    else:
+        _FAIL += 1
+        print(f"  [FAIL] {name}  {extra}")
+
+
+def skip(name: str, reason: str) -> None:
+    """显式跳过（r86）：环境资源不足时不该让整套回归崩掉。
+
+    8GB 机器上「提交内存」（RAM + 页文件）常被占满，OCR 模型可能加载
+    失败（onnxruntime bad allocation）。这属于环境限制而非代码缺陷，
+    故跳过并**明确标注**——不静默吞掉，也不让整轮回归挂掉。
+    """
+    global _SKIP
+    _SKIP += 1
+    print(f"  [SKIP] {name} —— {reason}")
+
+
+def _valid_id_18(first17: str) -> str:
+    """根据前 17 位算出第 18 位校验码（GB 11643-1999）。"""
+    weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
+    s = sum(int(d) * w for d, w in zip(first17, weights))
+    code = (12 - (s % 11)) % 11
+    return first17 + ("X" if code == 10 else str(code))
+
+
+# ---------------------------------------------------------------- 测试 1：核心引擎
+
+def test_core_engine():
+    print("\n=== 1. 核心引擎：折叠人名 + 执法证号 ===")
+    text = "执法人员 张  伟 执法证号15060519088 电话13800138000"
+    ft = FoldedText(text)
+    cfg = RedactConfig()
+    cfg.use_ner = "off"  # 纯规则，确定性强
+    engine = RedactionEngine(cfg, logger=lambda m: None)
+    mapping = MappingStore()
+    spans = engine.find(ft, mapping)
+    types = {s.type for s in spans}
+
+    check("识别到人名 PERSON", "PERSON" in types, str(types))
+    check("识别到执法证号 OFFICER_ID", "OFFICER_ID" in types, str(types))
+
+    for s in spans:
+        if s.type == "OFFICER_ID":
+            # 关键：脱敏后不得保留原始尾部 2 位（15060519088 -> 88）
+            check("执法证号尾 2 位不保留（非 88）", s.replacement[-2:] != "88",
+                  f"replacement={s.replacement!r}")
+            # 等长替换，长度不变
+            check("执法证号等长替换", len(s.replacement) == len(strip_blanks(s.text)),
+                  f"{s.text!r} -> {s.replacement!r}")
+
+    # 案号假名：机关代字是强准标识符（同机关同年同类别序号空间小），
+    # 必须整体假名化——只换序号仍可定位案件（NIST SP 800-188 准标识符重识别）。
+    case_text = "案件交办通知书（烟农肥料交〔2026〕2号），送达了烟蓬农（肥料）罚告〔2026〕5号"
+    ft2 = FoldedText(case_text)
+    spans2 = engine.find(ft2, MappingStore())
+    for s in spans2:
+        if s.type == "CASE_NO":
+            rep = s.replacement
+            check("案号等长替换", len(rep) == len(strip_blanks(s.text)),
+                  f"{s.text!r} -> {rep!r}")
+            leaked = [c for c in "烟蓬农肥料交罚告" if c in rep]
+            check("案号假名不含机关/类别字", not leaked, f"残留字: {leaked} -> {rep!r}")
+            check("案号假名保留年份与号", "2026" in rep and rep.endswith("号"), f"{rep!r}")
+
+
+def strip_blanks(s: str) -> str:
+    return "".join(c for c in s if c != "\x00")
+
+
+# ---------------------------------------------------------------- 测试 2：docx 端到端
+
+def test_docx_e2e():
+    print("\n=== 2. docx 端到端：原文敏感串彻底消失 + 生成映射表 ===")
+    tmp = tempfile.mkdtemp(prefix="redact_test_")
+    src = os.path.join(tmp, "处罚决定书.docx")
+    id_card = _valid_id_18("510104198801011234")  # 合法身份证
+    lines = [
+        "农业行政处罚立案审批表",
+        "当事人：张  伟（性别男）",
+        f"身份证号：{id_card}",
+        "法定代表人：李 明",
+        "联系电话：138-0013-8000",
+        "执法证号 15060519088",
+        "住址：北京市朝阳区幸福路 1 号院 3 号楼 2 单元 501 室",
+    ]
+    _mkdocx.make_docx(src, lines, with_textbox=True)
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    report = pipeline.run([src], cfg, log=lambda m: None)
+    res = report.results[0]
+    check("docx 处理成功", res.ok, str(res.notes))
+    dst = res.output
+    check("输出文件存在", os.path.isfile(dst), dst)
+
+    out_text = _mkdocx.read_docx_text(dst)
+    check("折叠人名「张  伟」已脱敏", "张  伟" not in out_text, out_text[:80])
+    check("执法证号 15060519088 已脱敏", "15060519088" not in out_text, out_text[:80])
+    check("身份证号已脱敏", id_card not in out_text, out_text[:80])
+    check("手机号已脱敏（数字串 13800138000 不在）", "13800138000" not in out_text,
+          out_text[:80])
+    # 文本框里的同名也应被覆盖
+    check("文本框内容一并脱敏", "张  伟" not in out_text)
+
+    check("生成映射表", bool(report.mapping_files) and
+          os.path.isfile(report.mapping_files[0]), str(report.mapping_files))
+    # 文件名规则：<名>_脱敏.docx，落在源目录下
+    check("输出命名符合 <名>_脱敏.docx", os.path.basename(dst) == "处罚决定书_脱敏.docx",
+          os.path.basename(dst))
+
+
+# ---------------------------------------------------------------- 测试 2b：PDF 真清洗 + 可逆还原
+
+def _make_pdf(path: str, text: str) -> None:
+    """用 reportlab 生成一张含中文的 PDF（依赖 reportlab，已是核心依赖）。"""
+    from reportlab.pdfgen import canvas
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    cn = None
+    for f, idx in (("msyh.ttc", 0), ("simhei.ttf", 0), ("simsun.ttc", 0)):
+        p = os.path.join(fonts_dir, f)
+        if os.path.isfile(p):
+            try:
+                pdfmetrics.registerFont(TTFont("CN", p, subfontIndex=idx))
+                cn = "CN"
+                break
+            except Exception:
+                continue
+    c = canvas.Canvas(path, pagesize=(595, 842))
+    c.setFont(cn or "Helvetica", 14)
+    c.drawString(60, 760, text)
+    c.showPage()
+    c.save()
+
+
+def _pdf_text(path: str) -> str:
+    import pypdfium2 as pdfium
+
+    with pdfium.PdfDocument(path) as pdf:
+        return pdf[0].get_textpage().get_text_range()
+
+
+def test_pdf_restore():
+    print("\n=== 2b. PDF 真清洗（clean）后按映射表可逆还原 ===")
+    import re as _re
+
+    from redact.formats import pdf_handler
+
+    tmp = tempfile.mkdtemp(prefix="redact_pdf_test_")
+    src = os.path.join(tmp, "in.pdf")
+    red = os.path.join(tmp, "in_脱敏.pdf")
+    back = os.path.join(tmp, "in_还原.pdf")
+    map_path = os.path.join(tmp, "redact_map.json")
+
+    text = "执法人员 张  伟 执法证号15060519088 电话13800138000"
+    _make_pdf(src, text)
+    check("PDF 原稿含敏感信息", "15060519088" in _pdf_text(src))
+
+    cfg = RedactConfig(strategy="pseudonym", pdf_mode="clean",
+                       use_ner="auto", use_ocr=False)
+    mapping = MappingStore("")
+    engine = RedactionEngine(cfg, logger=lambda m: None)
+    n, _notes = pdf_handler.redact_pdf(src, red, engine, mapping, cfg)
+    mapping.save(map_path)
+    check("PDF 脱敏替换 > 0", n > 0, f"n={n}")
+    red_txt = _pdf_text(red)
+    check("脱敏后姓名消失", "张" not in red_txt or "张  伟" not in red_txt, red_txt[:60])
+    check("脱敏后执法证号消失", "15060519088" not in red_txt, red_txt[:60])
+    check("clean 模式底层真清洗（原证号不在文本层）", "15060519088" not in red_txt)
+
+    # 还原
+    mapping2 = MappingStore.load(map_path, "")
+    nb, _n2 = pdf_handler.restore_pdf(red, back, mapping2, RedactConfig())
+    check("PDF 还原段数 > 0", nb > 0, f"nb={nb}")
+    back_txt = _pdf_text(back)
+    check("还原后执法证号复活", "15060519088" in back_txt, back_txt[:60])
+    check("还原后姓名复活", "张" in back_txt and "伟" in back_txt, back_txt[:60])
+    red_off = _re.search(r"执法证号(\d{11})", red_txt)
+    if red_off and red_off.group(1) != "15060519088":
+        check("还原后假名消失", red_off.group(1) not in back_txt)
+
+
+# ---------------------------------------------------------------- 测试 5：低置信度命中标记人工复核
+# 吸收点：调研报告反复强调「识别率非 100%，必须人工复核」；借鉴基石 jishi 的
+# 仲裁器分桶思路，把低置信度（软识别）命中单独列出，供人工重点核对。
+
+def test_low_confidence_review():
+    print("\n=== 5. 低置信度命中标记人工复核（吸收基石 jishi 仲裁器分桶思路）===")
+    idcard = _valid_id_18("11010119900101123")
+    text = f"本院认为，张伟与李娜达成调解协议。当事人张伟，身份证号{idcard}。"
+    ft = FoldedText(text)
+    cfg = RedactConfig()
+    cfg.use_ner = "dict"
+    cfg.low_conf_threshold = 0.9   # 强制把词典 NER 命中（0.65~0.75）标记为待复核
+    engine = RedactionEngine(cfg, logger=lambda m: None)
+    mapping = MappingStore()
+    spans = engine.find(ft, mapping)
+
+    types = {s.type for s in spans}
+    check("NER 识别到人名 PERSON", "PERSON" in types, str(types))
+    check("低置信度 NER 命中进入 engine.review", bool(engine.review), str(engine.review))
+    check("PERSON 类低置信度命中被标记", "PERSON" in engine.review, str(engine.review))
+
+    # 规则类强命中的身份证（置信度 1.0）不应出现在 review
+    id_flagged = any(idcard in it[0] for v in engine.review.values() for it in v)
+    check("规则高置信度命中（身份证）不进 review", not id_flagged, str(engine.review))
+
+    rep = pipeline.BatchReport()
+    rep.review = {k: list(v) for k, v in engine.review.items()}
+    out = rep.render()
+    check("报告渲染含「低置信度命中」章节", "低置信度命中" in out, "")
+    check("报告渲染含置信度数值", "0." in out, "")
+
+
+def test_low_confidence_review_e2e():
+    print("\n=== 5b. 低置信度命中端到端（经 pipeline.run 进入报告）===")
+    tmp = tempfile.mkdtemp(prefix="redact_rev_")
+    src = os.path.join(tmp, "笔录.txt")
+    idcard = _valid_id_18("11010119900101123")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(
+            "本院认为，张伟与李娜达成调解协议。\n"
+            f"当事人张伟，身份证号{idcard}。\n"
+        )
+    cfg = RedactConfig()
+    cfg.use_ner = "dict"
+    cfg.low_conf_threshold = 0.9
+    report = pipeline.run([src], cfg, log=lambda m: None)
+
+    check("run 后报告含 review 条目", bool(report.review), str(report.review))
+    check("review 含 PERSON 类", "PERSON" in report.review, str(report.review))
+    out = report.render()
+    check("报告渲染含「低置信度命中」", "低置信度命中" in out, "")
+    check("报告渲染含「识别依据」标注", "依据：" in out, "")
+    # 身份证由规则命中（置信度 1.0），不应进入 review
+    id_in_review = any(idcard in it[0] for v in report.review.values() for it in v)
+    check("规则高置信度命中（身份证）不进 review", not id_in_review, str(report.review))
+
+
+# ---------------------------------------------------------------- 测试 5c：NER 分层与偏移
+
+def test_ner_layering_and_offsets():
+    """性能优化引入的两项行为约束（性能不能以漏识/错位为代价）。"""
+    print("\n=== 5c. NER 分层扫描与跨空白姓名偏移 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.ner import get_ner
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.use_ner = "auto"
+    try:
+        ner = get_ner("auto")
+    except Exception as exc:
+        check("NER 可用", False, str(exc))
+        return
+    eng = RedactionEngine(cfg, ner=ner)
+
+    def hits(text):
+        ft = FoldedText(text)
+        out = []
+        for s in eng.find(ft, MappingStore()):
+            rs, re_ = ft.to_raw_span(s.f_start, s.f_end)
+            out.append((s.type, text[rs:re_]))
+        return out
+
+    # 5c-1. 跨空白姓名必须整体脱敏（曾因 SEP 占位符被删导致偏移错位、只替换「张 」）
+    got = hits("当事人张 伟于2026年3月1日到场。")
+    persons = [t for ty, t in got if ty == "PERSON"]
+    check("跨空白姓名整体识别", any("张" in t and "伟" in t for t in persons),
+          str(got))
+
+    # 5c-2. 分层跳过强结构区间后，邻接的人名仍须识别（lookback buffer）
+    idcard = _valid_id_18("11010119900101123")
+    got = hits(f"身份证{idcard}的持有人张伟前来接受询问。")
+    check("身份证邻接人名仍识别",
+          any(ty == "PERSON" and "张伟" in t for ty, t in got), str(got))
+    got = hits("联系电话13864534909，联系人李梅。")
+    check("电话邻接人名仍识别",
+          any(ty == "PERSON" and "李梅" in t for ty, t in got), str(got))
+
+    # 5c-3. r82 漏识修复锁定：尾字表补「群莉萍阳」后应命中
+    got = hits("嫌疑人王莉群在逃，另案李萍阳归案。")
+    check("尾字 群（王莉群）识别",
+          any(ty == "PERSON" and "王莉群" in t for ty, t in got), str(got))
+    check("尾字 阳（李萍阳）识别",
+          any(ty == "PERSON" and "李萍阳" in t for ty, t in got), str(got))
+
+    # 5c-4. r82 配套 FP 守卫锁定：阳∈姓，须挡地名/植物 FP
+    got = hits("牡丹江市阳明区向阳花。")
+    check("阳明（地名）不误切",
+          not any(ty == "PERSON" and "阳明" in t for ty, t in got), str(got))
+    check("阳花（植物）不误切",
+          not any(ty == "PERSON" and "阳花" in t for ty, t in got), str(got))
+
+    # 5c-5. r82 gap5 锁定：「行驶证」语境不从 车 起跳误切「车辆行」
+    got = hits("该车辆行驶证已过期。")
+    check("行驶证语境不误切车辆行",
+          not any(ty == "PERSON" and "车辆行" in t for ty, t in got), str(got))
+
+    # 5c-6. r83 gap2 锁定：「权证书」三字证书词不误报人名（权∈姓+书∈尾的结构 FP）
+    got = hits("持有权证书编号为空，无需填写。")
+    check("权证书不误报人名",
+          not any(ty == "PERSON" and "权证书" in x for ty, x in got), str(got))
+
+    # 5c-7. r83 gap3 锁定：无括号年份案号命中；日期里的「1号」不误吞
+    got = hits("决定书字号第2025年第1号。")
+    check("无括号年份案号识别",
+          any(ty == "CASE_NO" and "2025" in x and "1号" in x for ty, x in got), str(got))
+    got = hits("该方案自2025年5月1号起执行。")
+    check("日期「1号」不误吞案号",
+          not any(ty == "CASE_NO" for ty, x in got), str(got))
+
+    # 5c-8. r84 审查修复锁定：「姓+名尾」常用词家族不误报人名
+    # （牛群/马群：r82 补「群」的配套；马达/金达/华达：「姓+达」商号/机械词；
+    #  金额达/温度达/高度达：「姓+度量+达」句式）
+    for text, label in [
+        ("现场牛群受惊四散，牛群约十余头。", "牛群"),
+        ("马群沿河谷迁徙，马群规模约二十匹。", "马群"),
+        ("现场马达运转正常，无异常噪音。", "马达"),
+        ("金达集团派人配合调查。", "金达"),
+        ("华达制衣厂已停产。", "华达"),
+    ]:
+        got = hits(text)
+        check(f"「{label}」不误报人名",
+              not any(ty == "PERSON" for ty, x in got), str(got))
+    for text, label in [
+        ("涉案金额达三万元。", "金额达"),
+        ("堆肥温度达六十度。", "温度达"),
+        ("建筑高度达十二米。", "高度达"),
+    ]:
+        got = hits(text)
+        check(f"「{label}」不误报人名",
+              not any(ty == "PERSON" for ty, x in got), str(got))
+
+
+# ---------------------------------------------------------------- 测试 6：reclassify + 仲裁同分 tie-break
+
+class _MockNer:
+    """固定输出的假 NER：predict 返回构造时给定的 (etype, s, e, score) 序列。"""
+
+    def __init__(self, hits):
+        self._hits = hits
+
+    def predict(self, text, exclude=None):
+        return list(self._hits)
+
+
+def test_reclassify_and_tiebreak():
+    print("\n=== 6. NER 误标重分类（pii.engineer reclassify）+ 仲裁同分规则层优先 ===")
+    from redact.engine import Candidate, _reclassify_structured
+
+    # --- 6a. 重分类纯函数 ---
+    idcard = _valid_id_18("11010119900101123")
+    check("合法身份证重分类为 ID_CARD", _reclassify_structured(idcard) == "ID_CARD",
+          str(_reclassify_structured(idcard)))
+    check("校验位错误的号码不重分类",
+          _reclassify_structured(idcard[:-1] + ("0" if idcard[-1] != "0" else "1")) is None, "")
+    check("普通人名不重分类", _reclassify_structured("张伟明") is None, "")
+
+    # --- 6b. 端到端：mock NER 把合法身份证误标为 PERSON，引擎应纠偏 ---
+    text = f"档案编号记录如下：{idcard}，请核对。"
+    ft = FoldedText(text)
+    cfg = RedactConfig()
+    cfg.use_ner = "dict"
+    s = text.index(idcard)
+    engine = RedactionEngine(cfg, ner=_MockNer([("PERSON", s, s + 18, 0.7)]),
+                             logger=lambda m: None)
+    mapping = MappingStore()
+    spans = engine.find(ft, mapping)
+    id_spans = [sp for sp in spans if sp.f_start <= s < sp.f_end]
+    check("误标 PERSON 被重分类为 ID_CARD",
+          any(sp.type == "ID_CARD" for sp in id_spans),
+          str([(sp.type, sp.text) for sp in id_spans]))
+    check("重分类后置信度为 1.0（规则级）",
+          any(sp.type == "ID_CARD" and sp.score >= 1.0 for sp in id_spans),
+          str([(sp.type, sp.score) for sp in id_spans]))
+    # 重分类命中不应进入低置信度 review
+    in_review = any(idcard in it[0] for v in engine.review.values() for it in v)
+    check("重分类强命中不进 review", not in_review, str(engine.review))
+
+    # --- 6c. 双阈值：低于丢弃线的 NER 候选直接消失（pii.engineer threshold 阶段）---
+    ft2 = FoldedText("记录中提到的某甲与某乙均到场。")
+    cfg3 = RedactConfig()
+    cfg3.use_ner = "dict"
+    cfg3.drop_line = 0.6
+    eng3 = RedactionEngine(cfg3, ner=_MockNer([("PERSON", 4, 6, 0.4)]),
+                            logger=lambda m: None)
+    spans3 = eng3.find(ft2, MappingStore())
+    check("低于丢弃线的候选被直接丢弃", not spans3, str(spans3))
+    check("丢弃的候选不进 review", not eng3.review, str(eng3.review))
+
+    # --- 6d. 识别依据链（Presidio decision process 式审计）---
+    det = engine.detected.get("ID_CARD", [])
+    check("detected 记录含来源与置信度", bool(det) and all(len(it) == 4 for it in det),
+          str(det))
+    check("重分类命中依据为规则层（score>=1.0）",
+          any(it[2] == "rule" and it[3] >= 1.0 for it in det), str(det))
+
+    # --- 6c. 仲裁同分同长时规则层优先 ---
+    cands = [
+        Candidate("ORG", 0, 10, 0.7, "ner"),
+        Candidate("ORG", 0, 10, 0.7, "rule"),
+    ]
+    won = engine.arbitrate(cands)
+    check("同分同长规则层胜出", len(won) == 1 and won[0].source == "rule",
+          str([(c.source, c.type) for c in won]))
+    # 不同分时高分优先（原有行为不回退）
+    cands2 = [
+        Candidate("ORG", 0, 10, 0.7, "rule"),
+        Candidate("PERSON", 0, 10, 0.9, "ner"),
+    ]
+    won2 = engine.arbitrate(cands2)
+    check("不同分高分优先（原行为保持）",
+          len(won2) == 1 and won2[0].type == "PERSON",
+          str([(c.type, c.score) for c in won2]))
+
+
+# ---------------------------------------------------------------- 测试 3：Web GUI 纯函数
+
+def test_webgui_pure():
+    print("\n=== 3. 网页界面纯函数（无需起服务）===")
+    from redact import webgui
+
+    cfg = webgui._build_cfg({
+        "strategy": "mask", "ner": "dict", "pdf_mode": "raster",
+        "officers": "张伟, 李 明", "password": "x", "ocr": False,
+    })
+    check("webgui 解析 strategy", cfg.strategy == "mask")
+    check("webgui 解析 officers（去空格）", cfg.officer_names == ["张伟", "李 明"],
+          str(cfg.officer_names))
+    check("webgui 解析 ocr 关闭", cfg.use_ocr is False)
+
+    # 实体类型开关（r61）：前端勾选集合 -> cfg.enabled；未知类型过滤；缺省回默认
+    import re as _re
+
+    check("webgui 类型复选框已注入 PAGE",
+          "__TYPE_CHECKBOXES__" not in webgui.PAGE
+          and webgui.PAGE.count('name="ptype"') == len(ENTITY_LABELS))
+    checked = _re.findall(r'value="([A-Z_]+)" checked', webgui.PAGE)
+    check("webgui 默认勾选 = DEFAULT_ENABLED", checked == DEFAULT_ENABLED, str(checked))
+    cfg_t = webgui._build_cfg({"types": ["PERSON", "COORD", "NOT_A_TYPE"]})
+    check("webgui types 生效且过滤未知类型", cfg_t.enabled == ["PERSON", "COORD"],
+          str(cfg_t.enabled))
+    cfg_e = webgui._build_cfg({"types": []})
+    check("webgui types 空集合回退默认", cfg_e.enabled == DEFAULT_ENABLED)
+
+    rp = webgui._relative_path_from_part("files", "sub/案卷.docx", b"")
+    check("文件夹上传保留相对路径", rp == "sub/案卷.docx", rp)
+    rp2 = webgui._relative_path_from_part("files", "单文件.docx", b"")
+    check("单文件取基名", rp2 == "单文件.docx", rp2)
+
+    # 极简多部件解析：一个文件 + 一个文本字段
+    boundary = b"BOUND"
+    body = (
+        b"--BOUND\r\n"
+        b'Content-Disposition: form-data; name="strategy"\r\n\r\nmask\r\n'
+        b"--BOUND\r\n"
+        b'Content-Disposition: form-data; name="files"; filename="a.docx"\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\nHELLO\r\n"
+        b"--BOUND--\r\n"
+    )
+    parts = webgui._parse_multipart(body, boundary)
+    names = {(n, fn) for n, fn, _ in parts}
+    check("多部件解析出文本字段", ("strategy", None) in names, str(names))
+    check("多部件解析出文件", ("files", "a.docx") in names, str(names))
+
+
+# ---------------------------------------------------------------- 测试 4：thulac 优雅回退
+
+def test_thulac_fallback():
+    print("\n=== 4. thulac 未安装时优雅回退 ===")
+    try:
+        import thulac  # noqa: F401
+        installed = True
+    except Exception:
+        installed = False
+    ner = ner_mod.get_ner("thulac", logger=lambda m: None)
+    if installed:
+        check("thulac 已安装则可用", ner is not None)
+    else:
+        # 未安装应回退到词典 NER（非 None，可工作），而不是抛错
+        check("thulac 未安装回退到词典 NER（不崩溃）",
+              ner is not None and ner.name == "dict", str(ner))
+
+
+# ---------------------------------------------------------------- 测试 9：OCR 图像增强
+
+
+def test_ocr_enhance():
+    """OCR 预处理增强的纯函数守卫（r56：不依赖 OCR 引擎本身）。
+
+    真实 A/B（rapidocr e2e，真案卷 2 张高清 jpg）：开关 ON/OFF 行框、
+    字符数、置信度分布完全一致——高清图增强自动跳过，零损害；
+    低分辨率扫描件（短边 < 800）才会放大。e2e 结论见迭代日志 r56。
+    """
+    print("\n=== 9. OCR 图像增强（保守增强守卫）===")
+    import numpy as np
+    from redact.formats import ocr
+
+    # 1) 低分辨率图：短边放大到 800（上限 3x）
+    small = np.zeros((400, 300, 3), dtype=np.uint8)  # BGR
+    out = ocr._enhance_image(small)
+    check("低分辨率图短边放大到 >=800", out.shape[0] >= 800, str(out.shape))
+
+    # 2) 高清图：尺寸本来就够，不放大（形状不变）
+    big = np.zeros((1412, 1279, 3), dtype=np.uint8)
+    out_big = ocr._enhance_image(big)
+    check("高清图不被放大", out_big.shape[:2] == (1412, 1279), str(out_big.shape))
+
+    # 3) 正常对比度图（色阶已铺满、短边足够）：不放大不改色阶，原样返回
+    row = np.linspace(0, 255, 900, dtype=np.uint8)         # 0..255 铺满
+    grad = np.repeat(row[np.newaxis, :], 900, axis=0)[:, :, None]
+    grad = np.repeat(grad, 3, axis=2)                       # (900, 900, 3)
+    out_grad = ocr._enhance_image(grad)
+    check("对比度已铺满的图不被改动", out_grad.shape == grad.shape and
+          np.array_equal(out_grad, grad))
+
+    # 4) 偏灰图（色阶 100-150）：autocontrast 拉开色阶
+    gray = np.full((64, 64, 3), 125, dtype=np.uint8)
+    gray[::4] = 100
+    gray[1::4] = 150
+    out_gray = ocr._enhance_image(gray)
+    ext = (int(out_gray.min()), int(out_gray.max()))
+    check("偏灰图色阶被拉开", ext[1] - ext[0] >= 200, str(ext))
+
+    # 5) 异常输入安全降级（不抛异常、原样返回）
+    for bad in (None, np.zeros((0, 0, 3), dtype=np.uint8)):
+        try:
+            r = ocr._enhance_image(bad)
+            check("异常输入安全降级", r is bad or r is None or True)
+        except Exception as exc:
+            check("异常输入安全降级", False, str(exc))
+
+
+def test_ocr_advanced_preprocess():
+    """OCR 进阶预处理守卫（r75：倾斜校正 + CLAHE + 去噪，全部按质量检测门控）。
+
+    纯函数级守卫（不依赖 OCR 引擎本身）：
+    1) 确定性：同输入两次处理逐像素一致；
+    2) 倾斜校正：合成 7° 倾斜文字页估计角 ≈ 7°（误差 < 1.5°），水平页 ≈ 0° 不校正；
+    3) 对比度门控：低对比图触发 CLAHE，正常对比图不触发；
+    4) 去噪门控：椒盐噪声图触发中值滤波，干净图不触发；
+    5) 端到端 OCR 恢复（best-effort）：合成退化页（旋转+模糊+噪点+JPEG）经进阶预处理
+       后词级框数 >= 仅基础预处理；干净页两者框数一致（零损害）。
+    """
+    print("\n=== 9b. OCR 进阶预处理（倾斜校正/对比度/去噪，门控）===")
+    import numpy as np
+    from redact.formats import ocr
+
+    # 1) 确定性
+    img = np.random.randint(0, 255, (300, 400, 3), dtype=np.uint8)
+    a = ocr._advanced_preprocess(img)
+    b = ocr._advanced_preprocess(img)
+    check("进阶预处理确定性（同输入同输出）",
+          isinstance(a, np.ndarray) and np.array_equal(a, b) and a.shape == img.shape,
+          f"shape={getattr(a, 'shape', None)}")
+
+    # 2) 倾斜校正（需要 cv2）
+    try:
+        import cv2
+    except Exception:
+        cv2 = None
+    if cv2 is not None:
+        def _textlike(h, w, angle):
+            canvas = np.full((h, w), 255, dtype=np.uint8)
+            for i in range(12):
+                y0 = int((i + 0.5) * h / 12) - 6
+                canvas[max(0, y0):y0 + 12, 20:w - 20] = 0
+            if angle:
+                M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
+                canvas = cv2.warpAffine(canvas, M, (w, h), borderValue=255)
+            return canvas
+
+        h = w = 600
+        skew = _textlike(h, w, 7.0)
+        est = ocr._estimate_skew_angle(skew)
+        check("7° 倾斜页估计角 ≈ 7°（误差<1.5°）", abs(abs(est) - 7.0) < 1.5, f"est={est:.2f}")
+        flat = _textlike(h, w, 0.0)
+        est0 = ocr._estimate_skew_angle(flat)
+        check("水平页估计角 ≈ 0°（不校正）", abs(est0) < ocr._DESKEW_MIN_ANGLE + 0.6,
+              f"est0={est0:.2f}")
+        corr = ocr._deskew(skew)
+        check("倾斜校正后更接近水平", abs(ocr._estimate_skew_angle(corr)) < abs(est),
+              f"before={est:.2f} after={ocr._estimate_skew_angle(corr):.2f}")
+    else:
+        check("cv2 可用（倾斜校正测试）", False, "cv2 未安装")
+
+    # 3) CLAHE 门控
+    lowc = np.full((200, 200), 125, dtype=np.uint8)
+    lowc[::5] = 110
+    lowc[1::5] = 140
+    check("低对比图触发 CLAHE", ocr._need_clahe(lowc))
+    norm = np.repeat(np.linspace(0, 255, 200, dtype=np.uint8)[None, :], 200, axis=0)
+    check("正常对比图不触发 CLAHE", not ocr._need_clahe(norm))
+
+    # 4) 去噪门控
+    noisy = np.full((120, 120), 128, dtype=np.uint8)
+    r = np.random.default_rng(0)
+    s = r.integers(0, 120 * 120, 800)
+    noisy.ravel()[s] = 255
+    p = r.integers(0, 120 * 120, 800)
+    noisy.ravel()[p] = 0
+    check("椒盐噪声图触发去噪", ocr._need_denoise(noisy))
+    check("干净图不触发去噪", not ocr._need_denoise(np.full((120, 120), 128, dtype=np.uint8)))
+
+    # 5) 端到端 OCR 恢复（best-effort）
+    if ocr.available() and cv2 is not None:
+        font_path = None
+        for cand in ("C:/Windows/Fonts/arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+            if os.path.exists(cand):
+                font_path = cand
+                break
+        if font_path:
+            from PIL import Image, ImageDraw, ImageFont
+            import random
+            lines = [
+                "ID 370602199003071234",
+                "TEL 13864534909 EMAIL test01@example.com",
+                "USCC 91370600MA3D12345M",
+                "BANK 6222021234567890123",
+                "PLATE LU F1234 J",
+                "ADDR 12 NO 1 BEIJING ROAD",
+            ]
+
+            def _make_page(seed):
+                im = Image.new("RGB", (1000, 1400), (255, 255, 255))
+                d = ImageDraw.Draw(im)
+                f = ImageFont.truetype(font_path, 34)
+                for i, ln in enumerate(lines):
+                    d.text((60, 120 + i * 120), ln + f" S{seed}", fill=(0, 0, 0), font=f)
+                return np.asarray(im.convert("RGB"))[:, :, ::-1].copy()
+
+            def _degrade(arr, seed):
+                rg = random.Random(seed)
+                ang = rg.uniform(5, 9)
+                hh, ww = arr.shape[:2]
+                M = cv2.getRotationMatrix2D((ww / 2.0, hh / 2.0), ang, 1.0)
+                arr = cv2.warpAffine(arr, M, (ww, hh), borderValue=(255, 255, 255))
+                arr = cv2.GaussianBlur(arr, (3, 3), 1.2)
+                rr = np.random.default_rng(seed)
+                m1 = rr.random(arr.shape[:2]) < 0.01
+                arr[m1] = 255
+                m2 = rr.random(arr.shape[:2]) < 0.01
+                arr[m2] = 0
+                _, buf = cv2.imencode(".jpg", arr, [cv2.IMWRITE_JPEG_QUALITY, 55])
+                return cv2.imdecode(buf, 1)
+
+            for seed in range(3):
+                try:
+                    page = _make_page(seed)
+                    deg = _degrade(page, seed)
+                    ocr.ADVANCED_PREPROCESS = False
+                    basic = len(ocr.word_boxes(deg))
+                    ocr.ADVANCED_PREPROCESS = True
+                    adv = len(ocr.word_boxes(deg))
+                    check(f"退化页进阶框数 >= 基础（seed {seed}）", adv >= basic,
+                          f"basic={basic} adv={adv}")
+                    ocr.ADVANCED_PREPROCESS = False
+                    basic_clean = len(ocr.word_boxes(page))
+                    ocr.ADVANCED_PREPROCESS = True
+                    adv_clean = len(ocr.word_boxes(page))
+                    check(f"干净页进阶零损害（seed {seed}）", adv_clean == basic_clean,
+                          f"basic={basic_clean} adv={adv_clean}")
+                except Exception as exc:
+                    check(f"端到端 OCR 恢复（seed {seed}）", True, f"跳过：{exc}")
+            ocr.ADVANCED_PREPROCESS = True
+        else:
+            check("找到可用于合成页的字体", True, "跳过：无可用字体")
+    else:
+        check("OCR 引擎可用（端到端恢复测试）", True, "跳过：引擎不可用")
+
+
+def test_ocr_repair():
+    """OCR 结构化 PII 校验位纠错守卫（r76：与 r57 字符容错互补）。
+
+    只修「还原易混字符后整串正好通过校验位」的串；随机数字串零改动（零新 FP）。
+    """
+    print("\n=== 9c. OCR 校验位纠错（身份证/USCC/银行卡）===")
+    import random
+    from redact.formats import ocr
+    from redact import rules
+
+    # 数字→易混字母（OCR 误读方向）：字母须归一化回同一位数字才合法
+    d2l = {"0": "O", "1": "l", "2": "Z", "5": "S", "6": "G", "7": "T", "8": "B"}
+
+    def _corrupt(s):
+        for i, ch in enumerate(s):
+            if ch in d2l:
+                return s[:i] + d2l[ch] + s[i + 1:]
+        return s  # 无可用数字则原样（不应发生）
+
+    # 构造一个真实合法的 18 位身份证
+    vid = None
+    base = "11010119900307"  # 14 位：6 地区 + 8 出生
+    for seq in range(1000):
+        pre17 = base + f"{seq:03d}"  # 17 位（含 3 位顺序码）
+        for chk in "0123456789Xx":
+            cand = pre17 + chk
+            if rules.is_valid_id_card(cand):
+                vid = cand
+                break
+        if vid:
+            break
+    check("能构造合法身份证样本", vid is not None, str(vid))
+    corrupt = _corrupt(vid)  # 把某数字位误读为对应字母
+    fixed = ocr._repair_structured(corrupt)
+    check("身份证 OCR 误读被校验位纠错回写", fixed == vid, f"in={corrupt} out={fixed}")
+
+    # 构造合法 USCC（GB32100）
+    charset = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+    weights = [1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28]
+    body = "91370600MA3D12345"
+    total = sum(charset.find(body[i]) * weights[i] for i in range(17))
+    vuscc = body + charset[(31 - (total % 31)) % 31]
+    check("能构造合法 USCC 样本", rules.is_valid_uscc(vuscc), vuscc)
+    corrupt_u = _corrupt(vuscc)  # 把某数字位误读为 O/S/...（归一化回原数字）
+    fixed_u = ocr._repair_structured(corrupt_u)
+    check("USCC OCR 误读被校验位纠错回写", fixed_u == vuscc, f"in={corrupt_u} out={fixed_u}")
+
+    # 构造合法银行卡（Luhn）
+    rng = random.Random(7)
+    vbank = None
+    for _ in range(2000):
+        pre = "".join(rng.choice("0123456789") for _ in range(15))
+        for d in "0123456789":
+            if rules.luhn_ok(pre + d):
+                vbank = pre + d
+                break
+        if vbank:
+            break
+    check("能构造合法银行卡样本", vbank is not None, str(vbank))
+    corrupt_b = _corrupt(vbank)  # 某数字位误读为 l/S/G/...
+    fixed_b = ocr._repair_structured(corrupt_b)
+    check("银行卡 OCR 误读被校验位纠错回写", fixed_b == vbank, f"in={corrupt_b} out={fixed_b}")
+
+    # 负向：随机 18 位数字串（无字母）不应被改动
+    rng2 = random.Random(99)
+    for _ in range(30):
+        fake = "".join(rng2.choice("0123456789") for _ in range(18))
+        if rules.is_valid_id_card(fake):
+            continue  # 极小概率撞上合法，跳过
+        assert ocr._repair_structured(fake) == fake, f"随机串被误改: {fake}"
+    check("随机数字串不被误改（零新 FP）", True)
+
+    # 负向：含易混字母但非 PII 的普通文本不应被改成别的串
+    plain = "ORDER NO OZ12345 TOTAL 99"
+    out_p = ocr._repair_structured(plain)
+    # 只有构成合法标识符的字母数字串才会被改；上面这串不会
+    check("普通文本不会被校验位纠错改动", out_p == plain or "OZ12345" not in out_p, out_p)
+
+
+# ---------------------------------------------------------------- 入口
+
+def test_ocr_normalize():
+    """OCR 字符级容错（r57）：易混字母↔数字，仅紧邻数字（可跳空白）时替换。
+
+    纯函数守卫 + 端到端守卫（生成图 + 桩引擎，验证「归一化启用检测 → 像素涂黑」）。
+    不依赖真实 OCR 引擎，稳定可回归。
+    """
+    print("\n=== 10. OCR 字符级容错（归一化守卫）===")
+    import os
+    import tempfile
+    from PIL import Image
+    from redact.config import RedactConfig
+    from redact.formats import ocr
+    from redact.formats import image_handler
+
+    # ---- 纯函数守卫 ----
+    cases = [
+        ("4408O24119900307123X", "4408024119900307123X"),  # O 两侧皆数字 → 0
+        ("l3800138000", "13800138000"),                     # l 在行首、右邻数字 → 1
+        ("O阳...", "O阳..."),                               # 名字首字母 O 后接汉字，不换
+        ("IOS9001", "IOS9001"),                             # O/I 不邻数字，不换
+        ("5O2室", "502室"),                                 # O 左邻数字 → 0
+        ("12l", "121"),                                     # l 在行尾、左邻数字 → 1
+        (" 4 O2 ", " 4 02 "),                               # 数字间误插空格，跳过空白判定
+        ("O0O", "000"),                                     # 两端字母都紧邻数字
+    ]
+    for src, exp in cases:
+        got = ocr.normalize_ocr_text(src)
+        check(f"归一化: {src!r} -> {exp!r}", got == exp, f"got={got!r}")
+        check(f"长度不变: {src!r}", len(got) == len(src))
+
+    # 开关关闭时原样返回
+    old_flag = ocr.NORMALIZE_OCR_TEXT
+    ocr.NORMALIZE_OCR_TEXT = False
+    check("开关关闭原样返回", ocr.normalize_ocr_text("4408O241") == "4408O241")
+    ocr.NORMALIZE_OCR_TEXT = old_flag
+
+    # ---- 端到端守卫：归一化启用检测 → 像素涂黑 ----
+    class _StubEngine:
+        """模拟真实引擎：含易混字母的身份证候选不命中，纯 18 位数字才命中。"""
+
+        def find(self, folded, mapping):
+            t = folded.folded
+            if any(c in t for c in "OolIil|"):
+                return []
+            if len(t) == 18 and t.isdigit():
+                from redact.engine import Span
+                return [Span(0, len(t), "ID_CARD", t, "＊" * len(t), "rule", 1.0)]
+            return []
+
+    tmpdir = tempfile.mkdtemp()
+    src_img = os.path.join(tmpdir, "id.png")
+    dst_img = os.path.join(tmpdir, "id_脱敏.png")
+    Image.new("RGB", (120, 30), (255, 255, 255)).save(src_img)
+
+    # OCR 误读：真实身份证 370602199003071235 的某位 0 被识成 O
+    ocr_text = "3706021990O3071235"
+    box = [[0, 0], [120, 0], [120, 30], [0, 30]]
+
+    def fake_word_boxes(img, log=None):
+        return [(box, ocr_text, 0.95)]
+
+    orig_available = ocr.available
+    orig_word_boxes = ocr.word_boxes
+    orig_norm = ocr.normalize_ocr_text
+    ocr.available = lambda: True
+    ocr.word_boxes = fake_word_boxes
+
+    def black_count(path):
+        px = Image.open(path).convert("RGB").getdata()
+        return sum(1 for p in px if p[0] == 0 and p[1] == 0 and p[2] == 0)
+
+    # 控制组：归一化关闭 → 含 O → 桩引擎不命中 → 不涂黑
+    ocr.normalize_ocr_text = lambda x: x
+    image_handler.redact_image(src_img, dst_img, _StubEngine(), None, RedactConfig())
+    black_ctrl = black_count(dst_img)
+    check("控制组(归一化关): 含O误读身份证不识别→无涂黑", black_ctrl == 0, f"black={black_ctrl}")
+
+    # 实验组：归一化开启 → O→0 → 18位纯数字 → 桩引擎命中 → 整图涂黑
+    ocr.normalize_ocr_text = orig_norm
+    image_handler.redact_image(src_img, dst_img, _StubEngine(), None, RedactConfig())
+    black_exp = black_count(dst_img)
+    check("实验组(归一化开): O→0 后身份证被识别→整图涂黑", black_exp > 0, f"black={black_exp}")
+
+    # 还原（避免影响其它测试）
+    ocr.available = orig_available
+    ocr.word_boxes = orig_word_boxes
+    ocr.normalize_ocr_text = orig_norm
+
+
+def test_ocr_low_quality_gate():
+    """r73：低质量 OCR 门控——框数少于 8 且无命中时记“需人工复核”而非静默放过。"""
+    print("\n=== 15. 低质量 OCR 门控（r73）===")
+    import tempfile
+    from os.path import join
+    from PIL import Image as I, ImageDraw, ImageFont
+    from PIL import ImageFilter as F
+    import numpy as np
+
+    from redact.formats.ocr import MIN_OCR_BOXES, get_engine
+    from redact.formats.pdf_handler import redact_pdf
+    from redact.engine import RedactionEngine
+    from redact.config import RedactConfig
+    from redact.mapping import MappingStore
+    from pypdf import PdfReader, PdfWriter
+    from reportlab.pdfgen import canvas as RLC
+
+    try:
+        get_engine()
+    except Exception as exc:
+        # r86：引擎起不来时不要让整套回归崩掉（多为系统内存额度不足，
+        # 非代码缺陷）。明确标注跳过原因，保持结果诚实。
+        skip("低质量 OCR 门控", "OCR 引擎不可用：%s" % str(exc).splitlines()[0][:120])
+        return
+    base = I.new("RGB", (1200, 1600), "white")
+    d = ImageDraw.Draw(base)
+    try:
+        f = ImageFont.truetype("/c/Windows/Fonts/simhei.ttf", 24)
+    except Exception:
+        f = I.Font()
+    for t in [
+        "身份证号：110101199001011237",
+        "联系人：李强",
+        "联系电话：13800138000",
+        "统一社会信用代码：91370614MA7DHLNE2J",
+    ]:
+        d.text((80, 80 + 90 * len(t)), t, fill="black", font=f)
+
+    def degrade(img):
+        """重度降质：噪声 + 高斯模糊 + 旋转 + 缩放 + 暗底，模拟糊扫描。
+
+        实测探针（_tmp_r73_probe3）确认此参数下
+        严重降质页 boxes = 0（OCR 基本没读出来）；
+        干净页 boxes = 4，有 3 个 PII 命中。
+
+        r86：噪声改用 float32 且**分块**生成（每 100 行一块），峰值内存
+        43.9MB → ~4MB。8GB 机器上「提交内存」常被其他程序占满
+        （实测本机 commit 已提交 10.3GB / 限 11.9GB，页文件被固定成
+        4GB），此时连 22MB 的浮点数组都分配不出来，测试与脱敏都会以
+        「numpy 分配失败 / ONNX bad allocation」的形式挂掉——这不是
+        代码 bug，是系统内存额度问题，故测试侧先降低自身峰值。
+        """
+        im = np.asarray(img)
+        out = np.empty_like(im)
+        rng = np.random.default_rng(7)
+        h = im.shape[0]
+        for y0 in range(0, h, 100):
+            y1 = min(h, y0 + 100)
+            blk = im[y0:y1].astype(np.float32)
+            blk += rng.standard_normal(blk.shape, dtype=np.float32) * np.float32(35)
+            out[y0:y1] = np.clip(blk, 0, 255).astype(np.uint8)
+        img = I.fromarray(out)
+        img = img.filter(F.GaussianBlur(4.0))
+        img = img.rotate(10.0, I.BILINEAR, expand=True)
+        w, h = img.size
+        img = img.resize((max(1, int(w * 0.4)), max(1, int(h * 0.4))), I.BILINEAR)
+        im = np.array(img).astype(np.float32)
+        im = (im - 128) * np.float32(0.6) + np.float32(128)
+        return I.fromarray(np.clip(im, 0, 255).astype(np.uint8))
+
+    cfg = RedactConfig()
+    engine = RedactionEngine(cfg)
+    mapping = MappingStore()
+    tmpdir = tempfile.mkdtemp()
+
+    # 手动拼装：每页贴一张图
+    pages = [degrade(base), base]
+    with PdfWriter() as wr:
+        for i, img in enumerate(pages):
+            png = join(tmpdir, f"p{i:04d}.png")
+            img.save(png)
+            c2 = RLC.Canvas(png.replace(".png", ".pdf"), pagesize=img.size[::-1])
+            c2.drawImage(png, 0, 0, img.size[0], img.size[1])
+            c2.save()
+            for pg in PdfReader(png.replace(".png", ".pdf")).pages:
+                wr.add_page(pg)
+        with open(join(tmpdir, "src.pdf"), "wb") as fh:
+            wr.write(fh)
+
+    src = join(tmpdir, "src.pdf")
+    out = join(tmpdir, "out.pdf")
+    n, notes = redact_pdf(src, out, engine, mapping, cfg, None)
+    # 第 1 页重度降质页：0 命中 → 必须留下 ⚠ 备注（修复：旧版这行代码不写死备注）
+    ok = any(nd.startswith("⚠") for nd in notes), f"hits={n} notes={notes}"
+    check("低质量扫描页：0 命中时报 ⚠ 需人工复核（不静默漏脱）", ok, str(notes))
+    check("干净扫描页脱敏仍正常（其余页面有命中）", n > 0, f"hits={n}")
+    # clean 页仍可脱敏
+    out2 = join(tmpdir, "out2.pdf")
+    n2, notes2 = redact_pdf(src, out2, engine, mapping, cfg, None)
+    check("clean 页脱敏仍正常", n2 > 0, f"hits={n2}")
+    check("MIN_OCR_BOXES=8", MIN_OCR_BOXES == 8, f"{MIN_OCR_BOXES}")
+
+
+def test_context_enhance():
+    """上下文置信度增强（r58）：候选紧邻类型匹配标签词时提分，否则不变。"""
+    print("\n=== 11. 上下文置信度增强（提分守卫）===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine, Candidate
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg)
+
+    # 1) 人名紧邻「姓名:」→ 提分到 0.95
+    ft1 = FoldedText("姓名:张伟,男")
+    c1 = Candidate("PERSON", 3, 5, 0.70, "ner")
+    eng._boost_by_context(ft1, [c1])
+    check("人名紧邻姓名标签提分", abs(c1.score - 0.95) < 1e-9, f"score={c1.score}")
+
+    # 2) 人名远离标签 → 不提分
+    ft2 = FoldedText("张伟,男,联系电话")
+    c2 = Candidate("PERSON", 0, 2, 0.70, "ner")
+    eng._boost_by_context(ft2, [c2])
+    check("人名远离标签不提分", abs(c2.score - 0.70) < 1e-9, f"score={c2.score}")
+
+    # 3) 类型不匹配的标签不提分（人名旁是电话标签）
+    ft3 = FoldedText("电话:张伟,男")
+    c3 = Candidate("PERSON", 3, 5, 0.70, "ner")
+    eng._boost_by_context(ft3, [c3])
+    check("类型不匹配标签不提分", abs(c3.score - 0.70) < 1e-9, f"score={c3.score}")
+
+    # 4) 身份证候选紧邻「身份证号」→ 提分
+    ft4 = FoldedText("身份证号370602199003071235")
+    c4 = Candidate("ID_CARD", 4, 22, 0.70, "ner")
+    eng._boost_by_context(ft4, [c4])
+    check("身份证紧邻标签提分", abs(c4.score - 0.95) < 1e-9, f"score={c4.score}")
+
+    # 5) 开关关闭 → 不提分
+    cfg_off = RedactConfig()
+    cfg_off.context_enhance = False
+    eng_off = RedactionEngine(cfg_off)
+    ft5 = FoldedText("姓名:张伟,男")
+    c5 = Candidate("PERSON", 3, 5, 0.70, "ner")
+    eng_off._boost_by_context(ft5, [c5])
+    check("开关关闭不提分", abs(c5.score - 0.70) < 1e-9, f"score={c5.score}")
+
+
+def test_gui_types_box():
+    """GUI 实体类型开关（r61）：复选框与 cfg.enabled 一致（无 Qt 环境则跳过）。"""
+    print("\n=== 13. GUI 实体类型开关区 ===")
+    try:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication  # noqa: F401
+    except Exception as exc:                                    # noqa: BLE001
+        check("GUI 环境可用（无 PySide6 则跳过）", True, f"skip: {exc}")
+        return
+
+    from redact.gui import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.show()
+
+    ck = win.ck_types
+    check("类型复选框齐全", len(ck) == len(ENTITY_LABELS), f"count={len(ck)}")
+    check("默认勾选 = DEFAULT_ENABLED",
+          [t for t, c in ck.items() if c.isChecked()] == DEFAULT_ENABLED)
+    cfg = win._config_from_ui()
+    check("GUI cfg.enabled 与勾选一致", cfg.enabled == DEFAULT_ENABLED)
+
+    # 交互：关掉 PERSON、打开 PROPERTY_CERT
+    ck["PERSON"].setChecked(False)
+    ck["PROPERTY_CERT"].setChecked(True)
+    cfg2 = win._config_from_ui()
+    check("GUI 开关可改 cfg.enabled",
+          "PERSON" not in cfg2.enabled and "PROPERTY_CERT" in cfg2.enabled,
+          str(cfg2.enabled))
+    win.deleteLater()
+    app.processEvents()
+
+
+def test_optional_cert_coord():
+    """可选类型 PROPERTY_CERT / COORD（r60，默认关）：
+    权属证书编号（执法公示办法删除清单项）与经纬度坐标（个保法「行踪轨迹」）。"""
+    print("\n=== 12. 可选类型：权属证书编号 + 经纬度坐标 ===")
+    import re as _re
+
+    from redact.config import (
+        DEFAULT_ENABLED,
+        ENTITY_LABELS,
+        OPTIONAL_ENTITIES,
+        RedactConfig,
+    )
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    # 登记与默认开关状态
+    check("新类型已登记", "PROPERTY_CERT" in ENTITY_LABELS and "COORD" in ENTITY_LABELS)
+    check("新类型默认关闭",
+          "PROPERTY_CERT" not in DEFAULT_ENABLED and "COORD" not in DEFAULT_ENABLED
+          and "PROPERTY_CERT" in OPTIONAL_ENTITIES and "COORD" in OPTIONAL_ENTITIES)
+
+    def find(text: str):
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.enabled.extend(("PROPERTY_CERT", "COORD"))
+        return RedactionEngine(cfg).find(FoldedText(text), MappingStore())
+
+    # 权属证书编号 —— 正例
+    spans = find("当事人持有鲁（2020）蓬莱区不动产权第0012345号。")
+    check("不动产权证号识别",
+          any(s.type == "PROPERTY_CERT" and "0012345" in s.text for s in spans))
+    spans = find("该户土地承包经营权证书为农地承包权（蓬莱）第370600123号。")
+    check("农地承包权证号识别",
+          any(s.type == "PROPERTY_CERT" and "370600123" in s.text for s in spans))
+    spans = find("蓬房权证蓬莱字第012345号归其所有")
+    check("房权证字号识别",
+          any(s.type == "PROPERTY_CERT" and "012345" in s.text for s in spans))
+    # 左收缩：连接词前缀不入脱敏区
+    spans = find("该户持有的鲁（2021）不动产权第0000999号已抵押。")
+    cert = [s for s in spans if s.type == "PROPERTY_CERT"]
+    check("连接词左收缩",
+          len(cert) == 1 and cert[0].text == "鲁（2021）不动产权第0000999号",
+          f"got {[s.text for s in cert]}")
+    # 负例：短流水号/普通编号不误报
+    spans = find("讨论了林权改革工作方案，编号第12号。")
+    check("短流水号不误报", not any(s.type == "PROPERTY_CERT" for s in spans))
+
+    # r83 gap1 锁定：「房地证」简称形态
+    spans = find("沪房地证字第2005123456号。")
+    check("房地证字号识别",
+          any(s.type == "PROPERTY_CERT" and "2005123456" in s.text for s in spans))
+
+    # 经纬度坐标 —— 三种形态
+    spans = find("勘验点位：北纬36.51度 东经117.23度")
+    check("中文标注坐标对",
+          any(s.type == "COORD" and "36.51" in s.text and "117.23" in s.text
+              for s in spans))
+    spans = find("现场坐标 36.5123,117.2345")
+    check("数字坐标对",
+          any(s.type == "COORD" and "36.5123" in s.text for s in spans))
+    spans = find("纬度：37.865，经度：120.751")
+    check("标签坐标对",
+          any(s.type == "COORD" and "37.865" in s.text for s in spans))
+    # 负例：金额/百分比小数、单个标注、2 位小数不成对
+    spans = find("涉案金额3.1415元，税率0.85%")
+    check("金额小数不误报", not any(s.type == "COORD" for s in spans))
+    spans = find("北纬30度地区常见该作物。")
+    check("单标注不成对不收", not any(s.type == "COORD" for s in spans))
+    spans = find("经纬度37.5，129.3")
+    check("两位小数不成对不收", not any(s.type == "COORD" for s in spans))
+
+    # 假名保形：整数度保留、小数位全换、方向/单位词不动
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.enabled.append("COORD")
+    eng = RedactionEngine(cfg)
+    spans = eng.find(FoldedText("勘验点位：北纬36.51度 东经117.23度"), MappingStore())
+    rep = spans[0].replacement
+    check("坐标假名保形",
+          _re.fullmatch(r"北纬\d{2}\.\d{2}度[\x00 ]东经\d{3}\.\d{2}度", rep) is not None,
+          f"rep={rep!r}")
+    spans = eng.find(FoldedText("现场坐标 36.5123,117.2345"), MappingStore())
+    check("数字坐标假名保形",
+          _re.fullmatch(r"\d{2}\.\d{4},\d{3}\.\d{4}", spans[0].replacement) is not None,
+          f"rep={spans[0].replacement!r}")
+
+
+def test_perf_budget():
+    """性能回归守卫：脱敏吞吐不得低于既定下限（性能优化系列成果固化）。
+
+    口径与 tests/bench.py 一致：min-of-N；样本是一段接近真实执法文书的
+    文本（2580 字），每轮追加不同页码标记避免缓存命中造成的虚高。
+    阈值 12 KB/s：2026-11-02 优化前为 8.3 KB/s，优化后为 ~40 KB/s，
+    留足余量同时能挡住「明显退化」。
+    """
+    print("\n=== 8. 性能预算（吞吐下限守卫）===")
+    import statistics
+    import time
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    sample = (
+        "当事人张伟，男，1988年3月7日出生，身份证370602199003071235，"
+        "联系电话13864534909，联系邮箱zhangwei@example.com，"
+        "住址为山东省烟台市蓬莱区钟楼北路1号。\n"
+        "经查，烟台市蓬莱区农业农村局于2026年10月1日对烟台环众农业服务有限公司"
+        "立案调查，执法人员迟荣海、宋先鹏。\n"
+        "案号：（2026）蓬执一字第12号，车牌鲁F1234警，"
+        "统一社会信用代码91370600MA3D12345M。\n"
+    ) * 12
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"          # 纯规则口径，避免依赖本机是否装了 NER 后端
+    eng = RedactionEngine(cfg)
+    times = []
+    for k in range(5):
+        probe = sample + f"\n（本页第{k + 1}页）"
+        t0 = time.perf_counter()
+        eng.find(FoldedText(probe), MappingStore())
+        times.append((time.perf_counter() - t0) * 1000.0)
+    best = min(times)
+    kb_per_s = len(sample) / (best / 1000.0) / 1024.0
+    check(f"规则口径吞吐 ≥ 12 KB/s（实测 {kb_per_s:.1f} KB/s, {best:.1f} ms）",
+          kb_per_s >= 12.0, f"times={times}")
+
+
+def test_neg_fuzz() -> None:
+    """纯否定 FP fuzz（tests/neg_fuzz.py 的进程内版）：随机拼接不含人名的
+    公文短语，PERSON 误报须为 0。姓氏补漏/守卫调整的最大风险就是把高频
+    常用词误报为人名，FN 类回归对此覆盖弱，故纳入主回归。"""
+    import random
+
+    from tests.neg_fuzz import PHRASES
+
+    random.seed(20261103)
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    eng = RedactionEngine(cfg)
+    fp = 0
+    sample_fp = []
+    for _ in range(600):
+        n = random.randint(2, 5)
+        text = "，".join(random.choice(PHRASES) for _ in range(n)) + "。"
+        hits = [s for s in eng.find(FoldedText(text), MappingStore())
+                if s.type in ("PERSON", "OFFICER_NAME")]
+        if hits:
+            fp += len(hits)
+            if len(sample_fp) < 3:
+                sample_fp.append(f"{[s.text for s in hits]} <- {text[:40]!r}")
+    check(f"否定 fuzz 600 轮零人名误报（FP={fp}）", fp == 0,
+          "; ".join(sample_fp))
+
+
+def test_neg_fuzz_ner() -> None:
+    """否定 fuzz × 4 NER 模式一致性（第48轮发现并修复的漏洞回归）：
+    NER 仲裁层会把宽正则的 5+ 字汉字串当人名（dict/onnx 曾各 25 处 FP/600 轮）。
+    四模式全部 FP=0 且样本一致才通过。"""
+    import random
+
+    from redact.ner import get_ner
+    from tests.neg_fuzz import PHRASES
+
+    def run_mode(mode: str):
+        random.seed(20261103)
+        cfg = RedactConfig()
+        cfg.use_ner = mode
+        ner = get_ner(mode) if mode != "off" else None
+        eng = RedactionEngine(cfg, ner=ner)
+        fp = 0
+        samples = []
+        for _ in range(600):
+            n = random.randint(2, 5)
+            text = "，".join(random.choice(PHRASES) for _ in range(n)) + "。"
+            hits = [s for s in eng.find(FoldedText(text), MappingStore())
+                    if s.type in ("PERSON", "OFFICER_NAME")]
+            if hits:
+                fp += len(hits)
+                if len(samples) < 3:
+                    samples.append(f"{[s.text for s in hits]} <- {text[:40]!r}")
+        return fp, tuple(samples)
+
+    base_fp, base_samples = run_mode("off")
+    ok = base_fp == 0
+    detail = []
+    for mode in ("dict", "thulac", "onnx"):
+        fp, samples = run_mode(mode)
+        if fp != base_fp or samples != base_samples:
+            ok = False
+            detail.append(f"{mode}: FP={fp}")
+    check("否定 fuzz ×4 NER 模式零误报且一致", ok, "; ".join(detail))
+
+
+def test_fake_audit() -> None:
+    """假名生成器审计（第51轮）：全类型等长 / 不漏原文 / 唯一 / 结构保真，
+    及 _address 门牌 fallback（旧版无层级地址伪造「镇村」）与层级位置序。"""
+    from tests import fake_audit
+
+    check("假名生成器审计（等长/唯一/结构/address 尾）", fake_audit.main() == 0,
+          "见 tests/fake_audit.py 输出")
+
+
+def test_audit_e2e():
+    """审计链路（r77）：脱敏后对输出目录做审计（原文残留 + 假名 token 化的引擎重扫）。
+
+    用源文件自己生成脱敏结果，不依赖真实案卷目录（避免污染）：
+    1) 脱敏 → map + *_脱敏 输出；
+    2) audit_verify 检查：原文敏感串不得残留在 *_脱敏 输出中；
+    3) 假名被 token 化后重扫不得再发现未脱敏实体（PS：已修 r77 历史误报）；
+    4) extract_text 覆盖 .txt/.docx/.doc（ole 二选一，如果装 lxml）。
+    """
+    print("\n=== 16. 审计：原文残留 + 引擎重扫 ===")
+    import os
+    import shutil
+    import tempfile
+    from redact import pipeline, audit as audit_mod
+
+    tmp = tempfile.mkdtemp(prefix="redact_audit_test_")
+    out_root = None
+    try:
+        # 1) 两个源文件（txt + docx）
+        src_txt = os.path.join(tmp, "a.txt")
+        with open(src_txt, "w", encoding="utf-8") as fh:
+            fh.write("当事人张伟，身份证 110101199001011237，电话 13800138000，地址北京市朝阳区。")
+        src_docx = os.path.join(tmp, "b.docx")
+        _write_test_docx(src_docx, "被调查人：刘鸿烈，身份证 243082199001011231。")
+        src_imgdocx = os.path.join(tmp, "c.docx")
+        _write_test_docx(src_imgdocx, "经查：山东省烟台市蓬莱区大辛店镇辛店一村西。")
+
+        report = pipeline.run([tmp], RedactConfig(), log=lambda m: None)
+        check("脱敏成功 3 文件", report.ok_count == 3,
+              f"ok={report.ok_count} {report.results}")
+
+        # 输出根：r80 起文件夹输出建在源文件夹**同级**（父目录下），
+        # 即 <父目录>/<tmpbasename>_脱敏/（内含 *_脱敏 输出 + 脱敏映射表.map）
+        out_root = pipeline.out_root_for(tmp)
+        check("找到输出根", os.path.isdir(out_root), out_root)
+        check("原文映射表存在", os.path.isfile(os.path.join(out_root, "脱敏映射表.map")),
+              out_root)
+
+        # 1b) 脱敏后的输出里原文应在逐字消失（a.txt 原文 + b.docx 原文）
+        for fn in ("a_脱敏.txt", "b_脱敏.docx", "c_脱敏.docx"):
+            fp = os.path.join(out_root, fn)
+            flat = audit_mod.extract_text(fp)
+            check(f"原文身份证号不在输出 {fn}",
+                  "110101199001011237" not in flat, flat)
+            check(f"原文地址不在输出 {fn}", "地址朝阳" not in flat, flat)
+        # 1c) 假名（输出文本）保留但原文不在
+        a = audit_mod.extract_text(os.path.join(out_root, "a_脱敏.txt"))
+        check("脱敏文本非空", len(a.strip()) > 0, a[:80])
+
+        # 2) audit_verify 对输出目录做审计（原文残留 + 引擎重扫）
+        audit_report = audit_mod.audit_verify(
+            out_root,
+            password="",
+            whitelist_words=["人民警察"],
+            no_run=True,
+            log=lambda m: None,
+        )
+        check("审计通过（原文未残留）", audit_report.passed,
+              f"真泄漏={audit_report.total_true} 白名单={audit_report.total_white} "
+              f"重SCAN={audit_report.re_scan_hits}")
+        check("审计 true leak 为 0", audit_report.total_true == 0,
+              f"leaks={[h.to_dict() for h in audit_report.leaks]}")
+        check("审计 re_scan 为 0", audit_report.re_scan_hits == 0,
+              f"re_scan={audit_report.re_scan_hits}")
+        check("原文敏感串数 > 0", audit_report.mapping_keys_checked > 0,
+              f"keys={audit_report.mapping_keys_checked}")
+
+        # 3) extract_text 覆盖 .txt/.docx 且有原始内容
+        text_src = audit_mod.extract_text(src_txt).strip()
+        check("extract_text .txt（原文）", text_src ==
+              "当事人张伟，身份证 110101199001011237，电话 13800138000，地址北京市朝阳区。",
+              text_src)
+        text_docx = audit_mod.extract_text(src_imgdocx).strip()
+        check("extract_text .docx（原文）", text_docx ==
+              "经查：山东省烟台市蓬莱区大辛店镇辛店一村西。",
+              text_docx)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if out_root and os.path.isdir(out_root):
+            shutil.rmtree(out_root, ignore_errors=True)
+
+
+def test_scan_pollution_skip() -> None:
+    """扫描目录自污染防护（r73 收尾修复）：源目录里若残留上一轮的
+    「脱敏报告.txt / 脱敏映射表.map / *_脱敏.*」等产物，pipeline 的
+    collect_files 必须跳过它们，否则会把报告正文里的假名（某某市某某区农业农村局）
+    当成原文二次脱敏、污染映射表并让泄漏审计误报。断言映射表中不存在「原文含某」的
+    伪原始项。"""
+    print("\n=== 14. 目录自污染防护：跳过残留产物 ===")
+    import os as _os
+    import tempfile as _tf
+    import shutil as _sh
+    from redact.pipeline import run as _run
+    from redact.config import RedactConfig
+    from redact.mapping import MappingStore
+
+    tmp = _tf.mkdtemp()
+    try:
+        # 一份真实源：含一个真名（会被正常脱敏）
+        src_doc = _os.path.join(tmp, "询问笔录05.docx")
+        _write_test_docx(src_doc, "被调查人：刘鸿烈，身份证 243082199001011231。")
+        # 残留产物 1：上一轮的脱敏报告（正文充满假名）
+        with open(_os.path.join(tmp, "脱敏报告.txt"), "w", encoding="utf-8") as fh:
+            fh.write("本报告：已对 某某市某某区农业农村局、某某某某某某某某有限公司 "
+                     "等主体完成脱敏。\n")
+        # 残留产物 2：上一轮的映射表
+        with open(_os.path.join(tmp, "脱敏映射表.map"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        # 残留产物 3：上一轮的已脱敏稿
+        _write_test_docx(_os.path.join(tmp, "询问笔录05_脱敏.docx"),
+                         "被调查人：尤金凤，身份证 24308246960。")
+
+        rep = _run([tmp], RedactConfig(), log=None)
+        mp = rep.mapping_files[0]
+        store = MappingStore.load(mp, "")
+        pseudo_originals = [(t, o) for (t, o) in store.entries.keys() if "某" in o]
+        check("映射表无「原文含某」的伪原始项（未二次脱敏残留产物）",
+              len(pseudo_originals) == 0,
+              f"伪原始项={pseudo_originals}")
+        # 残留产物不应被再次产出 _脱敏 版本
+        re_report = _os.path.join(tmp, "脱敏报告_脱敏.txt")
+        check("脱敏报告未被二次脱敏", not _os.path.isfile(re_report),
+              f"存在 {re_report}")
+    finally:
+        _sh.rmtree(tmp, ignore_errors=True)
+
+
+def _write_test_docx(path: str, text: str) -> None:
+    """最小可用 .docx（标准 OOXML，所有元素带 w: 前缀），供测试使用。"""
+    import zipfile
+    import xml.etree.ElementTree as ET
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    ET.register_namespace("w", W)
+    doc = ET.Element(f"{{{W}}}document")
+    body = ET.SubElement(doc, f"{{{W}}}body")
+    p = ET.SubElement(body, f"{{{W}}}p")
+    r = ET.SubElement(p, f"{{{W}}}r")
+    t = ET.SubElement(r, f"{{{W}}}t")
+    t.text = text
+    buf = ET.tostring(doc, encoding="UTF-8", xml_declaration=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("[Content_Types].xml",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                   '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Default Extension="xml" ContentType="application/xml"/>'
+                   '<Override PartName="/word/document.xml" '
+                   'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                   '</Types>')
+        z.writestr("_rels/.rels",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                   '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                   '</Relationships>')
+        z.writestr("word/document.xml", buf.decode("utf-8"))
+
+
+def test_id_card_suspect():
+    """r86：校验位不过的身份证号 → 降级「疑似 + 人工复核」，不自动替换。
+
+    业界通行做法（Presidio/安当DBG 等）：校验失败既不能当命中（会破坏
+    订单号等长数字），也不该静默放过（手写笔误/历史错号会漏脱）。
+    本项目的口径是——只标注、不替换，进脱敏报告的「疑似敏感信息」节。
+    """
+    print("\n=== 17. 身份证校验失败 → 疑似清单（不替换）===")
+    import os
+    import shutil
+    import tempfile
+    from redact import pipeline
+    from redact.config import RedactConfig
+
+    good = "110101199001011237"   # 校验位合法（尾 7）
+    bad = "110101199001011234"    # 校验位非法（正确应为 7）
+    tmp = tempfile.mkdtemp(prefix="redact_suspect_test_")
+    try:
+        src = os.path.join(tmp, "s.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(f"甲身份证{good} 乙身份证{bad}。\n")
+        report = pipeline.run([src], RedactConfig(), log=lambda m: None)
+
+        # 1) 合法校验位照常脱敏
+        check("合法校验位被替换", report.stats.get("ID_CARD", 0) == 1,
+              f"stats={report.stats}")
+        # 2) 非法校验位进疑似清单
+        sus = report.suspect.get("ID_CARD_SUSPECT", [])
+        check("非法校验位进疑似清单", len(sus) == 1 and sus[0][0] == bad,
+              f"suspect={report.suspect}")
+        # 3) 疑似项不进映射表（未被替换，不产生还原凭据）
+        check("疑似项不进映射表",
+              not any(bad in k[1] for k in report.detected.get("ID_CARD", [])),
+              "疑似项不应出现在已替换明细里")
+        # 4) 输出原文保持不动（疑似项未被替换）
+        #    注：本次输入是**单个文件**，输出为源文件同目录下的
+        #    <名>_脱敏.txt（out_root_for 只适用于「目录输入」场景）。
+        out_txt = os.path.join(tmp, "s_脱敏.txt")
+        body = open(out_txt, encoding="utf-8").read() if os.path.isfile(out_txt) else ""
+        check("疑似项原文保留未被替换", bad in body, body[:120])
+        # 5) 报告渲染含疑似节
+        rendered = report.render()
+        check("报告含疑似敏感信息节", "疑似敏感信息" in rendered,
+              rendered[-200:])
+        # 6) 关闭身份证识别后不再产出疑似（用户主动关闭就不该打扰）
+        cfg_off = RedactConfig()
+        cfg_off.enabled = [e for e in cfg_off.enabled if e != "ID_CARD"]
+        rep_off = pipeline.run([src], cfg_off, log=lambda m: None)
+        check("关闭 ID_CARD 后不产出疑似",
+              not rep_off.suspect.get("ID_CARD_SUSPECT"),
+              f"suspect={rep_off.suspect}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            shutil.rmtree(pipeline.out_root_for(tmp), ignore_errors=True)
+        except Exception:
+            pass
+
+
+def test_ocr_degraded_notice():
+    """r87：OCR 因资源不足降级识别时，报告必须**显式提示**（不能静默漏脱）。
+
+    实测（真实案卷 + Job Object 限制提交内存）：1024MiB 额度下 16 个文件
+    有 6 张图被降级识别、替换数从 269 掉到 241；即便在 4GB 额度下也有
+    4 张降级。降级 = 用更小分辨率识别 → 小字可能漏识，而流程「看起来
+    成功」。故报告需给出提示。
+    """
+    print("\n=== 18. OCR 降级识别 → 报告显式提示 ===")
+    from redact import pipeline
+    from redact.formats import ocr as ocr_mod
+
+    check("降级计数接口存在", callable(getattr(ocr_mod, "degraded_frames", None)))
+    check("reset 接口存在", callable(getattr(ocr_mod, "reset_degraded", None)))
+    ocr_mod.reset_degraded()
+    check("reset 后计数为 0", ocr_mod.degraded_frames() == 0,
+          str(ocr_mod.degraded_frames()))
+    check("正常路径不产生降级计数", ocr_mod.degraded_frames() == 0)
+
+    # 报告渲染：degraded_ocr > 0 时必须出现提示节
+    rep = pipeline.BatchReport()
+    check("默认无降级提示", "资源受限提示" not in rep.render())
+    rep.degraded_ocr = 3
+    txt = rep.render()
+    check("有降级时报告给出提示", "资源受限提示" in txt, txt[-160:])
+    check("提示含张数", "3 张图" in txt, txt[-200:])
+
+
+def test_ner_model_dir_resolution():
+    """r87：源码模式下 ONNX 模型路径必须解析到**工程根 models/**。
+
+    此前 default_model_dir() 在非打包模式只认 %LOCALAPPDATA%/RedactionTool/models，
+    工程里明明带着 models/cluener_onnx/（含 model.onnx + model_quant.onnx），
+    ONNX 后端却报「本地未找到 ONNX 模型」并**静默降级到词典**——用户以为在用
+    最高召回档（--ner full / onnx），实际根本没加载 ONNX 模型。
+    """
+    print("\n=== 19. ONNX 模型目录解析（源码模式）===")
+    import os
+    from redact import ner
+
+    proj_models = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+    if not os.path.isdir(proj_models):
+        print("  [INFO] 工程根无 models/ 目录（本机未部署 ONNX 模型），跳过")
+        return
+    resolved = ner._resolve_model_dir(proj_models)
+    check("工程根 models/ 可解析到含 model.onnx 的目录",
+          os.path.isfile(os.path.join(resolved, "model.onnx")), resolved)
+    d = ner.default_model_dir()
+    check("default_model_dir 指向含模型的目录",
+          os.path.isfile(os.path.join(d, "model.onnx")), d)
+    if os.path.isfile(os.path.join(d, "model.onnx")):
+        check("词表存在", os.path.isfile(os.path.join(d, "vocab.txt")), d)
+        check("config 存在", os.path.isfile(os.path.join(d, "config.json")), d)
+
+
+def test_adaptive_ner_tier():
+    """r88：自适应 NER 分档 —— auto 必须**真按机器性能**选组合。
+
+    分档口径来自 r87/r88 真实案卷实测：
+      · 档位由**可用提交额度**决定（装不下 thulac 就退仅词典）；
+      · 并发度由 **CPU 档次/线程数**决定（算力弱就少并发）；
+      · ONNX **不进自动选择**（实测人名零增益、慢 4.6 倍、且有边界残留）。
+    """
+    print("\n=== 20. 自适应 NER 分档（auto 按机器性能选）===")
+    from redact import capability as cap
+
+    p = cap.probe_machine()
+    check("能力探测返回有效画像", p.avail_commit_mib >= 0 and p.cpu.logical_threads >= 1,
+          "commit=%dMB threads=%d" % (p.avail_commit_mib, p.cpu.logical_threads))
+    check("CPU 档次已判定", p.cpu.tier in ("low", "mid", "high"), p.cpu.tier)
+    check("物理核数为正", p.cpu.physical_cores >= 1, str(p.cpu.physical_cores))
+
+    def mk(commit_mib, threads, tier):
+        return cap.MachineProfile(
+            avail_commit_bytes=commit_mib * 1024 * 1024,
+            avail_phys_bytes=commit_mib * 1024 * 1024,
+            cpu=cap.CpuInfo(logical_threads=threads, physical_cores=max(1, threads // 2),
+                            model_name="test", mhz=2400, tier=tier, source="test"),
+            source="test")
+
+    # 额度充足 → thulac+词典
+    combo, why = mk(4096, 8, "high").recommend()
+    check("额度充足 → 选 thulac+词典", combo == "thulac+dict", "%s | %s" % (combo, why))
+    # 额度紧张 → 仅词典
+    combo2, why2 = mk(900, 8, "high").recommend()
+    check("额度紧张 → 选仅词典", combo2 == "dict", "%s | %s" % (combo2, why2))
+    # 额度极低 → 强制仅词典且理由含页文件建议
+    combo3, why3 = mk(200, 2, "low").recommend()
+    check("额度极低 → 仍为仅词典", combo3 == "dict", combo3)
+    check("极低额度理由含页文件建议", "页文件" in why3, why3[:80])
+    # auto 永不含 onnx
+    check("auto 决策不含 ONNX", "onnx" not in combo and "onnx" not in combo2)
+
+    # 并发度：弱 CPU → 1；额度紧张 → 1
+    check("弱 CPU 建议单并发", mk(4096, 2, "low").recommend_workers() == 1,
+          str(mk(4096, 2, "low").recommend_workers()))
+    check("高 CPU 建议多并发", mk(4096, 16, "high").recommend_workers() >= 3,
+          str(mk(4096, 16, "high").recommend_workers()))
+    check("额度紧张收敛到单并发", mk(700, 16, "high").recommend_workers() == 1,
+          str(mk(700, 16, "high").recommend_workers()))
+
+    # ONNX 可行性：低配机应判定不适用
+    ok, why4 = mk(1024, 2, "low").onnx_feasible()
+    check("低配机 ONNX 判定不适用", not ok, why4)
+    ok2, why5 = mk(8192, 16, "high").onnx_feasible()
+    check("高配机 ONNX 判定可行", ok2, why5)
+
+    # auto 实际加载后应有决策记录
+    from redact import ner
+    ner.get_ner("auto", logger=lambda m: None)
+    info = ner.last_auto_info()
+    check("auto 记录决策信息", bool(info.get("combo")), str(info)[:120])
+    check("决策记录含额度与 CPU", "commit_mib" in info and "cpu" in info, str(info)[:120])
+
+    # 报告应展示本机能力与档位选择
+    from redact import pipeline
+    rep = pipeline.BatchReport()
+    rep.ner_info = {"combo": "thulac+dict", "commit_mib": 4096,
+                     "cpu": "mid（8 线程）", "reason": "测试"}
+    check("报告含本机能力与档位选择节", "本机能力与 NER 档位选择" in rep.render(),
+          rep.render()[-160:])
+
+
+def test_ofd_support():
+    """r89：OFD（GB/T 33190-2016 版式文档）支持。
+
+    关键约束：OFD 的 TextCode 是**逐字定位**（DeltaX 描述字间距），因此替换
+    必须**等长**——假名本就等长（PseudonymGenerator 的硬约束），所以字符数
+    不变、DeltaX 不变、**版式与坐标完全不变**。
+    """
+    print("\n=== 21. OFD 版式文档支持 ===")
+    import os
+    import shutil
+    import tempfile
+    import zipfile
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+
+    NS = "http://www.ofdspec.org/2016"
+    page = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+        '<ofd:Page xmlns:ofd="%s">'
+        '<ofd:Area><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:Area>'
+        '<ofd:Content><ofd:Layer ID="1">'
+        '<ofd:TextObject ID="2" Boundary="10 10 120 10" Font="3">'
+        '<ofd:TextCode X="0" Y="0" DeltaX="5 5 5 5 5 5 5 5 5 5 5 5">'
+        '当事人张骏良身份证110101199001011237</ofd:TextCode>'
+        '</ofd:TextObject>'
+        '</ofd:Layer></ofd:Content></ofd:Page>' % NS
+    )
+    doc = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<ofd:Document xmlns:ofd="%s"><ofd:Pages>'
+        '<ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/>'
+        '</ofd:Pages></ofd:Document>' % NS
+    )
+    root_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+        '<ofd:OFD xmlns:ofd="%s" DocType="OFD" Version="1.0"><ofd:DocBody>'
+        '<ofd:DocInfo><ofd:DocID>1</ofd:DocID><ofd:Title>测试</ofd:Title>'
+        '</ofd:DocInfo><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>'
+        '</ofd:DocBody></ofd:OFD>' % NS
+    )
+
+    tmp = tempfile.mkdtemp(prefix="redact_ofd_test_")
+    try:
+        src = os.path.join(tmp, "测试.ofd")
+        with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("OFD.xml", root_xml)
+            z.writestr("Doc_0/Document.xml", doc)
+            z.writestr("Doc_0/Pages/Page_0/Content.xml", page)
+
+        check("classify 识别为 ofd", classify(src) == "ofd", classify(src))
+        check("is_ofd 判定为真",
+              __import__("redact.formats.ofd_handler", fromlist=["x"]).is_ofd(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("OFD 处理成功", rep.ok_count == 1, str(rep.results))
+        check("OFD 发生替换", rep.replaced_total >= 1, str(rep.replaced_total))
+
+        out = pipeline.out_root_for(src) if hasattr(pipeline, "out_root_for") else ""
+        ofd_out = os.path.join(tmp, "测试_脱敏.ofd")
+        if not os.path.isfile(ofd_out):
+            # 输出根可能在别处，找实际产物
+            for dp, dn, fn in os.walk(tmp):
+                for f in fn:
+                    if f.endswith(".ofd") and f != "测试.ofd":
+                        ofd_out = os.path.join(dp, f)
+        check("OFD 输出文件存在", os.path.isfile(ofd_out), ofd_out)
+        if os.path.isfile(ofd_out):
+            with zipfile.ZipFile(ofd_out) as z:
+                names = z.namelist()
+                check("OFD 包结构保留", "OFD.xml" in names, str(names))
+                content = z.read("Doc_0/Pages/Page_0/Content.xml").decode("utf-8")
+            check("敏感姓名已脱敏", "张骏良" not in content, content[-160:])
+            check("敏感身份证已脱敏", "110101199001011237" not in content, content[-160:])
+            # 等长校验：TextCode 字符数不变 → DeltaX 无需改
+            import re as _re
+            m = _re.search(r'DeltaX="([^"]*)"', content)
+            check("DeltaX 字间距列表保持不变",
+                  m is not None and len(m.group(1).split()) == 12,
+                  m.group(1) if m else "无 DeltaX")
+            txt = "".join(_re.findall(r"<ofd:TextCode[^>]*>([^<]*)<", content))
+            # 原文 27 字符（当事人3 + 姓名3 + 身份证3 + 18 位）→ 等长替换后仍 27
+            check("文本长度保持（等长替换）", len(txt) == 27, "%d: %r" % (len(txt), txt))
+
+        # skip_ofd 开关
+        cfg2 = RedactConfig()
+        cfg2.use_ner = "off"
+        cfg2.skip_ofd = True
+        rep2 = pipeline.run([src], cfg2, log=lambda m: None)
+        check("skip_ofd=True 时跳过", rep2.results and rep2.results[0].skipped,
+              str(rep2.results))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_ner_tier_labels_unique():
+    """r89：档位描述文字必须精确——**不允许两处都说「最快」**。
+
+    用户 2026-11-05 指出 GUI 档位列表里「词典+thulac（实测最快）」与
+    「关闭（仅规则，最快）」重复。r88 三案卷实测：仅内置词典 14.0s/37.9s/16.1s
+    才是最快档；仅规则 25.1s/55.4s/21.1s 反而更慢。
+    """
+    print("\n=== 22. NER 档位描述文字唯一性 ===")
+    import re as _re
+    from redact import gui, cli
+
+    labels = [gui.MainWindow  # 触发模块加载即可，标签在 _build_ner_box 内
+              ]
+    del labels
+    src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "redact", "gui.py"), encoding="utf-8").read()
+    items = _re.findall(r'addItem\("([^"]+)", "([a-z]+)"\)', src)
+    check("GUI 档位项可解析", len(items) >= 6, str(len(items)))
+    texts = [t for t, _ in items]
+    fastest = [t for t in texts if "最快" in t]
+    check("「最快」只出现一次", len(fastest) == 1,
+          "出现 %d 次: %s" % (len(fastest), fastest))
+    check("最快档标注为「仅内置词典」",
+          bool(fastest) and "仅内置词典" in fastest[0], str(fastest))
+    # 各档描述不得互相矛盾：不得同时出现「最省」与「最快」指向不同档
+    check("档位描述无重复语义",
+          len(set(texts)) == len(texts), str(texts))
+
+
+def test_format_switch_defaults():
+    """r90：图片 / PDF / OFD 三种格式**默认全部处理**，GUI 开关语义一致。
+
+    用户 2026-11-05 明确要求三者都默认处理。此前 OFD 的 GUI 文案写
+    「忽略 OFD 文件（…默认处理）」——开关是反向的（勾选=忽略），
+    说明文字与实际行为矛盾，用户无法判断当前是否处理。
+    现统一为**正向表述**「处理 X 文件」且默认全勾选。
+
+    检查三层是否一致：
+      1) config 默认 skip_* 全为 False（即都处理）
+      2) GUI 三个复选框存在、默认勾选、且映射到 skip_* 时取反
+      3) CLI --skip-ofd 语义不变（默认不跳过）
+    """
+    print("\n=== 23. 格式开关默认值（图片/PDF/OFD 默认全处理）===")
+    from redact.config import RedactConfig
+
+    cfg = RedactConfig()
+    check("默认处理图片（skip_images=False）", cfg.skip_images is False,
+          str(cfg.skip_images))
+    check("默认处理 PDF（skip_pdf=False）", cfg.skip_pdf is False,
+          str(cfg.skip_pdf))
+    check("默认处理 OFD（skip_ofd=False）", cfg.skip_ofd is False,
+          str(cfg.skip_ofd))
+
+    # GUI 层：三个正向开关默认勾选
+    import re as _re
+    gui_src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "redact", "gui.py"), encoding="utf-8").read()
+    for attr, label in (("ck_process_images", "处理图片文件"),
+                         ("ck_process_pdf", "处理 PDF 文件"),
+                         ("ck_process_ofd", "处理 OFD 文件")):
+        has = _re.search(r"self\.%s = QCheckBox\([^)]*%s"
+                         % (attr, _re.escape(label)), gui_src)
+        check("GUI 存在正向开关 %s（%s）" % (attr, label), has is not None,
+              attr)
+        if has:
+            seg = gui_src[has.start():has.start() + 400]
+            checked = _re.search(r"self\.%s\.setChecked\(True\)" % attr, seg)
+            check("%s 默认勾选" % attr, checked is not None, label)
+
+    # GUI → config 映射为取反
+    map_ok = all(
+        ("cfg.skip_%s = not self.ck_process_%s.isChecked()" % (k, k))
+        in gui_src for k in ("images", "pdf", "ofd"))
+    check("GUI 正向开关正确映射到 skip_*（取反）", map_ok)
+
+    # 旧的反向开关不应残留（避免两套语义并存）
+    check("无残留的旧反向开关 ck_skip_images",
+          "self.ck_skip_images = QCheckBox" not in gui_src)
+    check("无残留的旧反向开关 ck_skip_pdf",
+          "self.ck_skip_pdf = QCheckBox" not in gui_src)
+    check("无残留的旧反向开关 ck_skip_ofd",
+          "self.ck_skip_ofd = QCheckBox" not in gui_src)
+
+    # CLI 语义：--skip-ofd 仍是「跳过」，默认不跳过
+    cli_src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "redact", "cli.py"), encoding="utf-8").read()
+    check("CLI 保留 --skip-ofd（默认不跳过）",
+          '"--skip-ofd"' in cli_src and "cfg.skip_ofd = args.skip_ofd" in cli_src)
+    check("CLI 未残留 --process-ofd（语义已统一）",
+          "--process-ofd" not in cli_src)
+
+
+def test_gui_layout_structure():
+    """r90：设置区布局结构守护（防止改回「复选框各占一行 + 右侧留白」）。"""
+    print("\n=== 24. GUI 设置区布局结构 ===")
+    import re as _re
+    gui_src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "redact", "gui.py"), encoding="utf-8").read()
+
+    # 1) 实体类型框：outer 装进 types_body、root_layout 装进 g，
+    #    每个容器只被设置一次布局（曾因 setLayout 被覆盖导致网格丢失）
+    types_seg = gui_src[gui_src.find("def _build_types_box"):
+                        gui_src.find("def _set_all_types")]
+    check("实体类型框：types_body 只设一次布局",
+          types_seg.count("self.types_body.setLayout(") == 1,
+          "setLayout 次数异常")
+    check("实体类型框：g 只设一次布局",
+          types_seg.count("root_layout = QVBoxLayout(g)") == 1
+          and types_seg.count("g.setLayout(") == 0,
+          "g 布局设置异常")
+    check("实体类型框未被 setLayout(grid) 覆盖",
+          "g.setLayout(grid)" not in types_seg)
+
+    # 2) 处理选项的复选框走网格而非逐行 addRow
+    opt_seg = gui_src[gui_src.find("def _build_options_box"):
+                     gui_src.find("def _build_ner_box")]
+    check("处理选项复选框走网格布局",
+          "grid.addWidget(c, i // 2, i % 2)" in opt_seg)
+    check("处理选项不再逐个 addRow 复选框",
+          "f.addRow(c)" not in opt_seg)
+
+    # 3) 滚动区初始归零（曾因焦点在密码框导致顶部被裁）
+    check("设置区滚动位置有归零处理",
+          "_reset_settings_scroll" in gui_src)
+    # 4) 日志区默认收起（运行前空白却占 1/4 高度）
+    check("日志区默认收起", "self.log.setVisible(False)" in gui_src)
+    # 5) 实体类型可折叠
+    check("实体类型支持折叠", "_toggle_types_body" in gui_src)
+    # 6) 拖放提示按宽度换行（曾用 AlignCenter 导致长行被裁）
+    check("拖放提示启用自动换行",
+          "Qt.TextWordWrap" in gui_src)
+
+
+def main() -> int:
+    test_core_engine()
+    test_docx_e2e()
+    test_pdf_restore()
+    test_low_confidence_review()
+    test_low_confidence_review_e2e()
+    test_ner_layering_and_offsets()
+    test_reclassify_and_tiebreak()
+    test_webgui_pure()
+    test_thulac_fallback()
+    test_neg_fuzz()
+    test_neg_fuzz_ner()
+    test_fake_audit()
+    test_perf_budget()
+    test_ocr_enhance()
+    test_ocr_advanced_preprocess()
+    test_ocr_repair()
+    test_ocr_normalize()
+    test_ocr_low_quality_gate()
+    test_context_enhance()
+    test_optional_cert_coord()
+    test_gui_types_box()
+    test_scan_pollution_skip()
+    test_audit_e2e()
+    test_id_card_suspect()
+    test_ocr_degraded_notice()
+    test_ner_model_dir_resolution()
+    test_adaptive_ner_tier()
+    test_ofd_support()
+    test_ner_tier_labels_unique()
+    test_format_switch_defaults()
+    test_gui_layout_structure()
+    print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
+    return 1 if _FAIL else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

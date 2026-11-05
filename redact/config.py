@@ -1,0 +1,263 @@
+"""全局配置：实体类型、策略、遮罩保留位、组件下载地址。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Dict, List, Sequence
+
+# ---------------------------------------------------------------- 实体类型
+
+ENTITY_LABELS: Dict[str, str] = {
+    "PERSON": "人名",
+    "OFFICER_NAME": "执法人员姓名",
+    "OFFICER_ID": "执法证号",
+    "ID_CARD": "身份证号",
+    "PHONE": "电话/手机号",
+    "ADDRESS": "地址",
+    "ORG": "单位/机构/合作社",
+    "USCC": "统一社会信用代码",
+    "BANK_CARD": "银行卡号",
+    "CASE_NO": "案号",
+    "PLATE": "车牌号",
+    "EMAIL": "电子邮箱",
+    "URL": "网址/链接",
+    "IP_ADDR": "IP 地址",
+    "PASSPORT": "护照/通行证号",
+    "ACCOUNT": "银行账号",
+    "DATE": "日期",
+    "AMOUNT": "金额",
+    "DOC_NO": "文书/证据编号",
+    "SOCIAL": "微信/QQ/社交账号",
+    "PROPERTY_CERT": "权属证书编号",
+    "COORD": "经纬度坐标",
+}
+
+# 默认启用（日期/金额默认关闭——把案情要素一起脱掉会让脱敏稿失去可用性）
+DEFAULT_ENABLED: List[str] = [
+    "PERSON",
+    "OFFICER_NAME",
+    "OFFICER_ID",
+    "ID_CARD",
+    "PHONE",
+    "ADDRESS",
+    "ORG",
+    "USCC",
+    "BANK_CARD",
+    "CASE_NO",
+    "PLATE",
+    "EMAIL",
+    "URL",
+    "IP_ADDR",
+    "PASSPORT",
+    "DOC_NO",
+    "SOCIAL",
+]
+
+OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD"]
+
+# 遮罩策略下，各类型「保留头部/尾部」的原字符数。
+# 执法证号按要求设为 (0, 0)：尾部 2 位一律不保留，整串全遮。
+MASK_KEEP: Dict[str, tuple] = {
+    "OFFICER_ID": (0, 0),
+    "ID_CARD": (0, 0),
+    "PHONE": (3, 0),
+    "BANK_CARD": (0, 4),
+    "USCC": (0, 0),
+    "CASE_NO": (0, 0),
+    "PLATE": (0, 0),
+    "ADDRESS": (0, 0),
+    "ORG": (0, 0),
+    "PERSON": (0, 0),
+    "OFFICER_NAME": (0, 0),
+    "EMAIL": (0, 0),
+    "DATE": (0, 0),
+    "AMOUNT": (0, 0),
+    "ACCOUNT": (0, 0),
+    "DOC_NO": (0, 0),
+    "SOCIAL": (0, 0),
+}
+
+DEFAULT_MASK_CHAR = "＊"   # 全角星号：视觉宽度接近汉字，遮罩后版式更稳
+DEFAULT_PAD_CHAR = "＊"
+
+# ---------------------------------------------------------------- 扩展名
+
+SUPPORTED_EXT = {
+    ".doc", ".docx", ".wps", ".pdf", ".xlsx", ".xlsm",
+    ".txt", ".md", ".csv",
+    ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp",
+    # r89：OFD（GB/T 33190-2016 版式文档）——党政机关电子公文/档案标准格式，
+    # 信创场景刚需（此前 .ofd 会被直接跳过，等于整份文件零脱敏）。
+    ".ofd",
+}
+
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+OOXML_WORD_EXT = {".docx"}
+OOXML_SHEET_EXT = {".xlsx", ".xlsm"}
+OLE_EXT = {".doc", ".wps"}
+PDF_EXT = {".pdf"}
+TEXT_EXT = {".txt", ".md", ".csv"}
+# r89：OFD 版式文档（ZIP 容器 + XML）
+OFD_EXT = {".ofd"}
+
+# ---------------------------------------------------------------- 组件下载
+
+# 国内镜像优先，可在 config.json 里改成官方源或内网地址
+HF_ENDPOINT = os.environ.get("REDACT_HF_ENDPOINT", "https://hf-mirror.com")
+
+NER_MODEL_REPO = "uer/roberta-base-finetuned-cluener2020-chinese"
+NER_FILES = {
+    "model": "onnx/model.onnx",
+    "vocab": "vocab.txt",
+    "config": "config.json",
+}
+
+# CLUENER2020 的标签集合
+CLUENER_LABELS = [
+    "O",
+    "B-address", "I-address",
+    "B-book", "I-book",
+    "B-company", "I-company",
+    "B-game", "I-game",
+    "B-government", "I-government",
+    "B-movie", "I-movie",
+    "B-name", "I-name",
+    "B-organization", "I-organization",
+    "B-position", "I-position",
+    "B-scene", "I-scene",
+]
+
+# CLUENER 标签 -> 本工具实体类型
+CLUENER_MAP = {
+    "name": "PERSON",
+    "address": "ADDRESS",
+    "company": "ORG",
+    "organization": "ORG",
+    "government": "ORG",
+    "position": "OFFICER_NAME",
+}
+
+# ---------------------------------------------------------------- 输出命名
+
+OUT_DIR_SUFFIX = "_脱敏"
+OUT_FILE_SUFFIX = "_脱敏"
+MAPPING_FILENAME = "脱敏映射表.map"
+REPORT_FILENAME = "脱敏报告.txt"
+
+# ---------------------------------------------------------------- 配置对象
+
+
+@dataclass
+class RedactConfig:
+    """一次脱敏任务的配置。"""
+
+    strategy: str = "pseudonym"          # pseudonym | mask | per_type
+    per_type_strategy: Dict[str, str] = field(default_factory=dict)
+    enabled: List[str] = field(default_factory=lambda: list(DEFAULT_ENABLED))
+    mask_char: str = DEFAULT_MASK_CHAR
+    mask_keep_head: int = None            # type: ignore[assignment]
+    mask_keep_tail: int = None            # type: ignore[assignment]
+
+    recursive: bool = True
+    use_ner: str = "auto"                 # auto | dict | onnx | off
+    use_ocr: bool = True
+    # 跳过开关（r80）：GUI / CLI 可单独关闭图片或 PDF 的处理。
+    # 例如只脱敏文书类（docx/xlsx/txt）时勾选「忽略图片 / 忽略 PDF」，
+    # 避免对无关的大体积扫描件 / 照片做 OCR 与光栅化，显著提速。
+    skip_images: bool = False
+    skip_pdf: bool = False
+    # r89/r90：OFD 版式文档（党政机关电子公文/档案标准格式，GB/T 33190-2016）。
+    # r90 起与图片、PDF **一致**：默认全部处理（skip=False），需要排除时
+    # 用 GUI/CLI 的「跳过」开关显式排除。三个开关语义统一，避免
+    # 「说明写默认处理、开关却是反向」这类自相矛盾。
+    skip_ofd: bool = False
+    context_enhance: bool = True          # 上下文置信度增强（r58：仅按类型匹配标签词提分）
+    clean_metadata: bool = True
+
+    # PDF 处理模式：
+    #   clean   —— 真清洗（默认）。删除原文本绘制指令 + 重绘脱敏文本，
+    #               底层不留原文，矢量图形与版式保留。
+    #   raster  —— 整页光栅化后像素级涂黑。最彻底、不可逆，体积大。
+    #   overlay —— 仅叠加覆盖层（兼容保留），底层文本仍在。
+    pdf_mode: str = "clean"
+    pdf_dpi: Optional[int] = None           # None 表示自动（r73：按物理内存在 redact_pdf 选 180/200/240）
+    pdf_rasterize_scan: bool = True       # 扫描页自动转图 + OCR + 涂黑
+    use_com: bool = False                 # .doc 走本机 WPS/Word COM 转换（更干净，但慢）
+
+    officer_names: List[str] = field(default_factory=list)
+    whitelist: List[str] = field(default_factory=list)
+    password: str = ""
+
+    # 置信度低于该值的命中，在报告里单独列出「⚠ 低置信度命中（建议人工复核）」
+    # （借鉴基石 jishi 的仲裁器分桶思路：把不确定的命中与规则强命中断开）。
+    # 规则类命中通常 1.0（身份证/证号/电话都过校验位，确定性高）；
+    # 词典 NER 命中 0.65~0.75、ONNX/thulac 等模型 NER 在 0.8~0.9。
+    # 默认值 0.8 意味着：纯词典 NER 这类「软识别」会被标出，供人工重点核对；
+    # 模型 NER 与规则命中则按高置信度处理。可在 config.json 调整。
+    low_conf_threshold: float = 0.8
+
+    # 丢弃线（借鉴 pii.engineer threshold 阶段的双阈值语义）：
+    # 低于它的候选**直接丢弃**，连 review 桶都不进——噪声不值得人工核对。
+    # 必须低于 low_conf_threshold；两线之间 = 「保留但标记复核」。
+    drop_line: float = 0.5
+
+    def strategy_for(self, entity_type: str) -> str:
+        if self.strategy == "per_type":
+            return self.per_type_strategy.get(entity_type, "pseudonym")
+        return self.strategy
+
+    def is_enabled(self, entity_type: str) -> bool:
+        return entity_type in self.enabled
+
+    def keep(self, entity_type: str) -> tuple:
+        """该类型遮罩时保留的首尾字符数（配置覆盖优先）。"""
+        if self.mask_keep_head is not None and self.mask_keep_tail is not None:
+            return (self.mask_keep_head, self.mask_keep_tail)
+        return MASK_KEEP.get(entity_type, (0, 0))
+
+
+def load_config(path: str | None = None) -> RedactConfig:
+    """从 config.json 载入（缺失则用默认值）。"""
+    if not path:
+        path = os.path.join(os.getcwd(), "config.json")
+    if not os.path.isfile(path):
+        return RedactConfig()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return RedactConfig()
+    known = set(RedactConfig().__dict__.keys())
+    return RedactConfig(**{k: v for k, v in data.items() if k in known})
+
+
+def save_config_template(path: str) -> None:
+    """写出一份配置模板，方便用户改。"""
+    data = {
+        "strategy": "pseudonym",
+        "per_type_strategy": {"OFFICER_ID": "mask", "PERSON": "pseudonym"},
+        "enabled": DEFAULT_ENABLED,
+        "mask_char": DEFAULT_MASK_CHAR,
+        "recursive": True,
+        "use_ner": "auto",
+        "use_ocr": True,
+        "clean_metadata": True,
+        "pdf_mode": "clean",
+        "pdf_dpi": 180,
+        "pdf_rasterize_scan": True,
+        "officer_names": [],
+        "whitelist": [],
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+
+
+def ensure_list(value: Sequence[str] | str | None) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [v.strip() for v in value.split(",") if v.strip()]
+    return list(value)

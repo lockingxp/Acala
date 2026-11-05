@@ -1,0 +1,794 @@
+"""
+OCR 封装（可选组件）。
+
+只依赖 rapidocr-onnxruntime + onnxruntime（Apache-2.0 / MIT），
+不依赖 PaddlePaddle，不需要联网推理，模型首次使用按需下载。
+没有装也能正常跑主流程 —— 扫描件与图片会自动跳过并在报告里说明。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable, List, Optional, Tuple
+
+import os
+import re
+import threading
+
+import numpy as np
+
+# 进阶预处理（r75）用到 cv2；缺 cv2 时整块安全降级（OCR 容错优先）。
+try:
+    import cv2
+except Exception:
+    cv2 = None
+
+_ENGINE = None
+_ENGINE_FAILED = False
+# r86：失败原因与可重试标记。
+#   · 原实现只有一个 _ENGINE_FAILED 布尔量，任何失败都被永久钉死，
+#     且错误信息一律说「未安装 rapidocr-onnxruntime」——实测在**系统
+#     提交内存被占满**时（commit 已提交 10.3GB / 限 11.9GB），onnxruntime
+#     加载 OCR 模型会 bad allocation，此时组件明明装了，却报「未安装」，
+#     用户会去白折腾 pip install。
+#   · 现在区分两类失败：组件缺失（钉死，重试无用）与资源不足（内存/
+#     分配失败，属瞬时环境故障，关闭占内存的程序后可能成功 → 允许有限
+#     次重试）。
+_ENGINE_FAIL_REASON = ""
+_ENGINE_RETRYABLE = False
+_ENGINE_RETRY_COUNT = 0
+_MAX_INIT_RETRY = 2
+# r85：引擎懒加载的并发守卫。无锁时多个 OCR 线程（文件级并行 +
+# PDF 页级并行）会同时首发 get_engine，并发构造多个 RapidOCR →
+# onnxruntime session 初始化冲突（bad allocation / Load model failed），
+# 失败还会被 _ENGINE_FAILED 永久钉死。双重检查锁后全程只构造一次，
+# 单线程行为零变化（无竞争时锁开销为零）。
+_ENGINE_LOCK = threading.Lock()
+
+# r87：因资源不足（内存）而**降级识别**的图片计数。降级 = 用更小分辨率
+# 识别，小字可能漏识；实测在提交额度仅 1GB 的环境里会少识别 7~8 处而
+# 流程「看起来成功」。报告据此显式提示，避免静默漏脱。
+_DEGRADED_FRAMES = 0
+
+# r63：rec_batch_num，文字识别器的推理切块大小。
+# 实测 batch=4 最快（2.66s vs 默认 6 的 3.09s = -14%，69 框/图），
+# 组批大小只影响推理速度，不改变识别输出（rec 输出顺序不变、文本相同）。
+# 0 或 None 表示不覆盖，走 rapidocr 默认。
+# RCS_RECBATCH 环境变量可临时覆盖（调试用）。
+try:
+    _REC_BATCH_NUM = int(os.getenv("RCS_RECBATCH", "4"))
+except Exception:
+    _REC_BATCH_NUM = 4
+
+# 低质量 OCR 门控（r73：防止「糊扫描/反白/暗底」页面被静默漏脱）。
+# 一个页面能识别出的词级框数低于该值时，说明 OCR 基本未提取到文本；
+# 此时若没有命中敏感信息，该页不能当作「干净」页处理——而是需要人工复核，
+# 否则用户会误以为扫描件已脱敏。
+# 基线：真实照片页 47-50 框，合成 PII 页 clean 12 框，重度降质 4 框。
+MIN_OCR_BOXES = 8
+
+
+# 页面 OCR 词级框数是否低于质量门控。
+def _is_low_quality_box_count(count: int) -> bool:
+    return count < MIN_OCR_BOXES
+
+
+# OCR 前图像增强开关（r56：借鉴商业脱敏产品的 OCR 预处理实践——
+# 低分辨率与偏灰扫描件是识别率杀手；rapidocr 内部预处理不解决
+# 尺寸问题）。保守设计：只在「明显低质量」时干预，其余原样放行，
+# 避免rapidocr 已能处理的正常图像被外部处理反而劣化。
+ENHANCE_OCR_IMAGE = True
+_ENLARGE_MIN_SIDE = 800   # 短边低于此值才放大（300DPI 扫描件通常远超）
+_ENLARGE_MAX_SCALE = 3.0  # 放大上限，避免对小图暴力放大产生锯齿噪声
+# 仅当灰度 p2~p98 动态范围不足此值才做 autocontrast——
+# 端点像素稀少但色阶已铺满的正常图（cutoff 会误裁这类端点）不被改动。
+_CONTRAST_MIN_SPAN = 220
+
+# r79：大图 OCR 像素预算（8GB 内存机器）
+# 200DPI 下大页面可渲染到 4400x3300 以上，onnxruntime 的 det 模型会在
+# Add 节点抛 bad allocation（张量分配失败）；异常被上层兜底成「0 框」，
+# 干净页上的敏感串就会被漏脱。按实测把送入引擎的图限制在
+# 最长边 <= 3200 且总像素 <= 8M（3200x2400 仍可正常识别），
+# 推理后把框坐标按 1/scale 还原到原图，涂黑位置不变。
+MAX_OCR_SIDE = 3200
+MAX_OCR_PIXELS = 8_000_000
+
+
+def _enhance_image(image):
+    """OCR 前保守增强：短边过小→放大，色阶偏灰→autocontrast。
+
+    输入是 rapidocr 接受的 BGR ndarray；处理后原样返回 ndarray。
+    任何一步失败都安全降级为原图（OCR 容错优先）。
+    """
+    if not isinstance(image, np.ndarray) or image.size == 0:
+        return image
+    try:
+        from PIL import Image, ImageOps
+
+        # BGR -> RGB -> PIL
+        src = image[:, :, ::-1] if image.ndim == 3 and image.shape[2] == 3 else image
+        img = Image.fromarray(src)
+        changed = False
+
+        # 1) 低分辨率放大（识别率对小图最敏感）
+        w, h = img.size
+        side = min(w, h)
+        if side < _ENLARGE_MIN_SIDE:
+            scale = min(_ENLARGE_MIN_SIDE / side, _ENLARGE_MAX_SCALE)
+            if scale > 1.05:
+                img = img.resize(
+                    (max(1, int(w * scale)), max(1, int(h * scale))),
+                    Image.LANCZOS,
+                )
+                changed = True
+
+        # 2) 仅当灰度动态范围显著不足时才做对比度归一（偏灰扫描件）
+        if img.mode in ("RGB", "L"):
+            gray = np.asarray(img.convert("L") if img.mode == "RGB" else img)
+            lo, hi = np.percentile(gray, [2, 98])
+            if hi - lo < _CONTRAST_MIN_SPAN:
+                img = ImageOps.autocontrast(img, cutoff=1)
+                changed = True
+
+        if not changed:
+            return image
+        out = np.asarray(img)
+        # RGB -> BGR
+        if out.ndim == 3 and out.shape[2] == 3:
+            out = out[:, :, ::-1].copy()
+        return out
+    except Exception:
+        return image
+
+
+# ---------------------------------------------------------------------------
+# 进阶 OCR 预处理（r75：倾斜校正 + 对比度增强 + 去噪）。
+#
+# 设计原则（沿用 r56 的保守哲学，避免把 rapidocr 已能处理的正常图改坏）：
+#   · 全部按「质量检测」门控——干净页检测不到退化就原样放行；
+#   · 全程保持灰度（CNN 类 OCR 比纯二值更吃灰度），不输出黑白二值图；
+#   · 纯确定性（无随机），同一输入恒得同一输出，保证并行==串行像素一致；
+#   · 任一子步骤抛异常都安全降级为原图（OCR 容错优先）。
+# 目标场景：真实案卷里的「扫描版 PDF / 手机翻拍」常有 3~12° 倾斜、光照不匀、
+# 椒盐噪点——这些恰好是 OCR 召回杀手（研究结论：歪斜 >5° 识别率明显下滑）。
+# ---------------------------------------------------------------------------
+ADVANCED_PREPROCESS = True
+_DESKEW_MIN_ANGLE = 1.0     # 倾斜角绝对值小于此值不校正（避免亚像素抖动）
+_DESKEW_MAX_ANGLE = 12.0    # 超过此极端角不校正（更像表格/图片而非文字歪斜）
+_CLAHE_MIN_SPAN = 180       # 灰度 p2~p98 动态范围低于此值才做 CLAHE 增强
+_DENOISE_NOISE_THR = 12.0   # 灰度与中值滤波差均值高于此值才去噪
+_DESKEW_INK_MIN = 0.005     # 墨迹像素占比下限（低于=近乎空白/纯图，跳过校正）
+_DESKEW_INK_MAX = 0.80      # 墨迹像素占比上限（高于=满屏黑/反白，跳过校正）
+
+
+def _to_gray(image):
+    if image.ndim == 3 and image.shape[2] == 3:
+        return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return np.asarray(image)
+
+
+def _text_ink_ratio(bw):
+    """二值图（文字=255）里的墨迹占比，用于判断是否为可校正的文字页。"""
+    total = float(bw.size)
+    if total <= 0:
+        return 0.0
+    return float(np.count_nonzero(bw)) / total
+
+
+def _estimate_skew_angle(gray):
+    """投影剖面法估计文字行倾斜角（度，逆时针为正）。
+
+    文字水平时行投影（各行的墨迹量）方差最大——文字行满墨、空行零墨形成
+    强对比；倾斜会让行与行互相渗透、方差下降。扫描候选角求方差最大者。
+    为速度，先在缩略图上粗扫再返回对应角（角度精度 0.5° 足够）。
+    """
+    h, w = gray.shape[:2]
+    scale = max(1, min(w, h) // 400)
+    if scale > 1:
+        small = gray[::scale, ::scale]
+    else:
+        small = gray
+    sh, sw = small.shape[:2]
+    if sh < 8 or sw < 8:
+        return 0.0
+    _, bw = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    # 非文字页（墨迹占比异常）直接不校正
+    if not (_DESKEW_INK_MIN <= _text_ink_ratio(bw) <= _DESKEW_INK_MAX):
+        return 0.0
+    cx, cy = sw / 2.0, sh / 2.0
+    best_angle, best_score = 0.0, -1.0
+    for ang in range(-int(_DESKEW_MAX_ANGLE * 2), int(_DESKEW_MAX_ANGLE * 2) + 1):
+        a = ang / 2.0
+        M = cv2.getRotationMatrix2D((cx, cy), a, 1.0)
+        rot = cv2.warpAffine(bw, M, (sw, sh), flags=cv2.INTER_NEAREST, borderValue=0)
+        score = float(np.var(rot.sum(axis=1)))  # 行投影方差
+        if score > best_score:
+            best_score, best_angle = score, a
+    return best_angle
+
+
+def _deskew(gray):
+    ang = _estimate_skew_angle(gray)
+    if abs(ang) < _DESKEW_MIN_ANGLE or abs(ang) > _DESKEW_MAX_ANGLE:
+        return gray
+    h, w = gray.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), ang, 1.0)
+    # 白底补边，避免裁掉角落文字
+    return cv2.warpAffine(gray, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=255)
+
+
+def _need_clahe(gray):
+    lo, hi = np.percentile(gray, [2, 98])
+    return (hi - lo) < _CLAHE_MIN_SPAN
+
+
+def _need_denoise(gray):
+    med = cv2.medianBlur(gray, 3)
+    return float(np.mean(np.abs(gray.astype(int) - med.astype(int)))) > _DENOISE_NOISE_THR
+
+
+def _advanced_preprocess(image):
+    """r75 进阶预处理：倾斜校正 → 对比度增强 → 去噪（全部按检测门控）。
+
+    输入/输出均为 rapidocr 接受的 BGR ndarray。关键不变量：**三步都未触发时
+    原样返回输入**（不做任何灰度往返），保证干净页零改动、零损害。
+    """
+    if cv2 is None or not ADVANCED_PREPROCESS or not isinstance(image, np.ndarray) or image.size == 0:
+        return image
+    try:
+        gray = _to_gray(image)
+        changed = False
+        ang = _estimate_skew_angle(gray)
+        if _DESKEW_MIN_ANGLE <= abs(ang) <= _DESKEW_MAX_ANGLE:
+            h, w = gray.shape[:2]
+            M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), ang, 1.0)
+            gray = cv2.warpAffine(gray, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=255)
+            changed = True
+        if _need_clahe(gray):
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            gray = clahe.apply(gray)
+            changed = True
+        if _need_denoise(gray):
+            gray = cv2.medianBlur(gray, 3)
+            changed = True
+        if not changed:
+            return image
+        if gray.ndim == 2:
+            gray = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        return gray
+    except Exception:
+        return image
+
+
+class OcrUnavailable(RuntimeError):
+    pass
+
+
+def available() -> bool:
+    """OCR 组件是否可用。"""
+    global _ENGINE, _ENGINE_FAILED, _ENGINE_FAIL_REASON
+    if _ENGINE is not None:
+        return True
+    if _ENGINE_FAILED:
+        return False
+    try:
+        import rapidocr_onnxruntime  # noqa: F401
+    except Exception:
+        _ENGINE_FAILED = True
+        _ENGINE_FAIL_REASON = "组件未安装（import rapidocr_onnxruntime 失败）"
+        return False
+    return True
+
+
+def _unavailable_text() -> str:
+    """按失败原因给出**可操作**的提示（r86）。
+
+    组件缺失与资源不足是两类完全不同的故障，提示必须分开：
+    前者去装包，后者去释放内存——混为一谈会让用户白折腾。
+    """
+    if not _ENGINE_FAIL_REASON:
+        return "OCR 组件不可用（未安装 rapidocr-onnxruntime）"
+    if _ENGINE_RETRYABLE:
+        return ("OCR 引擎初始化失败（系统资源不足）：%s\n"
+                "提示：这不是缺组件，而是内存额度（RAM + 页文件）不够。\n"
+                "  1) 关掉占用内存的其他程序（浏览器 / 虚拟机 / 视频工具等）后重试；\n"
+                "  2) 或把 Windows 页文件调大（本机若被固定成 4GB，改成系统托管或 16-24GB）；\n"
+                "  3) 若本批不需要人名识别，可用 --ner dict（词典档）省出约 490MB 内存。"
+                % _ENGINE_FAIL_REASON)
+    return "OCR 引擎初始化失败：%s" % _ENGINE_FAIL_REASON
+
+
+def _is_resource_failure(text: str) -> bool:
+    """判断异常是否属于「资源不足」类（内存/分配失败）——这类可重试。"""
+    low = text.lower()
+    if "memoryerror" in low or "out of memory" in low:
+        return True
+    if "bad allocation" in low:
+        return True
+    if "cannot allocate" in low or "alloc" in low and "fail" in low:
+        return True
+    if "insufficient memory" in low or "not enough memory" in low:
+        return True
+    return False
+
+
+def get_engine(logger: Optional[Callable[[str], None]] = None):
+    """懒加载 OCR 引擎（首次调用会下载模型，约 15MB）。
+
+    r63：在已测得的 rec_batch_num 最优格点处重建 TextRecognizer，
+    识别结果与默认完全一致（只改切块大小、不改动输出），提速约 14%。
+    r85：加双重检查锁。无锁时并发线程会同时构造 RapidOCR，
+    onnxruntime 会话初始化互相冲突（bad allocation / 模型加载失败），
+    并把 _ENGINE_FAILED 永久置位；加锁后全程只构造一次，
+    单线程语义零变化。
+    """
+    global _ENGINE, _ENGINE_FAILED, _ENGINE_FAIL_REASON, _ENGINE_RETRYABLE
+    global _ENGINE_RETRY_COUNT
+    if _ENGINE is not None:
+        return _ENGINE
+    if _ENGINE_FAILED:
+        if not _ENGINE_RETRYABLE or _ENGINE_RETRY_COUNT >= _MAX_INIT_RETRY:
+            raise OcrUnavailable(_unavailable_text())
+        # 资源类失败：允许有限次重试（关闭占内存程序后可能成功）
+        _ENGINE_RETRY_COUNT += 1
+        _ENGINE_FAILED = False
+    with _ENGINE_LOCK:
+        # 持锁复查：等待期间其它线程可能已完成初始化
+        if _ENGINE is not None:
+            return _ENGINE
+        if _ENGINE_FAILED:
+            raise OcrUnavailable(_unavailable_text())
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            if logger:
+                logger("正在初始化 OCR 引擎（首次使用需下载模型，请稍候）…")
+            _ENGINE = RapidOCR(return_word_box=True)
+            # 文字识别器按最优切块大小重建
+            rec = _ENGINE.text_recognizer
+            if _REC_BATCH_NUM and hasattr(rec, "rec_batch_num"):
+                rec.rec_batch_num = _REC_BATCH_NUM
+            if logger:
+                logger("OCR 引擎就绪（rec batch=%d）" % _REC_BATCH_NUM)
+            return _ENGINE
+        except Exception as exc:
+            # r86：记录真实原因，并区分「资源不足」（可重试）与
+            # 「组件/模型损坏」（钉死）。错误信息不再一律说「未安装」。
+            reason = str(exc) or exc.__class__.__name__
+            _ENGINE_FAIL_REASON = reason[:300]
+            _ENGINE_RETRYABLE = _is_resource_failure(_ENGINE_FAIL_REASON)
+            _ENGINE_FAILED = True
+            raise OcrUnavailable(_unavailable_text()) from exc
+
+
+def _normalize_image(image):
+    """
+    把 rapidocr 不认识的输入（主要是 PIL Image）转成它能接受的格式。
+
+    rapidocr 的 OCR() 只接受 str / bytes / pathlib.Path / numpy.ndarray，
+    直接传 PIL.Image 会报 "img type ... does not in (...)"。
+    PIL Image -> BGR 的 numpy 数组（和 cv2.imread 的默认通道顺序一致）。
+    """
+    # 已经是 rapidocr 支持的格式，原样返回
+    if isinstance(image, (str, bytes, Path)):
+        return image
+    if isinstance(image, np.ndarray):
+        return image
+    # PIL.Image（含 PngImageFile / JpegImageFile 等子类）
+    try:
+        from PIL import Image
+    except Exception:
+        return image
+    if isinstance(image, Image.Image):
+        arr = np.asarray(image.convert("RGB"))[:, :, ::-1].copy()  # RGB -> BGR
+        return arr
+    return image
+
+
+# OCR 字符级容错开关（r57：借鉴专利 CN121809474A 的「全半角归一 + OCR 变体容错」）。
+# 全角→半角、数字间空格删除已由 textnorm.FoldedText 覆盖；这里只补
+# 「易混字母↔数字」这一种 OCR 高频误读。
+NORMALIZE_OCR_TEXT = True
+
+# 易混字母 → 数字（仅取最稳健的子集）：
+#   · 0↔O/o、1↔l/I/i 是最常见、最高频的 OCR 数字位误读（身份证/手机号/银行卡重灾区）；
+#   · |（竖线）常被识成 1。
+# 故意不含 2/Z、5/S、6/G、7/T、8/B 等：它们虽也偶发，但更易误改合法文本
+# （如「S5 手机」「B8 电池」「T7 旅行」），收益/风险不划算。
+# 替换只在「该字母紧邻数字（可跳过中间空白）」时触发——名字「欧阳」(O 后接汉字)、
+# 普通英文词不会被误改；即便偶有错换，也只产出另一串「非 PII 文本」（不触发任何
+# 匹配），绝不会造成误脱敏。
+_CONFUSABLE_TO_DIGIT = {
+    "O": "0", "o": "0",
+    "l": "1", "I": "1", "i": "1", "|": "1",
+}
+
+
+def _neighbor_is_digit(chars: list, i: int, n: int, step: int) -> bool:
+    """从 i 出发沿 step 方向找第一个非空白字符，判断其是否为数字。
+
+    OCR 常在数字串里插空格（"4408 0241"），邻位判定需跳过这些空白，
+    才能把「4 O2」里的 O 识别为紧邻数字 4。
+    """
+    j = i + step
+    while 0 <= j < n:
+        c = chars[j]
+        if c.isspace():
+            j += step
+            continue
+        return c.isdigit()
+    return False
+
+
+def normalize_ocr_text(text: str) -> str:
+    """OCR 文本字符级容错：易混字母在「紧邻数字（跳过空白）」时替换为数字。
+
+    关键不变量：**长度不变、空白不变、逐字符 1:1 映射**。
+    下游像素涂黑按「字符索引 ÷ 总字符数」比例定位，只要字符数/空白布局不变，
+    归一化前后涂黑的像素区域完全一致——本函数只改变「哪些文本被识别成 PII」，
+    不改变「命中后涂黑在哪里」。
+
+    例子：
+        "4408O241..."（OCR 把 0 识成 O）→ "44080241..."（O 两侧皆数字）
+        "l3800138000"（OCR 把 1 识成 l）→ "13800138000"（l 在行首、右邻数字）
+        "O阳..."（名字首字母，O 后接汉字）→ 不变（不邻数字）
+        "IOS9001"（O/I 不邻数字）→ 不变
+        " 4 O2 "（数字间误插空格）→ " 4 02 "（O 左侧跳过空白是数字 4）
+    """
+    if not NORMALIZE_OCR_TEXT or not isinstance(text, str) or not text:
+        return text
+    chars = list(text)
+    n = len(chars)
+    for i, ch in enumerate(chars):
+        rep = _CONFUSABLE_TO_DIGIT.get(ch)
+        if rep is None:
+            continue
+        if _neighbor_is_digit(chars, i, n, -1) or _neighbor_is_digit(chars, i, n, +1):
+            chars[i] = rep
+    return "".join(chars)
+
+
+# ---------------------------------------------------------------------------
+# 结构化 PII 的 OCR 校验位纠错回写（r76：与 r57 字符容错互补）。
+#
+# r57 只做「邻位数字侧的易混字母→数字」启发式，会漏非邻位误读、也可能在非 PII
+# 串上误改。r76 改为「校验位强验证」：只有当把某个易混字符还原后，整串正好通过
+# 身份证/USCC/银行卡的校验算法，才采纳该修正。
+# 不变量：逐字符 1:1 还原（长度不变）→ 命中后涂黑像素区域不变；
+# 只对「能被校验位确认的串」动手，对随机数字串零改动 → 零新增 FP 风险。
+# ---------------------------------------------------------------------------
+REPAIR_STRUCTURED_OCR = True
+# 观察字符（OCR 实际读到的）→ 其应为的字符（OCR 误读方向）
+_REPAIR_FIX = {
+    "O": "0", "o": "0",
+    "I": "1", "l": "1", "i": "1", "|": "1",
+    "Z": "2", "z": "2",
+    "S": "5", "s": "5",
+    "G": "6", "g": "6",
+    "T": "7", "t": "7",
+    "B": "8", "b": "8",
+}
+_ALNUM_RE = re.compile(r"[0-9A-Za-z]+")
+
+
+def _repair_single(run: str):
+    """对单个字母数字串尝试校验位纠错；无法确认则返回 None。"""
+    if not run:
+        return None
+    norm = lambda s: "".join(_REPAIR_FIX.get(ch, ch) for ch in s)
+    try:
+        from .. import rules
+
+        if len(run) == 18:
+            cand = norm(run)
+            if rules.is_valid_id_card(cand) or rules.is_valid_uscc(cand):
+                return cand
+        if 13 <= len(run) <= 20:
+            cand = norm(run)
+            if cand.isdigit() and rules.luhn_ok(cand):
+                return cand
+    except Exception:
+        return None
+    return None
+
+
+def _repair_structured(text: str):
+    """在 OCR 文本里对结构化 PII 串做校验位纠错回写（长度守恒，逐字符 1:1）。"""
+    if not REPAIR_STRUCTURED_OCR or not isinstance(text, str) or not text:
+        return text
+    out = text
+    for m in _ALNUM_RE.finditer(text):
+        run = m.group(0)
+        fixed = _repair_single(run)
+        if fixed and fixed != run:
+            out = out[:m.start()] + fixed + out[m.end():]
+    return out
+
+
+def _repair_boxes(boxes):
+    if not REPAIR_STRUCTURED_OCR:
+        return boxes
+    return [(box, _repair_structured(text), score) for box, text, score in boxes]
+
+
+def _parse_boxes(data) -> List[Tuple[List, str, float]]:
+    """把 rapidocr 的返回（或其中某一支）解析成 [(box, text, score), ...]。
+
+    对元素做防御性检查：rapidocr 不同版本返回的 word_result 可能是浮点数列表
+    （如耗时/置信度聚合），直接 len() 会抛 'float' has no len()，这里跳过非
+    [box, text, score] 结构的元素。
+    """
+    out: List[Tuple[List, str, float]] = []
+    if not data:
+        return out
+    for item in data:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        box, text = item[0], item[1]
+        if not isinstance(text, str):
+            continue
+        score = float(item[2]) if len(item) > 2 and item[2] is not None else 1.0
+        out.append((box, text, score))
+    return out
+
+
+def _call_engine(image):
+    """调用引擎并统一返回 (result, word_result)，兼容不同返回形态。"""
+    if ENHANCE_OCR_IMAGE:
+        image = _enhance_image(image)
+    if ADVANCED_PREPROCESS:
+        image = _advanced_preprocess(image)
+    raw = get_engine(None)(_normalize_image(image))
+    if isinstance(raw, tuple):
+        result = raw[0]
+        word_result = raw[1] if len(raw) > 1 else None
+    else:
+        result = raw
+        word_result = None
+    return result, word_result
+
+
+# ---------------------------------------------------------------- 大图像素预算
+def _image_size(image: Any) -> Optional[Tuple[int, int]]:
+    """读取图像的 (height, width)，无法判定时返回 None。
+
+    Args:
+        image: np.ndarray / PIL.Image.Image，或引擎传入的其它对象。
+
+    Returns:
+        (h, w) 或 None；对不具备二维尺寸的对象绝不猜测。
+    """
+    try:
+        if isinstance(image, np.ndarray):
+            if image.ndim < 2:
+                return None
+            return int(image.shape[0]), int(image.shape[1])
+        # np.ndarray 也有 .size（元素总数，int），必须要求是二元组，
+        # 否则会把标量当成 (w, h) 解包。
+        size = getattr(image, "size", None)
+        if isinstance(size, (tuple, list)) and len(size) == 2:
+            return int(size[1]), int(size[0])
+    except Exception:
+        pass
+    return None
+
+
+def _image_budget_scale(image: Any) -> float:
+    """计算送入 OCR 引擎的缩放系数；预算内的小图恒为 1.0（路径零变化）。
+
+    Args:
+        image: 待推理图像。
+
+    Returns:
+        (0.05, 1.0] 内的等比缩放系数。
+    """
+    dims = _image_size(image)
+    if dims is None:
+        return 1.0
+    h, w = dims
+    if h <= 0 or w <= 0:
+        return 1.0
+    scale = min(1.0,
+                MAX_OCR_SIDE / float(max(h, w)),
+                (MAX_OCR_PIXELS / float(h * w)) ** 0.5)
+    return max(0.05, scale)
+
+
+def _downscale_image(image: Any, scale: float) -> Any:
+    """等比缩小图像并保持输入类型。
+
+    OpenCV 对 int64/bool 等 dtype 会抛错，此时退化为 numpy 索引切片；
+    仍无法处理才返回原图。**调用方必须按实际输出尺寸算还原倍率**，
+    不能假设本函数一定生效。
+
+    Args:
+        image: np.ndarray / PIL Image / 其它对象。
+        scale: 等比缩放系数；>= 1.0 时原样返回。
+
+    Returns:
+        缩小后的图像（类型同输入），失败时返回原图。
+    """
+    if scale >= 1.0:
+        return image
+    try:
+        if isinstance(image, np.ndarray) and image.ndim >= 2:
+            h, w = image.shape[:2]
+            nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+            if cv2 is not None:
+                try:
+                    return cv2.resize(image, (nw, nh), interpolation=cv2.INTER_AREA)
+                except Exception:
+                    pass  # 不支持的 dtype → 下面的 numpy 兜底
+            ys = np.linspace(0, h - 1, nh).astype(int)
+            xs = np.linspace(0, w - 1, nw).astype(int)
+            if image.ndim == 2:
+                return image[np.ix_(ys, xs)]
+            return image[ys][:, xs]
+        if hasattr(image, "resize"):
+            from PIL import Image
+            w, h = image.size
+            # Pillow 13 仍有 Image.LANCZOS；留 fallback 防未来别名被移除。
+            resample = getattr(Image, "LANCZOS", 1)
+            return image.resize((max(1, int(w * scale)), max(1, int(h * scale))),
+                                resample)
+    except Exception:
+        pass
+    return image
+
+
+def _rescale_boxes(boxes: List[Tuple[List, str, float]],
+                   inv: float) -> List[Tuple[List, str, float]]:
+    """把缩小图上得到的框坐标等比还原到原图坐标系。
+
+    Args:
+        boxes: [(box, text, score), ...]，box 可为 ndarray 或点列表。
+        inv: 原图 / 推理图的实际尺寸倍率。
+
+    Returns:
+        坐标已还原的同构列表；inv=1.0 时原样返回。
+    """
+    if inv == 1.0 or len(boxes) == 0:
+        return boxes
+    out: List[Tuple[List, str, float]] = []
+    for box, text, score in boxes:
+        try:
+            if isinstance(box, np.ndarray):
+                nb: Any = box.astype(float) * inv
+            else:
+                nb = [[float(p[0]) * inv, float(p[1]) * inv] for p in box]
+        except Exception:
+            nb = box
+        out.append((nb, text, score))
+    return out
+
+
+def _is_oom_exception(exc: BaseException) -> bool:
+    """判断异常是否为内存受限（只有这类才值得降采样重试）。
+
+    除显式的 MemoryError / bad allocation 外，onnxruntime 在内存受限时常抛
+    通用的 ``ONNXRuntime inferece failed.``（注意上游拼写错误），并不含
+    bad allocation 关键词。实测 7.91GB 机器上多路大图并发 OCR 会触发该
+    形态；若只给 1 次重试，降采样力度不足会直接 0 框按失败处理。把该形态
+    也归为内存受限，获得 3 级降采样（1/2、1/4、1/8）自愈机会。
+    """
+    if isinstance(exc, MemoryError):
+        return True
+    msg = str(exc).lower()
+    return any(k in msg for k in (
+        "bad allocation", "bad_alloc", "out of memory",
+        "insufficient memory", "not enough memory",
+        # onnxruntime 通用推理失败（含上游拼写错误形态）
+        "inferece failed", "inference failed",
+    ))
+
+
+def _inv_ratio(orig: Optional[Tuple[int, int]],
+               work: Optional[Tuple[int, int]]) -> float:
+    """按【实际】图像尺寸计算框坐标还原倍率。
+
+    降采样可能因 dtype / 格式不支持而静默失效；此时必须返回 1.0，
+    否则坐标会被整体放大、涂黑位置偏移，反而造成漏脱敏。
+    宽高比例因整数截断略有差异，取均值把误差压到亚像素级。
+    """
+    if not orig or not work:
+        return 1.0
+    oh, ow = orig
+    wh, ww = work
+    if min(oh, ow, wh, ww) <= 0:
+        return 1.0
+    return 0.5 * (oh / wh + ow / ww)
+
+
+_MAX_OOM_RETRIES = 3  # 连续 OOM 时最多再降 3 级（1/2、1/4、1/8）
+
+
+def _infer_with_budget(
+    image: Any,
+    logger: Optional[Callable[..., Any]] = None,
+) -> Tuple[Any, Any, float]:
+    """带像素预算的推理，内存不足时逐级降采样自愈。
+
+    预算内的小图与改动前完全等价（正常路径零变化）；超预算大图先按
+    预算降采样。内存分配异常时每次减半重试，最多
+    ``_MAX_OOM_RETRIES`` 级；其它瞬时异常最多重试一次。7.91GB 机器上
+    内存压力会随前序页面波动，单次重试不足以覆盖，静默返回 0 框会被
+    上层当成「干净页」。
+
+    r87：降级会被**计数**（模块级 ``_DEGRADED_FRAMES``）。实测在提交
+    额度仅 1GB 的环境里，OCR 因内存不足降采样后**少识别 7~8 处**，
+    而流程「看起来成功」——这属静默质量退化，必须能在报告里显式提示，
+    否则用户无从察觉漏脱。
+
+    Args:
+        image: 原始图像。
+        logger: 可选日志回调，降级时输出提示，避免静默失败。
+
+    Returns:
+        (result, word_result, inv)，inv 为还原到原图坐标的实际倍率。
+
+    Raises:
+        Exception: 重试次数用尽、或降采样已无法再缩小时原样抛出。
+    """
+    global _DEGRADED_FRAMES
+    orig = _image_size(image)
+    scale = _image_budget_scale(image)
+    work = _downscale_image(image, scale)
+    attempts = 0
+    while True:
+        try:
+            result, word_result = _call_engine(work)
+            break
+        except Exception as exc:
+            # OOM 允许多级降级；其它瞬时异常（并发会话冲突、ORT 内部错误）
+            # 最多重试一次。重试仍失败则原样抛出，不掩盖真实错误。
+            limit = _MAX_OOM_RETRIES if _is_oom_exception(exc) else 1
+            if attempts >= limit:
+                raise
+            smaller = _downscale_image(work, 0.5)
+            if _image_size(smaller) == _image_size(work):
+                raise  # 降采样未生效，重试没有意义
+            work = smaller
+            attempts += 1
+            _DEGRADED_FRAMES += 1
+            dims = _image_size(work)
+            if callable(logger) and dims:
+                logger("OCR 推理异常（%s: %s），降至 %sx%s 重试（%d/%d）" % (
+                    type(exc).__name__, str(exc)[:200],
+                    dims[1], dims[0], attempts, limit))
+    return result, word_result, _inv_ratio(orig, _image_size(work))
+
+
+def degraded_frames() -> int:
+    """本次运行中因资源不足而降级识别的图片张数（r87）。
+
+    >0 意味着这些图是以更小分辨率识别的，小字可能漏识——报告需显式提示。
+    """
+    return _DEGRADED_FRAMES
+
+
+def reset_degraded() -> None:
+    """清零降级计数（每次批处理开始时调用）。"""
+    global _DEGRADED_FRAMES
+    _DEGRADED_FRAMES = 0
+
+
+def detect(image, logger=None) -> List[Tuple[List, str, float]]:
+    """返回 [(box, text, score), ...]（行级框，足够脱敏使用）。"""
+    get_engine(logger)  # 提前触发「正在初始化」日志
+    result, _, inv = _infer_with_budget(image, logger)
+    return _rescale_boxes(_repair_boxes(_parse_boxes(result)), inv)
+
+
+def word_boxes(image, logger=None):
+    """
+    返回 (box, text, score) 列表。优先用 result（标准 [box,text,score] 结构）；
+    仅当 result 为空且 word_result 可解析时才回退到 word_result。
+    大图按 MAX_OCR_SIDE / MAX_OCR_PIXELS 预算降采样后推理，
+    框坐标按还原倍率映射回原图，涂黑位置保持不变。
+    """
+    get_engine(logger)
+    result, word_result, inv = _infer_with_budget(image, logger)
+    boxes = _rescale_boxes(_repair_boxes(_parse_boxes(result)), inv)
+    if not boxes and word_result is not None:
+        boxes = _rescale_boxes(_repair_boxes(_parse_boxes(word_result)), inv)
+    return boxes

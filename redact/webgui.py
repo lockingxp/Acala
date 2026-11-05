@@ -1,0 +1,686 @@
+"""
+网页界面（浏览器拖放）。
+
+借鉴 ima.copilot 版的「浏览器拖放」交互形态，但用标准库 http.server 实现，
+对最终用户**零额外依赖**（不需要 Flask / Gradio）。
+
+两个标签页：
+  · 脱敏：拖放 / 选择文件、文件夹，或填本机路径，结果打包成 zip 下载
+          （zip 内含映射表 redact_map.json，可拿去做还原）；
+  · 还原：上传脱敏稿 + 映射表(.json) + 口令，按映射表还原原文，结果打包 zip 下载。
+
+启动：
+    python main.py web                 # 自动开浏览器
+    python main.py web --port 9000 --no-browser
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import io
+import json
+import os
+import re
+import tempfile
+import threading
+import webbrowser
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse, parse_qs
+
+from .config import DEFAULT_ENABLED, ENTITY_LABELS, OUT_FILE_SUFFIX, RedactConfig
+
+# 任务结果：job_id -> (zip_bytes, report_text, out_dir_or_none)
+_JOBS: Dict[str, Tuple[bytes, str, Optional[str]]] = {}
+_JOBS_LOCK = threading.Lock()
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>执法案卷脱敏工具 · 网页版</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Microsoft YaHei", sans-serif; margin: 0;
+         background: #f4f6fb; color: #1f2937; }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: #6b7280; font-size: 13px; margin-bottom: 16px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 14px; }
+  .tabs button { padding: 9px 22px; border: 1px solid #d1d5db; background: #fff;
+          cursor: pointer; border-radius: 8px 8px 0 0; font: inherit; }
+  .tabs button.on { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px;
+          padding: 18px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+  .drop { border: 2px dashed #9ca3af; border-radius: 12px; padding: 30px 16px;
+          text-align: center; color: #6b7280; cursor: pointer; transition: .15s; }
+  .drop.hot { border-color: #2563eb; background: #eff6ff; color: #1d4ed8; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  label { font-size: 13px; color: #374151; }
+  select, input[type=text], input[type=password] {
+    font: inherit; padding: 7px 10px; border: 1px solid #d1d5db; border-radius: 8px;
+    background: #fff; }
+  input[type=text] { min-width: 320px; }
+  .opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px,1fr));
+          gap: 12px 18px; margin-top: 4px; }
+  .types { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; }
+  .tchk { display: inline-flex; align-items: center; gap: 4px;
+          font-size: 13px; color: #374151; cursor: pointer; }
+  .tchk input { margin: 0; }
+  button.primary { background: #2563eb; color: #fff; border: 0; border-radius: 8px;
+          padding: 11px 22px; font-size: 15px; cursor: pointer; }
+  button.primary:disabled { background: #9ca3af; cursor: not-allowed; }
+  .sec-title { font-weight: 600; margin: 0 0 8px; font-size: 14px; }
+  #status { margin-top: 12px; font-size: 14px; }
+  pre.report { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 10px;
+          white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto;
+          font-size: 12.5px; line-height: 1.5; }
+  a.dl { display: inline-block; margin-top: 8px; background: #16a34a; color: #fff;
+          padding: 9px 16px; border-radius: 8px; text-decoration: none; font-size: 14px; }
+  .hint { font-size: 12px; color: #9ca3af; margin-top: 6px; }
+  .ok { color: #16a34a; } .bad { color: #dc2626; }
+  .bar { height: 8px; background: #e5e9ec; border-radius: 4px; overflow: hidden; margin: 12px 0; }
+  .bar > i { display: block; height: 100%; width: 0; background: #2563eb; transition: .2s; }
+  ul#files, ul#rfiles { list-style: none; padding: 0; margin: 10px 0 0; max-height: 180px; overflow: auto;
+          font-size: 13px; }
+  ul#files li, ul#rfiles li { padding: 5px 8px; border-bottom: 1px solid #f0f2f5; display: flex;
+          justify-content: space-between; gap: 10px; }
+  ul#files li a, ul#rfiles li a { color: #dc2626; cursor: pointer; text-decoration: none; }
+  .stat { font-weight: 600; color: #16a34a; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>执法案卷脱敏工具 · 网页版</h1>
+  <div class="sub">本机离线运行，文件不上传任何外部服务器。两个标签页：脱敏 / 还原。</div>
+
+  <div class="tabs">
+    <button id="t1" class="on" onclick="tab(0)">脱敏</button>
+    <button id="t2" onclick="tab(1)">还原</button>
+  </div>
+
+  <!-- ===================== 脱敏 ===================== -->
+  <div id="p1">
+    <div class="card">
+      <div id="drop" class="drop">
+        <div style="font-size:15px;">把文件或文件夹拖到这里，或 <b>点击选择</b></div>
+        <div class="hint">支持 doc / wps / docx / pdf / xlsx / 图片（含扫描件 OCR）</div>
+      </div>
+      <input id="fileInput" type="file" multiple style="display:none">
+      <input id="dirInput" type="file" webkitdirectory directory multiple style="display:none">
+      <ul id="files"></ul>
+      <div class="hint" id="pickRow" style="margin-top:8px;">
+        <a href="#" id="pickFiles">选择文件</a> &nbsp;·&nbsp;
+        <a href="#" id="pickDir">选择文件夹</a>
+        &nbsp; <span id="selCount">0</span> 项已选
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="sec-title">本机路径（直接处理，输出 _脱敏 落在源路径旁）</div>
+      <div class="row">
+        <input id="localPath" type="text" placeholder="例如 D:\案卷\张三案 或 D:\案卷\处罚决定书.docx">
+        <button id="usePath" type="button">用这个路径</button>
+      </div>
+      <div class="hint">留空则使用上方拖入/选择的文件。</div>
+    </div>
+
+    <div class="card">
+      <div class="sec-title">脱敏选项</div>
+      <div class="opts">
+        <div><label>策略</label><br>
+          <select id="strategy">
+            <option value="pseudonym">假名替换（默认）</option>
+            <option value="mask">等长遮罩</option>
+            <option value="per_type">按类型分别配置</option>
+          </select></div>
+        <div><label>中文 NER</label><br>
+          <select id="ner">
+            <option value="auto">自动（词典优先）</option>
+            <option value="dict">仅词典</option>
+            <option value="onnx">BERT 模型</option>
+            <option value="thulac">thulac 模型</option>
+            <option value="off">关闭</option>
+          </select></div>
+        <div><label>PDF 模式</label><br>
+          <select id="pdf">
+            <option value="clean">真清洗（删原文重绘，默认）</option>
+            <option value="raster">整页光栅化涂黑</option>
+            <option value="overlay">仅覆盖层遮罩</option>
+          </select></div>
+        <div><label>执法人员姓名（逗号分隔，强制脱敏）</label><br>
+          <input id="officers" type="text" placeholder="如 张伟,李洋" style="min-width:200px;"></div>
+        <div><label>映射表密码（可留空）</label><br>
+          <input id="password" type="password" style="min-width:160px;"></div>
+        <div><label>扫描件 OCR</label><br>
+          <select id="ocr"><option value="on">开启</option><option value="off">关闭</option></select></div>
+        <div><label>实体类型（不勾选即不脱敏该类信息）</label><br>
+          <div class="types">__TYPE_CHECKBOXES__</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <button id="run" class="primary">开始脱敏</button>
+      <span id="status"></span>
+      <div class="bar"><i id="bar"></i></div>
+    </div>
+
+    <div id="result"></div>
+  </div>
+
+  <!-- ===================== 还原 ===================== -->
+  <div id="p2" style="display:none">
+    <div class="card">
+      <div id="dropR" class="drop">
+        <div style="font-size:15px;">把<b>脱敏后的文件/文件夹</b>拖到这里，或 <b>点击选择</b></div>
+        <div class="hint">支持 docx / xlsx / pdf / txt 等本工具可还原的格式</div>
+      </div>
+      <input id="rFileInput" type="file" multiple style="display:none">
+      <input id="rDirInput" type="file" webkitdirectory directory multiple style="display:none">
+      <ul id="rfiles"></ul>
+      <div class="hint" style="margin-top:8px;">
+        <a href="#" id="rPickFiles">选择文件</a> &nbsp;·&nbsp;
+        <a href="#" id="rPickDir">选择文件夹</a>
+        &nbsp; <span id="rSelCount">0</span> 项已选
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="sec-title">映射表与口令（还原必需）</div>
+      <div class="row">
+        <label>映射表(.json)
+          <input id="rMap" type="file" accept=".json">
+        </label>
+        <label>口令 <input id="rPassword" type="password" style="min-width:160px;"></label>
+      </div>
+      <div class="hint">映射表即脱敏结果 zip 内的 redact_map.json；图片/扫描件为不可逆脱敏，无法还原。</div>
+    </div>
+
+    <div class="card">
+      <button id="runR" class="primary">开始还原</button>
+      <span id="statusR"></span>
+      <div class="bar"><i id="barR"></i></div>
+    </div>
+
+    <div id="resultR"></div>
+  </div>
+</div>
+
+<script>
+const files = [];
+const rfiles = [];
+function tab(i){
+  document.getElementById('p1').style.display = i ? 'none' : '';
+  document.getElementById('p2').style.display = i ? '' : 'none';
+  document.getElementById('t1').classList.toggle('on', !i);
+  document.getElementById('t2').classList.toggle('on', !!i);
+  document.getElementById('result').style.display = 'none';
+  document.getElementById('resultR').style.display = 'none';
+}
+
+function bindDrop(ids, store){
+  const dropEl = document.getElementById(ids.drop);
+  const fileEl = document.getElementById(ids.file);
+  const dirEl = document.getElementById(ids.dir);
+  const listEl = document.getElementById(ids.list);
+  const countEl = document.getElementById(ids.count);
+  dropEl.addEventListener('click', () => fileEl.click());
+  document.getElementById(ids.fileLink).addEventListener('click', e=>{e.preventDefault();fileEl.click();});
+  document.getElementById(ids.dirLink).addEventListener('click', e=>{e.preventDefault();dirEl.click();});
+  fileEl.addEventListener('change', e => addFiles(e.target.files));
+  dirEl.addEventListener('change', e => addFiles(e.target.files));
+  ['dragenter','dragover'].forEach(ev => dropEl.addEventListener(ev, e=>{e.preventDefault();dropEl.classList.add('hot');}));
+  ['dragleave','drop'].forEach(ev => dropEl.addEventListener(ev, e=>{e.preventDefault();dropEl.classList.remove('hot');}));
+  dropEl.addEventListener('drop', e=>{ if(e.dataTransfer.files) addFiles(e.dataTransfer.files); });
+  function addFiles(listObj){
+    for (const f of listObj) store.push(f);
+    render();
+  }
+  function render(){
+    listEl.innerHTML = '';
+    if(!store.length){
+      const li=document.createElement('li'); li.className='hint'; li.textContent='（未添加文件）'; listEl.appendChild(li);
+    }
+    store.forEach((f,i)=>{
+      const li=document.createElement('li');
+      const span=document.createElement('span');
+      span.textContent = f.name + ' (' + (f.size/1024).toFixed(1) + 'KB)';
+      const a=document.createElement('a'); a.textContent='✕';
+      a.addEventListener('click', ()=>{ store.splice(i,1); render(); });
+      li.appendChild(span); li.appendChild(a); listEl.appendChild(li);
+    });
+    countEl.textContent = store.length;
+  }
+  render();
+}
+bindDrop({drop:'drop',file:'fileInput',dir:'dirInput',list:'files',count:'selCount',fileLink:'pickFiles',dirLink:'pickDir'}, files);
+bindDrop({drop:'dropR',file:'rFileInput',dir:'rDirInput',list:'rfiles',count:'rSelCount',fileLink:'rPickFiles',dirLink:'rPickDir'}, rfiles);
+
+function opts(){
+  return {
+    strategy: document.getElementById('strategy').value,
+    ner: document.getElementById('ner').value,
+    pdf_mode: document.getElementById('pdf').value,
+    officers: document.getElementById('officers').value,
+    password: document.getElementById('password').value,
+    ocr: document.getElementById('ocr').value === 'on',
+    types: Array.from(document.querySelectorAll('input[name=ptype]:checked'))
+                 .map(x => x.value),
+  };
+}
+
+const status = document.getElementById('status');
+const result = document.getElementById('result');
+const runBtn = document.getElementById('run');
+const bar = document.getElementById('bar');
+
+function showResult(target, statusEl, container, data){
+  if (!data.ok){ statusEl.innerHTML = '<span class="bad">失败：'+htmlEscape(data.error||'未知错误')+'</span>'; return; }
+  let h = '<div class="card"><div class="stat">'+htmlEscape(data.stats||'完成')+'</div>';
+  if (data.out_dir) h += '<div class="hint">本机输出目录：'+htmlEscape(data.out_dir)+'</div>';
+  h += '<a class="dl" href="'+data.download+'">下载结果 zip</a>';
+  h += '<pre class="report">'+htmlEscape(data.report)+'</pre></div>';
+  container.innerHTML = h;
+}
+
+runBtn.addEventListener('click', async () => {
+  runBtn.disabled = true; status.textContent='处理中…'; bar.style.width='8%';
+  const localPath = document.getElementById('localPath').value.trim();
+  try {
+    let data;
+    if (localPath) {
+      bar.style.width='40%';
+      const r = await fetch('/api/path', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({path: localPath, ...opts()})});
+      bar.style.width='85%';
+      data = await r.json();
+    } else if (files.length) {
+      const fd = new FormData();
+      for (const k in (await Promise.resolve(opts()))) fd.append(k, opts()[k]);
+      for (const f of files) fd.append('files', f, f.name);
+      const r = await fetch('/api/redact', {method:'POST', body: fd});
+      bar.style.width='85%';
+      data = await r.json();
+    } else {
+      status.innerHTML = '<span class="bad">请先拖入文件，或填写本机路径。</span>';
+      runBtn.disabled=false; return;
+    }
+    bar.style.width='100%';
+    if (!data.ok) status.innerHTML = '<span class="bad">失败：'+htmlEscape(data.error||'未知错误')+'</span>';
+    else status.innerHTML = '<span class="ok">完成。</span>';
+    showResult('p1', status, result, data);
+  } catch(err) {
+    bar.style.width='100%';
+    status.innerHTML = '<span class="bad">请求出错：'+htmlEscape(String(err))+'</span>';
+  }
+  runBtn.disabled = false;
+});
+
+// ---------------- 还原 ----------------
+const statusR = document.getElementById('statusR');
+const resultR = document.getElementById('resultR');
+const runR = document.getElementById('runR');
+const barR = document.getElementById('barR');
+
+runR.addEventListener('click', async () => {
+  const mapFile = document.getElementById('rMap').files[0];
+  const pw = document.getElementById('rPassword').value;
+  if (!rfiles.length){ statusR.innerHTML='<span class="bad">请先拖入脱敏文件。</span>'; return; }
+  if (!mapFile){ statusR.innerHTML='<span class="bad">请上传映射表(.json)。</span>'; return; }
+  runR.disabled = true; statusR.textContent='还原中…'; barR.style.width='8%';
+  try {
+    const fd = new FormData();
+    fd.append('password', pw);
+    fd.append('mapping', mapFile, mapFile.name);
+    for (const f of rfiles) fd.append('files', f, f.name);
+    const r = await fetch('/api/restore', {method:'POST', body: fd});
+    barR.style.width='85%';
+    const data = await r.json();
+    barR.style.width='100%';
+    if (!data.ok) statusR.innerHTML = '<span class="bad">失败：'+htmlEscape(data.error||'未知错误')+'</span>';
+    else statusR.innerHTML = '<span class="ok">完成。</span>';
+    showResult('p2', statusR, resultR, data);
+  } catch(err) {
+    barR.style.width='100%';
+    statusR.innerHTML = '<span class="bad">请求出错：'+htmlEscape(String(err))+'</span>';
+  }
+  runR.disabled = false;
+});
+
+function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => (
+  {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+</script>
+</body>
+</html>"""
+
+
+# 实体类型复选框：默认启用项勾选，可选项（日期/金额/账号/权属证书/坐标）不勾。
+# 注入 PAGE 占位符——与桌面 GUI 的类型开关区保持一致（r61）。
+_TYPE_CHECKBOXES = "".join(
+    '<label class="tchk"><input type="checkbox" name="ptype" value="%s" %s>'
+    '<span title="%s">%s</span></label>' % (
+        key, "checked" if key in DEFAULT_ENABLED else "", key, label,
+    )
+    for key, label in ENTITY_LABELS.items()
+)
+PAGE = PAGE.replace("__TYPE_CHECKBOXES__", _TYPE_CHECKBOXES)
+
+
+# ---------------------------------------------------------------- 工具函数
+
+def _build_cfg(opts: dict) -> RedactConfig:
+    cfg = RedactConfig()
+    cfg.strategy = opts.get("strategy", "pseudonym")
+    cfg.use_ner = opts.get("ner", "auto")
+    cfg.pdf_mode = opts.get("pdf_mode", "clean")
+    cfg.use_ocr = bool(opts.get("ocr", True))
+    cfg.recursive = bool(opts.get("recursive", True))
+    offs = opts.get("officers", "")
+    if isinstance(offs, str):
+        offs = [x.strip() for x in offs.split(",") if x.strip()]
+    cfg.officer_names = offs
+    cfg.password = opts.get("password", "")
+    # 实体类型：前端勾选集合即 cfg.enabled；未提供时保持默认启用集
+    types = opts.get("types")
+    if isinstance(types, list) and types:
+        cfg.enabled = [t for t in types if t in ENTITY_LABELS]
+    return cfg
+
+
+def _zip_dir(dir_path: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, _dirs, fnames in os.walk(dir_path):
+            for fn in fnames:
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, dir_path)
+                zf.write(full, rel)
+    return buf.getvalue()
+
+
+def _zip_by_suffix(dir_path: str, suffix: str) -> bytes:
+    """打包文件名中包含 suffix 的文件（用于还原产物 <名>_还原<ext>）。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, _dirs, fnames in os.walk(dir_path):
+            for fn in fnames:
+                base = os.path.splitext(fn)[0]
+                if suffix in base:
+                    full = os.path.join(root, fn)
+                    zf.write(full, os.path.relpath(full, dir_path))
+    return buf.getvalue()
+
+
+def _parse_multipart(raw: bytes, boundary: bytes) -> List[Tuple[Optional[str], Optional[str], bytes]]:
+    """极简 multipart/form-data 解析，返回 (name, filename, content)。"""
+    parts: List[Tuple[Optional[str], Optional[str], bytes]] = []
+    delim = b"--" + boundary
+    for seg in raw.split(delim):
+        if seg in (b"", b"--", b"\r\n--"):
+            continue
+        if seg.startswith(b"\r\n"):
+            seg = seg[2:]
+        if b"\r\n\r\n" not in seg:
+            continue
+        head, _, body = seg.partition(b"\r\n\r\n")
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+        name = filename = None
+        for line in head.split(b"\r\n"):
+            low = line.lower()
+            if b"content-disposition" in low:
+                try:
+                    cd = line.decode("utf-8", "ignore")
+                except Exception:
+                    cd = line.decode("latin-1", "ignore")
+                m = re.search(r'name="([^"]*)"', cd)
+                if m:
+                    name = m.group(1)
+                m = re.search(r'filename="([^"]*)"', cd)
+                if m:
+                    filename = m.group(1)
+        parts.append((name, filename, body))
+    return parts
+
+
+def _relative_path_from_part(name: Optional[str], filename: str, body: bytes) -> str:
+    """webkitdirectory 上传时，filename 字段可能含相对路径；否则取基名。
+    并做路径穿越防护（去掉前导 / 、把 .. 替换为 _）。"""
+    if filename and ("/" in filename or "\\" in filename):
+        rel = filename.replace("\\", "/")
+    else:
+        rel = os.path.basename(filename or (name or "file"))
+    rel = rel.lstrip("/").replace("..", "_")
+    return rel
+
+
+def _stats_of(report) -> str:
+    return f"共 {len(report.results)} 个文件，替换 {report.replaced_total} 处"
+
+
+# ---------------------------------------------------------------- 处理核心
+
+def _process_local(path: str, opts: dict) -> dict:
+    """直接处理本机路径（文件或文件夹）。输出落在源路径旁的 _脱敏 目录。"""
+    from . import pipeline
+
+    cfg = _build_cfg(opts)
+    is_dir = os.path.isdir(path)
+
+    report = pipeline.run([path], cfg)
+
+    # 必须在 run 之后才能拿到真实输出文件
+    pairs = pipeline.plan([path], cfg.recursive)
+    out_files = [dst for _s, dst, _r in pairs if dst and os.path.isfile(dst)]
+    out_root = pairs[0][2] if pairs else path
+
+    job_id = base64.urlsafe_b64encode(os.urandom(9)).decode("ascii").rstrip("=")
+    if is_dir and os.path.isdir(out_root):
+        zip_bytes = _zip_dir(out_root)
+        display_dir = out_root
+    elif out_files:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in out_files:
+                zf.write(f, os.path.basename(f))
+        zip_bytes = buf.getvalue()
+        display_dir = os.path.dirname(out_files[0])
+    else:
+        zip_bytes = b""
+        display_dir = None
+
+    with _JOBS_LOCK:
+        _JOBS[job_id] = (zip_bytes, report.render(), display_dir)
+    return {"ok": True, "job_id": job_id, "out_dir": display_dir,
+            "stats": _stats_of(report),
+            "report": report.render(),
+            "download": f"/api/download?job={job_id}"}
+
+
+def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict) -> dict:
+    """处理通过网页上传的文件（写入临时目录后跑管线，再打包结果）。"""
+    from . import pipeline
+
+    tmp = tempfile.mkdtemp(prefix="redact_web_")
+    in_dir = os.path.join(tmp, "in")
+    os.makedirs(in_dir, exist_ok=True)
+    form: Dict[str, str] = {}
+    saved: List[str] = []
+    for name, filename, body in parts:
+        if filename:
+            relpath = _relative_path_from_part(name, filename, body)
+            dest = os.path.join(in_dir, relpath)
+            os.makedirs(os.path.dirname(dest) or in_dir, exist_ok=True)
+            with open(dest, "wb") as fh:
+                fh.write(body)
+            saved.append(dest)
+        elif name:
+            try:
+                form[name] = body.decode("utf-8", "ignore")
+            except Exception:
+                form[name] = ""
+
+    merged = dict(opts)
+    for k in ("strategy", "ner", "pdf_mode", "officers", "password", "ocr"):
+        if k in form and form[k] != "":
+            merged[k] = form[k]
+    merged["recursive"] = True
+
+    cfg = _build_cfg(merged)
+    report = pipeline.run([in_dir], cfg)
+    out_dir = os.path.join(tmp, "in_脱敏")
+    job_id = base64.urlsafe_b64encode(os.urandom(9)).decode("ascii").rstrip("=")
+    zip_bytes = _zip_dir(out_dir) if os.path.isdir(out_dir) else b""
+    with _JOBS_LOCK:
+        _JOBS[job_id] = (zip_bytes, report.render(), None)
+    return {"ok": True, "job_id": job_id, "out_dir": None,
+            "stats": _stats_of(report),
+            "report": report.render(),
+            "download": f"/api/download?job={job_id}"}
+
+
+def _process_restore(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict) -> dict:
+    """按映射表还原上传的脱敏稿。返回可下载的还原结果 zip。"""
+    from . import pipeline
+
+    tmp = tempfile.mkdtemp(prefix="redact_web_restore_")
+    in_dir = os.path.join(tmp, "in")
+    os.makedirs(in_dir, exist_ok=True)
+    map_path = os.path.join(tmp, "redact_map.json")
+    form: Dict[str, str] = {}
+    saved: List[str] = []
+
+    for name, filename, body in parts:
+        if filename and (name == "mapping" or filename.lower().endswith(".json")):
+            with open(map_path, "wb") as fh:
+                fh.write(body)
+        elif filename:
+            relpath = _relative_path_from_part(name, filename, body)
+            dest = os.path.join(in_dir, relpath)
+            os.makedirs(os.path.dirname(dest) or in_dir, exist_ok=True)
+            with open(dest, "wb") as fh:
+                fh.write(body)
+            saved.append(dest)
+        elif name:
+            try:
+                form[name] = body.decode("utf-8", "ignore")
+            except Exception:
+                form[name] = ""
+
+    if not os.path.isfile(map_path) or not saved:
+        return {"ok": False, "error": "请上传脱敏文件与映射表(.json)"}
+
+    cfg = _build_cfg({})
+    cfg.password = form.get("password", "") or opts.get("password", "")
+    report = pipeline.run_restore([in_dir], cfg, map_path)
+    job_id = base64.urlsafe_b64encode(os.urandom(9)).decode("ascii").rstrip("=")
+    zip_bytes = _zip_by_suffix(in_dir, "_还原")  # run_restore 产物后缀
+    with _JOBS_LOCK:
+        _JOBS[job_id] = (zip_bytes, report.render(), None)
+    return {"ok": True, "job_id": job_id, "out_dir": None,
+            "stats": f"共 {len(report.results)} 个文件，还原 {report.replaced_total} 处",
+            "report": report.render(),
+            "download": f"/api/download?job={job_id}"}
+
+
+# ---------------------------------------------------------------- HTTP 处理
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # 静默
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/api/download":
+            qs = parse_qs(parsed.query)
+            job = (qs.get("job") or [""])[0]
+            with _JOBS_LOCK:
+                entry = _JOBS.get(job)
+            if not entry:
+                self._send(404, b'{"ok":false,"error":"job not found"}')
+                return
+            zip_bytes, _rep, _od = entry
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="redacted_{job}.zip"')
+            self.send_header("Content-Length", str(len(zip_bytes)))
+            self.end_headers()
+            self.wfile.write(zip_bytes)
+            return
+        self._send(404, b'{"ok":false,"error":"not found"}')
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            if parsed.path == "/api/redact":
+                ctype = self.headers.get("Content-Type", "")
+                m = re.search(r"boundary=([^;]+)", ctype)
+                if not m:
+                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    return
+                parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
+                data = _process_upload(parts, {})
+            elif parsed.path == "/api/restore":
+                ctype = self.headers.get("Content-Type", "")
+                m = re.search(r"boundary=([^;]+)", ctype)
+                if not m:
+                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    return
+                parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
+                data = _process_restore(parts, {})
+            elif parsed.path == "/api/path":
+                opts = json.loads(raw.decode("utf-8", "ignore") or "{}")
+                path = opts.get("path", "")
+                if not path or not os.path.exists(path):
+                    self._send(400, json.dumps({"ok": False, "error": "路径不存在"}).encode("utf-8"))
+                    return
+                data = _process_local(path, opts)
+            else:
+                self._send(404, b'{"ok":false,"error":"not found"}')
+                return
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+            data = {"ok": False, "error": f"{exc}\n{traceback.format_exc()}"}
+        self._send(200, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def launch_web(host: str = "127.0.0.1", port: int = 8723, open_browser: bool = True) -> None:
+    """启动网页服务（阻塞）。Ctrl+C 退出。"""
+    server = ThreadingHTTPServer((host, port), _Handler)
+    url = f"http://{host}:{port}/"
+    print(f"网页脱敏服务已启动：{url}")
+    print("在浏览器中打开上面的地址即可拖放文件脱敏 / 还原。按 Ctrl+C 停止。")
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止。")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    launch_web()

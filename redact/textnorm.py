@@ -1,0 +1,275 @@
+"""
+文本折叠（whitespace folding）—— 本工具识别能力的核心。
+
+解决问题：
+    "张  伟"  / "张 伟" / "张　伟"（全角空格）/ "张\t伟" 都要能识别成人名；
+    "5101 0419 8801 0112 34"（分组书写的身份证）也要能识别。
+
+做法：
+    把原文中的**连续空白折叠成单个哨兵字符 SEP**，得到 folded 串，
+    同时保留 folded 下标 -> 原始下标的映射表。
+    所有正则都跑在 folded 上，正则中在字符之间允许 `\x00?`（0 或 1 个 SEP）。
+    命中后把 folded 区间映射回原始区间，再按「原有空白模式」重建替换串。
+
+这样做的好处：
+    * 一处实现，全局生效（人名/身份证/证号/地址/机构 全部自动容错空格）
+    * 不会因为去掉空格而把 "张三 和 李四" 误连成 "张三和李四"
+    * 替换时保留原有的空格排版，长度不变 -> 版式不跳、doc 二进制安全
+    * 再配合「跨 run 拼接」（docx 里一个词被拆进多个 run）一并解决
+"""
+
+from __future__ import annotations
+
+import re
+from typing import List, Tuple
+
+# 哨兵：代表一段被折叠的空白。选 \x00 是因为它不可能出现在正常文档里。
+SEP = "\x00"
+
+# 需要折叠的空白字符（含全角空格、不间断空格、零宽空格、制表、换行）
+_BLANK_SET = frozenset(
+    " \t\r\n\v\f"  # ASCII 空白
+    "             "  # 各种宽度的空格
+    "  　"  # 窄不换行空格、中等空格、全角空格
+    "﻿​‌‍"  # BOM、零宽
+)
+
+
+def is_blank(ch: str) -> bool:
+    """判断是否为需要折叠的空白字符（O(1) 集合成员判定，见下方扩展）。"""
+    return ch in _BLANK_SET
+
+
+def _is_cjk(ch: str) -> bool:
+    """是否中日韩汉字（用于判断空白是否处在两个汉字之间）。"""
+    if not ch:
+        return False
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF      # CJK 统一汉字
+        or 0x3400 <= code <= 0x4DBF   # 扩展 A
+        or 0xF900 <= code <= 0xFAFF   # 兼容汉字
+        or 0x3005 <= code <= 0x3007   # 々 〆 〇
+    )
+
+
+def _halfwidth(ch: str) -> str:
+    """全角数字/字母归一为半角（1:1 映射，不破坏下标对应关系）。"""
+    code = ord(ch)
+    if 0xFF10 <= code <= 0xFF19:  # ０-９
+        return chr(code - 0xFEE0)
+    if 0xFF21 <= code <= 0xFF3A:  # Ａ-Ｚ
+        return chr(code - 0xFEE0)
+    if 0xFF41 <= code <= 0xFF5A:  # ａ-ｚ
+        return chr(code - 0xFEE0)
+    return ch
+
+
+# 全角数字/字母 -> 半角（C 层 translate 表，1:1 不破坏下标对应关系）
+_HALFWIDTH_TABLE = {c: c - 0xFEE0
+                    for c in list(range(0xFF10, 0xFF1A))
+                    + list(range(0xFF21, 0xFF3B))
+                    + list(range(0xFF41, 0xFF5B))}
+
+
+# --- 空白字符集一次性扩展为「完整 Unicode 空白」（性能优化）---
+# 把 `ch.isspace()` 这个昂贵的 Python 方法调用，换成 O(1) 的 frozenset 成员判定。
+# 引擎热路径对每个字符都会判定「是否空白」，全文档累计调用达数十万次，
+# 集合判定比方法调用快约一个数量级。这里以原始 _BLANK_SET 为基底，
+# 在模块加载时补全所有 Unicode 空白码点（BMP 全扫描 + 已知更高平面空白）。
+def _augment_blank_set(base) -> "frozenset[str]":
+    ws = set(base)
+    for c in range(0x10000):  # BMP 全扫描（仅导入时发生一次）
+        ch = chr(c)
+        if ch.isspace():
+            ws.add(ch)
+    for c in (0x2028, 0x2029, 0x0085, 0x00A0, 0x1680, 0x2000, 0x2001, 0x2002,
+             0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+             0x202F, 0x205F, 0x3000, 0x180E, 0x200B):
+        ws.add(chr(c))
+    return frozenset(ws)
+
+
+_BLANK_SET = _augment_blank_set(_BLANK_SET)
+
+# 分词/空白定位正则（由 _BLANK_SET 动态构建，保证与 is_blank 语义**严格一致**）。
+# 不能用 \s：如 U+200B 零宽空格 isspace()=False，但业务上必须按空白折叠。
+_ALL_BLANK_SRC = "".join(re.escape(c) for c in sorted(_BLANK_SET))
+_BLANK_RUN_SRC = "".join(re.escape(c) for c in sorted(_BLANK_SET) if c not in "\r\n")
+_TOKEN_RE = re.compile(
+    r"\r\n?|\n"                                   # 1) 换行：硬边界
+    r"|[" + _BLANK_RUN_SRC + r"]+"                # 2) 非换行空白段
+    r"|[^" + _ALL_BLANK_SRC + r"]+"               # 3) 非空白段
+)
+# 单个空白字符定位（rebuild_with_blank_pattern 用）
+_BLANK_CHAR_RE = re.compile("[" + _ALL_BLANK_SRC + "]")
+
+
+class FoldedText:
+    """原文的折叠视图 + 下标映射。
+
+    性能说明（2026-11-02 性能优化轮）：原实现逐字符 Python 循环构造
+    folded 与下标映射表，一篇 2580 字文档要跑 8 万余次 is_blank 调用，
+    占整体耗时约 8%。现改为「按空白段切分 + 断点式索引」：
+      * 非空白段整段用 C 层字符串操作处理（translate 折叠全角）；
+      * 下标映射改为「断点表 + 二分」，不再逐字符 append；
+    行为与原实现完全一致（由 tests/perf_diff.py 的差分校验保证）。
+    """
+
+    __slots__ = ("raw", "folded", "_bp")
+
+    # 分词正则用模块级 _TOKEN_RE（由 _BLANK_SET 动态构建，与 is_blank 语义一致）
+    _TOKEN_RE = _TOKEN_RE
+
+    def __init__(self, raw: str):
+        self.raw = raw
+        out: List[str] = []
+        # 断点表：(该段在 folded 中的起始下标, 该段在 raw 中的起始下标)
+        bp: List[Tuple[int, int]] = []
+        flen = 0
+        prev_cjk = False                 # 上一个非空白段末字符是否汉字
+        pending_blank_start = -1         # 待决策空白段的 raw 起点（-1 无）
+        token_re = self._TOKEN_RE
+        for m in token_re.finditer(raw):
+            s = m.group(0)
+            if s[0] in "\r\n":
+                # 换行是硬边界，原样保留，避免跨行的两个人名被误连
+                pending_blank_start = -1
+                bp.append((flen, m.start()))
+                out.append(s)
+                flen += len(s)
+                prev_cjk = False
+                continue
+            if s[0] in _BLANK_SET:
+                # 空白段（不含换行）：是否折叠成 SEP 取决于**两侧字符**，
+                # 故决策推迟到下一个非空白段出现时再做（行尾/文末空白直接丢弃）
+                pending_blank_start = m.start()
+                continue
+            # 非空白段：整段处理（全角->半角用 C 层 translate）
+            if pending_blank_start >= 0:
+                # 只有「两个汉字之间」的空白才折叠成 SEP（"张  伟"）
+                # 数字/字母之间的空白一律删除（"5101 0419 8801 0112 34"）
+                if prev_cjk and _is_cjk(s[0]):
+                    bp.append((flen, pending_blank_start))
+                    out.append(SEP)
+                    flen += 1
+                pending_blank_start = -1
+            seg = s.translate(_HALFWIDTH_TABLE)
+            bp.append((flen, m.start()))
+            out.append(seg)
+            flen += len(seg)
+            prev_cjk = _is_cjk(seg[-1])
+        self.folded = "".join(out)
+        self._bp = bp
+
+    def _to_raw(self, pos: int) -> int:
+        """folded 下标 -> raw 下标（断点二分）。"""
+        bp = self._bp
+        if not bp:
+            return pos
+        lo, hi = 0, len(bp) - 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if bp[mid][0] <= pos:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        fpos, rpos = bp[best]
+        return rpos + (pos - fpos)
+
+    def to_raw_span(self, start: int, end: int) -> tuple[int, int]:
+        """把 folded 上的 [start, end) 映射回原始文本的 [start, end)。
+
+        行为与旧实现一致（有效区间内完全相同）；越界输入由旧实现的
+        IndexError 改为安全钳位（健壮性提升，不影响正常路径）。
+        """
+        n = len(self.folded)
+        if n == 0:
+            return (0, 0)
+        if end <= start:
+            p = max(0, min(start, n - 1))
+            r = self._to_raw(p)
+            return (r, r)
+        start = max(0, min(start, n - 1))
+        end = max(start + 1, min(end, n))
+        return (self._to_raw(start), self._to_raw(end - 1) + 1)
+
+    def __len__(self) -> int:
+        return len(self.folded)
+
+
+def rebuild_with_blank_pattern(original: str, replacement: str, pad: str = "＊") -> str:
+    """
+    按 original 的「空白模式」重建 replacement，保证长度与 original 完全一致。
+
+    例：original="张  伟"  replacement="李强"  -> "李  强"
+    例：original="5101 0419"  replacement="110101199001011234"[:8] -> "1101 0119"
+    例：replacement 不够长时用 pad 补齐，过长时截断。
+
+    性能：每个待脱敏区间都会调用一次（一篇文档数千次）。无空白时走
+    O(1) 快路径；有空白时用正则定位空白段 + 切片重建，替代逐字符
+    is_blank 判定（C 层完成绝大部分工作）。
+    """
+    n = len(original)
+    m = _BLANK_CHAR_RE.search(original)
+    if m is None:
+        # 快路径：没有空白 -> replacement 对齐/截断即可
+        rl = len(replacement)
+        if rl >= n:
+            return replacement[:n]
+        return replacement + pad * (n - rl)
+    out: list[str] = []
+    last = 0
+    ri = 0
+    rl = len(replacement)
+    for mm in _BLANK_CHAR_RE.finditer(original):
+        s = mm.start()
+        need = s - last                       # 该空白段前的非空白字符数
+        take = replacement[ri:ri + need]
+        if len(take) < need:
+            take = take + pad * (need - len(take))
+        out.append(take)
+        ri += need
+        out.append(original[s:mm.end()])      # 空白原样保留
+        last = mm.end()
+    need = n - last
+    take = replacement[ri:ri + need]
+    if len(take) < need:
+        take = take + pad * (need - len(take))
+    out.append(take)
+    return "".join(out)
+
+
+# 书写时常见的分隔符：折叠后的空白、半角连字符、各种破折号、全角连字符
+_SEPARATOR_RE = re.compile(r"[\x00\s\-‐-―－]")
+
+
+def strip_blanks(text: str) -> str:
+    """去掉所有空白字符（用于实体归一化与映射表 key）。"""
+    return "".join(ch for ch in text if not is_blank(ch))
+
+
+def strip_separators(text: str) -> str:
+    """
+    去掉空白与分隔符，得到「纯实体文本」。
+
+    "张  伟" -> "张伟"
+    "138-0013-8000" -> "13800138000"
+    "5101 0419 8801 0112 34" -> "510104198801011234"
+
+    这样同一实体的不同写法才会归一到同一条映射，
+    假名也能按真实位数生成（不会把 "-" 也算成一位）。
+    """
+    return _SEPARATOR_RE.sub("", text)
+
+
+def normalize_for_key(text: str) -> str:
+    """映射表用的归一化：去空白/分隔符 + 全角转半角 + 大写。
+
+    性能：全角转半角走 C 层 translate 表（_HALFWIDTH_TABLE 与 _halfwidth
+    的映射完全一致），替代逐字符 Python 函数调用——每个映射条目都会
+    调用本函数，一篇文档累计数千次。
+    """
+    return strip_separators(text).translate(_HALFWIDTH_TABLE).upper()

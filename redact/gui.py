@@ -1,0 +1,1000 @@
+"""
+图形界面（PySide6）。
+
+借鉴开源同级项目（基石 jishi 的「三栏界面 + 回溯面板」、AnoniMe 的
+「分页式清爽布局」）做布局重构，本轮再做一次减法：
+  · 拖放区与文件列表**合并**——列表本身就是拖放区：空列表显示拖入
+    提示，队列非空时直接往列表上拖即可继续追加；
+  · 右侧设置区**两栏平铺**（脱敏策略 ｜ 中文 NER 同行，处理选项横跨
+    下方），减少纵向堆叠，窄屏仍可滚动；
+  · 底部执行栏 + 进度条 + 「处理小结」结果面板 + 日志。
+脱敏与还原两个页签，参数与命令行完全一致。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import traceback
+from typing import Callable, List, Optional
+
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QSplitter,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config import ENTITY_LABELS, OPTIONAL_ENTITIES, RedactConfig
+from . import pipeline
+from . import __version__ as _PKG_VERSION
+
+
+# ---------------------------------------------------------------- 拖放列表
+
+
+_STYLE_IDLE = (
+    "DropListWidget{border:2px dashed #9aa5b1;border-radius:8px;"
+    "background:#f7f9fb;}"
+    "DropListWidget::item{padding:3px 6px;}"
+)
+_STYLE_HOT = (
+    "DropListWidget{border:2px solid #2f7de1;border-radius:8px;"
+    "background:#eaf3ff;}"
+    "DropListWidget::item{padding:3px 6px;}"
+)
+
+
+class DropListWidget(QListWidget):
+    """文件队列本身即拖放区（拖放区与列表合并）。
+
+    空列表时在视口正中绘制拖入提示；队列非空时仍接受拖放以继续追加。
+    只有以 URL（文件/文件夹）形式进来的拖放被拦截；其它类型交给
+    QListWidget 默认行为，不破坏内部交互。
+    """
+
+    pathsDropped = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setMinimumHeight(160)
+        self.setStyleSheet(_STYLE_IDLE)
+        # r90：原提示 5 行且含长路径说明，窄栏下会溢出虚线框（截图证实）。
+        # 压缩为 4 行短句，完整说明移到 tooltip。
+        self._hint = (
+            "把文件或文件夹拖到这里\n"
+            "拖文件夹自动递归，拖单文件直接处理\n"
+            "（也可用下方按钮选择）"
+        )
+        self.setToolTip(
+            "拖入文件夹：自动递归子目录，输出建在源文件夹【同级】"
+            "「源文件夹名_脱敏」（内部镜像子目录树）。\n"
+            "拖入单文件：输出保存在源文件同目录「源文件名_脱敏」。\n"
+            "右侧「处理选项」里可分别关闭图片 / PDF / OFD 的处理。")
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self.count() == 0:
+            painter = QPainter(self.viewport())
+            painter.setPen(QColor("#41546b"))
+            font = QFont()
+            font.setPointSize(10)
+            painter.setFont(font)
+            # r90：原用 Qt.AlignCenter 绘制多行文本**不换行**——行宽超出
+            # 控件宽度时直接被裁掉（截图证实提示文字溢出虚线框）。
+            # 加 Qt.TextWordWrap 让长句按控件宽度自动折行。
+            painter.drawText(self.viewport().rect(),
+                             Qt.AlignCenter | Qt.TextWordWrap, self._hint)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.setStyleSheet(_STYLE_HOT)
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:
+        self.setStyleSheet(_STYLE_IDLE)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls()
+                     if u.toLocalFile()]
+            if paths:
+                self.pathsDropped.emit(paths)
+            event.acceptProposedAction()
+            self.dragLeaveEvent(event)
+        else:
+            super().dropEvent(event)
+
+
+# ---------------------------------------------------------------- 工作线程
+
+
+class Worker(QThread):
+    logLine = Signal(str)
+    progress = Signal(int, int, str)
+    pageProgress = Signal(int, int, str)
+    finishedWith = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn: Callable, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def run(self) -> None:
+        try:
+            report = self._fn(
+                log=lambda m: self.logLine.emit(str(m)),
+                progress=lambda d, t, n: self.progress.emit(d, t, n),
+                page_progress=lambda d, t, n: self.pageProgress.emit(d, t, n),
+                cancel=lambda: self._cancel,
+            )
+            self.finishedWith.emit(report)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+# ---------------------------------------------------------------- 主窗口
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"执法案卷脱敏工具  v{_PKG_VERSION}")
+        # r90：1040x720 在 1080p 屏上纵向只剩约 1/3 给配置区，
+        # 改为 1180x800（1366x768 笔记本仍可用，滚动兜底）。
+        self.resize(1180, 800)
+        self.setMinimumSize(1000, 700)
+        self._worker: Optional[Worker] = None
+
+        tabs = QTabWidget()
+        tabs.addTab(self._build_redact_tab(), "脱敏")
+        tabs.addTab(self._build_restore_tab(), "还原")
+        tabs.addTab(self._build_audit_tab(), "审计（r77）")
+        self.setCentralWidget(tabs)
+
+    # ------------------------------------------------------------ 脱敏页
+
+    def _build_redact_tab(self) -> QWidget:
+        w = QWidget()
+        root = QVBoxLayout(w)
+        root.setSpacing(10)
+        root.setContentsMargins(12, 12, 12, 12)
+
+        # 一句话提示
+        header = QLabel("拖入文件/文件夹即可批量脱敏；完成后可在「还原」页凭映射表还原出原文。")
+        header.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        header.setWordWrap(True)
+        root.addWidget(header)
+
+        # 中部分栏：左=文件队列（队列本身就是拖放区），右=可滚动配置
+        split = QSplitter(Qt.Horizontal)
+
+        # —— 左栏：待处理文件（拖放区与列表合并） ——
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        g_files = QGroupBox("待处理文件（可直接拖入）")
+        gv = QVBoxLayout(g_files)
+        self.list_widget = DropListWidget()
+        self.list_widget.pathsDropped.connect(self._add_paths)
+        gv.addWidget(self.list_widget, 1)
+
+        grid = QGridLayout()
+        b_file = QPushButton("添加文件")
+        b_dir = QPushButton("添加文件夹")
+        b_del = QPushButton("移除选中")
+        b_clear = QPushButton("清空")
+        b_file.clicked.connect(self._pick_files)
+        b_dir.clicked.connect(self._pick_dir)
+        b_del.clicked.connect(self._remove_selected)
+        b_clear.clicked.connect(self._clear_list)
+        self.btn_clear = b_clear
+        grid.addWidget(b_file, 0, 0)
+        grid.addWidget(b_dir, 0, 1)
+        grid.addWidget(b_del, 1, 0)
+        grid.addWidget(b_clear, 1, 1)
+        gv.addLayout(grid)
+        lv.addWidget(g_files, 1)
+        split.addWidget(left)
+
+        # —— 右栏：配置（两栏平铺，可滚动） ——
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        self._cfg_scroll = scroll
+        cfg_widget = QWidget()
+        cfg_layout = QGridLayout(cfg_widget)
+        cfg_layout.setContentsMargins(0, 0, 8, 0)
+        cfg_layout.setSpacing(10)
+        # r90 布局重排：改为「左栈 / 右栈」两列——
+        #   左列 = 脱敏策略 + 处理选项（都是「怎么处理」）
+        #   右列 = 中文 NER + 实体类型（都是「识别什么」）
+        # 原布局的问题：处理选项 7 个复选框各占整行（右侧大片留白）、
+        # 脱敏策略仅 2 行却与 6 行的 NER 框并排（下半留白）、
+        # 实体类型横跨两列把左栏拉宽。现按语义分栈 + 内部网格化。
+        cfg_layout.addWidget(self._build_strategy_box(), 0, 0)
+        cfg_layout.addWidget(self._build_ner_box(), 0, 1)
+        cfg_layout.addWidget(self._build_options_box(), 1, 0)
+        # 实体类型（22 项）横跨两列放最后一行：半栏宽度下 3 列需 8 行
+        # 会被裁掉底部（截图证实），整行 6 列只需 4 行且标签不换行。
+        cfg_layout.addWidget(self._build_types_box(), 2, 0, 1, 2)
+        cfg_layout.setColumnStretch(0, 1)
+        cfg_layout.setColumnStretch(1, 1)
+        # 行权重：不给任何行拉伸 → 各行按内容高度紧凑排列，
+        # 纵向余量全部留给滚动区顶部（首屏优先显示高频项）
+        cfg_layout.setRowStretch(0, 0)
+        cfg_layout.setRowStretch(1, 0)
+        cfg_layout.setRowStretch(2, 0)
+        scroll.setWidget(cfg_widget)
+        # r90：QScrollArea 会自动把滚动位置对齐到焦点控件（密码框在 NER
+        # 框靠下位置），导致设置区顶部（脱敏策略框）被裁掉看不见。
+        # 布局完成后延迟归零，并清除初始焦点。
+        QTimer.singleShot(0, self._reset_settings_scroll)
+
+        split.addWidget(scroll)
+
+        split.setStretchFactor(0, 0)   # 左栏固定宽度
+        split.setStretchFactor(1, 1)   # 右栏弹性
+        root.addWidget(split, 3)
+
+        # 执行栏
+        self.btn_run = QPushButton("开始脱敏")
+        self.btn_run.setMinimumWidth(120)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setMinimumWidth(90)
+        self.btn_cancel.setEnabled(False)
+        self.btn_run.clicked.connect(self._run)
+        self.btn_cancel.clicked.connect(self._cancel)
+        hb = QHBoxLayout()
+        hb.addWidget(self.btn_run)
+        hb.addWidget(self.btn_cancel)
+        hb.addStretch(1)
+        root.addLayout(hb)
+
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(True)
+        self.progress.setFormat("%p%")
+        root.addWidget(self.progress)
+
+        # r80：第二个进度条——单 PDF 的逐页进度（仅处理 PDF 时活动）
+        # r90：默认隐藏（不处理 PDF 时它永远显示「空闲」，白占一行高度），
+        # 仅在队列里确有 PDF 时才显示。
+        self.page_progress = QProgressBar()
+        self.page_progress.setTextVisible(True)
+        self.page_progress.setFormat("PDF 逐页进度（空闲）")
+        self.page_progress.setValue(0)
+        self.page_progress.setVisible(False)
+        root.addWidget(self.page_progress)
+
+        # 处理小结（结果 / 回溯面板）
+        self.summary_box = QGroupBox("处理小结")
+        sv = QVBoxLayout(self.summary_box)
+        self.summary = QLabel("尚未处理。完成后这里显示本次脱敏的汇总与映射表位置。")
+        self.summary.setWordWrap(True)
+        self.summary.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        sv.addWidget(self.summary)
+        self.summary_box.setFixedHeight(82)
+        root.addWidget(self.summary_box)
+
+        # 日志
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("Consolas", 9))
+        self.log.setMinimumHeight(0)
+        self.log.setMaximumHeight(150)
+        # r90：原先 stretch=1 让日志区吃掉全部垂直余量（截图里日志区
+        # 占 1/4 高度却完全空白，配置区被压扁）。改为**默认收起**：
+        # 运行前日志无内容 → 高度 0，把纵向空间全留给配置区；
+        # 开始脱敏时自动展开。
+        self.log.setVisible(False)
+        root.addWidget(self.log, 0)
+
+        return w
+
+    # ------------------------------------------------------------ 配置分组
+
+    def _reset_settings_scroll(self) -> None:
+        """把设置区滚动位置归零并清除初始焦点（r90）。
+
+        QScrollArea 会自动滚动到焦点控件——密码框位于 NER 框下部，于是
+        设置区顶部（脱敏策略框）被裁掉，用户第一眼看不到「策略」选择。
+        此处归零滚动位置，并把焦点交回窗口本身。
+        """
+        scroll = getattr(self, "_cfg_scroll", None)
+        if scroll is not None:
+            bar = scroll.verticalScrollBar()
+            bar.setValue(0)
+            scroll.setFocusPolicy(Qt.NoFocus)
+        self.setFocus(Qt.OtherFocusReason)
+
+    def _build_strategy_box(self) -> QGroupBox:
+        """脱敏策略（r90 重排）。
+
+        遮罩字符只在「等长遮罩」策略下生效 → 联动启用/禁用，
+        避免用户看到永远不生效的输入框。
+        """
+        g = QGroupBox("脱敏策略")
+        f = QFormLayout(g)
+        self.cb_strategy = QComboBox()
+        self.cb_strategy.addItem("假名替换（全案一致，可还原）", "pseudonym")
+        self.cb_strategy.addItem("等长遮罩（保留版式，不可还原）", "mask")
+        self.cb_strategy.addItem("按类型分别配置", "per_type")
+        self.ed_mask_char = QLineEdit("＊")
+        self.ed_mask_char.setMaximumWidth(60)
+        # r90：策略与遮罩字符同一行横排（原先上下两行 → 省一行高度）
+        row_strategy = QHBoxLayout()
+        row_strategy.addWidget(self.cb_strategy, 1)
+        row_strategy.addWidget(QLabel("遮罩字符："))
+        row_strategy.addWidget(self.ed_mask_char)
+        f.addRow(row_strategy)
+        # 联动：非 mask 策略时禁用遮罩字符输入
+        self.cb_strategy.currentIndexChanged.connect(self._sync_mask_enabled)
+        self._sync_mask_enabled()
+        return g
+
+    def _sync_mask_enabled(self) -> None:
+        """仅「等长遮罩」策略下允许编辑遮罩字符（r90）。"""
+        try:
+            is_mask = self.cb_strategy.currentData() == "mask"
+        except Exception:
+            is_mask = False
+        self.ed_mask_char.setEnabled(is_mask)
+        self.ed_mask_char.setToolTip(
+            "" if is_mask else "仅「等长遮罩」策略使用遮罩字符")
+
+    def _build_options_box(self) -> QGroupBox:
+        """处理选项（r90 重排）。
+
+        原实现把 7 个复选框各用 addRow 放一整行 → 每个复选框右侧都是
+        大片空白，而 PDF 的两项参数又孤零零挂在下面。现改为：
+          · 复选框排成 2 列网格（占满宽度、无空档）
+          · PDF 相关项独立子分组（只在处理 PDF 时才有意义）
+        """
+        g = QGroupBox("处理选项")
+        outer = QVBoxLayout(g)
+        outer.setSpacing(8)
+        self.ck_recursive = QCheckBox("递归子目录")
+        self.ck_recursive.setChecked(True)
+        self.ck_ocr = QCheckBox("启用 OCR（扫描件/图片）")
+        self.ck_ocr.setChecked(True)
+        self.ck_meta = QCheckBox("清理文档属性（作者等）")
+        self.ck_meta.setChecked(True)
+        self.ck_com = QCheckBox("doc 走本机 WPS/Word 转换")
+        # r90：三个格式开关统一为**正向表述**「处理 X 文件」且**默认全勾选**。
+        # 原实现是反向的「忽略图片 / 忽略 PDF / 忽略 OFD（默认处理）」——
+        # 最后一条的说明文字（默认处理）与开关语义（勾选=忽略）自相矛盾，
+        # 用户无法从界面判断当前到底处理不处理。改为正向表述后：
+        # 勾选=处理，一眼可知，且默认三个格式全部处理。
+        self.ck_process_images = QCheckBox("处理图片文件（照片/扫描图）")
+        self.ck_process_images.setChecked(True)
+        self.ck_process_images.setToolTip("取消勾选则跳过所有图片文件（不脱敏）")
+        self.ck_process_pdf = QCheckBox("处理 PDF 文件")
+        self.ck_process_pdf.setChecked(True)
+        self.ck_process_pdf.setToolTip("取消勾选则跳过所有 PDF 文件")
+        self.ck_process_ofd = QCheckBox("处理 OFD 文件（版式文档/电子公文）")
+        self.ck_process_ofd.setChecked(True)
+        self.ck_process_ofd.setToolTip(
+            "OFD（GB/T 33190-2016）按等长假名替换，版式与坐标不变；"
+            "取消勾选则跳过")
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(4)
+        checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
+                  self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd)
+        for i, c in enumerate(checks):
+            grid.addWidget(c, i // 2, i % 2)
+        outer.addLayout(grid)
+
+        # PDF 子分组：与常规项分离，避免「跳过 PDF」和「PDF 模式」并列
+        # 造成误解（都跳过 PDF 了还配 PDF 模式，是矛盾的两个选项）
+        # r90：去掉 GroupBox 外框（只留一行内容），省掉标题与边框约 22px
+        g_pdf = QWidget()
+        f = QFormLayout(g_pdf)
+        f.setContentsMargins(0, 0, 0, 0)
+        self.cb_pdf_mode = QComboBox()
+        self.cb_pdf_mode.addItem("真清洗（删除原文本指令并重绘）", "clean")
+        self.cb_pdf_mode.addItem("整页光栅化（最彻底、不可编辑）", "raster")
+        self.cb_pdf_mode.addItem("仅覆盖层（保留底层文本）", "overlay")
+        # r73：默认自动，按物理内存选 DPI（8GB 机 180/16GB 机 200/32GB+ 机 240）；
+        # 用户自填 >0 时视为手动覆盖。
+        self.sp_pdf_dpi = QSpinBox()
+        self.sp_pdf_dpi.setRange(0, 600)
+        self.sp_pdf_dpi.setValue(0)
+        self.sp_pdf_dpi.setSpecialValueText("自动（按内存）")
+        # r90：模式与 DPI 同一行横排（原先上下两行 → 多占一行高度）
+        row_pdf = QHBoxLayout()
+        lb_pdf = QLabel("PDF 方式：")
+        lb_pdf.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        row_pdf.addWidget(lb_pdf)
+        row_pdf.addWidget(self.cb_pdf_mode, 1)
+        row_pdf.addWidget(QLabel("DPI："))
+        row_pdf.addWidget(self.sp_pdf_dpi)
+        f.addRow(row_pdf)
+        outer.addWidget(g_pdf)
+        return g
+
+    def _build_ner_box(self) -> QGroupBox:
+        """NER 档位选择（r88 重新设计）。
+
+        分档口径基于 r87/r88 真实案卷实测（16 文件，含 2 张扫描件）：
+          · 仅词典          ≈195MB 常驻，26.9s，270 处
+          · 词典+thulac     ≈933MB 常驻，23.2s，270 处（与仅词典**逐实体等价**，
+                            但更快——thulac 一次分词替代逐条规则试探）
+          · +ONNX（实验档）  ≈1617MB 常驻，107.1s，294 处（人名**零增益**，
+                            有碎片误报与边界残留，慢 4.6 倍 → 不作默认）
+        因此默认「自适应」按**可用提交额度**选 dict ↔ thulac+dict，
+        并按 **CPU 档次**建议并发度；ONNX 保留为显式实验档。
+        """
+        g = QGroupBox("中文 NER（命名实体识别）")
+        f = QFormLayout(g)
+        self.cb_ner = QComboBox()
+        # 文案口径来自 r88 三案卷实测（202605环众/202606泽丰/202607康荀，
+        # 16~20 文件含扫描件），逐档标注**实测**数据，不写主观形容词：
+        #   仅词典    14.0s / 37.9s / 16.1s ← 三档里最快
+        #   词典+thulac 15.9s / 38.4s / 15.6s ← 与仅词典等效（逐实体等价）
+        #   仅规则    25.1s / 55.4s / 21.1s ← 零模型依赖，但比词典档慢
+        self.cb_ner.addItem("自适应（按本机性能自动选，推荐）", "auto")
+        self.cb_ner.addItem("仅内置词典（实测最快，约 200MB）", "dict")
+        self.cb_ner.addItem("词典+thulac（与仅词典等效，约 950MB）", "fast")
+        self.cb_ner.addItem("最高召回 +ONNX（实验档：慢 4.6 倍，人名零增益）", "full")
+        self.cb_ner.addItem("仅 ONNX+词典（实验档）", "onnx")
+        self.cb_ner.addItem("仅规则层（零模型依赖，质量接近但更慢）", "off")
+        f.addRow("模式：", self.cb_ner)
+        self.ed_officers = QLineEdit()
+        self.ed_officers.setPlaceholderText("例：张三,李四")
+        self.ed_whitelist = QLineEdit()
+        self.ed_whitelist.setPlaceholderText("例：烟台市农业农村局")
+        # r90：执法人员与白名单同一行（原先上下两行 → 省一行高度）
+        row_ner = QHBoxLayout()
+        row_ner.addWidget(QLabel("执法人员："))
+        row_ner.addWidget(self.ed_officers, 1)
+        row_ner.addWidget(QLabel("白名单："))
+        row_ner.addWidget(self.ed_whitelist, 1)
+        f.addRow(row_ner)
+        self.ed_password = QLineEdit()
+        self.ed_password.setEchoMode(QLineEdit.Password)
+        self.ed_password.setMaximumWidth(160)
+        f.addRow("映射表密码：", self.ed_password)
+        # r90：本机能力探测结果移到**框底说明区**（原为独立表单行，
+        # 长文本会把表单撑高并挤压右侧控件宽度）。
+        self.lb_ner_hint = QLabel("")
+        self.lb_ner_hint.setWordWrap(True)
+        self.lb_ner_hint.setStyleSheet("color:#555;font-size:11px;")
+        self.lb_ner_hint.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        hint_box = QVBoxLayout()
+        hint_box.setContentsMargins(0, 4, 0, 0)
+        hint_box.addWidget(self.lb_ner_hint)
+        f.addRow(hint_box)
+        QTimer.singleShot(0, self._refresh_ner_hint)
+        return g
+
+    def _refresh_ner_hint(self) -> None:
+        """显示本机能力探测结果与自适应档的选择（r88）。"""
+        try:
+            from .capability import probe_machine
+            p = probe_machine()
+            combo, reason = p.recommend()
+            ok, why = p.onnx_feasible()
+            self.lb_ner_hint.setText(
+                "额度 %dMB ｜ CPU %s ｜ 自适应将选「%s」｜ 建议并发 %d ｜ ONNX %s"
+                % (p.avail_commit_mib, p.cpu.label,
+                   "仅词典" if combo == "dict" else "词典+thulac",
+                   p.recommend_workers(), "可用" if ok else "不适用"))
+            self.lb_ner_hint.setToolTip(reason + ("\nONNX：" + why))
+        except Exception as exc:
+            self.lb_ner_hint.setText("（能力探测失败：%s）" % str(exc)[:60])
+
+    def _build_types_box(self) -> QGroupBox:
+        """实体类型开关：默认启用项勾选，可选项（日期/金额/权属证书/坐标）不勾。
+
+        复选框按 ENTITY_LABELS 声明顺序排列（默认项在前、可选项在后），
+        tooltip 显示类型英文键（配合 CLI --entities 使用）。
+        """
+        from .config import DEFAULT_ENABLED
+
+        g = QGroupBox("实体类型（不勾选即不脱敏该类信息）")
+        self.ck_types = {}
+        # r90：**只设一次布局**。此前先 setLayout(grid) 后又 QVBoxLayout(g)，
+        # Qt 只保留最后一次 → 网格被丢弃、只剩按钮行（截图证实）。
+        outer = QVBoxLayout()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(2)
+        # r90：6 列（整行宽度下 22 项 = 4 行；半栏 3 列需 8 行会被裁）
+        cols = 6
+        for i, (type_key, label) in enumerate(ENTITY_LABELS.items()):
+            ck = QCheckBox(label)
+            ck.setChecked(type_key in DEFAULT_ENABLED)
+            ck.setToolTip(type_key)
+            self.ck_types[type_key] = ck
+            grid.addWidget(ck, i // cols, i % cols)
+        outer.addLayout(grid)
+        # 底部一行：全选 / 全不选 / 仅默认（22 个复选框逐个点很费事）
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 4, 0, 0)
+        b_all = QPushButton("全选")
+        b_none = QPushButton("全不选")
+        b_def = QPushButton("仅默认启用")
+        b_all.clicked.connect(lambda: self._set_all_types(True))
+        b_none.clicked.connect(lambda: self._set_all_types(False))
+        b_def.clicked.connect(self._set_default_types)
+        for b in (b_all, b_none, b_def):
+            row.addWidget(b)
+        row.addStretch(1)
+        outer.addLayout(row)
+
+        # r90：默认**折叠**——22 项复选框占 146px，是配置区高度的主要来源，
+        # 而 95% 的用户用默认启用集即可。折叠后标题显示「已启用 N/22」，
+        # 需要调整时才展开。勾选状态在折叠期间完整保留。
+        self.types_body = QWidget()
+        self.types_body.setLayout(outer)
+        self.types_body.setVisible(False)
+        fold_row = QHBoxLayout()
+        fold_row.setContentsMargins(0, 0, 0, 0)
+        b_fold = QPushButton("展开调整 ▸")
+        b_fold.setFlat(True)
+        b_fold.setCursor(Qt.PointingHandCursor)
+        b_fold.clicked.connect(self._toggle_types_body)
+        self._btn_types_fold = b_fold
+        self.lb_types_count = QLabel("")
+        self.lb_types_count.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        fold_row.addWidget(self.lb_types_count)
+        fold_row.addStretch(1)
+        fold_row.addWidget(b_fold)
+
+        root_layout = QVBoxLayout(g)
+        root_layout.setContentsMargins(8, 8, 8, 8)
+        root_layout.setSpacing(2)
+        root_layout.addLayout(fold_row)
+        root_layout.addWidget(self.types_body)
+        # 复选框状态变化时更新计数
+        for ck in self.ck_types.values():
+            ck.stateChanged.connect(self._update_types_count)
+        self._update_types_count()
+        return g
+
+    def _toggle_types_body(self) -> None:
+        """展开/折叠实体类型列表（r90）。"""
+        show = not self.types_body.isVisible()
+        self.types_body.setVisible(show)
+        self._btn_types_fold.setText("收起 ▾" if show else "展开调整 ▸")
+
+    def _update_types_count(self) -> None:
+        """更新「已启用 N/22」摘要（r90）。"""
+        from .config import DEFAULT_ENABLED
+        n = sum(1 for ck in self.ck_types.values() if ck.isChecked())
+        self.lb_types_count.setText("已启用 %d / %d 类（默认 %d 类）"
+                                    % (n, len(self.ck_types), len(DEFAULT_ENABLED)))
+
+    def _set_all_types(self, checked: bool) -> None:
+        """批量勾选/取消全部实体类型（r90）。"""
+        for ck in self.ck_types.values():
+            ck.setChecked(checked)
+
+    def _set_default_types(self) -> None:
+        """恢复为「仅默认启用项勾选」（r90）。"""
+        from .config import DEFAULT_ENABLED
+        for key, ck in self.ck_types.items():
+            ck.setChecked(key in DEFAULT_ENABLED)
+
+    # ------------------------------------------------------------ 还原页
+
+    def _build_restore_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(10)
+
+        tip = QLabel("凭「脱敏稿 + 映射表 + 密码」还原出原文（仅假名替换模式可还原）。"
+                     "还原产物仅限内部核对，切勿直接外发。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(tip)
+
+        g = QGroupBox("还原设置")
+        f = QFormLayout(g)
+
+        self.ed_restore_inputs = QLineEdit()
+        self.ed_restore_inputs.setPlaceholderText("待还原的文件或文件夹路径，多个用分号隔开")
+        b_in = QPushButton("浏览…")
+        b_in.clicked.connect(self._pick_restore)
+        row_in = QHBoxLayout()
+        row_in.addWidget(self.ed_restore_inputs, 1)
+        row_in.addWidget(b_in)
+        f.addRow("待还原：", row_in)
+
+        self.ed_restore_map = QLineEdit()
+        b_map = QPushButton("选择…")
+        b_map.clicked.connect(self._pick_map)
+        row_map = QHBoxLayout()
+        row_map.addWidget(self.ed_restore_map, 1)
+        row_map.addWidget(b_map)
+        f.addRow("映射表：", row_map)
+
+        self.ed_restore_pwd = QLineEdit()
+        self.ed_restore_pwd.setEchoMode(QLineEdit.Password)
+        f.addRow("密码：", self.ed_restore_pwd)
+        v.addWidget(g)
+
+        self.btn_restore = QPushButton("开始还原")
+        self.btn_restore.setMinimumWidth(120)
+        self.btn_restore.clicked.connect(self._restore)
+        v.addWidget(self.btn_restore)
+
+        self.restore_log = QTextEdit()
+        self.restore_log.setReadOnly(True)
+        self.restore_log.setFont(QFont("Consolas", 9))
+        v.addWidget(self.restore_log, 1)
+        return w
+
+    # ------------------------------------------------------------ 审计页
+
+    def _build_audit_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(10)
+
+        tip = QLabel("审计上一次（或某次）脱敏批处理的输出目录：\n"
+                     "① 原文敏感串有没有残留在 `*_脱敏` 输出里；\n"
+                     "② 假名之外的原文有没有被漏脱（引擎重扫描，已知假名会先-token化-，不误报）。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(tip)
+
+        g = QGroupBox("审计设置")
+        f = QFormLayout(g)
+
+        self.ed_audit_inputs = QLineEdit()
+        self.ed_audit_inputs.setPlaceholderText("脱敏输出所在的根目录（含 *_脱敏 文件 + 脱敏映射表.map）")
+        b_aud = QPushButton("浏览…")
+        b_aud.clicked.connect(self._pick_audit_dir)
+        row_aud = QHBoxLayout()
+        row_aud.addWidget(self.ed_audit_inputs, 1)
+        row_aud.addWidget(b_aud)
+        f.addRow("输出目录：", row_aud)
+
+        self.ed_audit_password = QLineEdit()
+        self.ed_audit_password.setEchoMode(QLineEdit.Password)
+        f.addRow("映射表密码：", self.ed_audit_password)
+
+        self.ed_audit_whitelist = QLineEdit()
+        self.ed_audit_whitelist.setPlaceholderText("例：县人民法院（额外白名单词）")
+        f.addRow("额外白名单：", self.ed_audit_whitelist)
+
+        self.btn_audit = QPushButton("开始审计")
+        self.btn_audit.setMinimumWidth(120)
+        self.btn_audit.clicked.connect(self._audit)
+        v.addWidget(self.btn_audit)
+
+        self.audit_log = QTextEdit()
+        self.audit_log.setReadOnly(True)
+        self.audit_log.setFont(QFont("Consolas", 9))
+        v.addWidget(self.audit_log, 1)
+        return w
+
+    def _pick_audit_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择脱敏输出根目录")
+        if d:
+            self.ed_audit_inputs.setText(d)
+
+    def _audit(self) -> None:
+        from .audit import audit_verify
+
+        d = self.ed_audit_inputs.text().strip()
+        if not d or not os.path.isdir(d):
+            QMessageBox.information(self, "提示", "请填写脱敏输出的根目录")
+            return
+        self.btn_audit.setEnabled(False)
+        self.audit_log.clear()
+        self.audit_log.append(f"[audit] 审计目录：{d}")
+
+        def log(msg):
+            self.audit_log.append(msg)
+
+        try:
+            report = audit_verify(
+                d,
+                password=self.ed_audit_password.text(),
+                whitelist_words=[w.strip() for w in self.ed_audit_whitelist.text().split(",")
+                                 if w.strip()],
+                no_run=True,
+                log=log,
+            )
+        except Exception as exc:
+            self.audit_log.append(traceback.format_exc())
+            QMessageBox.critical(self, "审计出错", str(exc))
+            self.btn_audit.setEnabled(True)
+            return
+
+        self.audit_log.append("")
+        self.audit_log.append(report.render())
+        QMessageBox.information(self, "审计完成",
+                                f"通过={report.passed}，真泄漏={report.total_true}，"
+                                f"重扫描遗漏={report.re_scan_hits}")
+        self.btn_audit.setEnabled(True)
+
+    # ------------------------------------------------------------ 槽函数
+
+    def _sync_page_progress_visible(self) -> None:
+        """队列里确有 PDF 时才显示「PDF 逐页进度」条（r90：省一行高度）。"""
+        try:
+            has_pdf = any(
+                str(self.list_widget.item(i).text()).lower().endswith(".pdf")
+                for i in range(self.list_widget.count()))
+        except Exception:
+            has_pdf = False
+        if has_pdf or not self.btn_run.isEnabled():
+            # 运行中保持可见，避免进度条中途消失
+            self.page_progress.setVisible(True)
+        else:
+            self.page_progress.setVisible(False)
+
+    def _add_paths(self, paths: List[str]) -> None:
+        existing = {self.list_widget.item(i).text()
+                    for i in range(self.list_widget.count())}
+        for p in paths:
+            ap = os.path.abspath(p)
+            if ap not in existing:
+                self.list_widget.addItem(ap)
+                existing.add(ap)
+        self._sync_page_progress_visible()
+        self._log(f"已添加 {len(paths)} 个路径，共 {self.list_widget.count()} 项")
+
+    def _pick_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "选择文件")
+        if files:
+            self._add_paths(files)
+        self._sync_page_progress_visible()
+
+    def _pick_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择文件夹")
+        if d:
+            self._add_paths([d])
+
+    def _remove_selected(self) -> None:
+        for item in self.list_widget.selectedItems():
+            self.list_widget.takeItem(self.list_widget.row(item))
+
+    def _pick_restore(self) -> None:
+        p = QFileDialog.getExistingDirectory(self, "选择待还原的文件夹")
+        if p:
+            self.ed_restore_inputs.setText(p)
+
+    def _pick_map(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "选择映射表", filter="映射表 (*.map);;所有文件 (*.*)")
+        if p:
+            self.ed_restore_map.setText(p)
+
+    def _log(self, msg: str) -> None:
+        self.log.append(msg)
+
+    # ------------------------------------------------------------ 构建配置
+
+    def _config_from_ui(self) -> RedactConfig:
+        cfg = RedactConfig()
+        cfg.strategy = self.cb_strategy.currentData() or "pseudonym"
+        cfg.mask_char = (self.ed_mask_char.text() or "＊").strip()[:1] or "＊"
+        cfg.recursive = self.ck_recursive.isChecked()
+        cfg.use_ocr = self.ck_ocr.isChecked()
+        cfg.clean_metadata = self.ck_meta.isChecked()
+        cfg.pdf_mode = self.cb_pdf_mode.currentData() or "clean"
+        # 0 表示自动（r73：按物理内存在 redact_pdf 选取 180/200/240），>0 手动覆盖
+        cfg.pdf_dpi = self.sp_pdf_dpi.value() or None
+        cfg.use_com = self.ck_com.isChecked()
+        # r90：GUI 用正向开关「处理 X 文件」，勾选=处理；
+        # 内部字段仍是 skip_*（默认 False = 处理）。
+        cfg.skip_images = not self.ck_process_images.isChecked()
+        cfg.skip_pdf = not self.ck_process_pdf.isChecked()
+        cfg.skip_ofd = not self.ck_process_ofd.isChecked()
+        cfg.use_ner = self.cb_ner.currentData() or "auto"
+        # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）
+        cfg.enabled = [t for t, ck in self.ck_types.items() if ck.isChecked()]
+        cfg.officer_names = [x.strip() for x in self.ed_officers.text().split(",") if x.strip()]
+        cfg.whitelist = [x.strip() for x in self.ed_whitelist.text().split(",") if x.strip()]
+        cfg.password = self.ed_password.text()
+        if cfg.strategy == "per_type":
+            cfg.per_type_strategy = {
+                "PERSON": "pseudonym",
+                "OFFICER_NAME": "pseudonym",
+                "ORG": "pseudonym",
+                "ADDRESS": "pseudonym",
+                "ID_CARD": "mask",
+                "OFFICER_ID": "mask",
+                "PHONE": "mask",
+                "BANK_CARD": "mask",
+                "USCC": "mask",
+                "CASE_NO": "mask",
+                "PLATE": "mask",
+                "EMAIL": "mask",
+            }
+        return cfg
+
+    # ------------------------------------------------------------ 执行
+
+    def _run(self) -> None:
+        if self._worker is not None:
+            return
+        inputs = [self.list_widget.item(i).text() for i in range(self.list_widget.count())]
+        if not inputs:
+            QMessageBox.information(self, "提示", "请先拖入或选择要脱敏的文件/文件夹")
+            return
+        cfg = self._config_from_ui()
+        self.btn_run.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.log.clear()
+        self.progress.setValue(0)
+        self.page_progress.setValue(0)
+        self.page_progress.setFormat("PDF 逐页进度（处理 PDF 时激活）")
+
+        def fn(log, progress, cancel, page_progress=None):
+            return pipeline.run(inputs, cfg, log=log, progress=progress,
+                               cancel=cancel, page_progress_callback=page_progress)
+
+        self._worker = Worker(fn)
+        self._worker.logLine.connect(self._log)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.pageProgress.connect(self._on_page_progress)
+        self._worker.finishedWith.connect(self._on_done)
+        self._worker.failed.connect(self._on_failed)
+        self._run_start = time.time()
+        self._worker.start()
+
+    def _cancel(self) -> None:
+        if self._worker is not None:
+            self._worker.cancel()
+            self.btn_cancel.setEnabled(False)
+            # r85：明确告知取消的语义——撤回未开始的任务、等运行中的文件完成，
+            # 而不是「点完立刻停」。pipeline 的第二检查点会尽快收尾。
+            self._log("已请求取消：撤回未开始的任务，等待运行中的文件处理完毕…")
+
+    def _clear_list(self) -> None:
+        """r85：清空列表的联动保护。
+
+        脱敏运行中清空列表只清除控件内容——已提交到管线的任务仍会处理完
+        （保证输出与映射表一致性，否则中途丢弃会产生半成品输出）。
+        900 文件场景下用户因此误以为「取消/清空都无效」，这里给出明确
+        二次确认与操作指引，避免困惑。
+        """
+        if self._worker is not None:
+            ret = QMessageBox.question(
+                self, "脱敏进行中",
+                "脱敏正在运行。清空列表不会停止已提交的任务\n"
+                "（为保证输出一致性，已开始的文件会处理完）。\n\n"
+                "如需停止，请点「取消」，未开始的文件会被撤回。\n"
+                "仍要清空列表吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if ret != QMessageBox.Yes:
+                return
+        self.list_widget.clear()
+
+    def _on_progress(self, done: int, total: int, name: str) -> None:
+        if total > 0:
+            self.progress.setValue(int(done * 100 / total))
+        _el = time.time() - getattr(self, "_run_start", time.time())
+        self.progress.setFormat(f"{done}/{total}  {name}  · {_el:.1f}s")
+
+    def _on_page_progress(self, done: int, total: int, note: str) -> None:
+        """r80：单 PDF 的逐页进度（仅在处理含 PDF 的输入时活动）。"""
+        if total > 0:
+            self.page_progress.setMaximum(total)
+            self.page_progress.setValue(done)
+        # 备注若含 % 会破坏 QProgressBar 格式串，先转义为 %% 占位
+        safe = (note or "").replace("%", "%%")
+        self.page_progress.setFormat(f"PDF 逐页 {done}/{total} · {safe}")
+
+    def _on_done(self, report) -> None:
+        self._worker = None
+        self.btn_run.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self.progress.setValue(100)
+        self.progress.setFormat("%p%")
+        self.page_progress.setValue(self.page_progress.maximum())
+        self.page_progress.setFormat("PDF 逐页进度（空闲）")
+        self._log("")
+        self._log(report.render())
+        self._show_summary(report)
+        elapsed = getattr(report, "elapsed", 0.0) or 0.0
+        _mm = int(elapsed // 60)
+        _ss = elapsed % 60
+        _tstr = f"{elapsed:.1f} 秒" if elapsed < 60 else f"{_mm} 分 {_ss:.1f} 秒"
+        QMessageBox.information(
+            self, "脱敏完成",
+            f"处理文件：{len(report.results)} 个（成功 {report.ok_count}）\n"
+            f"替换实体：{report.replaced_total} 处\n"
+            f"总耗时：{_tstr}\n\n"
+            f"映射表已保存在输出目录下，请按报告提示做人工复核。"
+        )
+
+    def _show_summary(self, report) -> None:
+        elapsed = getattr(report, "elapsed", 0.0) or 0.0
+        lines = [
+            f"处理文件：{len(report.results)} 个（成功 {report.ok_count}）",
+            f"替换实体：{report.replaced_total} 处 ｜ 耗时：{elapsed:.1f} 秒",
+        ]
+        if getattr(report, "stats", None):
+            top = sorted(report.stats.items(), key=lambda kv: -kv[1])[:6]
+            parts = [f"{ENTITY_LABELS.get(t, t)} {n}" for t, n in top]
+            lines.append("类型分布：" + "，".join(parts))
+        if getattr(report, "mapping_files", None):
+            lines.append(f"映射表：{len(report.mapping_files)} 个（请本机妥善保管）")
+        self.summary.setText("\n".join(lines))
+
+    def _on_failed(self, tb: str) -> None:
+        self._worker = None
+        self.btn_run.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self._log(tb)
+        QMessageBox.critical(self, "出错", "处理过程中出现异常，详见日志。")
+
+    # ------------------------------------------------------------ 还原
+
+    def _restore(self) -> None:
+        raw = self.ed_restore_inputs.text().strip()
+        mapping = self.ed_restore_map.text().strip()
+        if not raw or not mapping:
+            QMessageBox.information(self, "提示", "请填写待还原路径与映射表路径")
+            return
+        inputs = [p.strip() for p in raw.replace(";", "|").split("|") if p.strip()]
+        cfg = RedactConfig(password=self.ed_restore_pwd.text())
+        self.btn_restore.setEnabled(False)
+        try:
+            report = pipeline.run_restore(inputs, cfg, mapping, log=self.restore_log.append)
+            self.restore_log.append("")
+            self.restore_log.append(report.render())
+            QMessageBox.information(self, "完成", "还原结束，详见日志。")
+        except Exception as exc:
+            self.restore_log.append(traceback.format_exc())
+            QMessageBox.critical(self, "出错", str(exc))
+        finally:
+            self.btn_restore.setEnabled(True)
+
+
+# ---------------------------------------------------------------- 入口
+
+
+def launch() -> int:
+    app = QApplication.instance() or QApplication(sys.argv)
+    win = MainWindow()
+    win.show()
+    return app.exec()
