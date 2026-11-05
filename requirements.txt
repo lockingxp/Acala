@@ -1,0 +1,19 @@
+# ===== 核心依赖（必须）=====
+# 文档格式处理
+lxml>=4.9.0              # docx/xlsx 的 XML 处理，保留原格式
+openpyxl>=3.1.0          # xlsx 单元格定位辅助
+# PDF
+pypdfium2>=4.18.0        # PDF 文字坐标提取 + 扫描页渲染（BSD-3，避开 AGPL 的 PyMuPDF）
+pypdf>=3.17.0            # PDF 页面合并/覆盖层叠加（BSD-3）
+reportlab>=4.0.0         # 生成遮罩覆盖层（BSD）
+# 图片
+Pillow>=10.0.0           # 图片涂黑
+# 映射表加密
+cryptography>=41.0.0     # 映射表 AES-256-GCM 加密
+# 图形界面
+PySide6>=6.5.0           # GUI（LGPL）
+
+# ===== 可选 AI 组件（按需安装/按需下载，缺失不影响主流程）=====
+# 安装：pip install -r requirements-ai.txt
+# onnxruntime>=1.15.0              # 中文 NER 推理 + OCR 推理
+# rapidocr-onnxruntime>=1.3.0      # 扫描件/图片 OCR（Apache-2.0）

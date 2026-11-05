@@ -1,0 +1,63 @@
+# ---- r90 新增：版本控制忽略清单 ----
+# 说明：本仓库只跟踪**源码与文档**（约 1.4MB），
+# 模型（973M）、构建产物（1.8G）、虚拟环境（1.3G）一律不入库。
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 模型资产（随包分发，不进版本库）
+models/
+dist/models/
+dist/archive/models/
+
+# 构建产物
+build/
+dist/*.exe
+dist/*.zip
+dist/archive/
+dist/*.log
+dist/_dml_test/
+# 构建输出目录（PyInstaller --distpath 的临时目录，可能 1GB+）
+dist/_r90_build/
+dist/_r90_build_log.txt
+dist/_build*/
+# 各类一次性探针脚本目录
+dist/_r8*/
+dist/_r9*/
+
+# 离线 wheel 包（30MB+，随交付物分发，不进版本库）
+dist/_env_lock/wheels/
+dist/_env_lock/*.sha256
+dist/_env_lock/*.inventory.json
+dist/_env_lock/*.parts.json
+# 本轮探针脚本（一次性测量用，不入库）
+dist/_r8*.py
+dist/_r9*.py
+dist/_tmp*
+dist/*.png
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# 运行日志
+log/
+*.log
+
+# 临时与本地产物
+_tmp_*
+*.tmp

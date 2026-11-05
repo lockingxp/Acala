@@ -1,0 +1,193 @@
+"""
+「原文 <-> 假名」映射表 —— 跨文件一致性与可还原性的基础。
+
+设计：
+  * 一次批处理共用一个 MappingStore，因此同一案件文件夹内所有文件天然一致；
+    不同案件各跑一次 -> 各自独立，不会串号。
+  * key 是 (实体类型, 归一化原文)。归一化会吃掉空格、全角转半角、统一大写，
+    所以 "张  伟" 和 "张伟" 会映射到同一个假名。
+  * 落盘 AES-256-GCM 加密（scrypt 派生密钥）；没有 cryptography 或未设密码时
+    退化为明文并明确警告，绝不静默。
+  * 支持 --mapping 载入历史映射，实现「沿用历史编号」。
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .rules import build_loose_pattern
+from .textnorm import normalize_for_key, rebuild_with_blank_pattern
+
+MAGIC = "REDACT-MAP-1"
+SALT = b"redaction-tool-mapping-v1"
+
+
+def restore_text(text: str, mapping: "MappingStore") -> str:
+    """
+    把脱敏稿还原回原文。
+
+    难点：脱敏时替换串是按「原文空白模式」重建过的
+    （"张  伟" -> "李  洋"，两个空格被保留），所以直接用假名去匹配会失配。
+    这里同样用「允许字符间有空白」的宽松模式去匹配，
+    再按匹配到的实际文本重建原文 —— 于是 "李  洋" 会还原成 "张  伟"。
+    """
+    pairs = sorted(mapping.entries.items(), key=lambda kv: -len(kv[1]))
+    for (_etype, key), value in pairs:
+        if not value:
+            continue
+        pattern = build_loose_pattern(value)
+        text = pattern.sub(lambda m: rebuild_with_blank_pattern(m.group(0), key), text)
+    return text
+
+
+def _derive_key(password: str, salt: bytes) -> bytes:
+    """scrypt 派生 32 字节密钥。"""
+    try:
+        return hashlib.scrypt(
+            password.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1, dklen=32
+        )
+    except Exception:
+        # 极简兜底：迭代 PBKDF2
+        return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200000, 32)
+
+
+class MappingStore:
+    """原文 <-> 假名 的一致映射。"""
+
+    def __init__(self, password: str = ""):
+        self.password = password
+        self.entries: Dict[Tuple[str, str], str] = {}     # (type, key) -> 假名
+        self.order: List[Tuple[str, str]] = []
+        self._meta: Dict[str, str] = {}
+
+    # ------------------------------------------------------------ 查询/创建
+
+    def get(self, entity_type: str, original: str) -> Optional[str]:
+        return self.entries.get((entity_type, normalize_for_key(original)))
+
+    def get_or_create(
+        self,
+        entity_type: str,
+        original: str,
+        factory: Callable[[str, str, int], str],
+    ) -> str:
+        """
+        取已有假名，没有则生成并登记。
+        factory(entity_type, original_without_blanks, seq) -> 假名
+        """
+        key = (entity_type, normalize_for_key(original))
+        if key in self.entries:
+            return self.entries[key]
+        plain = "".join(ch for ch in original if not ch.isspace())
+        value = factory(entity_type, plain, len(self.order) + 1)
+        self.entries[key] = value
+        self.order.append(key)
+        return value
+
+    # ------------------------------------------------------------ 序列化
+
+    def to_plain_dict(self) -> dict:
+        return {
+            "magic": MAGIC,
+            "encrypted": False,
+            "pairs": [
+                {"type": t, "original": o, "pseudonym": v}
+                for (t, o), v in ((k, self.entries[k]) for k in self.order)
+            ],
+        }
+
+    def dumps(self) -> str:
+        data = self.to_plain_dict()
+        if self.password:
+            payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            blob = _encrypt(payload, self.password)
+            return MAGIC + "\n" + base64.b64encode(blob).decode("ascii")
+        return MAGIC + "\n" + json.dumps(data, ensure_ascii=False, indent=2)
+
+    def save(self, path: str) -> str:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        content = self.dumps()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return path
+
+    # ------------------------------------------------------------ 反序列化
+
+    @classmethod
+    def loads(cls, content: str, password: str = "") -> "MappingStore":
+        lines = content.split("\n", 1)
+        magic = lines[0].strip()
+        body = lines[1] if len(lines) > 1 else ""
+        if magic != MAGIC:
+            raise ValueError("映射表格式不正确")
+        if body.lstrip().startswith("{"):
+            data = json.loads(body)
+        else:
+            if not password:
+                raise ValueError("该映射表已加密，请用 --password 提供密码")
+            payload = _decrypt(base64.b64decode(body.strip()), password)
+            data = json.loads(payload.decode("utf-8"))
+        store = cls(password=password)
+        for item in data.get("pairs", []):
+            key = (item["type"], normalize_for_key(item["original"]))
+            store.entries[key] = item["pseudonym"]
+            store.order.append(key)
+        return store
+
+    @classmethod
+    def load(cls, path: str, password: str = "") -> "MappingStore":
+        with open(path, "r", encoding="utf-8") as fh:
+            return cls.loads(fh.read(), password)
+
+    # ------------------------------------------------------------ 统计
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def summary_by_type(self) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        for t, _ in self.order:
+            out[t] = out.get(t, 0) + 1
+        return out
+
+
+# ---------------------------------------------------------------- 加解密
+
+
+def _encrypt(payload: bytes, password: str) -> bytes:
+    """AES-256-GCM 加密，输出 nonce(12) + ciphertext。"""
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        key = _derive_key(password, SALT)
+        nonce = os.urandom(12)
+        return nonce + AESGCM(key).encrypt(nonce, payload, None)
+    except ImportError:
+        # 未装 cryptography：退化为密钥流混淆（弱保护，仅防误读）
+        key = _derive_key(password, SALT)
+        stream = _keystream(key, len(payload))
+        return b"XOR1" + bytes(a ^ b for a, b in zip(payload, stream))
+
+
+def _decrypt(blob: bytes, password: str) -> bytes:
+    if blob[:4] == b"XOR1":
+        key = _derive_key(password, SALT)
+        stream = _keystream(key, len(blob) - 4)
+        return bytes(a ^ b for a, b in zip(blob[4:], stream))
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    key = _derive_key(password, SALT)
+    return AESGCM(key).decrypt(blob[:12], blob[12:], None)
+
+
+def _keystream(key: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out += hashlib.sha256(key + counter.to_bytes(4, "big")).digest()
+        counter += 1
+    return bytes(out[:length])

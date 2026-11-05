@@ -1,0 +1,153 @@
+"""
+docx / wps(OOXML) 脱敏。
+
+覆盖：正文段落、表格（含嵌套表格）、**文本框**、页眉页脚、脚注尾注、批注、
+      修订残留文本（w:delText）、域代码（w:instrText）。
+做法：整个包里凡是含 w:t 的 XML 部件都过一遍，按「段落」分块、跨 run 拼接后识别。
+因为替换串等长，字体/加粗/颜色/表格边框全部原样保留。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import zipfile
+from typing import Callable, List
+
+from ..config import RedactConfig
+from .ooxml_text import process_xml
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_T = "{%s}t" % W
+_DEL = "{%s}delText" % W
+_INSTR = "{%s}instrText" % W
+_P = "{%s}p" % W
+
+TEXT_TAGS = (_T, _DEL, _INSTR)
+BLOCK_TAGS = (_P,)
+
+# 需要清空的文档属性标签（本地名）
+_META_LOCAL = {
+    "creator", "lastModifiedBy", "author", "Company", "Manager",
+    "company", "lastAuthor", "modifier",
+}
+
+
+def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
+                log: Callable[[str], None] | None = None) -> int:
+    """返回替换总数。"""
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+
+    total = 0
+    with zipfile.ZipFile(src, "r") as zin:
+        names = zin.namelist()
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for name in names:
+                info = zin.getinfo(name)
+                data = zin.read(name)
+                low = name.lower()
+
+                if low.endswith(".xml") and _looks_like_wordprocessingml(data):
+                    new_data, count = process_xml(data, TEXT_TAGS, BLOCK_TAGS, engine, mapping)
+                    data = new_data
+                    total += count
+                elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
+                    data = _clean_docprops(data)
+                elif low.endswith((".xml", ".rels")) and cfg.clean_metadata:
+                    data = _strip_comments_persons(data)
+
+                zout.writestr(info, data)
+    return total
+
+
+def _looks_like_wordprocessingml(data: bytes) -> bool:
+    """快速判断该 XML 是否含 wordprocessingml 文本节点（避免解析无关部件）。
+
+    收口：标准 `<w:t>`、无命名空间变体 `<t>`、`<w:t `（属性前）。"""
+    return (b"<w:t" in data[:20000] or b"<w:t" in data[-20000:]
+            or b"<w:t " in data
+            or b"<t>" in data[:20000] or b"<t>" in data[-20000:])
+
+
+def _clean_docprops(data: bytes) -> bytes:
+    """清空 docProps 里的作者/公司等隐私属性。"""
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        local = el.tag.rsplit("}", 1)[-1]
+        if local in _META_LOCAL and el.text:
+            el.text = ""
+            changed = True
+
+    if not changed:
+        return data
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _strip_comments_persons(data: bytes) -> bytes:
+    """去掉 commentsExtended 里的作者 initials/person id 等（尽力而为）。"""
+    if b"personId" not in data:
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        for attr in list(el.attrib.keys()):
+            local = attr.rsplit("}", 1)[-1]
+            if local in ("personId", "initials", "userId", "providerId"):
+                del el.attrib[attr]
+                changed = True
+    if not changed:
+        return data
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def is_docx_zip(path: str) -> bool:
+    """判断是不是 OOXML 的 zip 包（新版 .wps 也是）。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+    except Exception:
+        return False
+    if head[:2] != b"PK":
+        return False
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+    except Exception:
+        return False
+    return any(n.startswith("word/") for n in names) or any(
+        n.startswith("xl/") for n in names
+    )
+
+
+def list_text_parts(path: str) -> List[str]:
+    """列出包内含 w:t 的部件名（诊断用）。"""
+    out = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for name in zf.namelist():
+                if name.lower().endswith(".xml"):
+                    data = zf.read(name)
+                    if b"<w:t" in data:
+                        out.append(name)
+    except Exception:
+        pass
+    return out

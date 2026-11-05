@@ -1,0 +1,234 @@
+"""
+命令行入口。
+
+    main.py gui
+    main.py redact  -i <文件或文件夹> [-i ...] [选项]
+    main.py restore -i <文件或文件夹> -m <映射表> [-p 密码]
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from typing import List, Optional, Sequence
+
+from .config import ENTITY_LABELS, OPTIONAL_ENTITIES, RedactConfig
+from . import pipeline
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="执法案卷脱敏工具",
+        description="执法案卷批量脱敏：doc/docx/wps/PDF/xlsx/扫描件/图片，本地离线运行",
+    )
+    sub = p.add_subparsers(dest="cmd")
+
+    sub.add_parser("gui", help="启动图形界面（PySide6）")
+
+    w = sub.add_parser("web", help="启动网页界面（浏览器拖放，零额外依赖）")
+    w.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
+    w.add_argument("--port", type=int, default=8723, help="监听端口，默认 8723")
+    w.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
+
+    r = sub.add_parser("redact", help="执行脱敏")
+    r.add_argument("-i", "--input", action="append", required=True,
+                   help="待处理的文件或文件夹，可重复传入")
+    r.add_argument("-s", "--strategy", default="pseudonym",
+                   choices=["pseudonym", "mask", "per_type"],
+                   help="pseudonym=假名替换(默认)；mask=等长遮罩；per_type=按类型分别配置")
+    r.add_argument("-e", "--entities", default="",
+                   help="要脱敏的实体类型，逗号分隔。留空=默认(不含日期/金额/账号)")
+    r.add_argument("--all-entities", action="store_true",
+                   help="连日期/金额/账号一起脱敏（会让脱敏稿失去案情要素，慎用）")
+    r.add_argument("--mask-char", default="＊", help="遮罩字符，默认 ＊")
+    r.add_argument("--mask-keep-head", type=int, default=None,
+                   help="遮罩保留头部字符数（覆盖各类型默认）")
+    r.add_argument("--mask-keep-tail", type=int, default=None,
+                   help="遮罩保留尾部字符数（覆盖各类型默认；执法证号强制为 0）")
+    r.add_argument("--no-recursive", action="store_true", help="不递归子目录")
+    r.add_argument("--no-ocr", action="store_true", help="关闭 OCR（扫描件将跳过）")
+    r.add_argument("--skip-images", action="store_true",
+                   help="忽略图片文件（不对其做脱敏，适合只处理文书类）")
+    r.add_argument("--skip-pdf", action="store_true",
+                   help="忽略 PDF 文件（不对其做脱敏，适合只处理文书类）")
+    r.add_argument("--skip-ofd", action="store_true",
+                   help="跳过 OFD 文件（版式文档/电子公文；默认处理）")
+    r.add_argument("--ner", default="auto",
+                   help="中文 NER 档位（括号内为 r88 三案卷实测值）："
+                        "auto（自适应：按本机可用提交额度与 CPU 档次自动选，默认）/ "
+                        "dict（仅内置词典，实测最快，约 200MB）/ "
+                        "fast（固定词典+thulac，约 950MB，与仅词典逐实体等效）/ "
+                        "full（最高召回 +ONNX，实验档：慢 4.6 倍、人名零增益）/ "
+                        "onnx / thulac / off（仅规则层，零模型依赖但更慢），"
+                        "或组合写法如 dict+onnx+thulac（缺失后端自动跳过）")
+    r.add_argument("--use-com", action="store_true",
+                   help="doc 走本机已装的 WPS/Word 转换（更干净，但较慢）")
+    r.add_argument("--pdf-mode", default="clean", choices=["clean", "raster", "overlay"],
+                   help="PDF 处理模式：clean=真清洗，删除原文本绘制指令并重绘"
+                        "脱敏文本（默认，底层不留原文）；raster=整页光栅化像素级"
+                        "涂黑（最彻底、不可逆、体积大）；overlay=仅覆盖层遮罩"
+                        "（保留原始矢量文本层，但底层文本仍在）")
+    r.add_argument("--pdf-dpi", type=int, default=None,
+                   help="光栅化模式分辨率；留空则按物理内存自动选择 180/200/240（r73，推荐）")
+    r.add_argument("--officers", default="",
+                   help="执法人员姓名，逗号分隔；这些姓名在任何位置都强制脱敏")
+    r.add_argument("--whitelist", default="", help="白名单词，逗号分隔，不脱敏")
+    r.add_argument("-p", "--password", default="", help="映射表加密密码，可留空")
+
+    s = sub.add_parser("restore", help="按映射表还原（仅供内部核对）")
+    s.add_argument("-i", "--input", action="append", required=True)
+    s.add_argument("-m", "--mapping", required=True)
+    s.add_argument("-p", "--password", default="")
+
+    a = sub.add_parser("audit", help="审计脱敏输出：核验原文敏感串是否残留（r77）")
+    a.add_argument("-i", "--input", required=True,
+                   help="脱敏输出所在的根目录（含 *_脱敏 文件 + 脱敏映射表.map）")
+    a.add_argument("--password", default="",
+                   help="映射表口令（若加密）")
+    a.add_argument("--whitelist", default="",
+                   help="额外白名单词，逗号分隔（如 县人民法院）")
+    a.add_argument("--no-run", action="store_true",
+                   help="审计已有 *_脱敏 输出（不重跑脱敏）")
+    a.add_argument("--out", default="",
+                   help="文本报告输出路径")
+    a.add_argument("--json-out", default="",
+                   help="JSON 报告输出路径")
+    a.add_argument("--title", default="执法案卷脱敏审计报告",
+                   help="报告标题")
+
+    from .config import DEFAULT_ENABLED
+
+    sub.add_parser("types", help="列出所有实体类型")
+    return p
+
+
+def _parse_entities(text: str, include_all: bool) -> List[str]:
+    from .config import DEFAULT_ENABLED, OPTIONAL_ENTITIES
+
+    if text.strip():
+        wanted = [x.strip().upper() for x in text.split(",") if x.strip()]
+        unknown = [w for w in wanted if w not in ENTITY_LABELS]
+        if unknown:
+            print("未知的实体类型：%s" % ", ".join(unknown), file=sys.stderr)
+            print("可用类型：%s" % ", ".join(ENTITY_LABELS), file=sys.stderr)
+            raise SystemExit(2)
+        return wanted
+    if include_all:
+        return list(ENTITY_LABELS.keys())
+    return list(DEFAULT_ENABLED)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.cmd:
+        # 双击 exe（不带参数）默认打开图形界面；与 main.py 文档约定一致。
+        from .gui import launch
+
+        return launch()
+
+    if args.cmd == "types":
+        from .config import DEFAULT_ENABLED as _DEF
+
+        print("%-16s %s" % ("类型", "说明"))
+        for k, v in ENTITY_LABELS.items():
+            mark = "" if k in _DEF else "  (默认关闭)"
+            print("%-16s %s%s" % (k, v, mark))
+        return 0
+
+    if args.cmd == "gui":
+        from .gui import launch
+
+        return launch()
+
+    if args.cmd == "web":
+        from .webgui import launch_web
+
+        launch_web(host=args.host, port=args.port, open_browser=not args.no_browser)
+        return 0
+
+    if args.cmd == "restore":
+        return _run_restore(args)
+
+    if args.cmd == "redact":
+        # 让 stdout 支持中文（Windows 控制台）
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        return _run_redact(args)
+
+    if args.cmd == "audit":
+        from .audit import main as _audit_main
+
+        return _audit_main(argv[1:])
+
+    parser.print_help()
+    return 1
+
+
+def _run_redact(args) -> int:
+    cfg = RedactConfig()
+    cfg.strategy = args.strategy
+    cfg.enabled = _parse_entities(args.entities, args.all_entities)
+    cfg.mask_char = (args.mask_char or "＊")[:1] or "＊"
+    cfg.mask_keep_head = args.mask_keep_head
+    cfg.mask_keep_tail = args.mask_keep_tail
+    cfg.recursive = not args.no_recursive
+    cfg.use_ocr = not args.no_ocr
+    cfg.skip_images = args.skip_images
+    cfg.skip_pdf = args.skip_pdf
+    cfg.skip_ofd = args.skip_ofd
+    cfg.use_ner = args.ner
+    cfg.use_com = args.use_com
+    cfg.pdf_mode = args.pdf_mode
+    cfg.pdf_dpi = args.pdf_dpi
+    cfg.officer_names = [x.strip() for x in args.officers.split(",") if x.strip()]
+    cfg.whitelist = [x.strip() for x in args.whitelist.split(",") if x.strip()]
+    cfg.password = args.password
+
+    # 执法证号：无论怎么配，尾部一律不保留
+    if cfg.mask_keep_tail is not None:
+        from .config import MASK_KEEP
+
+        MASK_KEEP["OFFICER_ID"] = (0, min(cfg.mask_keep_tail, 0))
+
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+
+    def progress(done: int, total: int, name: str) -> None:
+        print(f"  进度 {done}/{total} {name}", flush=True)
+
+    def page_progress(done: int, total: int, note: str) -> None:
+        print(f"    [页 {done}/{total}] {note}", flush=True)
+
+    report = pipeline.run(args.input, cfg, log=log, progress=progress,
+                          page_progress_callback=page_progress)
+    print()
+    print(report.render())
+    return 0 if report.ok_count > 0 or not report.results else 1
+
+
+def _run_restore(args) -> int:
+    cfg = RedactConfig(password=args.password)
+
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+
+    try:
+        report = pipeline.run_restore(args.input, cfg, args.mapping, log=log)
+    except Exception as exc:
+        print(f"还原失败：{exc}", file=sys.stderr)
+        return 1
+    print()
+    print(report.render())
+    return 0
+
+
+if __name__ == "__main__":
+    # 支持 `python -m redact.cli redact -i …` 直接运行（与 `python main.py …` 等效）。
+    # 此前缺本守卫，-m 调用会静默 exit 0，用户误以为执行成功。
+    sys.exit(main())

@@ -1,0 +1,862 @@
+"""
+识别仲裁 + 假名/遮罩生成 —— 工具的大脑。
+
+流程：
+    原文 -> FoldedText（空白折叠）
+        -> 规则候选（含校验位过滤）
+        -> NER 候选（可选）
+        -> 仲裁去重（优先级 + 长度贪心）
+        -> 查/建映射（跨文件一致）
+        -> 按原有空白模式重建替换串（等长，版式不变）
+"""
+
+from __future__ import annotations
+
+import re
+from bisect import bisect_right
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from .config import RedactConfig
+from .dictionary import (
+    ADDR_TAIL,
+    ADMIN_LEVELS,
+    COMPOUND_SURNAMES,
+    DEFAULT_WHITELIST,
+    FAKE_SURNAMES,
+    GIVEN_CHARS_1,
+    GIVEN_WORDS_2,
+    NAME_DOT,
+    ORG_SUFFIXES,
+)
+from .textnorm import (
+    FoldedText,
+    is_blank,
+    rebuild_with_blank_pattern,
+    strip_separators,
+)
+from .rules import is_plausible_person_name
+
+_USCC_CHARSET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+_USCC_WEIGHTS = [1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28]
+_ID_WEIGHTS = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
+_ID_CHECK = "10X98765432"
+
+# 机构后缀按长度降序预排序（第54轮性能优化）：_org 假名生成每次调用都
+# sorted(ORG_SUFFIXES) 71 项（865 次/篇 ⇒ 865 次重复排序 + 逐后缀 endswith
+# 链）。模块级排序一次，调用处零排序开销，长后缀优先匹配的语义不变。
+# 进一步按尾字分桶：plain 以 s 结尾 ⇒ s[-1] == plain[-1]，桶内保持长度
+# 降序（多字后缀先于同尾单字后缀），与全表遍历的最早长匹配完全等价。
+_ORG_SUFFIXES_BY_LEN = tuple(sorted(ORG_SUFFIXES, key=len, reverse=True))
+_ORG_SUFFIX_BY_TAIL: dict = {}
+for _s in _ORG_SUFFIXES_BY_LEN:
+    _ORG_SUFFIX_BY_TAIL.setdefault(_s[-1], []).append(_s)
+_ORG_SUFFIX_BY_TAIL = {k: tuple(v) for k, v in _ORG_SUFFIX_BY_TAIL.items()}
+
+
+# ---------------------------------------------------------------- 数据结构
+
+
+@dataclass
+class Span:
+    """折叠文本上的一个待脱敏区间。"""
+
+    f_start: int
+    f_end: int
+    type: str
+    text: str          # 折叠后的原文（含 SEP）
+    replacement: str   # 与 text 等长的替换串
+    source: str = ""
+    score: float = 0.0
+
+    @property
+    def plain(self) -> str:
+        """去空白后的原文。"""
+        return re.sub(r"[\x00\s]", "", self.text)
+
+
+@dataclass
+class Candidate:
+    type: str
+    start: int
+    end: int
+    score: float
+    source: str
+
+
+# ---------------------------------------------------------------- 假名生成
+
+# 案号/文书编号假名的占位字（天干地支）：逐字等长替换机关代字与类别词。
+_CASE_FAKE_CHARS = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
+# 案号骨架虚词（号/字/第）零辨别力、决定文体可读性，保留不换。
+_CASE_KEEP = frozenset("号字第")
+
+
+class PseudonymGenerator:
+    """
+    生成与原文**等长**、且不残留原文特征的假名。
+
+    等长是硬要求：
+      * docx/xlsx 里等长 -> 版式不跳；
+      * .doc 二进制里等长 -> 字节数不变，不破坏 OLE 结构。
+    """
+
+    def __init__(self, seed: int = 20261031):
+        # seed 仅保留作向后兼容的接口参数；假名现已改为「纯 seq 算术」生成，
+        # 完全确定（同输入必得同输出），无需随机源——既去掉每调用的 Random
+        # 对象分配，又让跨文件映射表天然可复现（零随机漂移）。
+        self._used: set = set()
+        self._counter = 0
+
+    # ------------------------------------------------------------ 对外
+
+    def generate(self, entity_type: str, plain: str, seq: int) -> str:
+        """plain 为去空白后的原文；返回等长假名（最多重试 12 次避免撞车）。"""
+        for attempt in range(12):
+            value = self._build(entity_type, plain, seq + attempt * 17)
+            if len(value) != len(plain):
+                value = self._fit(value, len(plain))
+            if value not in self._used and value != plain:
+                self._used.add(value)
+                return value
+        # 兜底：全掩码，绝不留原文
+        return self._fit("", len(plain))
+
+    # ------------------------------------------------------------ 分发
+
+    def _build(self, entity_type: str, plain: str, seq: int) -> str:
+        if entity_type in ("PERSON", "OFFICER_NAME"):
+            return self._person(plain, seq)
+        if entity_type == "ID_CARD":
+            return self._fake_id(plain, seq)
+        if entity_type == "OFFICER_ID":
+            return self._officer_id(plain, seq)
+        if entity_type == "PHONE":
+            return self._phone(plain, seq)
+        if entity_type == "USCC":
+            return self._fake_uscc(plain, seq)
+        if entity_type in ("BANK_CARD", "ACCOUNT"):
+            return self._fake_luhn(plain, seq)
+        if entity_type in ("CASE_NO", "DOC_NO", "PROPERTY_CERT"):
+            return self._case_no(plain, seq)
+        if entity_type == "SOCIAL":
+            return self._social(plain, seq)
+        if entity_type == "PLATE":
+            return self._plate(plain, seq)
+        if entity_type == "COORD":
+            return self._coord(plain, seq)
+        if entity_type == "EMAIL":
+            return self._email(plain, seq)
+        if entity_type == "ADDRESS":
+            return self._address(plain, seq)
+        if entity_type == "ORG":
+            return self._org(plain, seq)
+        if entity_type == "DATE":
+            return self._date(plain, seq)
+        if entity_type == "AMOUNT":
+            return self._amount(plain, seq)
+        return self._generic(plain, seq)
+
+    # ------------------------------------------------------------ 各类生成
+
+    def _person(self, plain: str, seq: int) -> str:
+        """中文人名等长假名：保留 · 结构，长度严格对齐。"""
+        if NAME_DOT in plain:
+            segs = plain.split(NAME_DOT)
+            return NAME_DOT.join(
+                self._person_seg(s, seq + i * 31) for i, s in enumerate(segs)
+            )
+        return self._person_seg(plain, seq)
+
+    def _person_seg(self, seg: str, seq: int) -> str:
+        n = len(seg)
+        if n <= 1:
+            return GIVEN_CHARS_1[(seq * 7) % len(GIVEN_CHARS_1)]
+        # 复姓优先
+        if n >= 4 and seg[:2] in COMPOUND_SURNAMES:
+            surname = COMPOUND_SURNAMES[(seq * 5) % len(COMPOUND_SURNAMES)][:2]
+        else:
+            surname = FAKE_SURNAMES[(seq * 3) % len(FAKE_SURNAMES)]
+        rest = n - len(surname)
+        if rest <= 0:
+            return seg  # 长度对不上，交回上层 fit
+        if rest == 1:
+            given = GIVEN_CHARS_1[(seq * 11) % len(GIVEN_CHARS_1)]
+        elif rest == 2:
+            given = GIVEN_WORDS_2[(seq * 7) % len(GIVEN_WORDS_2)]
+        else:
+            given = "".join(
+                GIVEN_CHARS_1[(seq * 13 + i * 5) % len(GIVEN_CHARS_1)]
+                for i in range(rest)
+            )
+        return surname + given
+
+    def _digits(self, n: int, seq: int, first_nonzero: bool = True) -> str:
+        if n <= 0:
+            return ""
+        # 确定性数字串：用 32 位整型混合哈希（无随机源）把 (seq, 位序) 雪崩式映射为
+        # 十进制位。不同 seq 几乎必得不同串、输出空间约 10^n，远大于 retry 窗口与
+        # 单文档实体数，故本生成器输出近乎不重复（残余碰撞由 generate 的 _used 兜底）。
+        out = []
+        for i in range(n):
+            h = (seq * 0x9E3779B1 + i * 0x85EBCA77 + 0x165667B1) & 0xFFFFFFFF
+            h ^= h >> 13
+            h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+            h ^= h >> 16
+            out.append(str(h % 10))
+        if first_nonzero and out[0] == "0":
+            out[0] = str(1 + (seq % 8))
+        return "".join(out)
+
+    def _fake_id(self, plain: str, seq: int) -> str:
+        """生成校验位合法的假身份证号（长度与原串一致）。"""
+        n = len(plain)
+        if n == 18:
+            # 6 位地区码 + 8 位生日 + 3 位顺序码
+            head = self._digits(6, seq + 1)
+            year = "19" + str(60 + (seq % 40))
+            month = f"{(seq % 12) + 1:02d}"
+            day = f"{(seq % 28) + 1:02d}"
+            seq3 = self._digits(3, seq + 5, first_nonzero=False)
+            body = head + year + month + day + seq3
+            total = sum(int(body[i]) * _ID_WEIGHTS[i] for i in range(17))
+            return body + _ID_CHECK[total % 11]
+        return self._digits(n, seq)
+
+    def _officer_id(self, plain: str, seq: int) -> str:
+        """
+        执法证号假名：等长确定性数字串。
+        硬性要求 —— 尾部 2 位不得与原文相同，生成后显式校验，撞了就换（换种子重试）。
+        """
+        n = len(plain)
+        for attempt in range(20):
+            seed = (seq + attempt * 101) % 10000
+            value = self._digits(n, seq * 1000 + seed, first_nonzero=False)
+            if n >= 2 and value[-2:] == plain[-2:]:
+                continue
+            return value
+        # 极端兜底
+        value = list(self._digits(n, seq + 7777))
+        if n >= 2:
+            value[-1] = str((int(plain[-1]) + 5) % 10)
+            value[-2] = str((int(plain[-2]) + 3) % 10)
+        return "".join(value)
+
+    def _phone(self, plain: str, seq: int) -> str:
+        n = len(plain)
+        if n == 11 and plain.startswith("1"):
+            return "1" + self._digits(10, seq + 3, first_nonzero=False)
+        return self._digits(n, seq)
+
+    def _fake_uscc(self, plain: str, seq: int) -> str:
+        n = len(plain)
+        if n != 18:
+            return self._digits(n, seq)
+        # 纯确定性（去掉随机源）：第 9 位起的机构代码位按 (seq, 位置) 算术选取，
+        # 校验位由 body 推导，恒为合法 GB32100 校验值。输出形态与原随机版一致。
+        head = "9" + "1239"[seq % 4]
+        body = head
+        for k in range(6):
+            body += str((seq * 13 + k * 5 + 3) % 10)
+        tail_base = len(_USCC_CHARSET) - 10
+        for k in range(9):
+            body += _USCC_CHARSET[10 + ((seq * 7 + k * 3 + k) % tail_base)]
+        total = sum(_USCC_CHARSET.find(body[i]) * _USCC_WEIGHTS[i] for i in range(17))
+        rem = 31 - (total % 31)
+        return body + _USCC_CHARSET[rem % 31]
+
+    def _fake_luhn(self, plain: str, seq: int) -> str:
+        """生成 Luhn 校验合法的假卡号，长度与原串一致（纯确定性）。"""
+        n = len(plain)
+        if n < 13:
+            return self._digits(n, seq)
+        # 确定性 body：首位 6（卡 bin 形态），其余位按 (seq, 位置) 算术推导；
+        # 校验位由 Luhn 算法计算得到，恒合法。无需随机源。
+        body = "6"
+        for k in range(n - 2):
+            body += str((seq * 13 + k * 5 + 7) % 10)
+        digits = [int(c) for c in body]
+        total, parity = 0, (n - 1) % 2
+        for i, d in enumerate(digits):
+            if i % 2 == parity:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        check = (10 - (total % 10)) % 10
+        return body + str(check)
+
+    def _case_no(self, plain: str, seq: int) -> str:
+        """案号：保留结构（括号/〔〕/年份/号），汉字与数字位皆替换（年份 20xx 保留）。
+
+        机关代字（如「烟蓬农」=烟台市蓬莱区农业农村局）是强准标识符：
+        同机关、同年、同案件类别的序号空间很小，只换序号仍可能定位到具体案件
+        （NIST SP 800-188 准标识符组合重识别）。故 CJK 字符一律替换为占位字
+        （类别词如「罚/责改」无法与机关可靠切分，且组合仍具辨别力，一并替换）。
+        天干地支作占位字：明显是假名、不与真实机关代字混淆，且逐字等长保版式。
+        """
+        out = []
+        i = 0
+        while i < len(plain):
+            ch = plain[i]
+            if ch.isdigit():
+                j = i
+                while j < len(plain) and plain[j].isdigit():
+                    j += 1
+                seg = plain[i:j]
+                if len(seg) == 4 and seg.startswith("20"):
+                    out.append(seg)          # 年份不属于敏感信息，保留
+                else:
+                    out.append(self._digits(len(seg), seq + i))
+                i = j
+            elif "一" <= ch <= "龥":
+                if ch in _CASE_KEEP:
+                    out.append(ch)          # 号/字/第：骨架虚词，保留
+                else:
+                    out.append(_CASE_FAKE_CHARS[(seq + i) % len(_CASE_FAKE_CHARS)])
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+
+    def _social(self, plain: str, seq: int) -> str:
+        """社交通信账号：字母位换字母、数字位换数字、_-/ 结构保留，等长。
+
+        微信号/QQ 等账号没有公开的校验算法，保留「形态像账号」即可；
+        首字符若原为字母则仍为字母（微信 ID 必须字母起头，保持可读形态）。
+        """
+        out = []
+        for i, ch in enumerate(plain):
+            if ch.isdigit():
+                out.append(self._digits(1, seq + i, first_nonzero=False))
+            elif "a" <= ch <= "z":
+                out.append(chr(ord("a") + (seq + i) % 26))
+            elif "A" <= ch <= "Z":
+                out.append(chr(ord("A") + (seq + i) % 26))
+            else:
+                out.append(ch)          # _ - 等结构字符保留
+        return "".join(out)
+
+    def _plate(self, plain: str, seq: int) -> str:
+        out = []
+        for i, ch in enumerate(plain):
+            if ch.isdigit():
+                out.append(self._digits(1, seq + i, first_nonzero=False))
+            elif "A" <= ch <= "Z":
+                out.append(chr(ord("A") + (seq + i) % 26))
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    def _coord(self, plain: str, seq: int) -> str:
+        """经纬度假名：保留北纬/东经等标注、分隔符与整数度，小数位全换。
+
+        整数度保留的理由：度级精度约 100km，不足以定位个人，且若整数位也
+        乱数需按纬 0-90 / 经 0-180 夹取，否则假坐标出界反而破坏「看起来像
+        坐标」的版式可信度。小数位（百米级以下定位能力）全部替换 ——
+        行踪轨迹不可复现，而形态保真。中文标注（北纬/东经/南纬/西经/度/°）
+        属方向/单位词，不构成定位信息，保留。
+        """
+        out = []
+        i = 0
+        n = len(plain)
+        while i < n:
+            ch = plain[i]
+            if ch.isdigit():
+                j = i
+                while j < n and plain[j].isdigit():
+                    j += 1
+                # 小数部分 = 紧跟「.」之后的数字段；整数段保留
+                if i > 0 and plain[i - 1] == ".":
+                    out.append(self._digits(j - i, seq + i, first_nonzero=False))
+                else:
+                    out.append(plain[i:j])
+                i = j
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+
+    def _email(self, plain: str, seq: int) -> str:
+        """邮箱：保留 @ 与 . 结构，字母数字位替换，长度对齐。"""
+        out = []
+        for i, ch in enumerate(plain):
+            if ch in "@._-+" or ch.isspace():
+                out.append(ch)
+            elif ch.isdigit():
+                out.append(self._digits(1, seq + i, first_nonzero=False))
+            else:
+                out.append(chr(ord("a") + (seq + i) % 26))
+        return "".join(out)
+
+    def _address(self, plain: str, seq: int) -> str:
+        """地址假名：保留结构词，内容字等长「某」化。
+
+        用「结构词」定义版式骨架：行政区划层级字（省/市/区/县/镇/乡/街道/村/社区/
+        馆/寨/组/队/路/街/巷/大道/胡同/工业园区/开发区/旗）和门牌字（号/栋/幢/单元/
+        室/楼/层/户/院/排/间）。骨架词原样保留，其余字逐字替换为「某」，保证
+        等长（docx/.doc 版式不跳）。
+
+        例：山东省烟台市蓬莱区大辛店镇辛店一村西 -> 某某省某某市某某区大辛店镇辛店一村西
+            幸福花园3栋2单元101室            -> 某某某某某栋某单元某某某室
+            钟楼北路1号                     -> 钟某北路某号
+            朝阳路                          -> 朝某路
+        """
+        return _mask_structure_plain(plain)
+
+    def _org(self, plain: str, seq: int) -> str:
+        """机构假名：保留结构词（后缀/密钥层级），内容字等长「某」化。
+
+        例：烟台市蓬莱区市场监督管理局 -> 某市某区市场监督管理局
+            XX农业科技有限公司        -> 某某有限公司
+            山东省曲阜市尔福农药厂     -> 某省某市某尔福农业厂? 需 star
+        """
+        return _mask_structure_plain(plain)
+
+    def _date(self, plain: str, seq: int) -> str:
+        """日期：保持 年/月/日 结构，数字位替换。"""
+        return re.sub(r"\d", lambda m: str((int(m.group(0)) + 3 + seq) % 10), plain)
+
+    def _amount(self, plain: str, seq: int) -> str:
+        """金额：保持格式（货币符号、千分位、单位），数字位替换。"""
+        return re.sub(r"\d", lambda m: str((int(m.group(0)) + 1 + seq) % 10), plain)
+
+    def _generic(self, plain: str, seq: int) -> str:
+        """通用：非空白字符一律替换为掩码，绝不留原文。"""
+        return "".join("＊" if not is_blank(ch) else ch for ch in plain)
+
+    @staticmethod
+    def _fit(value: str, n: int, pad: str = "＊") -> str:
+        """长度对齐：不足补 pad，超长截断。"""
+        if len(value) == n:
+            return value
+        if len(value) < n:
+            return value + pad * (n - len(value))
+        return value[:n]
+
+
+# ---------------------------------------------------------------- 重分类
+
+# 借鉴 pii.engineer 的 8 阶段后处理管线（reclassify 阶段）：
+# NER（统计模型）常把整串数字标识符误标为人名/机构等软类型；
+# 若命中整体恰好通过结构化校验，则说明它其实是强类型，应重分类
+# 并升为规则级置信度（校验位验证的精度远高于任何统计模型）。
+
+
+def _reclassify_structured(text: str) -> Optional[str]:
+    """NER 命中整体通过结构化校验时，返回应重分类到的强类型；否则返回 None。"""
+    from . import rules
+
+    plain = strip_separators(text)
+    if not plain:
+        return None
+    # 身份证：18 位（17 数字 + 校验位），GB11643 全格式 + 校验位
+    if len(plain) == 18 and re.fullmatch(r"[\dXx]{18}", plain) \
+            and rules.is_valid_id_card(plain):
+        return "ID_CARD"
+    # 统一社会信用代码：18 位，GB32100 校验
+    if len(plain) == 18 and rules.is_valid_uscc(plain):
+        return "USCC"
+    # 银行卡：13~23 位纯数字，Luhn 校验
+    if re.fullmatch(r"\d{13,23}", plain) and rules.luhn_ok(plain):
+        return "BANK_CARD"
+    return None
+
+
+# 强结构类型：格式固定、内容确定，里面不可能藏人名。
+# NER 分层扫描时这些区间可整段跳过（省掉昂贵的分词算力）。
+_STRONG_STRUCTURED_TYPES = frozenset({
+    "ID_CARD", "USCC", "PHONE", "EMAIL", "BANK_CARD", "ACCOUNT",
+    "PLATE", "CASE_NO", "PASSPORT", "OFFICER_ID", "URL", "IP_ADDR", "DOC_NO",
+})
+
+# 上下文置信度增强（r58，借鉴 Presidio ContextAwareEnhancer 思路）：
+# 候选实体前后窗口内若出现与其类型「配套」的标签词（如人名旁有「姓名：」、
+# 身份证旁有「身份证号」），则提分。设计要点：
+#   · 仅按「类型→标签词」严格匹配，不匹配的上下文绝不提分 → 不会误抬 FP；
+#   · 只提分、不降分 → 候选集合不变、arbitrate 的去重结果不变
+#     → spans_diff 必然零漂移（已验证）；仅把 legit 实体抬出「低置信复核」桶，
+#     净化人工复核列表（现每个 NER 人名 0.65~0.75 都低于 0.8 阈值被刷屏）。
+#   · ORG/ADDRESS 等宽类型故意不配「单位/地址」这类极易误触发的泛词，
+#     只用其强专属标签（如统一社会信用代码之于 USCC），避免连锁误提。
+_CONTEXT_LABELS: Dict[str, Tuple[str, ...]] = {
+    "ID_CARD": ("身份证", "证件号", "证号", "身份證"),
+    "OFFICER_ID": ("执法证号", "执法证件号", "警号", "工作证号"),
+    "PHONE": ("电话", "手机", "联系电话", "手机号码", "手机号", "号码"),
+    "PERSON": ("姓名", "当事人", "嫌疑人", "被处罚人", "被执行人", "法定代表人",
+               "负责人", "联系人", "户主", "买受人", "姓名：", "姓名:"),
+    "OFFICER_NAME": ("执法人员", "办案人", "调查人", "询问人", "记录人", "检查人"),
+    "ADDRESS": ("地址", "住址", "住所地", "住所", "户籍地", "居住地", "现住"),
+    "USCC": ("统一社会信用代码", "信用代码", "税号", "纳税人识别号"),
+    "BANK_CARD": ("银行卡", "卡号", "账号", "银行账号", "卡"),
+    "ACCOUNT": ("账号", "账户", "银行账号", "开户"),
+    "EMAIL": ("邮箱", "电子邮件", "邮件"),
+    "PLATE": ("车牌", "号牌"),
+    "PASSPORT": ("护照", "通行证"),
+    "CASE_NO": ("案号", "案号：", "案号:"),
+    "DOC_NO": ("文书号", "编号", "证据编号", "登记号"),
+}
+_CONTEXT_WINDOW = 12   # 候选边界向两侧延展的字符数（folded 空间）
+
+
+# 假名结构词：地址/机构假名中保留的成分——只保留“类别/层级/位置”字
+# （“卖什么”不保护，“属哪类”才保护）：
+#   · 行政区划层级 + 门牌建筑字（地址结构）
+#   · 机构类别词（局/所/站/中心/单位/公司/合作社…）
+# 保留结构词后，假名仍“像地址、像机构”（某某省某某市某某公司），
+# 内容字逐字替换为「某」，长度严格 1:1，版式不跳。
+_ORG_TYPE_WORDS = frozenset({
+    "局", "所", "厅", "院", "校", "厂", "场", "站", "中心", "单位",
+    "公司", "合作社", "联合社", "集团", "大学", "学院", "学校", "医院",
+})
+
+# 按长度降序排列：`|`  Alternation 在每一匹配位置先试长的，
+# 保证「工业园区」先于「区」、「市政府」先于「市」。
+_STRUCTURE_TOKENS = tuple(sorted(
+    set(list(ADMIN_LEVELS) + list(ADDR_TAIL) + list(ORG_SUFFIXES)
+        + list(_ORG_TYPE_WORDS)),
+    key=len, reverse=True,
+))
+# 短 token 可被完整包含在长 token 中（「街」⊂「街道」、「区」⊂「行政区划」），
+# 所有字符 take 取并集，覆盖即保留。
+_STRUCTURE_RE = re.compile("|".join(re.escape(t) for t in _STRUCTURE_TOKENS))
+
+
+def _mask_structure_plain(plain: str) -> str:
+    """地址/机构假名：保留原文结构词（省/市/区/村/路/街/号/栋/单元/室/有限公司…），
+    非结构词逐字替换为「某」，等长，不改版式。
+
+    所有原文中的内容字（地名/名/号）一律变成「某」，结构词原样保留——
+    此时只泄露「第几级行政/门牌/机构类型」这种零定位力信息，
+    不泄露任何具体名称、编号。
+
+    若原文本身就全由结构词组成（如「农民专业合作社」），
+    则为保障「绝不留原文」，统一全「某」掩码。
+    """
+    keep = [False] * len(plain)
+    for m in _STRUCTURE_RE.finditer(plain):
+        for k in range(m.start(), m.end()):
+            keep[k] = True
+    masked = "".join(plain[k] if keep[k] else "某" for k in range(len(plain)))
+    if masked == plain:                      # 没有内容字可脱敏 → 全「某」
+        return "某" * len(plain)
+    return masked
+
+
+# ---------------------------------------------------------------- 识别引擎
+
+
+class RedactionEngine:
+    """统筹规则与 NER，产出最终脱敏区间。"""
+
+    def __init__(self, cfg: RedactConfig, ner=None, logger=None):
+        self.cfg = cfg
+        self.ner = ner
+        self.logger = logger
+        self.pseudo = PseudonymGenerator()
+        self.stats: Dict[str, int] = {}
+        # 每类命中的 (原文, 替换值, 来源, 置信度)——来源+置信度构成
+        # Presidio「decision process」式的最小审计依据链
+        self.detected: Dict[str, List[Tuple[str, str, str, float]]] = {}
+        self.review: Dict[str, List[Tuple[str, str, float, str]]] = {}
+        # r86：疑似敏感信息（校验位不过的身份证号等）——只记清单、不替换。
+        # 与 review 桶的区别：review 桶是「已替换但置信度低」，本桶是
+        # 「未替换、待人工判断」，对应业界「校验失败降级为疑似」的实践。
+        self.suspect: Dict[str, List[Tuple[str, float]]] = {}
+        # 候选分析结果缓存：批量文书里抬头/落款/固定段落常整段重复，
+        # 同一段文本的识别结果是确定的（工程实践：可缓存重复计算）。
+        # 只缓存「候选集合」，替换值仍由映射表逐次生成，保证映射表完整。
+        self._cand_cache: "OrderedDict[str, List[Candidate]]" = OrderedDict()
+        self._cand_cache_max = 32
+        # 白名单合并表（默认 + 用户自定义），构造时算一次
+        self._whitelist_all = tuple(DEFAULT_WHITELIST) + tuple(self.cfg.whitelist or ())
+
+    def _log(self, msg: str) -> None:
+        if self.logger:
+            self.logger(msg)
+
+    # ------------------------------------------------------------ 候选收集
+
+    def candidates(self, folded: FoldedText) -> List[Candidate]:
+        """识别候选实体（带 LRU 缓存：同一段文本的识别结果确定可复用）。"""
+        key = folded.folded
+        cache = self._cand_cache
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit
+        result = self._candidates_uncached(folded)
+        cache[key] = result
+        if len(cache) > self._cand_cache_max:
+            cache.popitem(last=False)
+        return result
+
+    def _candidates_uncached(self, folded: FoldedText) -> List[Candidate]:
+        from . import rules
+
+        out: List[Candidate] = []
+
+        # 1) 规则先行（极快，且覆盖身份证/电话/USCC/地址等大头文本）
+        rule_hits = []
+        for hit in rules.match_rules(folded.folded, self.cfg):
+            if hit.type == "ID_CARD_SUSPECT":
+                # 疑似候选（校验位不过的身份证号）：留在候选集里以便随
+                # LRU 缓存一起复用，但**不进排除区**（它没被替换，不该让
+                # NER 跳过该区间），也不参与后续仲裁与替换——find() 会把它
+                # 摘出来单独记入疑似清单。
+                if not self._allowed(hit.type, hit.text):
+                    continue
+                out.append(Candidate(hit.type, hit.start, hit.end, hit.score, "rule"))
+                continue
+            if not self._allowed(hit.type, hit.text):
+                continue
+            rule_hits.append(hit)
+            out.append(Candidate(hit.type, hit.start, hit.end, hit.score, "rule"))
+        # 规则已命中的区间：传给重模型(ONNX)作排除区，省掉重复算力
+        exclude = [(h.start, h.end) for h in rule_hits]
+
+        # 分层排除区（给 thulac 等轻量 NER 用）：只排除「强结构类型」的命中区间。
+        # 身份证/电话/邮箱/USCC/车牌/案号这类内容里不可能藏人名，跳过它们可省掉
+        # 大部分分词算力；而地址/机构/日期的命中跨度长、可能把人名裹进去
+        # （曾出现「…1号张伟到市」），排除它们会造成漏识，故不排除。
+        exclude_strong = [(h.start, h.end) for h in rule_hits
+                          if h.type in _STRONG_STRUCTURED_TYPES]
+
+        if self.ner is not None and self.cfg.use_ner != "off":
+            try:
+                for etype, s, e, sc in self.ner.predict(folded.folded,
+                                                        exclude=exclude,
+                                                        exclude_strong=exclude_strong):
+                    if not self.cfg.is_enabled(etype):
+                        continue
+                    text = folded.folded[s:e]
+                    # threshold 阶段（双阈值，借鉴 pii.engineer）：
+                    # 低于丢弃线的候选直接不要——噪声连 review 桶都不值得进。
+                    if sc < self.cfg.drop_line:
+                        continue
+                    # reclassify：NER 误标的结构化标识符重分类为强类型
+                    rety = _reclassify_structured(text)
+                    if rety is not None:
+                        out.append(Candidate(rety, s, e, 1.0, "rule"))
+                        continue
+                    # NER 易把普通词/职务误判成人名，统一过一道合理性过滤
+                    if etype in ("PERSON", "OFFICER_NAME") \
+                            and not is_plausible_person_name(strip_separators(text)):
+                        continue
+                    if not self._allowed(etype, text):
+                        continue
+                    out.append(Candidate(etype, s, e, sc, "ner"))
+            except Exception as exc:
+                self._log(f"NER 推理异常，已忽略：{exc}")
+
+        if self.cfg.context_enhance:
+            self._boost_by_context(folded, out)
+        return out
+
+    def _boost_by_context(self, folded: FoldedText, cands: List[Candidate]) -> None:
+        """按类型匹配的上下文标签词给候选提分（仅提不降，候选集合与去重结果不变）。
+
+        遍历 folded.folded 的窗口，命中候选类型的专属标签词则 c.score += 0.25
+        （上限 1.0）。规则候选本就 1.0 不受影响，受益的是 0.65~0.75 的 NER 候选——
+        把它们抬出「低置信复核」桶，净化人工复核列表。
+        """
+        if not self.cfg.context_enhance:
+            return
+        text = folded.folded
+        for c in cands:
+            labels = _CONTEXT_LABELS.get(c.type)
+            if not labels:
+                continue
+            # 只看候选【左侧】紧邻区：中文表单标签均在值之前（"姓名：张伟"、
+            # "身份证号3706…"）。若左右都看，宽窗口会越过本实体吃到隔壁实体
+            # 的标签（例："执法证号1506…088 电话138…000" 中第一个号码的窗口
+            # 会误吃第二个号码的"电话"标签 → 错提成 PHONE 压过 OFFICER_ID），
+            # 即 r52 教训的"跨界链"变体。左邻限制可彻底杜绝跨实体上下文泄漏。
+            win = text[max(0, c.start - _CONTEXT_WINDOW):c.start]
+            for lab in labels:
+                if lab in win:
+                    c.score = min(1.0, c.score + 0.25)
+                    break
+
+    def _allowed(self, entity_type: str, text: str) -> bool:
+        plain = strip_separators(text)
+        if not plain:
+            return False
+        # 白名单合并表在构造时算好（性能：原实现每次调用都 list()+list() 重建，
+        # 一篇文档要调用上千次，纯浪费）。
+        for w in self._whitelist_all:
+            if w and w in plain:
+                return False
+        # 过短的数字串不脱敏（避免把"2026年"里的年份、序号误伤）
+        if entity_type in ("PHONE", "BANK_CARD", "ACCOUNT", "OFFICER_ID", "ID_CARD", "USCC"):
+            digits = re.sub(r"\D", "", plain)
+            # 身份证纯数字，位数不足即拒；统一社会信用代码含字母，须按总长判断
+            if entity_type == "ID_CARD" and len(digits) < 15:
+                return False
+            if entity_type == "USCC" and len(plain) < 18:
+                return False
+            if entity_type == "PHONE" and len(digits) < 7:
+                return False
+            if entity_type in ("BANK_CARD", "ACCOUNT") and len(digits) < 12:
+                return False
+            if entity_type == "OFFICER_ID" and len(digits) < 9:
+                return False
+        if entity_type in ("PERSON", "OFFICER_NAME") and len(plain) < 2:
+            return False
+        return True
+
+    # ------------------------------------------------------------ 仲裁
+
+    def arbitrate(self, cands: Sequence[Candidate]) -> List[Candidate]:
+        """
+        按「分数降序 -> 长度降序 -> 规则层优先 -> 位置升序」贪心，重叠的丢弃。
+        这样身份证/执法证号这类强类型自然压过手机号等弱类型；
+        同分同长时规则层（有校验位背书）优先于统计层（借鉴业界
+        双层识别器重叠消解的通行做法，见 pii.engineer 后处理管线）。
+
+        性能：重叠判定利用「已选区间两两不重叠且按起点有序」的不变量，
+        用 bisect 做 O(log k) 前驱/后继检查，替代对整个 taken 列表的
+        O(k) 线性扫描（一篇文档候选数百个时，原实现是仲裁的次要热点）。
+        """
+        ordered = sorted(
+            cands,
+            key=lambda c: (-c.score, -(c.end - c.start),
+                           0 if c.source == "rule" else 1, c.start),
+        )
+        taken: List[Candidate] = []
+        starts: List[int] = []   # 与 taken 一一对应、按起点有序
+        ends: List[int] = []
+        for c in ordered:
+            cs, ce = c.start, c.end
+            idx = bisect_right(starts, cs) - 1        # 前驱：start <= cs 的最大者
+            if idx >= 0 and ends[idx] > cs:           # 前驱区间越过 cs -> 相交
+                continue
+            nxt = idx + 1
+            if nxt < len(starts) and starts[nxt] < ce:  # 后继起点落在 [cs, ce) -> 相交
+                continue
+            starts.insert(idx + 1, cs)
+            ends.insert(idx + 1, ce)
+            taken.append(c)
+        return sorted(taken, key=lambda c: c.start)
+
+    # ------------------------------------------------------------ 主识别
+
+    @staticmethod
+    def _promote_containing_address(cands: List[Candidate]) -> List[Candidate]:
+        """r89：当地址**完全包住**另一个候选时，让地址胜出（长实体优先）。
+
+        实测（202606泽丰 / 202607康荀，27 处地址残留）的完整机制：
+          · 带「地址：」标签的段落 → 上下文增强把 ADDRESS 提到 0.88，匹配完美；
+          · **无标签**的段落 → 词典 NER 会识别出高置信机构名（如
+            「烟台市农业农村局」ORG 0.85），它**嵌在**地址区间内部，
+            仲裁按分数优先 → ORG 胜、ADDRESS 因重叠被丢 → 地址整段残留；
+          · 仅规则档（无 NER）没有这个竞争者 → 残留从 39 降到 26、16 降到 4。
+
+        修法：仅当某候选**完全落在**地址区间内部（而非部分重叠）时，把地址
+        抬到该候选之上——即「长实体覆盖短实体」，与 Presidio 的覆盖式消解
+        一致。**部分重叠不处理**（如「…村南 某某公司」里的公司名在地址之外，
+        牺牲它反而会造成新的漏脱）。
+        """
+        out: List[Candidate] = []
+        for c in cands:
+            if c.type == "ADDRESS":
+                for o in cands:
+                    if o is c or o.type == "ADDRESS":
+                        continue
+                    # 完全包含：o 落在 c 内部，且 c 更长
+                    if (o.start >= c.start and o.end <= c.end
+                            and (c.end - c.start) > (o.end - o.start)
+                            and c.score <= o.score):
+                        c = Candidate(c.type, c.start, c.end,
+                                      o.score + 0.001, c.source)
+                        break
+            out.append(c)
+        return out
+
+    def find(self, folded: FoldedText, mapping) -> List[Span]:
+        """返回可直接用来替换的 Span 列表。"""
+        all_cands = self.candidates(folded)
+        # r86：疑似候选先摘出——它们**不参与仲裁、不替换原文**，只记入
+        # 疑似清单交人工判断。放在仲裁前摘出，避免它们占位挤掉真命中。
+        suspects = [c for c in all_cands if c.type == "ID_CARD_SUSPECT"]
+        # r89：地址完全包住高置信机构名时，让地址胜出（须在 arbitrate 之前）
+        real_cands = [c for c in all_cands if c.type != "ID_CARD_SUSPECT"]
+        real_cands = self._promote_containing_address(real_cands)
+        cands = self.arbitrate(real_cands)
+        if suspects:
+            for s in suspects:
+                # 已被其他类型命中并替换的区间不再报疑似——否则会出现
+                # 「这一串既被替换了、又提示未替换」的自相矛盾
+                # （实测：18 位数字可能同时命中执法证号规则）。
+                if any(not (s.end <= c.start or s.start >= c.end) for c in cands):
+                    continue
+                plain = strip_separators(folded.folded[s.start: s.end])
+                if not plain:
+                    continue
+                bucket = self.suspect.setdefault(s.type, [])
+                if len(bucket) < 200:
+                    bucket.append((plain, s.score))
+        spans: List[Span] = []
+        for c in cands:
+            text = folded.folded[c.start: c.end]
+            plain = strip_separators(text)
+            strategy = self.cfg.strategy_for(c.type)
+            if strategy == "mask":
+                value = self._masked(c.type, plain)
+            else:
+                value = mapping.get_or_create(c.type, plain, self.pseudo.generate)
+            # 注意：替换串要按 **原始文本** 的空白模式重建。
+            # folded 里的 SEP 只是占位符，直接拿它当空白写回会把哨兵字符写进文件。
+            raw_s, raw_e = folded.to_raw_span(c.start, c.end)
+            raw_text = folded.raw[raw_s: raw_e]
+            replacement = rebuild_with_blank_pattern(raw_text, value)
+            spans.append(
+                Span(c.start, c.end, c.type, text, replacement, c.source, c.score)
+            )
+            self.stats[c.type] = self.stats.get(c.type, 0) + 1
+            bucket = self.detected.setdefault(c.type, [])
+            if len(bucket) < 200:
+                bucket.append((plain, value, c.source, c.score))
+            # 低置信度命中：规则类通常 1.0（身份证/证号/电话均过校验位），
+            # 词典 NER 命中 0.65~0.75，落到阈值以下的「软识别」单独列出，
+            # 供人工重点核对（借鉴基石 jishi 的仲裁器分桶思路）。
+            if c.score < self.cfg.low_conf_threshold:
+                self.review.setdefault(c.type, []).append(
+                    (plain, value, c.score, c.source)
+                )
+        return spans
+
+    def _masked(self, entity_type: str, plain: str) -> str:
+        """等长遮罩：头尾保留位数按类型配置（执法证号为 0/0，整串全遮）。"""
+        head, tail = self.cfg.keep(entity_type)
+        n = len(plain)
+        h = max(0, min(head, n - tail))
+        t = max(0, min(tail, n - h))
+        mid = self.cfg.mask_char * max(0, n - h - t)
+        return plain[:h] + mid + (plain[n - t:] if t else "")
+
+
+# ---------------------------------------------------------------- 应用替换
+
+
+def apply_spans_to_chars(folded: FoldedText, spans: Sequence[Span], chars: List[str]) -> int:
+    """
+    把 spans 的替换串写进 chars（原文的字符数组），返回替换个数。
+    等长写入，chars 长度不变；调用方无需重新计算分段。
+    """
+    count = 0
+    for span in sorted(spans, key=lambda s: s.f_start, reverse=True):
+        rs, re_ = folded.to_raw_span(span.f_start, span.f_end)
+        if rs >= re_ or re_ > len(chars):
+            continue
+        new = span.replacement
+        if len(new) != (re_ - rs):
+            # 兜底：按原始片段的空白模式重新适配一次
+            new = rebuild_with_blank_pattern(
+                "".join(chars[rs:re_]), "".join(ch for ch in new if not is_blank(ch))
+            )
+        chars[rs:re_] = list(new)
+        count += 1
+    return count

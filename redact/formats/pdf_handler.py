@@ -1,0 +1,1033 @@
+"""
+PDF 脱敏：真清洗（clean，默认）/ 光栅化（raster）/ 覆盖层（overlay，兼容）。
+
+clean —— 真清洗（默认）
+    ------------------------------------------------------------------
+    1. pypdfium2 抽取页面文本 + **字符级坐标**；
+    2. 在文本上跑识别，得到命中片段对应的字符框；
+    3. **删除原内容流中所有文本绘制指令**（Tj / TJ / ' / "），
+       原文连字形索引一起从底层消失，不再是「盖住」而是「没有」；
+    4. 用 reportlab 嵌入系统中文字体，把「未命中的原文 + 命中处的假名/遮罩块」
+       按原字符坐标逐段重绘回去 —— 版式基本不变，且可检索、可复制。
+    收尾自动复核：重新抽取输出文本层，若仍检出原文片段即在报告里点名报警。
+
+raster —— 光栅化（最彻底）
+    整页渲染成位图 -> 命中框涂黑 -> 合成回 PDF。
+    像素级、不可逆，矢量信息一并固化成图像，体积较大。
+
+overlay —— 覆盖层（兼容保留）
+    只叠加不透明白块，不动内容流。视觉已脱敏，但底层文本仍在，
+    可被技术手段提取，仅在你必须保留原始矢量文本层时使用。
+
+许可说明：这里刻意用 pypdfium2(BSD-3) + pypdf(BSD-3) + reportlab(BSD)，
+避开 PyMuPDF 的 AGPL-3.0 —— 内部自用无碍，但对外分发 exe 会触发源码公开义务。
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from ..textnorm import FoldedText
+
+# r78：reportlab 默认 `rl_config.useA85=1`，对每个图像/内容流再套一层
+# ASCII85 编码，而其实现是**纯 Python 的 `_py_asciiBase85Encode`**（逐 4 字节
+# 切块 + divmod + chr，O(n) Python 循环）。真实扫描页（1279×1412 / 1957×2160）
+# 实测单页 0.78~0.89s，占整轮脱敏的显著份额；关闭后只走标准 FlateDecode
+# 二进制流（PDF 1.2 起标准过滤器，pypdf / pypdfium2 均可读回），实测 0.22s/页
+# （-72%），且 PDF 体积再小 20%（795KB → 637KB），无识别结果差异。
+# 用局部 context manager 切换，函数返回即恢复，不污染同进程内其他 reportlab 使用者。
+@contextmanager
+def _fast_pdf_stream():
+    # RCS_A85=1 可临时强制回到旧的 ASCII85 编码（A/B 性能对照用）。
+    if os.getenv("RCS_A85") == "1":
+        yield
+        return
+    try:
+        from reportlab import rl_config
+    except Exception:
+        yield
+        return
+    old = getattr(rl_config, "useA85", None)
+    if old is None:
+        yield
+        return
+    rl_config.useA85 = 0
+    try:
+        yield
+    finally:
+        rl_config.useA85 = old
+
+_CJK = re.compile(r"[一-龥]")
+
+# 内容流里的文本绘制指令。删掉它们，原文就从 PDF 底层消失了。
+_TEXT_SHOW_OPS = (b"Tj", b"TJ", b"'", b'"')
+
+# 水平缩放的夹取范围：防止异常字符框把文字拉成一条线或压成一团
+_HSCALE_MIN = 55.0
+_HSCALE_MAX = 145.0
+
+
+def _has_text(page_text: str) -> bool:
+    """判断页面是否为文字型（有足够的可提取文本）。"""
+    if not page_text or not page_text.strip():
+        return False
+    return len(_CJK.findall(page_text)) >= 3 or len(re.findall(r"\d", page_text)) >= 5
+
+
+def analyze(path: str) -> List[bool]:
+    """返回每页是否为文字型。"""
+    import pypdfium2 as pdfium
+
+    flags: List[bool] = []
+    with pdfium.PdfDocument(path) as pdf:
+        for i in range(len(pdf)):
+            page = pdf[i]
+            tp = page.get_textpage()
+            flags.append(_has_text(tp.get_text_range()))
+            tp.close()
+            page.close()
+    return flags
+
+
+# ---------------------------------------------------------------- 字符坐标
+
+
+def _all_char_boxes(textpage, text: str) -> List[Optional[Tuple[float, float, float, float]]]:
+    """
+    一次性取出整页每个字符的框，返回与 text 等长的列表。
+    （逐段取会退化成 O(n^2)，整页一次算完更划算。）
+
+    pdfium 的 FPDFText_GetText 每个字符占一个下标，与 FPDFText_GetCharBox
+    的字符下标一一对应，所以这里可以直接用文本下标取框。
+    """
+    boxes: List[Optional[Tuple[float, float, float, float]]] = [None] * len(text)
+    for i in range(len(text)):
+        try:
+            box = textpage.get_charbox(i)
+        except Exception:
+            continue
+        if box and len(box) == 4:
+            boxes[i] = (float(box[0]), float(box[1]),
+                        float(box[2]), float(box[3]))
+    return boxes
+
+
+# ---------------------------------------------------------------- 文本层重写
+
+
+def _serialize_operations(ops: Sequence[Tuple[list, bytes]]) -> bytes:
+    """把 (操作数, 操作符) 序列还原成内容流字节。"""
+    out = bytearray()
+    for operands, op in ops:
+        for operand in operands:
+            try:
+                out += bytes(operand)
+            except Exception:
+                out += b"null"
+            out += b" "
+        out += op
+        out += b"\n"
+    return bytes(out)
+
+
+def _strip_text_operations(page) -> bool:
+    """
+    删除页面内容流里的所有文本绘制指令。
+
+    这是「真清洗」的关键一步：不是盖住，而是让 Tj/TJ/'/" 这些把原文
+    写进页面的指令彻底不存在。其余矢量图形、线条、底图、印章图片都原样保留。
+
+    返回 True 表示确实删掉了文本指令；False 表示没能删（会在报告里如实标注，
+    避免"以为洗干净了其实没洗"）。
+
+    已知边界：嵌在 Form XObject 里的文本不会被删（共享资源，改动风险高）。
+    这类残留会由收尾的文本层复核报出来。
+    """
+    try:
+        from pypdf.generic import ContentStream
+
+        contents = page.get_contents()
+        if contents is None:
+            return False
+        cs = ContentStream(contents, page.pdf)
+        ops = list(cs.operations)
+        kept = [pair for pair in ops if pair[1] not in _TEXT_SHOW_OPS]
+        if len(kept) == len(ops):
+            return False
+        try:
+            cs.operations = kept
+            page.replace_contents(cs)
+        except Exception:
+            # 老版本 pypdf 没有 operations setter —— 自己序列化回写
+            page.replace_contents(io.BytesIO(_serialize_operations(kept)))
+        return True
+    except Exception:
+        return False
+
+
+def _segment(text: str, cover: Sequence, boxes: Sequence) -> List[Tuple]:
+    """
+    把整页文本切成绘制段：(目标框, 要画的文字, 覆盖它的 span 或 None)。
+
+    切分规则：
+      · 换行处断开；
+      · 覆盖关系（哪个 span 命中）变化时断开；
+      · **脱敏段内部不按空白断开** —— 否则 "张  伟" 会被切成两半，
+        每半各画一次假名，输出就成了 "李 洋李 洋"；
+      · 段尾空白剔除，免得把空格的框算进绘制区。
+
+    每段单独按自己的框做水平缩放，版式跟着原坐标走，不会跑偏。
+    """
+    runs: List[Tuple] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "\n":
+            i += 1
+            continue
+        sp = cover[i]
+        j = i + 1
+        while j < n and text[j] != "\n" and cover[j] is sp:
+            j += 1
+        # 剔除段尾空白
+        k = j
+        while k > i and text[k - 1].isspace():
+            k -= 1
+        seg = text[i:k]
+        union = None
+        for p in range(i, k):
+            b = boxes[p]
+            if b is None:
+                continue
+            union = b if union is None else (
+                min(union[0], b[0]), min(union[1], b[1]),
+                max(union[2], b[2]), max(union[3], b[3]))
+        if union is not None and seg:
+            runs.append((union, seg, sp))
+        i = j
+    return runs
+
+
+def _register_cn_font() -> Optional[str]:
+    """注册一个系统中文字体，返回字体名。"""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    candidates = [
+        ("msyh.ttc", 0), ("msyhbd.ttc", 0), ("simhei.ttf", 0),
+        ("simsun.ttc", 0), ("simkai.ttf", 0), ("msyhl.ttc", 0),
+    ]
+    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    for fname, index in candidates:
+        path = os.path.join(fonts_dir, fname)
+        if not os.path.isfile(path):
+            continue
+        try:
+            pdfmetrics.registerFont(TTFont("CNREDACT", path, subfontIndex=index))
+            return "CNREDACT"
+        except Exception:
+            continue
+    return None
+
+
+def _draw_run(c, box: Tuple, text: str, font: str,
+              color: Tuple[float, float, float] = (0, 0, 0)) -> None:
+    """在给定框内画一段文字：字号按框高定，字宽按框宽做水平缩放。"""
+    x0, y0, x1, y1 = box
+    h = y1 - y0
+    w = x1 - x0
+    if h <= 0.6 or w <= 0.2 or not text:
+        return
+    size = max(3.0, h * 0.86)
+    try:
+        from reportlab.pdfbase import pdfmetrics
+
+        natural = pdfmetrics.stringWidth(text, font, size)
+        hscale = (w / natural * 100.0) if natural > 0.1 else 100.0
+        hscale = max(_HSCALE_MIN, min(_HSCALE_MAX, hscale))
+    except Exception:
+        hscale = 100.0
+    try:
+        c.setFont(font, size)
+        c.setHorizScale(hscale)
+    except Exception:
+        try:
+            c.setFont(font, size)
+        except Exception:
+            return
+    c.setFillColorRGB(*color)
+    c.drawString(x0, y0 + h * 0.16, text)
+
+
+def _make_text_layer(src_page, runs: Sequence[Tuple], cfg,
+                     draw_plain: bool, force_pseudonym: bool = False) -> Optional[io.BytesIO]:
+    """
+    生成一层「脱敏后的页面文本」。
+
+    draw_plain=True  -> 连未命中的原文一起重绘（clean 模式用：原文本已被删除）
+    draw_plain=False -> 只覆盖命中处（overlay 模式用：原文还在底下）
+    """
+    try:
+        from reportlab.pdfgen import canvas
+    except Exception:
+        return None
+
+    width = float(src_page.mediabox.width)
+    height = float(src_page.mediabox.height)
+    if width <= 0 or height <= 0:
+        return None
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(width, height))
+    font = _register_cn_font() or "Helvetica"
+
+    for box, seg, sp in runs:
+        if sp is None:
+            if draw_plain:
+                _draw_run(c, box, seg, font)
+            continue
+
+        x0, y0, x1, y1 = box
+        pad = max(0.5, (y1 - y0) * 0.05)
+        rx0, ry0 = x0 - pad, y0 - pad
+        rw, rh = (x1 - x0) + pad * 2, (y1 - y0) + pad * 2
+
+        if (cfg.strategy_for(sp.type) == "mask") and not force_pseudonym:
+            c.setFillColorRGB(0, 0, 0)
+            c.rect(rx0, ry0, rw, rh, stroke=0, fill=1)
+        else:
+            c.setFillColorRGB(1, 1, 1)
+            c.rect(rx0, ry0, rw, rh, stroke=0, fill=1)
+            _draw_run(c, box, sp.replacement, font)
+
+    c.showPage()
+    c.save()
+    buf.seek(0)
+    return buf
+
+
+# ---------------------------------------------------------------- 光栅化
+
+
+def _render_page(fpage, scale: float = 2.0):
+    """渲染页面为 PIL 图像。"""
+    return fpage.render(scale=scale).to_pil().convert("RGB")
+
+
+def _paint_boxes(img, runs: Sequence[Tuple], cfg, page_h: float, scale: float) -> int:
+    """把命中框在渲染图上涂掉。返回命中数。"""
+    from PIL import ImageDraw
+
+    draw = ImageDraw.Draw(img)
+    img_h = img.size[1]
+    hits = 0
+    for box, _seg, sp in runs:
+        if sp is None:
+            continue
+        x0, y0, x1, y1 = box
+        # PDF 坐标原点在左下，图像原点在左上
+        px0 = x0 * scale
+        px1 = x1 * scale
+        py0 = (page_h - y1) * scale
+        py1 = (page_h - y0) * scale
+        pad = max(1.0, (py1 - py0) * 0.06)
+        fill = (0, 0, 0) if cfg.strategy_for(sp.type) == "mask" else (255, 255, 255)
+        draw.rectangle([px0 - pad, py0 - pad, px1 + pad, py1 + pad], fill=fill)
+        hits += 1
+        if fill == (255, 255, 255):
+            # 白底模式下把假名写回，保持可读
+            _draw_pil_text(draw, (px0, py0, px1, py1), sp.replacement)
+    return hits
+
+
+def _draw_pil_text(draw, box, text: str) -> None:
+    """在位图框内写回假名文字（没有可用字体就静默留白）。"""
+    if not text:
+        return
+    x0, y0, x1, y1 = box
+    h = y1 - y0
+    w = x1 - x0
+    if h <= 2 or w <= 1:
+        return
+    try:
+        from PIL import ImageFont
+    except Exception:
+        return
+    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    for fname in ("msyh.ttc", "simhei.ttf", "simsun.ttc", "simkai.ttf"):
+        path = os.path.join(fonts_dir, fname)
+        if not os.path.isfile(path):
+            continue
+        try:
+            size = max(6, int(h * 0.82))
+            font = ImageFont.truetype(path, size)
+            draw.text((x0, y0 + h * 0.08), text, fill=(0, 0, 0), font=font)
+            return
+        except Exception:
+            continue
+
+
+def _ocr_available() -> bool:
+    """OCR 组件是否可用（供并行页循环提前判定）。"""
+    try:
+        from . import ocr
+    except Exception:
+        return False
+    try:
+        return bool(ocr.available())
+    except Exception:
+        return False
+
+
+def _ocr_word_boxes(img, log=None) -> List:
+    """并行 OCR 封装：纯 OCR、释放 GIL、只读图像返回框。
+
+    不调用 engine.find，不改写映射表，故可安全多线程并发。
+    """
+    try:
+        from . import ocr
+    except Exception:
+        return []
+    if not ocr.available():
+        return []
+    try:
+        return ocr.word_boxes(img, log)
+    except Exception as exc:
+        # r79：不再完全静默。0 框会被低质量门控标成「需人工复核」而非误判干净，
+        # 但排查时必须能看到真实异常（原实现直接吞掉，只能看到 hits=0）。
+        if callable(log):
+            log("OCR 推理失败（%s: %s），本页按 0 框处理，需人工复核"
+                % (type(exc).__name__, exc))
+        return []
+
+
+def _ocr_low_quality(boxes: List) -> bool:
+    """r73：页面 OCR 词级框数是否低到「基本没读出来」的程度。
+
+    基线：真实照片页 47-50 框，合成 PII 页 clean 12 框，重度降质
+    合成页 4 框。低于 8 框的页面如果无命中，绝对不能视为「干净」——
+    用户会误以为扫描件已脱敏，实际 PII 还在图上。
+    """
+    from . import ocr
+
+    if not ocr.available():
+        return False
+    return ocr._is_low_quality_box_count(len(boxes))
+
+
+def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None) -> Tuple[int, str]:
+    """给定 OCR 结果，在图上涂黑敏感区（串行，调用 engine.find）。返回 (命中数, 备注)。"""
+    from PIL import ImageDraw
+
+    draw = ImageDraw.Draw(img)
+    hits = 0
+    for box, text, _score in boxes:
+        if not text or not text.strip():
+            continue
+        spans = _find_spans_in_text(text, engine, mapping)
+        if not spans:
+            continue
+        xs = [p[0] for p in box]
+        ys = [p[1] for p in box]
+        x0, x1 = min(xs), max(xs)
+        y0, y1 = min(ys), max(ys)
+        w = x1 - x0
+        h = y1 - y0
+        n_chars = max(1, len(re.sub(r"[\x00\s]", "", text)))
+        for sp in spans:
+            rs, re_ = FoldedText(text).to_raw_span(sp.f_start, sp.f_end)
+            before = len(re.sub(r"[\x00\s]", "", text[:rs]))
+            after = len(re.sub(r"[\x00\s]", "", text[:re_]))
+            sx0 = x0 + w * before / n_chars
+            sx1 = x0 + w * after / n_chars
+            pad = max(1, h * 0.04)
+            fill = (0, 0, 0) if cfg.strategy_for(sp.type) == "mask" else (255, 255, 255)
+            draw.rectangle([sx0 - pad, y0 - pad, sx1 + pad, y1 + pad], fill=fill)
+            hits += 1
+    return hits, ""
+
+
+def _redact_image_inplace(img, engine, mapping, cfg, log=None) -> Tuple[int, str]:
+    """对 PIL 图像做 OCR + 敏感区涂黑（串行版，供非并行场景调用）。
+
+    实现上 = 取框(_ocr_word_boxes) + 涂黑(_redact_image_with_boxes)。
+    """
+    try:
+        from . import ocr
+    except Exception:
+        return 0, "OCR 模块不可用"
+    if not getattr(cfg, "use_ocr", True):
+        return 0, "未启用 OCR"
+    if not ocr.available():
+        return 0, "OCR 组件不可用"
+    try:
+        boxes = ocr.word_boxes(img, log)
+    except Exception as exc:
+        return 0, f"OCR 失败：{exc}"
+    return _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log)
+
+
+def _image_to_pdf_page(img, src_page):
+    """把 PIL 图像做成与源页同尺寸的 PDF 页对象。
+
+    r80（100+ 页扫描件性能）：扫描页光栅化后，默认 reportlab 走
+    FlateDecode（无损）把整张 ~1664×2339 的 RGB 直接塞进 PDF 对象——
+    真实照片级扫描件单页要 2~4MB，100 页在 writer 里累积 ~300MB，
+    8GB 机直接 OOM。这里先在内存里分别压成 JPEG(q85) 与 PNG，取**字节更小者**
+    嵌入：照片级扫描件用 JPEG（200~400KB/页，writer 累计降到 ~30MB），
+    极个别噪声图 PNG 反而更小则用 PNG，避免体积回退。两种编码 reportlab
+    均能正确嵌入（DCTDecode / FlateDecode），输出可读可复制。
+    """
+    try:
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfgen import canvas
+        from pypdf import PdfReader
+
+        width = float(src_page.mediabox.width)
+        height = float(src_page.mediabox.height)
+
+        candidates: List[bytes] = []
+        try:
+            jb = io.BytesIO()
+            img.save(jb, format="JPEG", quality=85)
+            candidates.append(jb.getvalue())
+        except Exception:
+            pass
+        try:
+            pb = io.BytesIO()
+            img.save(pb, format="PNG")
+            candidates.append(pb.getvalue())
+        except Exception:
+            pass
+        if not candidates:
+            return None
+        best = min(candidates, key=len)
+
+        buf = io.BytesIO()
+        # r78：局部关闭纯 Python ASCII85 编码（详见 _fast_pdf_stream 注释）
+        with _fast_pdf_stream():
+            c = canvas.Canvas(buf, pagesize=(width, height))
+            c.drawImage(ImageReader(io.BytesIO(best)), 0, 0, width=width, height=height)
+            c.showPage()
+            c.save()
+        buf.seek(0)
+        return PdfReader(buf).pages[0]
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 收尾复核
+
+
+def _verify_output(path: str, secrets: Sequence[str]) -> List[str]:
+    """
+    重新抽取输出 PDF 的文本层，检查原文片段是否真的消失了。
+
+    这是clean 模式的保险栓：PDF 里嵌 XObject 等边角情况可能留下残字，
+    与其让人误以为干净了，不如把残留点名报出来交给人工复核。
+    """
+    if not secrets:
+        return []
+    try:
+        import pypdfium2 as pdfium
+    except Exception:
+        return []
+
+    try:
+        with pdfium.PdfDocument(path) as pdf:
+            text = "\n".join(pdf[i].get_textpage().get_text_range()
+                             for i in range(len(pdf)))
+    except Exception:
+        return []
+
+    flat = re.sub(r"[\x00\s]", "", text)
+    leaks = []
+    for s in secrets:
+        if len(s) < 2:
+            continue
+        if s in flat:
+            leaks.append(s)
+    return leaks
+
+
+# ---------------------------------------------------------------- 主入口
+
+
+def _find_spans_in_text(text: str, engine, mapping) -> List:
+    folded = FoldedText(text)
+    return engine.find(folded, mapping)
+
+
+def _scan_memory_profile() -> Dict:
+    """r73：按物理内存给出扫描层并发/窗口限制与 DPI上限。
+
+    8GB 机器的常驻物理内存有限：PDF 扫描脱敏时，在途扫描页图像 + OCR
+    推理会话（ONNX 约 10~20MB）会快速累积。对内存较小的机器盲目用
+    `cpu_count()` 并行，换来的是每页 4-9 秒的 OCR 延迟和内存换页抖动。
+    """
+    import ctypes
+
+    mem = {"total": 0, "avail": 0, "cpu": os.cpu_count() or 1}
+    try:
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        stat = MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(stat)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+        mem["total"] = stat.ullTotalPhys / (2**30)
+        mem["avail"] = stat.ullAvailPhys / (2**30)
+    except Exception:
+        pass
+    if mem["total"] == 0:
+        mem["total"] = 16
+    return mem
+
+
+def _scan_policy(mem: Dict) -> Dict:
+    """按物理内存出扫描页处理策略。"""
+    total = mem["total"]
+    avail = mem["avail"]
+    cpu = max(1, mem["cpu"])
+    if total <= 8:
+        # 8GB 机器：OCR 推理串行 + 有界预取窗口。
+        # 内存安全的关键是有界预取窗口（在途扫描页图 ≤ window，见 redact_pdf），
+        # 而非降 DPI——200DPI 下 A4 单页 ≈26MB，window=3 即 ≤78MB；
+        # 若再降 180DPI 只会白白损失小字 OCR 召回，故 DPI 保持 200。
+        # r79：workers=2 时两路 3200x2400 大图推理会与进程前序占用叠加，
+        # 完整回归偶发 ORT 分配失败（异常被吞成 0 框 → 该页 hits=0）；
+        # 实测 workers=1 连续 3 轮 162/162。8GB 机器峰值内存优先于并行收益。
+        workers = 1
+        window = min(3, cpu + 1)
+        render_scale = 200 / 72.0
+    elif total <= 16:
+        workers = min(3, cpu)
+        window = min(4, cpu + 1)
+        render_scale = 200 / 72.0
+    else:
+        # 大内存机器：可上 240DPI 提升小字 OCR 召回
+        workers = min(5, cpu)
+        window = min(6, cpu + 1)
+        render_scale = 240 / 72.0
+    return {"workers": workers, "window": window, "render_scale": render_scale,
+            "total": total, "avail": avail}
+
+
+def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
+               page_progress=None) -> tuple:
+    """
+    PDF 脱敏主入口。返回 (替换总数, 备注列表)。
+
+    Args:
+        page_progress: 可选逐页进度回调，签名 (done:int, total:int, note:str)。
+            每处理完一页调用一次，便于 GUI 展示「第 X/Y 页」与状态；
+            CLI 下可映射为日志。r80 新增。
+
+    扫描页 OCR 并行策略（r66 引入，r69 针对「超长扫描件」加固，r73 针对
+    「8GB 机器的物理内存限制」加固）：
+      · 仅并行 `word_boxes`（纯 OCR 推理、释放 GIL、只读图像返回框）；
+        涂黑/重绘（调用 engine.find、改写映射表）始终**串行**。
+      · **有界预取窗口**：按文档顺序逐页推进，扫描页「渲染 + 提交 OCR」最多超前
+        `window` 页；涂黑当前页后立即释放该页图像。
+        —— 对比 r66 初版的「两阶段（先全部渲染再统一涂黑）」，本模型把**峰值内存**
+        从「全部扫描页图像」（100 页扫描件 ≈ 1.2GB）压到「常数级 ≈ 4 张图」，
+        同时 find 调用严格保持**文档顺序**（与串行完全一致 → 输出逐字节可复现）。
+      · 超长 PDF（如 100 页扫描案卷）另有逐页进度日志，避免长时间无反馈。
+      · 8GB 机器物理内存有限，r73 按物理内存背调自动下调并发度/窗口/DPI。
+    """
+    import pypdfium2 as pdfium
+    from pypdf import PdfReader, PdfWriter
+
+    notes: List[str] = []
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    total = 0
+
+    mode = (getattr(cfg, "pdf_mode", "clean") or "clean").lower()
+    if mode not in ("clean", "raster", "overlay"):
+        mode = "clean"
+
+    # r73：内存背调
+    profile = _scan_policy(_scan_memory_profile())
+    # 用户显式指定 DPI（>0）时覆盖自动选择，否则按物理内存选 200/200/240
+    dpi = getattr(cfg, "pdf_dpi", None)
+    if dpi is not None:
+        dpi = max(72, min(600, int(dpi)))
+        scale = dpi / 72.0
+    else:
+        scale = profile["render_scale"]
+
+    # 并行度：profile 背调，CLI/GUI 可显式覆盖
+    workers = profile["workers"]
+    if getattr(cfg, "pdf_workers", None) is not None:
+        workers = max(1, int(cfg.pdf_workers))
+
+    n_clean = 0
+    n_raster = 0
+    n_overlay = 0
+    secrets: List[str] = []
+
+    reader = PdfReader(src)
+    writer = PdfWriter()
+
+    with pdfium.PdfDocument(src) as pdf:
+        n_pages = len(pdf)
+        pages_out = [reader.pages[i] for i in range(n_pages)]
+
+        # ---- 预分类：哪些页是文字页（供预取窗口判断；~0.02s/页，成本可忽略）----
+        is_text_pages: List[bool] = []
+        for _i in range(n_pages):
+            _fp = pdf[_i]
+            _tp = _fp.get_textpage()
+            is_text_pages.append(_has_text(_tp.get_text_range()))
+            _tp.close()
+            _fp.close()
+        scan_indices = [i for i in range(n_pages) if not is_text_pages[i]]
+
+        # OCR 组件可用时再起池；否则扫描页整页原样保留并记备注
+        ocr_ok = getattr(cfg, "use_ocr", True) and _ocr_available()
+        if ocr_ok:
+            # 主线程预热 OCR 引擎：_ENGINE 是模块级单例，若并行线程首次调用时
+            # 各自重复初始化（竞态）会把并行收益完全抵消（实测串行 23s → 并行仍 ~23s）。
+            # 且仅 RapidOCR() 构造还不够——**真正的 ORT 推理会话在首次 predict 才创建
+            # （约 10s，单会话、不可并行）**；必须在主线程用一次真实 word_boxes 把它
+            # 付清，后续并行任务才能直接复用、推理在多线程间真正重叠（多页 PDF 受益明显）。
+            try:
+                from . import ocr as _ocr_mod
+                _ocr_mod.get_engine(log)
+                try:
+                    from PIL import Image
+                    _ocr_mod.word_boxes(
+                        Image.new("RGB", (64, 64), (255, 255, 255)), None)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        # r73：内存背调——8GB 机器物理内存有限，不能硬套 cpu_count
+        # （workers/window 在上文 profile 中已算好，config 显式覆盖在上方完成）
+        ocr_pool = ThreadPoolExecutor(max_workers=workers) if ocr_ok else None
+
+        # ---- 有界预取窗口（r69）：在途扫描页图像 ≤ window，内存有界 ----
+        # inflight 按页序存放 (page_index, img, future)；队首永远是「下一个待涂黑的扫描页」。
+        window = profile["window"]
+        inflight = deque()
+        _sp = 0  # scan_indices 中下一个待提交的位置
+
+        def _fill_window() -> None:
+            nonlocal _sp
+            if ocr_pool is None:
+                return
+            while len(inflight) < window and _sp < len(scan_indices):
+                _i = scan_indices[_sp]
+                _sp += 1
+                _fp = pdf[_i]
+                _img = _render_page(_fp, scale=scale)
+                _fp.close()
+                inflight.append((_i, _img, ocr_pool.submit(_ocr_word_boxes, _img, log)))
+
+        try:
+            for page_index in range(n_pages):
+                src_page = reader.pages[page_index]
+                fpage = pdf[page_index]
+                page_note = "处理中"
+
+                if is_text_pages[page_index]:
+                    # ---- 文字页：串行查 span + 装配（调用 engine.find）----
+                    tp = fpage.get_textpage()
+                    page_text = tp.get_text_range()
+                    folded = FoldedText(page_text)
+                    spans = _find_spans_in_text(page_text, engine, mapping)
+                    cover: List = [None] * len(page_text)
+                    for sp in spans:
+                        rs, re_ = folded.to_raw_span(sp.f_start, sp.f_end)
+                        for i in range(rs, min(re_, len(page_text))):
+                            cover[i] = sp
+                        secrets.append(sp.plain)
+                    boxes = _all_char_boxes(tp, page_text)
+                    runs = _segment(page_text, cover, boxes)
+                    total += len(spans)
+
+                    if mode == "raster":
+                        img = _render_page(fpage, scale=scale)
+                        _paint_boxes(img, runs, cfg, float(fpage.get_height()), scale)
+                        pg = _image_to_pdf_page(img, src_page)
+                        if pg is not None:
+                            src_page = pg
+                            n_raster += 1
+                            page_note = "文字页 光栅化脱敏"
+                        else:
+                            n_overlay += 1
+                            page_note = "文字页 光栅化失败，原样保留"
+                            notes.append(f"第 {page_index + 1} 页光栅化失败，"
+                                         f"已原样保留，需人工确认")
+                    elif mode == "overlay":
+                        layer = _make_text_layer(src_page, runs, cfg, draw_plain=False)
+                        if layer:
+                            src_page.merge_page(PdfReader(layer).pages[0])
+                        n_overlay += 1
+                        page_note = "文字页 覆盖层遮罩"
+                    else:
+                        # 真清洗：先删原文本指令，再重绘脱敏后的文本
+                        if _strip_text_operations(src_page):
+                            layer = _make_text_layer(src_page, runs, cfg, draw_plain=True)
+                            if layer:
+                                src_page.merge_page(PdfReader(layer).pages[0])
+                            n_clean += 1
+                            page_note = "文字页 真清洗（删原文本并重绘）"
+                        else:
+                            layer = _make_text_layer(src_page, runs, cfg, draw_plain=False)
+                            if layer:
+                                src_page.merge_page(PdfReader(layer).pages[0])
+                            n_overlay += 1
+                            page_note = "文字页 退回覆盖层（原文本仍在）"
+                            notes.append(
+                                f"第 {page_index + 1} 页无法删除原文本绘制指令，"
+                                f"已退回覆盖层遮罩——该页底层文本仍在，需人工确认")
+                    pages_out[page_index] = src_page
+                    tp.close()
+                else:
+                    # ---- 扫描页：预取窗口保证 OCR 已在并行；本轮涂黑后立即释放图像 ----
+                    if ocr_pool is None:
+                        page_note = "扫描页 跳过（OCR 未启用/不可用）"
+                        notes.append(
+                            f"第 {page_index + 1} 页：OCR 未启用/不可用，"
+                            f"未做扫描件脱敏，需人工确认")
+                    else:
+                        _fill_window()
+                        if inflight:
+                            _idx, img, _fut = inflight.popleft()
+                            boxes = _fut.result()
+                        else:  # 防御性兜底（正常不会走到）
+                            img = _render_page(fpage, scale=scale)
+                            boxes = _ocr_word_boxes(img, log)
+                        n, note = _redact_image_with_boxes(
+                            img, boxes, engine, mapping, cfg, log)
+                        total += n
+                        # r73：低质量 OCR 门控——页面框数极少但无命中，说明图
+                        # 可能被 OCR 漏读（糊扫/反白/暗底），不可当作干净页。
+                        if n == 0 and _ocr_low_quality(boxes):
+                            note = ("⚠ 低质量 OCR 页面，未发现检查到敏感信息，"
+                                    "可能漏读，需人工复核")
+                        if log:
+                            log(f"PDF 第 {page_index + 1}/{n_pages} 页"
+                                f"（扫描件）已涂黑 {n} 处")
+                        if n:
+                            pg = _image_to_pdf_page(img, src_page)
+                            if pg is not None:
+                                pages_out[page_index] = pg
+                                n_raster += 1
+                                if note:
+                                    notes.append(f"第 {page_index + 1} 页：{note}")
+                            else:
+                                notes.append(f"第 {page_index + 1} 页："
+                                             f"{note or '处理失败'}，需人工确认")
+                        else:
+                            # r73：0 命中且低质量 -> 留 ⚠ 备注，别让低质量扫描件静默漏脱
+                            if note:
+                                notes.append(f"第 {page_index + 1} 页：{note}")
+                            else:
+                                notes.append(f"第 {page_index + 1} 页无可提取文本"
+                                             f"，未启用扫描件处理，需人工确认")
+                        page_note = f"扫描件 第 {page_index + 1} 页 涂黑 {n} 处"
+                        del img  # 立即释放该页图像（内存有界的关键）
+
+                # r80：逐页进度回调——每处理完一页（无论文字/扫描）调用一次，
+                # 便于 GUI 展示「第 X/Y 页」与状态，CLI 映射为日志行。
+                # 用 try 包裹，回调异常绝不影响主流程。
+                if page_progress and callable(page_progress):
+                    try:
+                        page_progress(page_index + 1, n_pages, page_note)
+                    except Exception:
+                        pass
+
+                fpage.close()
+        finally:
+            if ocr_pool is not None:
+                ocr_pool.shutdown(wait=True)
+
+        for pg in pages_out:
+            if pg is not None:
+                writer.add_page(pg)
+
+    with open(dst, "wb") as fh:
+        writer.write(fh)
+
+    # ---- 收尾复核：原文是否真的没了 ----
+    if mode == "clean" and secrets:
+        leaks = _verify_output(dst, secrets)
+        if leaks:
+            uniq = sorted(set(leaks))
+            shown = "、".join(uniq[:10])
+            more = "" if len(uniq) <= 10 else f" 等 {len(uniq)} 处"
+            notes.append(
+                f"⚠ 复核未通过：输出文本层仍检出 {len(uniq)} 处原文片段（{shown}{more}）。"
+                f"常见于文字嵌在表单域/XObject 中，本页需人工复核，"
+                f"或改用 --pdf-mode raster 强制光栅化。")
+        else:
+            notes.append("已复核：输出文本层中未检出原文片段。")
+
+    if n_clean:
+        notes.append(
+            f"{n_clean} 页已删除原始文本绘制指令并重绘脱敏文本（真清洗，"
+            f"矢量图形与版式保留）。")
+    if n_raster:
+        notes.append(f"{n_raster} 页为像素级光栅化脱敏（不可逆）。")
+    if n_overlay:
+        notes.append(f"{n_overlay} 页仅做覆盖层遮罩，底层文本仍在，需人工确认。")
+
+    return total, notes
+
+
+# ---------------------------------------------------------------- 可逆还原
+#
+# 设计要点（与 redact_pdf 镜像）：
+#   * 脱敏稿（clean + 假名替换模式）的文本层里只有「假名/遮罩」，**没有原文**，
+#     因此对外分发是安全的「真清洗」；
+#   * 只有持有映射表（redact_map.json + 口令）的人能在本机把假名还原回原文；
+#   * 等长遮罩(mask) 模式原文已被涂黑删除，无法还原——这是预期的安全行为；
+#   * 光栅化(raster) 页为像素图，同样不可还原。
+# 还原做法：定位假名串 -> 删该页文本绘制指令 -> 按原坐标把原文重绘回去。
+
+
+class _RestoreSpan:
+    """还原用的伪 span：把要画的文字携带在 replacement 上，强制走白底重绘分支。"""
+
+    __slots__ = ("replacement", "type", "plain")
+
+    def __init__(self, text: str):
+        self.replacement = text
+        self.type = "PERSON"
+        self.plain = text
+
+
+def _find_restore_spans(page_text: str, reverse) -> List[Tuple[int, int, str]]:
+    """
+    在页文本里定位「假名替换串」，返回 [(start, end, 原文)]。
+    reverse: [(pseudonym, etype, normalized_original)]
+    用宽松空白模式匹配假名（兼容脱敏时保留的空格），
+    再用原空白模式重建原文（"李  洋" -> "张  伟"）。
+    """
+    from ..rules import build_loose_pattern
+    from ..textnorm import rebuild_with_blank_pattern
+
+    found = []
+    for value, _etype, normalized_original in reverse:
+        if not value:
+            continue
+        pat = build_loose_pattern(value)
+        for m in pat.finditer(page_text):
+            matched = m.group(0)
+            original = rebuild_with_blank_pattern(matched, normalized_original)
+            found.append((m.start(), m.end(), original))
+    if not found:
+        return []
+    # 长串优先；重叠处只保留最先命中的，避免重复还原
+    found.sort(key=lambda x: -(x[1] - x[0]))
+    keep: List[Tuple[int, int, str]] = []
+    occupied = [False] * len(page_text)
+    for s, e, orig in found:
+        if any(occupied[i] for i in range(s, e)):
+            continue
+        keep.append((s, e, orig))
+        for i in range(s, e):
+            occupied[i] = True
+    keep.sort(key=lambda x: x[0])
+    return keep
+
+
+def restore_pdf(src: str, dst: str, mapping, cfg=None, log=None) -> Tuple[int, List[str]]:
+    """
+    PDF 可逆还原（镜像 redact_pdf 的 clean 路径）。
+
+    仅对 **假名替换(pseudonym)** 模式有效；**等长遮罩(mask)** 模式原文已被
+    涂黑删除、不可恢复。返回 (还原段数, 备注列表)。
+    """
+    import pypdfium2 as pdfium
+    from pypdf import PdfReader, PdfWriter
+
+    notes: List[str] = []
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+
+    # 反向表：假名 -> (实体类型, 归一化原文)
+    reverse = [(v, k[0], k[1]) for k, v in mapping.entries.items() if v]
+    reverse.sort(key=lambda x: -len(x[0]))
+
+    reader = PdfReader(src)
+    writer = PdfWriter()
+    total = 0
+    n_restored = 0
+
+    with pdfium.PdfDocument(src) as pdf:
+        for page_index in range(len(pdf)):
+            src_page = reader.pages[page_index]
+            fpage = pdf[page_index]
+            tp = fpage.get_textpage()
+            page_text = tp.get_text_range()
+            spans = _find_restore_spans(page_text, reverse)
+
+            if not spans:
+                writer.add_page(src_page)
+                fpage.close()
+                tp.close()
+                continue
+
+            # 覆盖数组：被还原段填一个携带原文的伪 span，其余为 None
+            cover = [None] * len(page_text)
+            occupied = [False] * len(page_text)
+            for (s, e, orig) in spans:
+                if any(occupied[i] for i in range(s, e)):
+                    continue
+                span_obj = _RestoreSpan(orig)
+                for i in range(s, e):
+                    occupied[i] = True
+                    cover[i] = span_obj
+
+            boxes = _all_char_boxes(tp, page_text)
+            runs = _segment(page_text, cover, boxes)
+            fpage.close()
+            tp.close()
+
+            if _strip_text_operations(src_page):
+                layer = _make_text_layer(
+                    src_page, runs, cfg or _default_cfg(),
+                    draw_plain=True, force_pseudonym=True)
+                if layer:
+                    src_page.merge_page(PdfReader(layer).pages[0])
+                n_restored += 1
+                total += len(spans)
+            else:
+                notes.append(
+                    f"第 {page_index + 1} 页无法删除文本绘制指令，已跳过还原"
+                    f"（可能不是本工具生成的 PDF，或页面结构特殊）")
+
+            writer.add_page(src_page)
+
+    with open(dst, "wb") as fh:
+        writer.write(fh)
+
+    if n_restored:
+        notes.append(
+            f"{n_restored} 页已还原（仅假名替换模式可还原；"
+            f"遮罩/光栅化模式原文已删除不可恢复）。")
+    else:
+        notes.append(
+            "未在文本层找到可还原的假名（可能为遮罩/光栅化页，或他工具生成的 PDF）。")
+    return total, notes
+
+
+def _default_cfg():
+    """还原时若未传入 cfg，给一个最小默认配置（仅供 _make_text_layer 取字号）。"""
+    from ..config import RedactConfig
+
+    return RedactConfig()
