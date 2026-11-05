@@ -395,7 +395,9 @@ class MainWindow(QMainWindow):
         """
         g = QGroupBox("处理选项")
         outer = QVBoxLayout(g)
-        outer.setSpacing(8)
+        # r95：新增肖像处理下拉后，把分组间距从 8 压到 6，配合网格 4→2
+        # 抵消新增一行，守住 r90 的零滚动布局（量化验证见收口报告）。
+        outer.setSpacing(6)
         self.ck_recursive = QCheckBox("递归子目录")
         self.ck_recursive.setChecked(True)
         self.ck_ocr = QCheckBox("启用 OCR（扫描件/图片）")
@@ -424,16 +426,32 @@ class MainWindow(QMainWindow):
         self.ck_detect_seals = QCheckBox("报告疑似印章区域（只提示）")
         self.ck_detect_seals.setToolTip(
             "检测图片中疑似红色印章区域并计数，只写入报告、不改动图像；"
-            "不检测人脸（需另附模型）。默认关闭。")
+            "默认关闭。人脸处理是下方独立选项。")
+        # r95：肖像处理用三态下拉而非复选框——mask 会不可逆涂黑，
+        # 误勾一次就可能毁掉正文，下拉能明确表达「选了哪种」。
+        self.cb_face_mode = QComboBox()
+        self.cb_face_mode.addItem("关闭（默认，不检测人脸）", "off")
+        self.cb_face_mode.addItem("只报告疑似人脸区域（不改图）", "report")
+        self.cb_face_mode.addItem("报告并像素级涂黑（不可逆，可能盖住正文）", "mask")
+        self.cb_face_mode.setToolTip(
+            "随包 YuNet 模型（MIT，232KB），只检测人脸位置、不做身份识别，"
+            "运行不联网。\n检测结果是「疑似」：可能漏检也可能误报，"
+            "「0 处」不等于没有肖像；涂黑不可逆且可能盖住正文，"
+            "对外公示前必须人工逐页复核。")
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(2)
         checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
                   self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
                   self.ck_detect_seals)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
+        # 第 5 行跨两列放肖像处理，宽度够放下完整文案，不挤占其他控件。
+        face_row = QHBoxLayout()
+        face_row.addWidget(QLabel("肖像处理："))
+        face_row.addWidget(self.cb_face_mode, 1)
+        grid.addLayout(face_row, 4, 0, 1, 2)
         outer.addLayout(grid)
 
         # PDF 子分组：与常规项分离，避免「跳过 PDF」和「PDF 模式」并列
@@ -857,6 +875,7 @@ class MainWindow(QMainWindow):
         cfg.skip_pdf = not self.ck_process_pdf.isChecked()
         cfg.skip_ofd = not self.ck_process_ofd.isChecked()
         cfg.detect_seals = self.ck_detect_seals.isChecked()
+        cfg.face_mode = self.cb_face_mode.currentData() or "off"
         cfg.write_mapping = self.ck_write_mapping.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）

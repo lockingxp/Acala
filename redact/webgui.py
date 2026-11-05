@@ -32,7 +32,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs
 
 from .config import (DEFAULT_ENABLED, ENTITY_LABELS, OUT_FILE_SUFFIX,
-                     VALID_STRATEGIES, RedactConfig)
+                     VALID_FACE_MODES, VALID_STRATEGIES, RedactConfig)
 
 # 任务结果：job_id -> (zip_bytes, report_text, out_dir_or_none)
 _JOBS: Dict[str, Tuple[bytes, str, Optional[str]]] = {}
@@ -144,6 +144,12 @@ PAGE = r"""<!DOCTYPE html>
           </select></div>
         <div><label>公示场景</label><br>
           <label style="font-weight:normal"><input id="detectSeals" type="checkbox"> 报告疑似印章区域（只提示）</label></div>
+        <div><label>人脸处理（肖像）</label><br>
+          <select id="faceMode">
+            <option value="off">关闭（默认）</option>
+            <option value="report">只报告疑似人脸区域（不改图）</option>
+            <option value="mask">报告并像素级涂黑（不可逆，可能盖住正文）</option>
+          </select></div>
         <div><label>还原凭据</label><br>
           <label style="font-weight:normal"><input id="writeMapping" type="checkbox"> 生成映射表与报告原文节选（可还原）</label></div>
         <div><label>中文 NER</label><br>
@@ -275,6 +281,7 @@ function opts(){
     ner: document.getElementById('ner').value,
     pdf_mode: document.getElementById('pdf').value,
     detect_seals: document.getElementById('detectSeals').checked,
+    face_mode: document.getElementById('faceMode').value,
     write_mapping: document.getElementById('writeMapping').checked,
     officers: document.getElementById('officers').value,
     password: document.getElementById('password').value,
@@ -405,6 +412,8 @@ def _build_cfg(opts: dict) -> RedactConfig:
     strategy = opts.get("strategy", "pseudonym")
     cfg.strategy = strategy if strategy in VALID_STRATEGIES else "pseudonym"
     cfg.detect_seals = _as_bool(opts.get("detect_seals", False))
+    face_mode = opts.get("face_mode", "off")
+    cfg.face_mode = face_mode if face_mode in VALID_FACE_MODES else "off"
     cfg.write_mapping = _as_bool(opts.get("write_mapping", False))
     cfg.use_ner = opts.get("ner", "auto")
     cfg.pdf_mode = opts.get("pdf_mode", "clean")
@@ -557,7 +566,7 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
 
     merged = dict(opts)
     for k in ("strategy", "ner", "pdf_mode", "officers", "password", "ocr",
-              "detect_seals", "write_mapping"):
+              "detect_seals", "write_mapping", "face_mode"):
         if k in form and form[k] != "":
             merged[k] = form[k]
     merged["recursive"] = True

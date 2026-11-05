@@ -151,7 +151,9 @@ if _os.path.isdir(_APP_SRC):
         _rel = _os.path.join("app", "redact",
                              _os.path.relpath(_root, _APP_SRC))
         for _f in _files:
-            if _f.endswith(".py"):
+            # r95：YuNet ONNX 与许可证/来源说明也是随包业务资产，
+            # 不打进 datas 的话 exe 版会「代码在、模型不在」。
+            if _f.endswith(".py") or _f.endswith((".onnx", ".txt")):
                 datas.append((_os.path.join(_root, _f), _rel))
 
 # ---------------------------------------------------------------- 大文件策略

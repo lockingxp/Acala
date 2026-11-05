@@ -460,6 +460,23 @@ def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None) -> Tupl
             note = f"疑似印章区域：{n} 处（仅计数提示，未做印章遮挡）"
         except Exception as exc:  # 可选增强失败不阻断脱敏，显式写进备注
             note = f"印章检测跳过：{type(exc).__name__}: {exc}"
+
+    # r95：扫描 PDF 页同样支持人脸疑似区域提示 / 像素级打码。
+    face_mode = getattr(cfg, "face_mode", "off")
+    if face_mode in ("report", "mask"):
+        try:
+            from .face_detect import detect_faces, mask_face_regions
+
+            faces = detect_faces(img)
+            face_note = (
+                f"疑似人脸区域：{len(faces)} 处（仅疑似，须人工逐页复核）")
+            if face_mode == "mask" and faces:
+                n = mask_face_regions(img, faces)
+                face_note += f"；已像素级涂黑 {n} 处（不可逆）"
+            note = f"{note}；{face_note}" if note else face_note
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            err_note = f"人脸检测跳过：{type(exc).__name__}: {exc}"
+            note = f"{note}；{err_note}" if note else err_note
     return hits, note
 
 

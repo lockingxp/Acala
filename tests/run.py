@@ -2246,6 +2246,274 @@ def test_r94_speed_round_fixes():
         shutil.rmtree(doc_dir, ignore_errors=True)
 
 
+def test_r95_ofd_and_faces() -> None:
+    """第 30 节（r95）：OFD 结构断言 + YuNet 人脸检测守护。"""
+    import importlib.util
+    import shutil
+    import tempfile
+    import types
+    import zipfile
+    from pathlib import Path
+
+    from lxml import etree
+    from PIL import Image
+
+    import redact.formats.ooxml_text as ox
+    import redact.formats.ofd_handler as ofd
+    from redact.formats import face_detect as fd
+
+    print("\n=== 30. OFD 结构断言与 YuNet 人脸（r95）===")
+    root_dir = Path(__file__).resolve().parents[1]
+    tmp = Path(tempfile.mkdtemp(prefix="redact_r95_"))
+
+    class _FakeEngine:
+        """只给一个命中，用于触发等长断言与结构校验分支。"""
+
+        def find(self, folded, mapping):
+            return [types.SimpleNamespace(f_start=0, f_end=1, replacement="某")]
+
+    try:
+        # ---- A. 等长硬断言（docx / xlsx / OFD 共用） ----
+        check("LengthMismatchError 是 ValueError 子类",
+              issubclass(ox.LengthMismatchError, ValueError))
+        check("OFDFormatError 是 ValueError 子类",
+              issubclass(ofd.OFDFormatError, ValueError))
+
+        el = etree.Element("t")
+        el.text = "张三"
+        orig_apply = ox.apply_spans_to_chars
+
+        def _break_length(folded, spans, chars):
+            chars.append("X")  # 故意破坏等长，模拟兜底函数失手
+            return 1
+
+        ox.apply_spans_to_chars = _break_length
+        try:
+            try:
+                ox.redact_blocks([[el]], _FakeEngine(), None)
+                raised = False
+            except ox.LengthMismatchError:
+                raised = True
+            check("变长替换必须抛 LengthMismatchError（不再静默写坏字符数组）",
+                  raised)
+        finally:
+            ox.apply_spans_to_chars = orig_apply
+
+        el2 = etree.Element("t")
+        el2.text = "张三"
+        ox.apply_spans_to_chars = lambda folded, spans, chars: 1
+        try:
+            ok = ox.redact_blocks([[el2]], _FakeEngine(), None) == 1
+        except Exception:
+            ok = False
+        finally:
+            ox.apply_spans_to_chars = orig_apply
+        check("等长替换路径不受新断言影响", ok and el2.text == "张三")
+
+        # ---- B. DeltaX 语法与替换前后结构不变 ----
+        tc = etree.Element("TextCode")
+        tc.text = "张三"
+        tc.set("DeltaX", "5 5")
+        snap = ofd._snapshot_textcodes([[tc]])
+        check("合法 DeltaX 通过结构快照",
+              len(snap) == 1 and snap[0][2] == "5 5")
+
+        bad = etree.Element("TextCode")
+        bad.text = "张三"
+        bad.set("DeltaX", "5 oops")
+        try:
+            ofd._snapshot_textcodes([[bad]])
+            syntax_ok = False
+        except ofd.OFDFormatError:
+            syntax_ok = True
+        check("DeltaX 含非数值项必须报 OFDFormatError", syntax_ok)
+
+        tc.text = "张某"  # 等长：不该抛
+        try:
+            ofd._assert_unchanged_structure(snap)
+            equal_ok = True
+        except ofd.OFDFormatError:
+            equal_ok = False
+        check("等长且 DeltaX 未动时结构校验放行", equal_ok)
+
+        tc.text = "张"  # 变短：DeltaX 会错位
+        try:
+            ofd._assert_unchanged_structure(snap)
+            len_ok = False
+        except ofd.OFDFormatError:
+            len_ok = True
+        check("TextCode 字符数变化必须拒绝", len_ok)
+
+        broken_xml = (
+            b'<Page><TextObject><TextCode X="0" Y="0" DeltaX="oops">'
+            b'\xe5\xbc\xa0\xe4\xb8\x89</TextCode></TextObject></Page>'
+        )
+        try:
+            ofd._process_ofd_xml(broken_xml, _FakeEngine(), None)
+            parse_raised = False
+        except ofd.OFDFormatError:
+            parse_raised = True
+        check("OFD 部件结构损坏必须抛错（旧实现会静默写回原文）",
+              parse_raised)
+
+        # ---- C. 失败可见 + 清理半成品 ----
+        src_ofd = tmp / "in.ofd"
+        with zipfile.ZipFile(src_ofd, "w") as z:
+            z.writestr("OFD.xml", "<OFD/>")
+            z.writestr("Doc_0/Pages/Page_0/Content.xml",
+                       "<Page><TextObject><TextCode>张三</TextCode>"
+                       "</TextObject></Page>")
+        dst_ofd = tmp / "out.ofd"
+        orig_process = ofd._process_ofd_xml
+
+        def _boom(data, engine, mapping):
+            raise ofd.OFDFormatError("模拟结构损坏")
+
+        ofd._process_ofd_xml = _boom
+        try:
+            try:
+                ofd.redact_ofd(str(src_ofd), str(dst_ofd), _FakeEngine(),
+                               None, None)
+                propagated = False
+            except ofd.OFDFormatError:
+                propagated = True
+            check("结构校验失败会向 pipeline 抛错（标记该文件失败）",
+                  propagated)
+            check("失败时清理半成品，不留含原文的坏文件",
+                  not dst_ofd.is_file())
+        finally:
+            ofd._process_ofd_xml = orig_process
+
+        # ---- D. 模型资产：随包、可校验、脱网 ----
+        check("随包 YuNet 模型可用且 SHA256 匹配", fd.model_available())
+        model = Path(fd.model_path())
+        check("模型体积 232,589 B", model.stat().st_size == fd.MODEL_SIZE)
+        assets = model.parent
+        lic = assets / "YUNET_LICENSE.txt"
+        check("MIT 许可证随包分发",
+              lic.is_file() and "MIT License" in lic.read_text(encoding="utf-8"))
+        check("来源与校验说明随包", (assets / "YUNET_NOTICE.txt").is_file())
+        fd_src = Path(fd.__file__).read_text(encoding="utf-8")
+        check("检测模块无任何联网下载调用",
+              not any(k in fd_src for k in
+                      ("urlopen(", "requests.get", "http://", "https://")))
+        check("中文路径坑用 create('onnx', buffer) 规避",
+              "buffer_model" in fd_src and '"onnx"' in fd_src)
+
+        bad_model = tmp / "broken.onnx"
+        bad_model.write_bytes(model.read_bytes()[:-1])
+        try:
+            fd.verify_asset(str(bad_model))
+            rejected = False
+        except fd.FaceDetectError:
+            rejected = True
+        check("模型字节损坏必须拒绝加载（不静默降级）", rejected)
+
+        # ---- E. 检测与像素级打码 ----
+        check("纯色图零误报",
+              fd.detect_faces(Image.new("RGB", (640, 480), (200, 200, 200))) == [])
+        check("极小图跳过推理", fd.detect_faces(Image.new("L", (8, 8), 255)) == [])
+        canvas = Image.new("RGB", (100, 100), (255, 255, 255))
+        n = fd.mask_face_regions(canvas, [(10, 10, 30, 30, 0.9)])
+        check("mask_face_regions 做像素级不可逆涂黑",
+              n == 1 and canvas.getpixel((20, 20)) == (0, 0, 0)
+              and canvas.getpixel((50, 50)) == (255, 255, 255))
+
+        # ---- F. 配置与三处入口 ----
+        from redact.config import VALID_FACE_MODES, RedactConfig, load_config
+
+        check("face_mode 默认 off", RedactConfig().face_mode == "off")
+        check("VALID_FACE_MODES 恰为三态",
+              VALID_FACE_MODES == ("off", "report", "mask"))
+        cfg_path = tmp / "config.json"
+        cfg_path.write_text('{"face_mode": "mask"}', encoding="utf-8")
+        check("配置里的合法 mask 被保留",
+              load_config(str(cfg_path)).face_mode == "mask")
+        cfg_path.write_text('{"face_mode": "bogus"}', encoding="utf-8")
+        check("非法 face_mode 回退 off（绝不误入不可逆打码）",
+              load_config(str(cfg_path)).face_mode == "off")
+
+        cli_src = (root_dir / "redact/cli.py").read_text(encoding="utf-8")
+        gui_src = (root_dir / "redact/gui.py").read_text(encoding="utf-8")
+        web_src = (root_dir / "redact/webgui.py").read_text(encoding="utf-8")
+        check("CLI 有 --face-mode 且映射到 cfg",
+              "--face-mode" in cli_src
+              and "cfg.face_mode = args.face_mode" in cli_src)
+        check("GUI 有肖像处理三态下拉",
+              "cb_face_mode" in gui_src
+              and "cfg.face_mode = self.cb_face_mode" in gui_src)
+        check("WebGUI 有 faceMode 且校验合法值",
+              "faceMode" in web_src and "VALID_FACE_MODES" in web_src)
+
+        # ---- G. 默认不改像素；report 只写备注 ----
+        from redact.formats.image_handler import redact_image
+
+        img_src = tmp / "plain.png"
+        Image.new("RGB", (320, 240), (230, 230, 230)).save(img_src)
+        base_bytes = Image.open(img_src).convert("RGB").tobytes()
+        for mode in ("off", "report"):
+            dst_img = tmp / ("out_%s.png" % mode)
+            cfg_img = RedactConfig(use_ocr=False, face_mode=mode)
+            _hits, notes = redact_image(str(img_src), str(dst_img),
+                                        None, None, cfg_img)
+            same = Image.open(dst_img).convert("RGB").tobytes() == base_bytes
+            has_note = any("疑似人脸区域" in str(x) for x in notes)
+            check("face_mode=%s 时图片像素逐字节不变" % mode, same)
+            check("face_mode=%s 备注口径正确（off 无 / report 有）" % mode,
+                  has_note == (mode == "report"))
+
+        # ---- H. 报告汇总与警示节 ----
+        from redact.pipeline import BatchReport, _count_face_notes
+
+        r1 = types.SimpleNamespace(notes=[
+            "疑似人脸区域：2 处（仅疑似，须人工逐页复核）；"
+            "已像素级涂黑 2 处（不可逆）"])
+        r2 = types.SimpleNamespace(notes=["人脸检测跳过：FaceDetectError: 模型缺失"])
+        check("_count_face_notes 汇总正确且跳过不算 0 处",
+              _count_face_notes([r1, r2]) == (2, 2))
+        txt_on = BatchReport(face_mode="report", face_regions=2,
+                             face_masked=2).render()
+        txt_off = BatchReport().render()
+        check("开启时报告含肖像警示节与漏检声明",
+              "疑似人脸区域（肖像）" in txt_on and "不代表没有肖像" in txt_on)
+        check("默认 off 时报告无肖像节（零噪音）",
+              "疑似人脸区域（肖像）" not in txt_off)
+
+        # ---- I. 补丁与 exe 都必须带资产 ----
+        spec = importlib.util.spec_from_file_location(
+            "_r95_pack_patch", root_dir / "_pack_patch.py")
+        pack = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pack)
+        collected = pack._collect_sources()
+        check("补丁打包器纳入 ONNX 资产",
+              "assets/face_detection_yunet_2023mar.onnx" in collected)
+        check("补丁打包器纳入许可证与来源说明",
+              "assets/YUNET_LICENSE.txt" in collected
+              and "assets/YUNET_NOTICE.txt" in collected)
+        spec_src = (root_dir / "redact.spec").read_text(encoding="utf-8")
+        check("PyInstaller spec 收集 .onnx/.txt 随包资产",
+              'endswith((".onnx", ".txt"))' in spec_src)
+
+        # ---- J. 红线：face_mode 不得影响识别层 ----
+        from redact.engine import RedactionEngine
+        from redact.mapping import MappingStore
+        from redact.textnorm import FoldedText
+
+        sample = ("当事人张骏良，身份证110101199001011237，"
+                  "住山东省烟台市蓬莱区大辛店镇辛店一村西。")
+
+        def _sig(mode: str):
+            c = RedactConfig(use_ner="off", face_mode=mode)
+            e = RedactionEngine(c, logger=lambda m: None)
+            spans = e.find(FoldedText(sample), MappingStore())
+            return [(s.f_start, s.f_end, s.type, s.replacement) for s in spans]
+
+        check("face_mode 不影响 spans（识别层零变化）",
+              _sig("off") == _sig("mask") and bool(_sig("off")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -2283,6 +2551,7 @@ def main() -> int:
     test_seal_detection()
     test_no_mapping_by_default()
     test_r94_speed_round_fixes()
+    test_r95_ofd_and_faces()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

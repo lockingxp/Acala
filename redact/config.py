@@ -61,6 +61,11 @@ OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "C
 # r92：四种脱敏策略。surname 为公示隐名（保留姓氏 + 某，不可还原）。
 VALID_STRATEGIES = ("pseudonym", "mask", "per_type", "surname")
 
+# r95：人脸处理三态。off=不检测（默认）；report=只报告疑似框；
+# mask=在输出副本上像素级涂黑（不可逆，可能盖住正文）。
+# 肖像属《生态环境行政处罚办法》第 64 条要求公示时隐去的内容。
+VALID_FACE_MODES = ("off", "report", "mask")
+
 # 哪些实体属于「姓名类」——surname 策略只对这两类生效，其余类型仍走假名。
 NAME_ENTITY_TYPES = ("PERSON", "OFFICER_NAME")
 
@@ -184,9 +189,13 @@ class RedactConfig:
     skip_ofd: bool = False
     context_enhance: bool = True          # 上下文置信度增强（r58：仅按类型匹配标签词提分）
     clean_metadata: bool = True
-    # r92 P1：只**检测并计数**疑似红色印章区域，不改动图像、不做人脸检测。
+    # r92 P1：只**检测并计数**疑似红色印章区域，不改动图像。
     # 默认关：4GB 机器上避免为每张图额外跑一次色彩分割。
     detect_seals: bool = False
+    # r95：人脸处理三态，默认 off。模型（YuNet ONNX 232KB，MIT）随补丁
+    # 分发，运行时绝不联网下载；仅做检测定位，不做身份识别。
+    # mask 会不可逆涂黑，框可能压在正文上，故默认关闭、须用户显式选择。
+    face_mode: str = "off"
     # r93：默认不写出任何「可还原凭据」。一个开关同时控制两件事：
     #   ① 不落盘 脱敏映射表.map；② 报告不写「原文 -> 替换值」节选、
     #      低置信度命中的原文、疑似证件号本体。
@@ -252,6 +261,9 @@ def load_config(path: str | None = None) -> RedactConfig:
     # 外部 config.json 可能写错策略名：回退到默认而不是静默走错分支。
     if cfg.strategy not in VALID_STRATEGIES:
         cfg.strategy = "pseudonym"
+    # r95：非法人脸模式一律回退「关闭」，绝不静默走到不可逆打码分支。
+    if getattr(cfg, "face_mode", "off") not in VALID_FACE_MODES:
+        cfg.face_mode = "off"
     cfg.per_type_strategy = {
         k: v for k, v in cfg.per_type_strategy.items() if v in VALID_STRATEGIES
     }
@@ -270,6 +282,7 @@ def save_config_template(path: str) -> None:
         "use_ocr": True,
         "clean_metadata": True,
         "detect_seals": False,
+        "face_mode": "off",
         "write_mapping": False,
         "pdf_mode": "clean",
         "pdf_dpi": 180,

@@ -63,15 +63,27 @@ def _hash_file(path: str) -> str:
 
 
 def _collect_sources() -> dict:
-    """扫描 redact/ 下所有 .py，返回 {相对路径: sha256}。"""
+    """扫描 redact/ 下的业务源码与随包资产，返回 {相对路径: sha256}。
+
+    r95：补丁必须自包含、可独立应用。此前只收 .py，YuNet ONNX 这类
+    **随包二进制资产**会被漏掉，用户应用补丁后代码在、模型不在，功能直接
+    报错。故把 ``redact/assets/`` 下的白名单文件一并纳入差异计算与 zip。
+    只允许小体积资产（模型 232KB），>1MB 的一律走全量包/离线 asset 包，
+    避免补丁被大文件撑爆。
+    """
     out = {}
     for root, dirs, files in os.walk(SRC_DIR):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         for fn in files:
-            if not fn.endswith(".py"):
-                continue
             full = os.path.join(root, fn)
             rel = os.path.relpath(full, SRC_DIR).replace("\\", "/")
+            is_asset = rel.startswith("assets/") and os.path.splitext(fn)[1].lower() in (
+                ".onnx", ".txt", ".md", ".json",
+            )
+            if not (fn.endswith(".py") or is_asset):
+                continue
+            if is_asset and os.path.getsize(full) > 1024 * 1024:
+                raise SystemExit(f"资产超过 1MB，不应进补丁：{rel}")
             out[rel] = _hash_file(full)
     return out
 

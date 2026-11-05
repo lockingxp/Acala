@@ -34,11 +34,58 @@ from typing import Callable, List, Optional
 
 from lxml import etree
 
-from .ooxml_text import redact_blocks
+from .ooxml_text import LengthMismatchError, redact_blocks
 
 # OFD 命名空间（GB/T 33190-2016）。实际文件可能带不同前缀或无前缀，
 # 故解析时一律用「标签后缀匹配」，不依赖具体前缀。
 OFD_NS = "http://www.ofdspec.org/2016"
+
+
+class OFDFormatError(ValueError):
+    """OFD 部件结构损坏或替换后不再满足等长/坐标前提。
+
+    r95：旧实现在 XML 解析、序列化、替换三处用 `except Exception:
+    return data, 0, 0` 把异常全吞掉，结果是**原文原样写回输出文件**，
+    上层却只看到「替换 0 处」当成一个正常跳过 —— 等于静默产出一份
+    完全未脱敏的文件。宁可让该文件明确失败，也不能让它看起来成功。
+    """
+
+
+def _snapshot_textcodes(blocks) -> list:
+    """替换前快照：每个 TextCode 的原文长度与 DeltaX 原串。
+
+    同时做 DeltaX 语法校验：它应当是空白分隔的数值序列。这里**不**断言
+    「数量 == 字符数」，因为 GB/T 33190 对末字 DeltaX 的语义在不同实现里
+    有差异（需核实标准原文），硬断言会误伤合法文件。真正的硬约束是：
+    等长替换不得改变文本长度，也不得改动 DeltaX 本身。
+    """
+    snap = []
+    for codes in blocks:
+        for tc in codes:
+            delta = tc.get("DeltaX")
+            if delta is not None and delta.strip():
+                for token in delta.split():
+                    try:
+                        float(token)
+                    except ValueError as exc:
+                        raise OFDFormatError(
+                            f"TextCode 的 DeltaX 含非数值项 {token!r}，"
+                            "字间距数组已损坏，拒绝写入") from exc
+            snap.append((tc, len(tc.text or ""), delta))
+    return snap
+
+
+def _assert_unchanged_structure(snap: list) -> None:
+    """替换后断言：字符数与 DeltaX 均未变（等长替换的前提）。"""
+    for tc, orig_len, orig_delta in snap:
+        now_len = len(tc.text or "")
+        if now_len != orig_len:
+            raise OFDFormatError(
+                f"TextCode 字符数变化（{orig_len} -> {now_len}）："
+                "DeltaX 逐字定位数组会错位，拒绝产出坏 OFD")
+        if tc.get("DeltaX") != orig_delta:
+            raise OFDFormatError("TextCode 的 DeltaX 在替换过程中被改动")
+
 
 
 def is_ofd(path: str) -> bool:
@@ -49,7 +96,7 @@ def is_ofd(path: str) -> bool:
         with zipfile.ZipFile(path) as zf:
             names = zf.namelist()
             return any(n.upper() == "OFD.XML" for n in names)
-    except Exception:
+    except (OSError, zipfile.BadZipFile):
         return False
 
 
@@ -98,21 +145,34 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
 
     total = 0
     pages = 0
-    with zipfile.ZipFile(src, "r") as zin:
-        names = zin.namelist()
-        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
-            for name in names:
-                info = zin.getinfo(name)
-                data = zin.read(name)
-                low = name.lower()
+    try:
+        with zipfile.ZipFile(src, "r") as zin:
+            names = zin.namelist()
+            with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+                for name in names:
+                    info = zin.getinfo(name)
+                    data = zin.read(name)
+                    low = name.lower()
 
-                if low.endswith(".xml") and _looks_like_ofd_xml(data):
-                    new_data, count, npages = _process_ofd_xml(data, engine, mapping)
-                    if count:
-                        data = new_data
-                        total += count
-                        pages += npages
-                zout.writestr(info, data)
+                    if low.endswith(".xml") and _looks_like_ofd_xml(data):
+                        new_data, count, npages = _process_ofd_xml(
+                            data, engine, mapping)
+                        if count:
+                            data = new_data
+                            total += count
+                            pages += npages
+                    zout.writestr(info, data)
+    except (OFDFormatError, LengthMismatchError) as exc:
+        # 结构校验失败时 zip 已经开了个头，必须删掉半成品，避免输出目录里
+        # 留一份「看似脱敏、其实含原文」的坏文件被误当成品。
+        try:
+            if os.path.isfile(dst):
+                os.remove(dst)
+        except OSError:
+            pass
+        if log:
+            log(f"⚠ OFD 结构校验失败，已中止该文件并清理半成品：{exc}")
+        raise
 
     if log:
         if total:
@@ -124,26 +184,34 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
 
 def _process_ofd_xml(data: bytes, engine, mapping) -> tuple:
     """处理单个 OFD XML 部件。返回 (new_bytes, replaced_count, page_parts)。"""
+    # r95：解析失败不再静默返回原文。recover=True 会尽力修复，真的解析不了
+    # 说明该部件损坏，必须让上层把该文件判为失败，而不是写回原文当跳过。
     try:
         parser = etree.XMLParser(remove_blank_text=False, remove_comments=False,
                                  recover=True, huge_tree=True)
         root = etree.fromstring(data, parser)
-    except Exception:
-        return data, 0, 0
+    except (etree.XMLSyntaxError, ValueError, TypeError) as exc:
+        raise OFDFormatError(f"OFD XML 部件解析失败：{exc}") from exc
+    if root is None:
+        raise OFDFormatError("OFD XML 部件解析结果为空")
 
     blocks = _collect_text_blocks(root)
     if not blocks:
         return data, 0, 0
 
+    snap = _snapshot_textcodes(blocks)
+    # LengthMismatchError / OFDFormatError 一律向上抛，由 redact_ofd 清理并
+    # 交给 pipeline 标记失败；绝不在这里吞掉。
     count = redact_blocks(blocks, engine, mapping)
     if not count:
         return data, 0, 0
 
+    _assert_unchanged_structure(snap)
     try:
         new_data = etree.tostring(root, xml_declaration=True, encoding="UTF-8",
                                   standalone=True)
-    except Exception:
-        return data, 0, 0
+    except (TypeError, ValueError) as exc:
+        raise OFDFormatError(f"OFD XML 序列化失败：{exc}") from exc
     return new_data, count, 1
 
 
@@ -162,7 +230,7 @@ def extract_ofd_text(path: str) -> str:
                 try:
                     parser = etree.XMLParser(recover=True, huge_tree=True)
                     root = etree.fromstring(zf.read(name), parser)
-                except Exception:
+                except (etree.XMLSyntaxError, ValueError, TypeError):
                     continue
                 for to in root.iter():
                     tag = to.tag
@@ -173,6 +241,8 @@ def extract_ofd_text(path: str) -> str:
                         if tc.tag.endswith("}TextCode") or tc.tag == "TextCode")
                     if text.strip():
                         chunks.append(text)
-    except Exception:
+    except (OSError, zipfile.BadZipFile):
+        # 审计辅助函数：读不出来只能返回空串，由调用方按「无文本层」处理。
+        # 脱敏主链路（redact_ofd）绝不静默，失败一律抛 OFDFormatError。
         return ""
     return "\n".join(chunks)
