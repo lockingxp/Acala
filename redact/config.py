@@ -58,6 +58,12 @@ DEFAULT_ENABLED: List[str] = [
 
 OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD"]
 
+# r92：四种脱敏策略。surname 为公示隐名（保留姓氏 + 某，不可还原）。
+VALID_STRATEGIES = ("pseudonym", "mask", "per_type", "surname")
+
+# 哪些实体属于「姓名类」——surname 策略只对这两类生效，其余类型仍走假名。
+NAME_ENTITY_TYPES = ("PERSON", "OFFICER_NAME")
+
 # 遮罩策略下，各类型「保留头部/尾部」的原字符数。
 # 执法证号按要求设为 (0, 0)：尾部 2 位一律不保留，整串全遮。
 MASK_KEEP: Dict[str, tuple] = {
@@ -154,7 +160,9 @@ REPORT_FILENAME = "脱敏报告.txt"
 class RedactConfig:
     """一次脱敏任务的配置。"""
 
-    strategy: str = "pseudonym"          # pseudonym | mask | per_type
+    # pseudonym=等长假名(可还原) | mask=等长遮罩(不可逆) | per_type=按类型配置
+    # surname=公示隐名(保留姓氏+某，多对一，不可还原)
+    strategy: str = "pseudonym"
     per_type_strategy: Dict[str, str] = field(default_factory=dict)
     enabled: List[str] = field(default_factory=lambda: list(DEFAULT_ENABLED))
     mask_char: str = DEFAULT_MASK_CHAR
@@ -176,6 +184,9 @@ class RedactConfig:
     skip_ofd: bool = False
     context_enhance: bool = True          # 上下文置信度增强（r58：仅按类型匹配标签词提分）
     clean_metadata: bool = True
+    # r92 P1：只**检测并计数**疑似红色印章区域，不改动图像、不做人脸检测。
+    # 默认关：4GB 机器上避免为每张图额外跑一次色彩分割。
+    detect_seals: bool = False
 
     # PDF 处理模式：
     #   clean   —— 真清洗（默认）。删除原文本绘制指令 + 重绘脱敏文本，
@@ -231,7 +242,14 @@ def load_config(path: str | None = None) -> RedactConfig:
     except Exception:
         return RedactConfig()
     known = set(RedactConfig().__dict__.keys())
-    return RedactConfig(**{k: v for k, v in data.items() if k in known})
+    cfg = RedactConfig(**{k: v for k, v in data.items() if k in known})
+    # 外部 config.json 可能写错策略名：回退到默认而不是静默走错分支。
+    if cfg.strategy not in VALID_STRATEGIES:
+        cfg.strategy = "pseudonym"
+    cfg.per_type_strategy = {
+        k: v for k, v in cfg.per_type_strategy.items() if v in VALID_STRATEGIES
+    }
+    return cfg
 
 
 def save_config_template(path: str) -> None:
@@ -245,6 +263,7 @@ def save_config_template(path: str) -> None:
         "use_ner": "auto",
         "use_ocr": True,
         "clean_metadata": True,
+        "detect_seals": False,
         "pdf_mode": "clean",
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,

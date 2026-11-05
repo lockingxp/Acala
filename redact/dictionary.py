@@ -238,3 +238,33 @@ DEFAULT_WHITELIST = [
     "人民法院",
     "人民检察院",
 ]
+
+
+# ---------------------------------------------------------------- 公示隐名（r92）
+
+def surname_hidden_name(plain: str) -> str | None:
+    """按执法公示口径生成「保留姓氏 + 某」的**等长**隐名。
+
+    制度依据：《生态环境行政处罚办法》第 64 条及各地行政执法公示制度要求
+    「保留姓氏，名字以『某』或 * 替代」。与等长假名/遮罩并列作为第四种策略。
+
+    约束与边界：
+      * 只处理纯中文姓名（允许少数民族姓名分隔符「·」）；非中文姓名返回
+        None，调用方回退常规假名，避免把英文/数字人名改成「某某某」。
+      * 返回串长度恒等于输入 —— 这是 docx / PDF / OFD 版式与坐标不变的前提。
+      * 复姓保留前 2 字（复用 COMPOUND_SURNAMES，与假名生成器同一口径）。
+      * 多对一映射：同姓不同名都会变成「张某」，故**不可还原**，不写映射表。
+    """
+    if not plain or not all(("一" <= ch <= "龥") or ch == NAME_DOT for ch in plain):
+        return None
+    if len(plain) == 1:
+        # 只有姓、没有名可隐，保持原字（等长且不泄露更多信息）
+        return plain
+    keep = 2 if len(plain) >= 3 and plain[:2] in COMPOUND_SURNAMES else 1
+    chars: list[str] = []
+    for i, ch in enumerate(plain):
+        if i < keep or ch == NAME_DOT:
+            chars.append(ch)
+        else:
+            chars.append("某")
+    return "".join(chars)

@@ -449,7 +449,18 @@ def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None) -> Tupl
             fill = (0, 0, 0) if cfg.strategy_for(sp.type) == "mask" else (255, 255, 255)
             draw.rectangle([sx0 - pad, y0 - pad, sx1 + pad, y1 + pad], fill=fill)
             hits += 1
-    return hits, ""
+
+    # r92 P1：扫描页同样可选计数提示（只提示，不对印章做额外遮挡）。
+    note = ""
+    if getattr(cfg, "detect_seals", False):
+        try:
+            from .seal_detect import detect_red_seals
+
+            n = len(detect_red_seals(img))
+            note = f"疑似印章区域：{n} 处（仅计数提示，未做印章遮挡）"
+        except Exception as exc:  # 可选增强失败不阻断脱敏，显式写进备注
+            note = f"印章检测跳过：{type(exc).__name__}: {exc}"
+    return hits, note
 
 
 def _redact_image_inplace(img, engine, mapping, cfg, log=None) -> Tuple[int, str]:

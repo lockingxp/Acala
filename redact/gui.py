@@ -355,6 +355,13 @@ class MainWindow(QMainWindow):
         self.cb_strategy.addItem("假名替换（全案一致，可还原）", "pseudonym")
         self.cb_strategy.addItem("等长遮罩（保留版式，不可还原）", "mask")
         self.cb_strategy.addItem("按类型分别配置", "per_type")
+        # r92：公示隐名（保留姓氏 + 某）。默认仍是 pseudonym，绝不改默认。
+        self.cb_strategy.addItem("公示隐名（保留姓氏＋某，不可还原）", "surname")
+        self.cb_strategy.setToolTip(
+            "假名替换＝去标识化，可凭映射表还原；等长遮罩不可逆但未做匿名化评价；"
+            "公示隐名＝保留姓氏、其余逐字替换为「某」，同姓不同名会合并，不可还原。\n"
+            "三者都不是《个人信息保护法》意义上的匿名化，对外公示前须人工复核，"
+            "并另行处理肖像与印章。")
         self.ed_mask_char = QLineEdit("＊")
         self.ed_mask_char.setMaximumWidth(60)
         # r90：策略与遮罩字符同一行横排（原先上下两行 → 省一行高度）
@@ -412,12 +419,19 @@ class MainWindow(QMainWindow):
         self.ck_process_ofd.setToolTip(
             "OFD（GB/T 33190-2016）按等长假名替换，版式与坐标不变；"
             "取消勾选则跳过")
+        # r92 P1：只检测 + 计数，不改动图像；作为第 8 个复选框恰好补齐
+        # 双列网格的最后一行，不增加配置区高度（r90 零滚动不变）。
+        self.ck_detect_seals = QCheckBox("报告疑似印章区域（只提示）")
+        self.ck_detect_seals.setToolTip(
+            "检测图片中疑似红色印章区域并计数，只写入报告、不改动图像；"
+            "不检测人脸（需另附模型）。默认关闭。")
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(4)
         checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
-                  self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd)
+                  self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
+                  self.ck_detect_seals)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
         outer.addLayout(grid)
@@ -826,6 +840,7 @@ class MainWindow(QMainWindow):
         cfg.skip_images = not self.ck_process_images.isChecked()
         cfg.skip_pdf = not self.ck_process_pdf.isChecked()
         cfg.skip_ofd = not self.ck_process_ofd.isChecked()
+        cfg.detect_seals = self.ck_detect_seals.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）
         cfg.enabled = [t for t, ck in self.ck_types.items() if ck.isChecked()]

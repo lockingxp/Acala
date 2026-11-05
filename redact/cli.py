@@ -35,13 +35,16 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("-i", "--input", action="append", required=True,
                    help="待处理的文件或文件夹，可重复传入")
     r.add_argument("-s", "--strategy", default="pseudonym",
-                   choices=["pseudonym", "mask", "per_type"],
-                   help="pseudonym=假名替换(默认)；mask=等长遮罩；per_type=按类型分别配置")
+                   choices=["pseudonym", "mask", "per_type", "surname"],
+                   help="pseudonym=假名替换(默认，可还原)；mask=等长遮罩(不可逆)；"
+                        "per_type=按类型分别配置；surname=公示隐名(保留姓氏+某，不可还原)")
     r.add_argument("-e", "--entities", default="",
                    help="要脱敏的实体类型，逗号分隔。留空=默认(不含日期/金额/账号)")
     r.add_argument("--all-entities", action="store_true",
                    help="连日期/金额/账号一起脱敏（会让脱敏稿失去案情要素，慎用）")
     r.add_argument("--mask-char", default="＊", help="遮罩字符，默认 ＊")
+    r.add_argument("--detect-seals", action="store_true",
+                   help="报告疑似红色印章区域数量（只提示、不改动图像；不做人脸检测）")
     r.add_argument("--mask-keep-head", type=int, default=None,
                    help="遮罩保留头部字符数（覆盖各类型默认）")
     r.add_argument("--mask-keep-tail", type=int, default=None,
@@ -173,6 +176,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 def _run_redact(args) -> int:
     cfg = RedactConfig()
     cfg.strategy = args.strategy
+    cfg.detect_seals = args.detect_seals
     cfg.enabled = _parse_entities(args.entities, args.all_entities)
     cfg.mask_char = (args.mask_char or "＊")[:1] or "＊"
     cfg.mask_keep_head = args.mask_keep_head

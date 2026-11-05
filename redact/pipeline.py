@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 import time
@@ -149,6 +150,17 @@ def assess_reidentification_risk(stats: Dict[str, int]):
     return (level, advice)
 
 
+def _count_seal_notes(results: Sequence) -> int:
+    """从文件备注里汇总「疑似印章区域：N 处」计数（r92 P1）。"""
+    total = 0
+    for r in results:
+        for note in getattr(r, "notes", ()) or ():
+            m = re.search(r"疑似印章区域：(\d+) 处", str(note))
+            if m:
+                total += int(m.group(1))
+    return total
+
+
 @dataclass
 class BatchReport:
     """一次批处理的汇总。"""
@@ -165,6 +177,9 @@ class BatchReport:
     # r88：本次自适应档的决策信息（档位 / 理由 / 机器画像）
     ner_info: dict = field(default_factory=dict)
     mapping_files: List[str] = field(default_factory=list)
+    # r92：产物性质口径（本次策略）与疑似印章区域计数
+    strategy: str = "pseudonym"
+    seal_regions: int = 0
     started: float = 0.0
     elapsed: float = 0.0
 
@@ -263,6 +278,33 @@ class BatchReport:
             lines.append("--- ⚠ 资源受限提示（有图因内存不足降级识别，可能漏脱）---")
             lines.append(f"  本次有 {self.degraded_ocr} 张图因内存不足被迫降分辨率识别，")
             lines.append("  这些图上的小字可能未被识别。请核对原件，或在内存充裕的机器上重跑。")
+            lines.append("")
+        lines.append("--- 产物性质（去标识化 / 匿名化口径）---")
+        if self.strategy == "surname":
+            lines.append("  本次策略：公示隐名（保留姓氏＋某）。姓名为多对一映射，")
+            lines.append("  同姓不同名会合并为同一隐名，且未写入映射表，不可还原。")
+        elif self.strategy == "mask":
+            lines.append("  本次策略：等长遮罩。替换不可逆，但未做重识别风险评价。")
+        elif self.strategy == "per_type":
+            lines.append("  本次策略：按类型混合（以各类型配置为准）。")
+        else:
+            lines.append("  本次策略：等长假名替换。映射表可还原真实值。")
+        lines.append("  以上均属去标识化 / 假名化处理，不等于《个人信息保护法》")
+        lines.append("  第 73 条意义上「无法识别且不能复原」的匿名化；产物仍可能")
+        lines.append("  被关联识别，对外公示或提供前须人工复核并按本单位制度审批。")
+        lines.append("")
+        lines.append("--- 公示场景注意（对外公开时适用）---")
+        lines.append("  1. 本工具不处理肖像 / 人脸：含照片、人像的材料须人工面部打码。")
+        lines.append("  2. 本工具不自动隐去印章：公安机关印章或工作专用章须人工隐去。")
+        lines.append("  3. 公示口径要求自然人姓名「保留姓氏、名字以某替代」，")
+        lines.append("     可在脱敏策略中选择「公示隐名」；依法可公开项请自行甄别。")
+        lines.append("  4. 本报告含「原文 -> 替换值」节选，本身含敏感信息，")
+        lines.append("     不得随脱敏稿一并外发；公开前须完成内部审核。")
+        lines.append("")
+        if self.seal_regions:
+            lines.append("--- ⚠ 疑似印章区域（仅提示，未改动图像）---")
+            lines.append(f"  共检测到 {self.seal_regions} 处疑似红色印章区域；")
+            lines.append("  颜色阈值检测会有误报，请人工核对后决定是否隐去。")
             lines.append("")
         lines.append("--- 合规提醒 ---")
         lines.append("  1. 任何工具识别率都不是 100%，导出前请逐项人工复核。")
@@ -688,6 +730,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         grp.detected = {k: list(v) for k, v in engine.detected.items()}
         grp.review = {k: list(v) for k, v in engine.review.items()}
         grp.suspect = {k: list(v) for k, v in engine.suspect.items()}
+        grp.strategy = cfg.strategy
+        grp.seal_regions = _count_seal_notes(grp.results)
         grp.elapsed = time.time() - report.started
         per_group[root] = grp
         for k, v in engine.stats.items():
@@ -701,6 +745,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         report.degraded_ocr = max(report.degraded_ocr, grp.degraded_ocr)
         report.groups.append(root)
 
+    report.strategy = cfg.strategy
+    report.seal_regions = _count_seal_notes(report.results)
     report.elapsed = time.time() - report.started
 
     # 每个输出根各写一份报告

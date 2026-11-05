@@ -35,6 +35,8 @@ dist/_env_lock/*.parts.json
 # 本轮探针脚本（一次性测量用，不入库）
 dist/_r8*.py
 dist/_r9*.py
+# 资料库 doc 编辑的一次性动作文件（含日志正文，不入库）
+dist/*_actions.json
 dist/_tmp*
 dist/*.png
 

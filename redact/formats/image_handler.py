@@ -42,6 +42,17 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
 
+    # r92 P1：可选「疑似印章区域」计数。只写备注，不改动图像、不做人脸检测。
+    # 放在所有 OCR 早退分支之前，保证即便未启用 OCR 也能给出提示。
+    if getattr(cfg, "detect_seals", False):
+        try:
+            from .seal_detect import detect_red_seals
+
+            n = len(detect_red_seals(img))
+            notes.append(f"疑似印章区域：{n} 处（仅计数提示，未做印章遮挡）")
+        except Exception as exc:  # 可选增强失败不阻断脱敏，显式写进备注
+            notes.append(f"印章检测跳过：{type(exc).__name__}: {exc}")
+
     if not cfg.use_ocr:
         notes.append("未启用 OCR，图片原样复制，需人工处理")
         img.save(dst)

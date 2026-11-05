@@ -1841,6 +1841,183 @@ def test_gui_layout_structure():
           "Qt.TextWordWrap" in gui_src)
 
 
+def test_surname_strategy() -> None:
+    """r92：公示隐名策略（等长 / 复姓 / 不可还原 / 不改默认 / 三处入口一致）。"""
+    print("\n=== 25. 公示隐名策略（surname）===")
+    import json
+    from redact.config import VALID_STRATEGIES, RedactConfig, load_config
+    from redact.dictionary import surname_hidden_name
+
+    # 1) 纯函数：等长、单姓、复姓、单字、分隔符、非中文回退
+    for src, want in (("张伟", "张某"), ("张伟民", "张某某"),
+                      ("欧阳娜娜", "欧阳某某"), ("王", "王")):
+        got = surname_hidden_name(src)
+        check("隐名 %s -> %s" % (src, want), got == want, str(got))
+        check("隐名 %s 等长" % src, len(got or "") == len(src))
+    dot = surname_hidden_name("阿依·古丽")
+    check("少数民族姓名保留分隔符", dot is not None and "·" in dot, str(dot))
+    check("少数民族姓名等长", len(dot or "") == len("阿依·古丽"))
+    check("非中文姓名返回 None（回退假名）",
+          surname_hidden_name("John Smith") is None)
+
+    # 2) 默认与合法值
+    check("默认策略仍是 pseudonym（未改默认）",
+          RedactConfig().strategy == "pseudonym")
+    check("VALID_STRATEGIES 含 surname", "surname" in VALID_STRATEGIES)
+
+    # 3) 引擎层：spans 零变化、等长、保留姓氏、不写映射表
+    text = "当事人张伟与李洋在村里发生争执，身份证号 370681199001011234。"
+
+    def _sig(strategy: str):
+        c = RedactConfig(strategy=strategy, use_ner="off")
+        e = RedactionEngine(c, logger=lambda m: None)
+        return [(s.f_start, s.f_end, s.type)
+                for s in e.find(FoldedText(text), MappingStore())]
+
+    sig_p, sig_s = _sig("pseudonym"), _sig("surname")
+    check("surname 与 pseudonym 的 spans 完全一致（识别层零变化）",
+          sig_p == sig_s, "%s vs %s" % (sig_p, sig_s))
+
+    cfg = RedactConfig(strategy="surname", use_ner="off")
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+    mapping = MappingStore()
+    spans = eng.find(FoldedText(text), mapping)
+    names = [s for s in spans if s.type in ("PERSON", "OFFICER_NAME")]
+    check("命中姓名实体", len(names) > 0, str(len(names)))
+    for s in names:
+        check("姓名替换等长 %s" % s.text,
+              len(s.replacement) == len(s.text), s.replacement)
+        check("姓名保留姓氏 %s" % s.text,
+              s.replacement[0] == s.text[0], s.replacement)
+    check("surname 不写姓名映射表（不可还原）",
+          not any(k[0] in ("PERSON", "OFFICER_NAME") for k in mapping.entries),
+          str(list(mapping.entries)[:3]))
+
+    # 4) 外部 config.json 的非法值必须回退，不能静默走错分支
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "config.json")
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"strategy": "not_a_strategy",
+                       "per_type_strategy": {"PERSON": "bogus",
+                                             "ID_CARD": "mask"}}, fh)
+        c = load_config(p)
+        check("非法策略回退 pseudonym", c.strategy == "pseudonym", c.strategy)
+        check("非法 per_type 值被剔除、合法值保留",
+              c.per_type_strategy == {"ID_CARD": "mask"},
+              str(c.per_type_strategy))
+
+    # 5) CLI / GUI / WebGUI 三处入口一致
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _src(rel):
+        with open(os.path.join(root, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    check("CLI choices 含 surname", '"surname"' in _src("redact/cli.py"))
+    check("GUI 策略下拉含 surname",
+          'addItem("公示隐名' in _src("redact/gui.py"))
+    check("WebGUI 策略下拉含 surname",
+          'value="surname"' in _src("redact/webgui.py"))
+
+
+def test_report_disclosure_notice() -> None:
+    """r92：报告写明产物性质、公示场景注意与印章计数。"""
+    print("\n=== 26. 产物性质声明与公示场景提示 ===")
+    from redact.formats import FileResult
+    from redact.pipeline import BatchReport, _count_seal_notes
+
+    r = BatchReport(strategy="surname", seal_regions=2)
+    txt = r.render()
+    check("报告含产物性质节", "产物性质（去标识化" in txt)
+    check("报告注明不等于匿名化", "不等于《个人信息保护法》" in txt)
+    check("surname 报告说明多对一不可还原", "不可还原" in txt)
+    check("报告含公示场景注意", "公示场景注意" in txt)
+    check("报告提示肖像需面部打码", "面部打码" in txt)
+    check("报告提示印章须人工隐去", "须人工隐去" in txt)
+    check("报告提示自身含敏感信息", "不得随脱敏稿一并外发" in txt)
+    check("报告含疑似印章计数", "共检测到 2 处" in txt)
+
+    plain = BatchReport(strategy="pseudonym")
+    ptxt = plain.render()
+    check("默认档说明映射表可还原", "映射表可还原真实值" in ptxt)
+    check("默认档未误报印章计数", "共检测到" not in ptxt)
+    masked = BatchReport(strategy="mask").render()
+    check("遮罩档说明未做重识别评价", "未做重识别风险评价" in masked)
+
+    rs = [FileResult(source="a.jpg"), FileResult(source="b.jpg")]
+    rs[0].notes.append("疑似印章区域：3 处（仅计数提示，未做印章遮挡）")
+    rs[1].notes.append("疑似印章区域：2 处（仅计数提示，未做印章遮挡）")
+    rs[1].notes.append("OCR 未发现敏感信息，图片原样复制，建议人工复核")
+    check("印章计数从文件备注正确汇总", _count_seal_notes(rs) == 5,
+          str(_count_seal_notes(rs)))
+
+
+def test_seal_detection() -> None:
+    """r92 P1：红色印章检测零新增模型、只计数不改图、默认关闭。"""
+    print("\n=== 27. 疑似印章检测（只提示，不改图）===")
+    from PIL import Image, ImageDraw
+    from redact.config import RedactConfig
+    from redact.formats import image_handler
+    from redact.formats.seal_detect import detect_red_seals
+
+    check("印章检测默认关闭", RedactConfig().detect_seals is False)
+
+    base = Image.new("RGB", (400, 300), "white")
+    check("无红色区域返回空表", detect_red_seals(base) == [])
+    draw = ImageDraw.Draw(base)
+    draw.ellipse([50, 50, 150, 150], outline=(220, 0, 0), width=8)
+    boxes = detect_red_seals(base)
+    check("检测到红色圆形印章区域", len(boxes) >= 1, str(boxes))
+    check("检测框落在原图坐标范围内",
+          all(0 <= x0 < x1 <= 400 and 0 <= y0 < y1 <= 300
+              for x0, y0, x1, y1 in boxes), str(boxes))
+
+    # 关键红线：开启检测**不得改动图像像素**（只提示，不遮挡）
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in.png")
+        dst = os.path.join(td, "out.png")
+        base.save(src)
+        cfg = RedactConfig(use_ocr=False, detect_seals=True)
+        _n, notes = image_handler.redact_image(
+            src, dst, None, MappingStore(), cfg)
+        check("未启用 OCR 时仍给出印章计数提示",
+              any("疑似印章区域：" in x for x in notes), str(notes))
+        with Image.open(dst) as out:
+            check("检测开关不会改动图像像素",
+                  out.convert("RGB").tobytes() == base.tobytes())
+
+    # 默认关闭时不产生印章备注
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "in.png")
+        dst = os.path.join(td, "out.png")
+        base.save(src)
+        _n, notes = image_handler.redact_image(
+            src, dst, None, MappingStore(), RedactConfig(use_ocr=False))
+        check("默认关闭时无印章检测备注",
+              not any("疑似印章区域" in x for x in notes), str(notes))
+
+    # 核实结论：人脸检测需另附级联/ONNX 模型，本轮明确不引入。
+    # 既检查没有级联调用，也检查检测模块没有任何写图动作。
+    with open(os.path.join(ROOT, "redact", "formats", "seal_detect.py"),
+              encoding="utf-8") as fh:
+        seal_src = fh.read()
+    check("未引入人脸级联/检测模型（守零新增模型）",
+          "CascadeClassifier" not in seal_src
+          and "detectMultiScale" not in seal_src
+          and "readNet" not in seal_src)
+    check("检测模块只读图像、不写回",
+          "img.save(" not in seal_src and "ImageDraw" not in seal_src)
+    try:
+        import cv2
+        data_dir = getattr(cv2.data, "haarcascades", "")
+        xml_count = (len([f for f in os.listdir(data_dir) if f.endswith(".xml")])
+                     if data_dir and os.path.isdir(data_dir) else 0)
+        print("       （本机 cv2.data XML 数 = %d；人脸检测保持报告静态提示）"
+              % xml_count)
+    except ImportError:
+        skip("本机 cv2 资源核查", "未安装 OpenCV")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -1873,6 +2050,9 @@ def main() -> int:
     test_ner_tier_labels_unique()
     test_format_switch_defaults()
     test_gui_layout_structure()
+    test_surname_strategy()
+    test_report_disclosure_notice()
+    test_seal_detection()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
