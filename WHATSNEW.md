@@ -3,6 +3,13 @@
 > 每个版本只记「改了什么」。背景分析、实测数据与验证细节见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.57-20261106（r100）
+
+- 跨平台中文字体保真：新增 `redact/formats/cnfont.py` 字体发现模块，Windows 候选顺序逐字不变（保证 Windows 产物字节与旧版一致），Linux 列出 TrueType glyf 轮廓候选（文泉驿 / DroidSansFallback / AR PL UMing / Noto Sans SC）+ fontconfig 兜底；CFF/OTTO 轮廓（如 Noto CJK TTC/思源 OTF）被显式拒绝并记录原因，不再被裸 `except` 静默跳过。
+- 无中文字体且页面确实含中文时显式失败并在报告 `notes` 写明提示（r95「绝不静默」口径），不再静默回退 Helvetica 把中文编码成 ■ 造成文本层永久损坏；纯 ASCII 页安全回退 Helvetica。Pillow 光栅化侧同样统一候选集。
+- 测试/工具 5 处字体夹具（run.py / _pdf_restore_smoke / _smoke_web_restore / selftest / dist/_verify_r5）统一走 `tests/font_fixture.py` + cnfont；新增第 34 节守护（WINDIR 空目录模拟 Linux：不回退 Helvetica、CFF 被拒、字体两侧齐备时 PDF 还原 8/8 全绿）。
+- OCR 升级测评（仅开发环境独立 A/B，产物不进交付包，默认引擎仍为 PP-OCRv3）：现网 PP-OCRv3（rapidocr_onnxruntime 1.2.3）与候选 PP-OCRv6（rapidocr 3.9.2，31.7MB 模型随 wheel）在合成 PII 页召回均为 6/6；v6 中位耗时 20.3s 是 v3 8.5s 的 **2.4×**，峰值内存相当（均 <1GB，未超 4GB 档安全线）；候选 det_small 含 **10.43%** denormal 权重（本地核实，与官方 issue #743 一致）。结论：**不升级，默认仍 PP-OCRv3**；测评脚本与独立依赖留在 `dist/_r100_ocr_eval/`，不进补丁。
+
 ## v1.0.56-20261106（r98）
 
 - 产物残留自检改为每个输出根只构建一次原文 / 假名索引，修复同一原文对应多个假名时被覆盖、把低置信疑似误升为醒目告警的问题；PDF 文本抽取改用上下文管理器释放解析缓存。
