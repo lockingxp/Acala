@@ -180,6 +180,10 @@ class BatchReport:
     # r92：产物性质口径（本次策略）与疑似印章区域计数
     strategy: str = "pseudonym"
     seal_regions: int = 0
+    # r93：本次是否写出可还原凭据（映射表 + 报告原文节选）。
+    # 默认 True 只为兼容直接 BatchReport() 构造报告对象的既有测试/调用；
+    # 产品路径一律经 pipeline.run()，会按 cfg.write_mapping 显式覆盖。
+    write_mapping: bool = True
     started: float = 0.0
     elapsed: float = 0.0
 
@@ -202,32 +206,55 @@ class BatchReport:
         lines.append(f"替换实体数：{self.replaced_total}")
         lines.append(f"耗时：{self.elapsed:.1f} 秒")
         lines.append("")
+        # r93：默认不生成任何可还原凭据，首屏必须醒目声明，避免用户事后
+        # 才发现「还原」页无表可用、原文残留审计也拿不到原文清单。
+        lines.append("--- ⚠ 本次产物的可还原性 ---")
+        if self.write_mapping:
+            lines.append("  本次已生成映射表，报告含「原文 -> 替换值」节选；")
+            lines.append("  二者均含真实敏感信息，须本机妥善保管、不得随脱敏稿外发。")
+        else:
+            lines.append("  本次未生成映射表（默认），报告也不含「原文 -> 替换值」节选；")
+            lines.append("  脱敏稿不可还原，「还原」功能与原文残留审计无凭据可用。")
+            lines.append("  如需还原，请在运行前开启「生成映射表」后重新处理。")
+        lines.append("")
         if self.stats:
             lines.append("--- 按类型统计 ---")
             for t, n in sorted(self.stats.items(), key=lambda kv: -kv[1]):
                 lines.append(f"  {ENTITY_LABELS.get(t, t):<12} {n}")
             lines.append("")
         if self.detected:
-            # 识别依据链（借鉴 Presidio return_decision_process）：
-            # 每条命中标注来源（规则校验位 / NER）与置信度，便于审计追溯。
-            lines.append("--- 原文 -> 替换值（节选，含识别依据）---")
-            for t, items in self.detected.items():
-                lines.append(f"  [{ENTITY_LABELS.get(t, t)}]")
-                for item in items[:20]:
-                    if len(item) >= 4:
-                        src, dst, source, score = item[0], item[1], item[2], item[3]
-                        where = "规则/校验位" if source == "rule" else "NER"
-                        lines.append(
-                            f"    {src}  ->  {dst}   （依据：{where}，置信度 {score:.2f}）"
-                        )
-                    else:
-                        lines.append(f"    {item[0]}  ->  {item[1]}")
-                if len(items) > 20:
-                    lines.append(f"    …… 另有 {len(items) - 20} 条，详见映射表")
+            if self.write_mapping:
+                # 识别依据链（借鉴 Presidio return_decision_process）：
+                # 每条命中标注来源（规则校验位 / NER）与置信度，便于审计追溯。
+                lines.append("--- 原文 -> 替换值（节选，含识别依据）---")
+                for t, items in self.detected.items():
+                    lines.append(f"  [{ENTITY_LABELS.get(t, t)}]")
+                    for item in items[:20]:
+                        if len(item) >= 4:
+                            src, dst, source, score = item[0], item[1], item[2], item[3]
+                            where = "规则/校验位" if source == "rule" else "NER"
+                            lines.append(
+                                f"    {src}  ->  {dst}   （依据：{where}，置信度 {score:.2f}）"
+                            )
+                        else:
+                            lines.append(f"    {item[0]}  ->  {item[1]}")
+                    if len(items) > 20:
+                        lines.append(f"    …… 另有 {len(items) - 20} 条，详见映射表")
+            else:
+                # r93：默认不落任何原文/替换值，只留类型与数量供人工核对。
+                lines.append("--- 命中明细（默认不含原文与替换值）---")
+                for t, items in self.detected.items():
+                    lines.append(f"  [{ENTITY_LABELS.get(t, t)}]  共 {len(items)} 处")
+                lines.append("  （原文与替换值未写入任何文件；如需还原请开启生成映射表）")
             lines.append("")
         lines.append("--- 映射表 ---")
-        for path in self.mapping_files:
-            lines.append(f"  {path}")
+        if self.write_mapping and self.mapping_files:
+            for path in self.mapping_files:
+                lines.append(f"  {path}")
+        elif self.write_mapping:
+            lines.append("  （本次未成功写出映射表，详见运行日志；产物不可还原）")
+        else:
+            lines.append("  未生成（默认；本次产物不可还原）")
         lines.append("")
         lines.append("--- 需人工复核项 ---")
         flagged = [r for r in self.results if r.notes or r.skipped or not r.ok]
@@ -247,11 +274,14 @@ class BatchReport:
             lines.append("  以下命中置信度低于阈值，识别可能不准，导出前请人工核对：")
             for t, items in self.review.items():
                 lines.append(f"  [{ENTITY_LABELS.get(t, t)}]  共 {len(items)} 处")
-                for plain, value, score, source in items[:20]:
-                    src = "NER" if source == "ner" else "规则"
-                    lines.append(f"    {plain}  ->  {value}   (置信度 {score:.2f}, {src})")
-                if len(items) > 20:
-                    lines.append(f"    …… 另有 {len(items) - 20} 处")
+                if self.write_mapping:
+                    for plain, value, score, source in items[:20]:
+                        src = "NER" if source == "ner" else "规则"
+                        lines.append(f"    {plain}  ->  {value}   (置信度 {score:.2f}, {src})")
+                    if len(items) > 20:
+                        lines.append(f"    …… 另有 {len(items) - 20} 处")
+            if not self.write_mapping:
+                lines.append("  （默认不记录原文；请回到源文件逐页核对上述类型）")
             lines.append("")
         if self.suspect:
             lines.append("--- ⚠ 疑似敏感信息（未自动替换，请人工确认）---")
@@ -259,10 +289,13 @@ class BatchReport:
             lines.append("  也可能是订单号等长数字），已按设计保持原文不动，请人工核对：")
             for t, items in self.suspect.items():
                 lines.append(f"  [{SUSPECT_LABELS.get(t, t)}]  共 {len(items)} 处")
-                for plain, score in items[:20]:
-                    lines.append(f"    {plain}   (置信度 {score:.2f}, 未替换)")
-                if len(items) > 20:
-                    lines.append(f"    …… 另有 {len(items) - 20} 处")
+                if self.write_mapping:
+                    for plain, score in items[:20]:
+                        lines.append(f"    {plain}   (置信度 {score:.2f}, 未替换)")
+                    if len(items) > 20:
+                        lines.append(f"    …… 另有 {len(items) - 20} 处")
+            if not self.write_mapping:
+                lines.append("  （默认不记录号码本体；请回源文件核对该处）")
             lines.append("")
         if self.ner_info:
             lines.append("--- 本机能力与 NER 档位选择 ---")
@@ -287,8 +320,11 @@ class BatchReport:
             lines.append("  本次策略：等长遮罩。替换不可逆，但未做重识别风险评价。")
         elif self.strategy == "per_type":
             lines.append("  本次策略：按类型混合（以各类型配置为准）。")
-        else:
+        elif self.write_mapping:
             lines.append("  本次策略：等长假名替换。映射表可还原真实值。")
+        else:
+            lines.append("  本次策略：等长假名替换。假名本可凭映射表还原，")
+            lines.append("  但本次未生成映射表，故产物同样不可还原。")
         lines.append("  以上均属去标识化 / 假名化处理，不等于《个人信息保护法》")
         lines.append("  第 73 条意义上「无法识别且不能复原」的匿名化；产物仍可能")
         lines.append("  被关联识别，对外公示或提供前须人工复核并按本单位制度审批。")
@@ -298,8 +334,11 @@ class BatchReport:
         lines.append("  2. 本工具不自动隐去印章：公安机关印章或工作专用章须人工隐去。")
         lines.append("  3. 公示口径要求自然人姓名「保留姓氏、名字以某替代」，")
         lines.append("     可在脱敏策略中选择「公示隐名」；依法可公开项请自行甄别。")
-        lines.append("  4. 本报告含「原文 -> 替换值」节选，本身含敏感信息，")
-        lines.append("     不得随脱敏稿一并外发；公开前须完成内部审核。")
+        if self.write_mapping:
+            lines.append("  4. 本报告含「原文 -> 替换值」节选，本身含敏感信息，")
+            lines.append("     不得随脱敏稿一并外发；公开前须完成内部审核。")
+        else:
+            lines.append("  4. 本报告默认不含原文节选与映射表；公开前仍须完成内部审核。")
         lines.append("")
         if self.seal_regions:
             lines.append("--- ⚠ 疑似印章区域（仅提示，未改动图像）---")
@@ -308,7 +347,10 @@ class BatchReport:
             lines.append("")
         lines.append("--- 合规提醒 ---")
         lines.append("  1. 任何工具识别率都不是 100%，导出前请逐项人工复核。")
-        lines.append("  2. 映射表是还原的唯一凭据，请本机妥善保管；加密映射表丢失密码无法恢复。")
+        if self.write_mapping:
+            lines.append("  2. 映射表是还原的唯一凭据，请本机妥善保管；加密映射表丢失密码无法恢复。")
+        else:
+            lines.append("  2. 本次未生成映射表，脱敏稿不可还原；如需还原请运行前开启该选项。")
         lines.append("  3. 脱敏稿件对外提供须按本单位保密与案件管理制度执行。")
         lines.append("")
         # 重识别风险（准标识符组合）：基于本次批处理的实体类型分布给出等级与建议。
@@ -603,6 +645,11 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         _append_log_file(msg)
 
     report = BatchReport(started=time.time())
+    # r93：默认不落盘映射表、不写报告原文节选。内存 MappingStore 仍保留，
+    # 用于跨文件一致性（同原文 -> 同假名），识别层与 spans 零变化。
+    # 显式传入 mapping_path（沿用历史映射）视为用户已表达还原意图，照旧写出。
+    should_write = bool(getattr(cfg, "write_mapping", False)) or bool(mapping_path)
+    report.write_mapping = should_write
     pairs = plan(inputs, cfg.recursive)
     per_group: Dict[str, BatchReport] = {}
 
@@ -712,17 +759,18 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                     return report
                 _process_one(src, dst, engine)
 
-        # 落盘映射表
-        try:
-            if mapping_path:
-                target = mapping_path
-            else:
-                target = os.path.join(root, MAPPING_FILENAME)
-            saved = mapping.save(target)
-            report.mapping_files.append(saved)
-            grp.mapping_files.append(saved)
-        except Exception as exc:
-            _log(f"映射表保存失败：{exc}")
+        # r93：只有开启开关（或显式指定历史映射路径）才落盘。
+        if should_write:
+            try:
+                if mapping_path:
+                    target = mapping_path
+                else:
+                    target = os.path.join(root, MAPPING_FILENAME)
+                saved = mapping.save(target)
+                report.mapping_files.append(saved)
+                grp.mapping_files.append(saved)
+            except Exception as exc:
+                _log(f"映射表保存失败：{exc}")
 
         grp.degraded_ocr = _degraded_ocr_frames()
         grp.ner_info = _last_ner_info()
@@ -731,6 +779,7 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         grp.review = {k: list(v) for k, v in engine.review.items()}
         grp.suspect = {k: list(v) for k, v in engine.suspect.items()}
         grp.strategy = cfg.strategy
+        grp.write_mapping = should_write
         grp.seal_regions = _count_seal_notes(grp.results)
         grp.elapsed = time.time() - report.started
         per_group[root] = grp

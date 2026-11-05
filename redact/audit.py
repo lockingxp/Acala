@@ -166,7 +166,9 @@ class AuditReport:
         lines.append("")
         lines.append("--- 合规提醒 ---")
         lines.append("  1. 任何工具识别率都不是 100%，审计通过 ≠ 人工确认。")
-        lines.append("  2. 映射表是还原的唯一凭据，请本机妥善保管；加密映射表丢失密码无法恢复。")
+        lines.append("  2. 脱敏时若开启「生成映射表」，映射表就是还原的唯一凭据，")
+        lines.append("     须本机妥善保管；加密表丢失密码无法恢复。r93 起默认不生成映射表，")
+        lines.append("     此时缺少原文清单，审计只能依赖引擎重扫。")
         lines.append("  3. 脱敏稿件对外提供须按本单位保密与案件管理制度执行。")
         lines.append("")
         return "\n".join(lines)
@@ -351,7 +353,9 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
     if not mapping_files:
         if log:
             log("[audit] 未找到映射表，无法审计")
-        report.suggestions.append("未找到脱敏映射表（.map），审计无法进行。")
+        report.suggestions.append(
+            "未找到脱敏映射表（.map），审计无法进行。r93 起本工具默认不生成映射表；"
+            "如需做原文残留审计，请在脱敏前开启「生成映射表」。")
         return report
 
     out_files = _find_output_files(output_root)
