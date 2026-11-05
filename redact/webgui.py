@@ -30,7 +30,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs
 
-from .config import DEFAULT_ENABLED, ENTITY_LABELS, OUT_FILE_SUFFIX, RedactConfig
+from .config import (DEFAULT_ENABLED, ENTITY_LABELS, OUT_FILE_SUFFIX,
+                     VALID_STRATEGIES, RedactConfig)
 
 # 任务结果：job_id -> (zip_bytes, report_text, out_dir_or_none)
 _JOBS: Dict[str, Tuple[bytes, str, Optional[str]]] = {}
@@ -138,7 +139,10 @@ PAGE = r"""<!DOCTYPE html>
             <option value="pseudonym">假名替换（默认）</option>
             <option value="mask">等长遮罩</option>
             <option value="per_type">按类型分别配置</option>
+            <option value="surname">公示隐名（保留姓氏＋某，不可还原）</option>
           </select></div>
+        <div><label>公示场景</label><br>
+          <label style="font-weight:normal"><input id="detectSeals" type="checkbox"> 报告疑似印章区域（只提示）</label></div>
         <div><label>中文 NER</label><br>
           <select id="ner">
             <option value="auto">自动（词典优先）</option>
@@ -266,6 +270,7 @@ function opts(){
     strategy: document.getElementById('strategy').value,
     ner: document.getElementById('ner').value,
     pdf_mode: document.getElementById('pdf').value,
+    detect_seals: document.getElementById('detectSeals').checked,
     officers: document.getElementById('officers').value,
     password: document.getElementById('password').value,
     ocr: document.getElementById('ocr').value === 'on',
@@ -375,7 +380,9 @@ PAGE = PAGE.replace("__TYPE_CHECKBOXES__", _TYPE_CHECKBOXES)
 
 def _build_cfg(opts: dict) -> RedactConfig:
     cfg = RedactConfig()
-    cfg.strategy = opts.get("strategy", "pseudonym")
+    strategy = opts.get("strategy", "pseudonym")
+    cfg.strategy = strategy if strategy in VALID_STRATEGIES else "pseudonym"
+    cfg.detect_seals = bool(opts.get("detect_seals", False))
     cfg.use_ner = opts.get("ner", "auto")
     cfg.pdf_mode = opts.get("pdf_mode", "clean")
     cfg.use_ocr = bool(opts.get("ocr", True))
@@ -526,7 +533,8 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
                 form[name] = ""
 
     merged = dict(opts)
-    for k in ("strategy", "ner", "pdf_mode", "officers", "password", "ocr"):
+    for k in ("strategy", "ner", "pdf_mode", "officers", "password", "ocr",
+              "detect_seals"):
         if k in form and form[k] != "":
             merged[k] = form[k]
     merged["recursive"] = True

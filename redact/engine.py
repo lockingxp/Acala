@@ -29,6 +29,7 @@ from .dictionary import (
     GIVEN_WORDS_2,
     NAME_DOT,
     ORG_SUFFIXES,
+    surname_hidden_name,
 )
 from .textnorm import (
     FoldedText,
@@ -805,6 +806,13 @@ class RedactionEngine:
             strategy = self.cfg.strategy_for(c.type)
             if strategy == "mask":
                 value = self._masked(c.type, plain)
+            elif strategy == "surname" and c.type in ("PERSON", "OFFICER_NAME"):
+                # r92 公示隐名：保留姓氏 + 某。它是多对一映射（同姓不同名都变
+                # 「张某」），无法凭映射表还原，故**不写入 MappingStore**；
+                # 非中文姓名回退常规假名，保证等长与跨文件一致性。
+                hidden = surname_hidden_name(plain)
+                value = hidden if hidden is not None else mapping.get_or_create(
+                    c.type, plain, self.pseudo.generate)
             else:
                 value = mapping.get_or_create(c.type, plain, self.pseudo.generate)
             # 注意：替换串要按 **原始文本** 的空白模式重建。
