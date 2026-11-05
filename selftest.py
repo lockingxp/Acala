@@ -281,11 +281,15 @@ def test_xlsx():
 
 
 def _find_font():
-    for name in ("msyh.ttc", "simhei.ttf", "simsun.ttc", "simkai.ttf"):
-        p = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name)
-        if os.path.isfile(p):
-            return p
-    return None
+    """r100：走共享字体发现，Linux 也能找到 Noto / 文泉驿等中文字体。
+
+    这里必须取 reportlab 侧候选（TrueType glyf 轮廓）；Pillow 侧允许
+    CFF/OTF，但下面的 TTFont 注册会被 reportlab 5.1.0 拒绝。
+    """
+    from redact.formats import cnfont
+
+    paths = cnfont.font_candidates(reportlab_only=True)
+    return paths[0] if paths else None
 
 
 def test_pdf():

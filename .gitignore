@@ -35,6 +35,9 @@ dist/_env_lock/*.parts.json
 # 本轮探针脚本（一次性测量用，不入库）
 dist/_r8*.py
 dist/_r9*.py
+dist/_r100_*.py
+# r100 OCR 测评独立环境：wheel 解包 + 依赖 + 结果（不进交付包、不入库）
+dist/_r100_ocr_eval/
 # 资料库 doc 编辑的一次性动作文件（含日志正文，不入库）
 dist/*_actions.json
 # r94 性能测量产物（数据已写进收口报告与迭代日志，不入库）

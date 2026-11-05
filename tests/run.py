@@ -156,27 +156,20 @@ def test_docx_e2e():
 # ---------------------------------------------------------------- 测试 2b：PDF 真清洗 + 可逆还原
 
 def _make_pdf(path: str, text: str) -> None:
-    """用 reportlab 生成一张含中文的 PDF（依赖 reportlab，已是核心依赖）。"""
-    from reportlab.pdfgen import canvas
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
+    """用 reportlab 生成一张含中文的 PDF（r100：跨平台字体夹具）。
 
-    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-    cn = None
-    for f, idx in (("msyh.ttc", 0), ("simhei.ttf", 0), ("simsun.ttc", 0)):
-        p = os.path.join(fonts_dir, f)
-        if os.path.isfile(p):
-            try:
-                pdfmetrics.registerFont(TTFont("CN", p, subfontIndex=idx))
-                cn = "CN"
-                break
-            except Exception:
-                continue
-    c = canvas.Canvas(path, pagesize=(595, 842))
-    c.setFont(cn or "Helvetica", 14)
-    c.drawString(60, 760, text)
-    c.showPage()
-    c.save()
+    旧实现只找 Windows 字体并 ``cn or "Helvetica"``，Linux 上源 PDF 的
+    中文从一开始就是 ■ —— 这是「还原后姓名复活」假失败的第一因。现在
+    统一走 tests/font_fixture.py + redact.formats.cnfont。
+    """
+    import sys as _sys
+
+    _tests_dir = os.path.dirname(os.path.abspath(__file__))
+    if _tests_dir not in _sys.path:
+        _sys.path.insert(0, _tests_dir)
+    from font_fixture import make_pdf
+
+    make_pdf(path, text)
 
 
 def _pdf_text(path: str) -> str:
@@ -190,7 +183,15 @@ def test_pdf_restore():
     print("\n=== 2b. PDF 真清洗（clean）后按映射表可逆还原 ===")
     import re as _re
 
-    from redact.formats import pdf_handler
+    from redact.formats import cnfont, pdf_handler
+
+    # r100：无中文字体时显式跳过并写明原因，绝不造出「中文全是 ■」的坏样本
+    # 再让断言假通过 / 假失败。
+    if cnfont.register_cn_font("CN_FIXTURE")[0] is None:
+        skip("2b. PDF 真清洗 + 可逆还原",
+             "本机无可用中文字体；Linux 请安装 Noto Sans SC / 文泉驿等 "
+             "TrueType 中文字体（CFF/OTTO 轮廓不被 reportlab 支持）")
+        return
 
     tmp = tempfile.mkdtemp(prefix="redact_pdf_test_")
     src = os.path.join(tmp, "in.pdf")
@@ -2920,6 +2921,111 @@ def test_r99_sync_desktop() -> None:
               not list((root / "dist").glob("*_desktop_backup.zip")))
 
 
+def test_r100_cnfont() -> None:
+    """第 34 节（r100）：跨平台中文字体发现 + 可见失败守护。"""
+    import os
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from redact.formats import cnfont, pdf_handler
+
+    print("\n=== 34. 跨平台中文字体与可见失败（r100）===")
+    check("Windows 候选顺序与 r99 基线一致（产物字节红线）",
+          cnfont.WINDOWS_FONT_NAMES == (
+              "msyh.ttc", "msyhbd.ttc", "simhei.ttf",
+              "simsun.ttc", "simkai.ttf", "msyhl.ttc"))
+    cnfont.reset_cache()
+    name, _ = cnfont.register_cn_font()
+    check("本机可注册中文字体", name == "CNREDACT")
+    check("注册结果被缓存（每页不再重复解析字体）",
+          cnfont.register_cn_font() == ("CNREDACT", ()))
+
+    src = Path(ROOT, "redact", "formats", "pdf_handler.py").read_text(
+        encoding="utf-8")
+    check("渲染层不再有 or \"Helvetica\" 静默回退",
+          'font = _register_cn_font() or "Helvetica"' not in src
+          and "CjkFontUnavailableError" in src
+          and 'font, reasons = cnfont.register_cn_font()' in src)
+    cnfont.add_font_warning("same warning")
+    cnfont.add_font_warning("same warning")
+    check("字体降级提示按内容去重",
+          cnfont.drain_font_warnings() == ("same warning",))
+    check("drain 后清空（不跨批次串味）",
+          cnfont.drain_font_warnings() == ())
+
+    old_windir = os.environ.get("WINDIR")
+    old_win_dir_fn = cnfont._windows_dir
+    old_candidates = cnfont.font_candidates
+    tmp = Path(tempfile.mkdtemp(prefix="redact_r100_font_"))
+    try:
+        os.environ["WINDIR"] = str(tmp)
+        cnfont.reset_cache()
+        name2, reasons2 = cnfont.register_cn_font()
+        check("模拟无中文字体返回 None 且不假装成功",
+              name2 is None and isinstance(reasons2, tuple))
+
+        # CFF/OTTO 轮廓必须被显式拒绝并留下原因，不能被裸 except 吞掉。
+        fake = tmp / "FakeCJK.otf"
+        fake.write_bytes(b"OTTO" + b"\x00" * 60)
+        cnfont.font_candidates = lambda **kw: (str(fake),)
+        cnfont.reset_cache()
+        name3, reasons3 = cnfont.register_cn_font()
+        check("CFF/OTTO 轮廓被 TTFError 显式拒绝并记录原因",
+              name3 is None and any("postscript outlines" in r.lower()
+                                    for r in reasons3))
+
+        class _Box:
+            width = 595.0
+            height = 842.0
+
+        class _Page:
+            mediabox = _Box()
+
+        class _Span:
+            type = "PERSON"
+
+            def __init__(self, text):
+                self.replacement = text
+
+        cnfont.font_candidates = lambda **kw: ()
+        cnfont.reset_cache()
+        try:
+            pdf_handler._make_text_layer(
+                _Page(), [((0, 0, 100, 20), "原文中文", _Span("张某"))],
+                RedactConfig(), True)
+            raised = False
+        except cnfont.CjkFontUnavailableError:
+            raised = True
+        check("含中文层无字体时显式失败（不产出 ■ 假脱敏 PDF）", raised)
+
+        layer = pdf_handler._make_text_layer(
+            _Page(), [((0, 0, 100, 20), "plain text", _Span("ABC123"))],
+            RedactConfig(), True)
+        check("纯 ASCII 层无字体时安全回退（不放大成整份失败）",
+              layer is not None)
+
+        # 模拟「Linux 已安装 glyf 中文字体」：产品侧 + 夹具两侧齐备。
+        cnfont.font_candidates = old_candidates
+        cnfont._windows_dir = lambda: r"C:\Windows\Fonts"
+        cnfont.reset_cache()
+        check("模拟已装 glyf 中文字体后注册成功",
+              cnfont.register_cn_font()[0] == "CNREDACT")
+        before = (_PASS, _FAIL)
+        test_pdf_restore()
+        check("字体两侧齐备时 PDF 还原闭环 8/8 全绿",
+              (_PASS - before[0], _FAIL - before[1]) == (8, 0))
+    finally:
+        if old_windir is None:
+            os.environ.pop("WINDIR", None)
+        else:
+            os.environ["WINDIR"] = old_windir
+        cnfont._windows_dir = old_win_dir_fn
+        cnfont.font_candidates = old_candidates
+        cnfont.reset_cache()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -2961,6 +3067,7 @@ def main() -> int:
     test_r97_output_audit()
     test_r98_audit_index()
     test_r99_sync_desktop()
+    test_r100_cnfont()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

@@ -17,22 +17,10 @@ URL = "http://127.0.0.1:8731/"
 
 
 def _make_pdf(path, text):
-    from reportlab.pdfgen import canvas
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
-    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-    cn = None
-    for f, idx in (("msyh.ttc", 0), ("simhei.ttf", 0), ("simsun.ttc", 0)):
-        p = os.path.join(fonts_dir, f)
-        if os.path.isfile(p):
-            try:
-                pdfmetrics.registerFont(TTFont("CN", p, subfontIndex=idx))
-                cn = "CN"; break
-            except Exception:
-                continue
-    c = canvas.Canvas(path, pagesize=(595, 842))
-    c.setFont(cn or "Helvetica", 14)
-    c.drawString(60, 760, text); c.showPage(); c.save()
+    """r100：跨平台字体夹具，不再只找 Windows 字体 / 回退 Helvetica。"""
+    from font_fixture import make_pdf
+
+    make_pdf(path, text)
 
 
 def _make_multipart(fields, files, boundary="----WebKitFormBoundaryXYZ"):

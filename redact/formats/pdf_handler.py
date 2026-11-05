@@ -214,25 +214,22 @@ def _segment(text: str, cover: Sequence, boxes: Sequence) -> List[Tuple]:
 
 
 def _register_cn_font() -> Optional[str]:
-    """注册一个系统中文字体，返回字体名。"""
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
+    """兼容旧入口：委托 :mod:`cnfont` 做跨平台字体发现。
 
-    candidates = [
-        ("msyh.ttc", 0), ("msyhbd.ttc", 0), ("simhei.ttf", 0),
-        ("simsun.ttc", 0), ("simkai.ttf", 0), ("msyhl.ttc", 0),
-    ]
-    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-    for fname, index in candidates:
-        path = os.path.join(fonts_dir, fname)
-        if not os.path.isfile(path):
-            continue
-        try:
-            pdfmetrics.registerFont(TTFont("CNREDACT", path, subfontIndex=index))
-            return "CNREDACT"
-        except Exception:
-            continue
-    return None
+    r100：旧实现只在 ``WINDIR/Fonts`` 找 6 个 Windows 字体，且把注册失败
+    全部 ``except Exception: continue`` 吞掉；Linux 上必然返回 None，调用方
+    ``or "Helvetica"`` 后把中文编码成 ``■``，文本层永久损坏。现在失败原因
+    会被登记成可见提示，绝不静默。
+    """
+    from . import cnfont
+
+    name, reasons = cnfont.register_cn_font()
+    if name is None:
+        detail = "；".join(reasons[:2]) or "本机未安装可识别的中文字体"
+        cnfont.add_font_warning(
+            "⚠ 未找到可用中文字体（" + detail + "）；"
+            "请安装 Noto Sans SC / 文泉驿等 TrueType 中文字体后重试。")
+    return name
 
 
 def _draw_run(c, box: Tuple, text: str, font: str,
@@ -264,6 +261,20 @@ def _draw_run(c, box: Tuple, text: str, font: str,
     c.drawString(x0, y0 + h * 0.16, text)
 
 
+def _layer_needs_cjk(runs: Sequence[Tuple], draw_plain: bool) -> bool:
+    """本层是否真的要绘制非 ASCII 字符。
+
+    纯 ASCII 页用 Helvetica 完全安全；只有确实要写中文、而本机又没有
+    中文字体时才必须显式失败，避免把「没装字体」放大成整份文件不可用。
+    """
+    for _box, seg, sp in runs:
+        if sp is not None and any(ord(ch) > 127 for ch in (sp.replacement or "")):
+            return True
+        if draw_plain and any(ord(ch) > 127 for ch in (seg or "")):
+            return True
+    return False
+
+
 def _make_text_layer(src_page, runs: Sequence[Tuple], cfg,
                      draw_plain: bool, force_pseudonym: bool = False) -> Optional[io.BytesIO]:
     """
@@ -271,6 +282,10 @@ def _make_text_layer(src_page, runs: Sequence[Tuple], cfg,
 
     draw_plain=True  -> 连未命中的原文一起重绘（clean 模式用：原文本已被删除）
     draw_plain=False -> 只覆盖命中处（overlay 模式用：原文还在底下）
+
+    r100：无中文字体且本层含中文时抛 CjkFontUnavailableError。异常冒泡到
+    _dispatch 把该文件标为失败，此时 dst 尚未写盘，不会留下「看似成功、
+    正文全是 ■」的假脱敏产物。
     """
     try:
         from reportlab.pdfgen import canvas
@@ -284,7 +299,18 @@ def _make_text_layer(src_page, runs: Sequence[Tuple], cfg,
 
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=(width, height))
-    font = _register_cn_font() or "Helvetica"
+    from . import cnfont
+
+    font, reasons = cnfont.register_cn_font()
+    if font is None:
+        if _layer_needs_cjk(runs, draw_plain):
+            raise cnfont.CjkFontUnavailableError(
+                "本机没有可用中文字体，无法保真重绘中文文本层；若回退 "
+                "Helvetica，中文会被 WinAnsi 编码成 ■ 并永久丢失。"
+                "请安装 Noto Sans SC / 文泉驿等 TrueType 中文字体后重试。"
+                "候选失败原因：" + "；".join(reasons[:2]))
+        # 纯 ASCII 层：Helvetica 安全，不属于「静默丢失中文」。
+        font = "Helvetica"
 
     for box, seg, sp in runs:
         if sp is None:
@@ -358,18 +384,20 @@ def _draw_pil_text(draw, box, text: str) -> None:
         from PIL import ImageFont
     except Exception:
         return
-    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-    for fname in ("msyh.ttc", "simhei.ttf", "simsun.ttc", "simkai.ttf"):
-        path = os.path.join(fonts_dir, fname)
-        if not os.path.isfile(path):
-            continue
+    from . import cnfont
+
+    for path in cnfont.pil_font_paths():
         try:
             size = max(6, int(h * 0.82))
             font = ImageFont.truetype(path, size)
             draw.text((x0, y0 + h * 0.08), text, fill=(0, 0, 0), font=font)
             return
-        except Exception:
+        except (OSError, ValueError):
             continue
+    # 原文已被像素覆盖（脱敏完整性不受影响），但假名没写回去 → 可见提示。
+    cnfont.add_font_warning(
+        "⚠ 光栅化页未找到可用中文字体，假名文字未写回；原文已被像素覆盖，"
+        "不影响脱敏完整性，但产物可读性下降。")
 
 
 def _ocr_available() -> bool:
@@ -679,6 +707,9 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     from pypdf import PdfReader, PdfWriter
 
     notes: List[str] = []
+    from . import cnfont as _cnfont
+
+    _cnfont.drain_font_warnings()  # 丢弃上一批次残留，避免跨批次串味
     os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
     total = 0
 
@@ -914,6 +945,7 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     if n_overlay:
         notes.append(f"{n_overlay} 页仅做覆盖层遮罩，底层文本仍在，需人工确认。")
 
+    notes.extend(_cnfont.drain_font_warnings())
     return total, notes
 
 
@@ -985,6 +1017,9 @@ def restore_pdf(src: str, dst: str, mapping, cfg=None, log=None) -> Tuple[int, L
     from pypdf import PdfReader, PdfWriter
 
     notes: List[str] = []
+    from . import cnfont as _cnfont
+
+    _cnfont.drain_font_warnings()
     os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
 
     # 反向表：假名 -> (实体类型, 归一化原文)
@@ -1051,6 +1086,7 @@ def restore_pdf(src: str, dst: str, mapping, cfg=None, log=None) -> Tuple[int, L
     else:
         notes.append(
             "未在文本层找到可还原的假名（可能为遮罩/光栅化页，或他工具生成的 PDF）。")
+    notes.extend(_cnfont.drain_font_warnings())
     return total, notes
 
 
