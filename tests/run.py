@@ -2777,6 +2777,149 @@ def test_r98_audit_index() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r99_sync_desktop() -> None:
+    """第 33 节（r99 前置补测）：目录版同步脚本边界 + 禁止备份守护。"""
+    import hashlib
+    import importlib.util
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+    import zipfile
+    from pathlib import Path
+
+    print("\n=== 33. 目录版同步边界与禁止备份（r99 前置补测）===")
+    root = Path(ROOT)
+    script = root / "dist" / "sync_desktop.py"
+    check("同步脚本存在", script.is_file())
+
+    spec = importlib.util.spec_from_file_location(
+        "_sync_desktop_under_test", str(script))
+    check("同步脚本可独立加载", spec is not None and spec.loader is not None)
+    if spec is None or spec.loader is None:
+        return
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1) 版本解析：显式优先 / 默认读 meta / 缺字段与坏 JSON 必须显式报错
+    check("显式 --version 优先且去空白",
+          mod._resolve_version("  9.9.9  ") == "9.9.9")
+    meta = json.loads((root / "_patch_meta.json").read_text(encoding="utf-8"))
+    check("默认版本读 _patch_meta.json",
+          mod._resolve_version(None) == meta["version"])
+
+    tmp = Path(tempfile.mkdtemp(prefix="redact_r99_sync_"))
+    original_root = mod.ROOT
+    try:
+        fake_root = tmp / "fake_root"
+        fake_root.mkdir()
+        mod.ROOT = fake_root
+        (fake_root / "_patch_meta.json").write_text("{}", encoding="utf-8")
+        try:
+            mod._resolve_version(None)
+            bad_meta = False
+        except ValueError:
+            bad_meta = True
+        check("meta 缺 version 抛 ValueError（不静默降级）", bad_meta)
+        (fake_root / "_patch_meta.json").write_text("{ not json", encoding="utf-8")
+        try:
+            mod._resolve_version(None)
+            bad_json = False
+        except ValueError:
+            bad_json = True
+        check("meta 非法 JSON 抛 ValueError", bad_json)
+
+        # 2) 补丁读取纯函数：不存在 / 坏 zip / 半包 / 合法包
+        try:
+            mod._load_patch(tmp / "missing.zip")
+            missing_raised = False
+        except OSError:
+            missing_raised = True
+        check("补丁不存在抛 OSError", missing_raised)
+
+        bad = tmp / "bad.zip"
+        bad.write_bytes(b"this is not a zip")
+        try:
+            mod._load_patch(bad)
+            bad_raised = False
+        except zipfile.BadZipFile:
+            bad_raised = True
+        check("损坏 zip 抛 BadZipFile（不静默算通过）", bad_raised)
+
+        half = tmp / "half.zip"
+        with zipfile.ZipFile(half, "w") as zf:
+            zf.writestr("app/redact/pipeline.py", b"# no init\n")
+        try:
+            mod._load_patch(half)
+            half_raised = False
+        except ValueError:
+            half_raised = True
+        check("缺 __init__.py 的半包被拒绝", half_raised)
+
+        good = tmp / "good.zip"
+        with zipfile.ZipFile(good, "w") as zf:
+            zf.writestr("app/redact/__init__.py", b'__version__ = "x"\n')
+            zf.writestr("app/redact/pipeline.py", b"# ok\n")
+            zf.writestr("WHATSNEW.md", b"# notes\n")
+        payload, extras = mod._load_patch(good)
+        check("合法补丁只取 app/redact/ 下文件",
+              set(payload) == {"app/redact/__init__.py",
+                               "app/redact/pipeline.py"})
+        check("合法补丁按白名单带出附加文件",
+              set(extras) == {"WHATSNEW.md"})
+    finally:
+        mod.ROOT = original_root
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 3) 源码级守护：绝不能重新引入备份写入
+    src = script.read_text(encoding="utf-8")
+    check("同步脚本只有一处 zip 读取、无写入模式",
+          src.count("zipfile.ZipFile(") == 1
+          and "with zipfile.ZipFile(patch) as zf:" in src
+          and "ZIP_DEFLATED" not in src and "BACKUP" not in src)
+    check("同步脚本含逐字节回读校验", "read_bytes() != data" in src)
+    guards = sorted((root / "dist").glob("_r*_sync_desktop.py"))
+    check("历史同步脚本均已加废弃护栏",
+          bool(guards) and all("[DEPRECATED]" in p.read_text(encoding="utf-8")
+                              for p in guards))
+    check("dist 下不存在任何目录版备份 zip",
+          not list((root / "dist").glob("*_desktop_backup.zip")))
+
+    # 4) 子进程边界：版本不存在 → 失败；dry-run → 只读且不写盘
+    env = dict(os.environ)
+    proc = subprocess.run(
+        [sys.executable, str(script), "--version", "99-does-not-exist"],
+        capture_output=True, text=True, timeout=60, cwd=str(root), env=env)
+    check("不存在的版本返回非零且给出可见失败",
+          proc.returncode != 0 and "[FAIL]" in proc.stdout)
+
+    if not mod.DESKTOP.is_dir():
+        skip("--dry-run 只读验证", "本机无桌面目录版（分发环境常见）")
+        return
+    target_init = mod.DESKTOP / "app" / "redact" / "__init__.py"
+    before = hashlib.sha256(target_init.read_bytes()).hexdigest()
+    proc = subprocess.run(
+        [sys.executable, str(script), "--dry-run"],
+        capture_output=True, text=True, timeout=60, cwd=str(root), env=env)
+    after = hashlib.sha256(target_init.read_bytes()).hexdigest()
+    check("--dry-run 成功且声明未写盘 / 未生成备份",
+          proc.returncode == 0 and "[DRY-RUN]" in proc.stdout
+          and "未生成备份" in proc.stdout)
+    check("--dry-run 不改变目录版文件", before == after)
+    check("--dry-run 不生成任何备份 zip",
+          not list((root / "dist").glob("*_desktop_backup.zip")))
+
+    # 5) 历史脚本误跑必须被护栏拒绝，且不得重新生成备份
+    if guards:
+        proc = subprocess.run(
+            [sys.executable, str(guards[-1])],
+            capture_output=True, text=True, timeout=60, cwd=str(root), env=env)
+        check("历史脚本误跑返回 1 且提示统一入口",
+              proc.returncode == 1 and "sync_desktop.py" in proc.stdout)
+        check("误跑后仍无备份 zip",
+              not list((root / "dist").glob("*_desktop_backup.zip")))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -2817,6 +2960,7 @@ def main() -> int:
     test_r95_ofd_and_faces()
     test_r97_output_audit()
     test_r98_audit_index()
+    test_r99_sync_desktop()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

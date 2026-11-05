@@ -66,6 +66,7 @@ FILE_IMPACT: Dict[str, set] = {
     "redact/cli.py": {"fast"},
     "redact/webgui.py": {"fast"},
     "redact/audit.py": {"fast"},
+    "dist/sync_desktop.py": {"fast"},
 }
 
 
