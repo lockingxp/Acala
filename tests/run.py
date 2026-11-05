@@ -130,6 +130,7 @@ def test_docx_e2e():
 
     cfg = RedactConfig()
     cfg.use_ner = "off"
+    cfg.write_mapping = True  # r93：本节验证「开启时生成映射表」的旧行为
     report = pipeline.run([src], cfg, log=lambda m: None)
     res = report.results[0]
     check("docx 处理成功", res.ok, str(res.notes))
@@ -269,6 +270,7 @@ def test_low_confidence_review_e2e():
         )
     cfg = RedactConfig()
     cfg.use_ner = "dict"
+    cfg.write_mapping = True  # r93：识别依据链属于报告原文节选，需显式开启
     cfg.low_conf_threshold = 0.9
     report = pipeline.run([src], cfg, log=lambda m: None)
 
@@ -1299,7 +1301,9 @@ def test_audit_e2e():
         src_imgdocx = os.path.join(tmp, "c.docx")
         _write_test_docx(src_imgdocx, "经查：山东省烟台市蓬莱区大辛店镇辛店一村西。")
 
-        report = pipeline.run([tmp], RedactConfig(), log=lambda m: None)
+        cfg = RedactConfig()
+        cfg.write_mapping = True  # r93：audit 需要映射表作原文清单
+        report = pipeline.run([tmp], cfg, log=lambda m: None)
         check("脱敏成功 3 文件", report.ok_count == 3,
               f"ok={report.ok_count} {report.results}")
 
@@ -1384,7 +1388,7 @@ def test_scan_pollution_skip() -> None:
         _write_test_docx(_os.path.join(tmp, "询问笔录05_脱敏.docx"),
                          "被调查人：尤金凤，身份证 24308246960。")
 
-        rep = _run([tmp], RedactConfig(), log=None)
+        rep = _run([tmp], RedactConfig(write_mapping=True), log=None)
         mp = rep.mapping_files[0]
         store = MappingStore.load(mp, "")
         pseudo_originals = [(t, o) for (t, o) in store.entries.keys() if "某" in o]
@@ -2018,6 +2022,83 @@ def test_seal_detection() -> None:
         skip("本机 cv2 资源核查", "未安装 OpenCV")
 
 
+def test_no_mapping_by_default():
+    print("\n=== 28. 默认不生成映射表与报告原文节选（r93）===")
+    from redact import pipeline, webgui
+    from redact.config import MAPPING_FILENAME
+
+    id_card = _valid_id_18("510104198801011234")
+    text = f"当事人：张伟，身份证号{id_card}，联系电话 13800138000。"
+
+    def _run_once(write_mapping: bool):
+        tmp = tempfile.mkdtemp(prefix="redact_r93_")
+        src = os.path.join(tmp, "笔录.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.write_mapping = write_mapping
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        return tmp, rep
+
+    # 1) 默认：不落盘 .map、报告不含任何原文，首屏醒目声明不可还原
+    tmp_off, rep_off = _run_once(False)
+    check("默认不落盘映射表",
+          not os.path.isfile(os.path.join(tmp_off, MAPPING_FILENAME)))
+    check("默认 report.mapping_files 为空", not rep_off.mapping_files,
+          str(rep_off.mapping_files))
+    txt_off = rep_off.render()
+    check("默认报告首屏声明未生成映射表", "本次未生成映射表" in txt_off)
+    check("默认报告声明产物不可还原", "脱敏稿不可还原" in txt_off)
+    check("默认报告不含「原文 -> 替换值」节选",
+          "原文 -> 替换值（节选" not in txt_off)
+    check("默认报告不含身份证原文", id_card not in txt_off, txt_off[:200])
+    check("默认报告不含姓名原文", "张伟" not in txt_off)
+    check("默认报告保留命中明细供复核", "命中明细（默认不含原文" in txt_off)
+    check("默认报告提示如何开启还原", "开启「生成映射表」" in txt_off)
+    check("默认报告映射表节写明未生成",
+          "未生成（默认；本次产物不可还原）" in txt_off)
+
+    # 2) 开启：.map 与原文节选都恢复
+    tmp_on, rep_on = _run_once(True)
+    check("开启后生成映射表",
+          bool(rep_on.mapping_files) and os.path.isfile(rep_on.mapping_files[0]),
+          str(rep_on.mapping_files))
+    txt_on = rep_on.render()
+    check("开启后报告含「原文 -> 替换值」节选", "原文 -> 替换值（节选" in txt_on)
+    check("开启后报告含识别依据链", "依据：" in txt_on)
+
+    # 3) 红线：开关只影响落盘与报告，脱敏产物与 spans 零变化
+    with open(os.path.join(tmp_off, "笔录_脱敏.txt"), encoding="utf-8") as fh:
+        body_off = fh.read()
+    with open(os.path.join(tmp_on, "笔录_脱敏.txt"), encoding="utf-8") as fh:
+        body_on = fh.read()
+    check("开关不改变脱敏产物（spans 零变化）", body_off == body_on,
+          f"{body_off[:60]} vs {body_on[:60]}")
+    check("脱敏产物确实替换了身份证", id_card not in body_off, body_off[:80])
+
+    # 4) 三处入口默认一致
+    check("config 默认 write_mapping=False", RedactConfig().write_mapping is False)
+    check("webgui 默认 write_mapping=False",
+          webgui._build_cfg({}).write_mapping is False)
+    check("webgui 字符串 false 不被误判为 True（FormData 坑）",
+          webgui._build_cfg({"write_mapping": "false"}).write_mapping is False)
+    check("webgui 显式 True 生效",
+          webgui._build_cfg({"write_mapping": True}).write_mapping is True)
+    check("webgui 上传路径关闭 OCR 不再被误开启",
+          webgui._build_cfg({"ocr": "off"}).use_ocr is False)
+    check("webgui PAGE 含生成映射表复选框", 'id="writeMapping"' in webgui.PAGE)
+
+    root = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(root, "..", "redact", "cli.py"), encoding="utf-8") as fh:
+        cli_src = fh.read()
+    check("CLI 暴露 --write-mapping", "--write-mapping" in cli_src)
+    with open(os.path.join(root, "..", "redact", "gui.py"), encoding="utf-8") as fh:
+        gui_src = fh.read()
+    check("GUI 复选框已接入配置", "self.ck_write_mapping.isChecked()" in gui_src)
+    check("GUI 完成弹窗按开关区分文案", "map_note" in gui_src)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -2053,6 +2134,7 @@ def main() -> int:
     test_surname_strategy()
     test_report_disclosure_notice()
     test_seal_detection()
+    test_no_mapping_by_default()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

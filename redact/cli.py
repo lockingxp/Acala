@@ -77,7 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--officers", default="",
                    help="执法人员姓名，逗号分隔；这些姓名在任何位置都强制脱敏")
     r.add_argument("--whitelist", default="", help="白名单词，逗号分隔，不脱敏")
-    r.add_argument("-p", "--password", default="", help="映射表加密密码，可留空")
+    r.add_argument("--write-mapping", action="store_true",
+                   help="生成脱敏映射表，并在报告中写入「原文 -> 替换值」节选"
+                        "（默认关闭：产物不可还原，也不另存一份原文清单）")
+    r.add_argument("-p", "--password", default="",
+                   help="映射表加密密码，可留空（仅 --write-mapping 时有效）")
 
     s = sub.add_parser("restore", help="按映射表还原（仅供内部核对）")
     s.add_argument("-i", "--input", action="append", required=True)
@@ -177,6 +181,7 @@ def _run_redact(args) -> int:
     cfg = RedactConfig()
     cfg.strategy = args.strategy
     cfg.detect_seals = args.detect_seals
+    cfg.write_mapping = args.write_mapping
     cfg.enabled = _parse_entities(args.entities, args.all_entities)
     cfg.mask_char = (args.mask_char or "＊")[:1] or "＊"
     cfg.mask_keep_head = args.mask_keep_head

@@ -502,10 +502,24 @@ class MainWindow(QMainWindow):
         row_ner.addWidget(QLabel("白名单："))
         row_ner.addWidget(self.ed_whitelist, 1)
         f.addRow(row_ner)
+        # r93：新开关塞进原本「映射表密码」那一行，表单行数不变，
+        # r90 的零滚动布局（配置区 376px / 视口 389px）不受影响。
+        self.ck_write_mapping = QCheckBox("生成映射表（可还原）")
+        self.ck_write_mapping.setToolTip(
+            "默认关闭：不落盘映射表，报告也不写「原文 -> 替换值」节选，"
+            "产物不可还原，还原页与原文残留审计无凭据。\n"
+            "需要内部核对或还原时勾选；映射表与报告均含真实敏感信息，"
+            "须本机妥善保管、不得随脱敏稿外发。")
         self.ed_password = QLineEdit()
         self.ed_password.setEchoMode(QLineEdit.Password)
         self.ed_password.setMaximumWidth(160)
-        f.addRow("映射表密码：", self.ed_password)
+        self.ed_password.setEnabled(False)
+        row_map = QHBoxLayout()
+        row_map.addWidget(self.ck_write_mapping)
+        row_map.addWidget(QLabel("密码："))
+        row_map.addWidget(self.ed_password, 1)
+        f.addRow(row_map)
+        self.ck_write_mapping.toggled.connect(self.ed_password.setEnabled)
         # r90：本机能力探测结果移到**框底说明区**（原为独立表单行，
         # 长文本会把表单撑高并挤压右侧控件宽度）。
         self.lb_ner_hint = QLabel("")
@@ -638,7 +652,9 @@ class MainWindow(QMainWindow):
         v.setContentsMargins(12, 12, 12, 12)
         v.setSpacing(10)
 
-        tip = QLabel("凭「脱敏稿 + 映射表 + 密码」还原出原文（仅假名替换模式可还原）。"
+        tip = QLabel("本工具默认不生成映射表；如需还原，请先在「脱敏」页勾选"
+                     "「生成映射表（可还原）」并重新处理。\n"
+                     "凭「脱敏稿 + 映射表 + 密码」还原出原文（仅假名替换模式可还原）；"
                      "还原产物仅限内部核对，切勿直接外发。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
@@ -841,6 +857,7 @@ class MainWindow(QMainWindow):
         cfg.skip_pdf = not self.ck_process_pdf.isChecked()
         cfg.skip_ofd = not self.ck_process_ofd.isChecked()
         cfg.detect_seals = self.ck_detect_seals.isChecked()
+        cfg.write_mapping = self.ck_write_mapping.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）
         cfg.enabled = [t for t, ck in self.ck_types.items() if ck.isChecked()]
@@ -953,12 +970,17 @@ class MainWindow(QMainWindow):
         _mm = int(elapsed // 60)
         _ss = elapsed % 60
         _tstr = f"{elapsed:.1f} 秒" if elapsed < 60 else f"{_mm} 分 {_ss:.1f} 秒"
+        map_note = (
+            "映射表已保存在输出目录下，请按报告提示做人工复核。"
+            if getattr(report, "write_mapping", False)
+            else "本次未生成映射表（默认），脱敏稿不可还原；\n"
+                 "如需还原，请在脱敏设置中开启「生成映射表」后重新处理。"
+        )
         QMessageBox.information(
             self, "脱敏完成",
             f"处理文件：{len(report.results)} 个（成功 {report.ok_count}）\n"
             f"替换实体：{report.replaced_total} 处\n"
-            f"总耗时：{_tstr}\n\n"
-            f"映射表已保存在输出目录下，请按报告提示做人工复核。"
+            f"总耗时：{_tstr}\n\n" + map_note
         )
 
     def _show_summary(self, report) -> None:
@@ -973,6 +995,8 @@ class MainWindow(QMainWindow):
             lines.append("类型分布：" + "，".join(parts))
         if getattr(report, "mapping_files", None):
             lines.append(f"映射表：{len(report.mapping_files)} 个（请本机妥善保管）")
+        else:
+            lines.append("映射表：未生成（默认，产物不可还原）")
         self.summary.setText("\n".join(lines))
 
     def _on_failed(self, tb: str) -> None:

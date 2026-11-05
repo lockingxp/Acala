@@ -187,6 +187,12 @@ class RedactConfig:
     # r92 P1：只**检测并计数**疑似红色印章区域，不改动图像、不做人脸检测。
     # 默认关：4GB 机器上避免为每张图额外跑一次色彩分割。
     detect_seals: bool = False
+    # r93：默认不写出任何「可还原凭据」。一个开关同时控制两件事：
+    #   ① 不落盘 脱敏映射表.map；② 报告不写「原文 -> 替换值」节选、
+    #      低置信度命中的原文、疑似证件号本体。
+    # 内存里的 MappingStore 不受影响——它负责跨文件「同原文 -> 同假名」
+    # 一致性，关掉会改变识别结果。开启后「还原」与原文残留审计才有凭据。
+    write_mapping: bool = False
 
     # PDF 处理模式：
     #   clean   —— 真清洗（默认）。删除原文本绘制指令 + 重绘脱敏文本，
@@ -264,6 +270,7 @@ def save_config_template(path: str) -> None:
         "use_ocr": True,
         "clean_metadata": True,
         "detect_seals": False,
+        "write_mapping": False,
         "pdf_mode": "clean",
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,

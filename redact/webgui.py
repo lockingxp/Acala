@@ -5,9 +5,10 @@
 对最终用户**零额外依赖**（不需要 Flask / Gradio）。
 
 两个标签页：
-  · 脱敏：拖放 / 选择文件、文件夹，或填本机路径，结果打包成 zip 下载
-          （zip 内含映射表 redact_map.json，可拿去做还原）；
-  · 还原：上传脱敏稿 + 映射表(.json) + 口令，按映射表还原原文，结果打包 zip 下载。
+  · 脱敏：拖放 / 选择文件、文件夹，或填本机路径，结果打包成 zip 下载。
+          r93 起默认不生成映射表（产物不可还原）；勾选「生成映射表」后，
+          输出目录里的 脱敏映射表.map 会随 zip 一并打包；
+  · 还原：上传脱敏稿 + 映射表(.map / .json) + 口令，还原原文并打包 zip 下载。
 
 启动：
     python main.py web                 # 自动开浏览器
@@ -143,6 +144,8 @@ PAGE = r"""<!DOCTYPE html>
           </select></div>
         <div><label>公示场景</label><br>
           <label style="font-weight:normal"><input id="detectSeals" type="checkbox"> 报告疑似印章区域（只提示）</label></div>
+        <div><label>还原凭据</label><br>
+          <label style="font-weight:normal"><input id="writeMapping" type="checkbox"> 生成映射表与报告原文节选（可还原）</label></div>
         <div><label>中文 NER</label><br>
           <select id="ner">
             <option value="auto">自动（词典优先）</option>
@@ -197,12 +200,13 @@ PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <div class="sec-title">映射表与口令（还原必需）</div>
       <div class="row">
-        <label>映射表(.json)
-          <input id="rMap" type="file" accept=".json">
+        <label>映射表(.map / .json)
+          <input id="rMap" type="file" accept=".map,.json">
         </label>
         <label>口令 <input id="rPassword" type="password" style="min-width:160px;"></label>
       </div>
-      <div class="hint">映射表即脱敏结果 zip 内的 redact_map.json；图片/扫描件为不可逆脱敏，无法还原。</div>
+      <div class="hint">本工具默认不生成映射表；需先在「脱敏」页勾选「生成映射表与报告原文节选」并重新处理。
+        映射表即结果 zip 内的 脱敏映射表.map；图片/扫描件为不可逆脱敏，无法还原。</div>
     </div>
 
     <div class="card">
@@ -271,6 +275,7 @@ function opts(){
     ner: document.getElementById('ner').value,
     pdf_mode: document.getElementById('pdf').value,
     detect_seals: document.getElementById('detectSeals').checked,
+    write_mapping: document.getElementById('writeMapping').checked,
     officers: document.getElementById('officers').value,
     password: document.getElementById('password').value,
     ocr: document.getElementById('ocr').value === 'on',
@@ -378,15 +383,33 @@ PAGE = PAGE.replace("__TYPE_CHECKBOXES__", _TYPE_CHECKBOXES)
 
 # ---------------------------------------------------------------- 工具函数
 
+def _as_bool(value) -> bool:
+    """表单值统一转布尔（r93）。
+
+    FormData.append 会把 false 变成字符串 "false"，直接 bool("false") 得到 True
+    ——网页上传路径下 detect_seals / 关闭 OCR 等开关此前会「勾不勾都生效」。
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "off", "no")
+    return bool(value)
+
+
 def _build_cfg(opts: dict) -> RedactConfig:
     cfg = RedactConfig()
     strategy = opts.get("strategy", "pseudonym")
     cfg.strategy = strategy if strategy in VALID_STRATEGIES else "pseudonym"
-    cfg.detect_seals = bool(opts.get("detect_seals", False))
+    cfg.detect_seals = _as_bool(opts.get("detect_seals", False))
+    cfg.write_mapping = _as_bool(opts.get("write_mapping", False))
     cfg.use_ner = opts.get("ner", "auto")
     cfg.pdf_mode = opts.get("pdf_mode", "clean")
-    cfg.use_ocr = bool(opts.get("ocr", True))
-    cfg.recursive = bool(opts.get("recursive", True))
+    cfg.use_ocr = _as_bool(opts.get("ocr", True))
+    cfg.recursive = _as_bool(opts.get("recursive", True))
     offs = opts.get("officers", "")
     if isinstance(offs, str):
         offs = [x.strip() for x in offs.split(",") if x.strip()]
@@ -534,7 +557,7 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
 
     merged = dict(opts)
     for k in ("strategy", "ner", "pdf_mode", "officers", "password", "ocr",
-              "detect_seals"):
+              "detect_seals", "write_mapping"):
         if k in form and form[k] != "":
             merged[k] = form[k]
     merged["recursive"] = True
