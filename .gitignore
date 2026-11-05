@@ -40,6 +40,9 @@ dist/*_actions.json
 # r94 性能测量产物（数据已写进收口报告与迭代日志，不入库）
 dist/_r94_bench_*.json
 dist/_r94_profile.txt
+# r98 速度轮的 7 次中位数样本与 cProfile 文本（开发环境测量产物，不入库）
+dist/_r98_bench_*.json
+dist/_r98_profile.txt
 dist/_tmp*
 dist/*.png
 

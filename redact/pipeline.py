@@ -202,8 +202,12 @@ def _attach_output_audit(grp: "BatchReport", mapping,
     刻意放在 group 循环末尾而不是 _dispatch 里：① 避免并发遍历
     MappingStore.entries；② 看到的是全部产物写入后的最终状态；
     ③ 不动脱敏热路径，spans / 映射表 / 产物字节全部零变化。
+
+    r98：自检索引（原文键 + 每个键的全部假名）在这里只构建一次并在循环里
+    复用，不再每个产物重复遍历整个 MappingStore。
     """
-    from .formats.output_audit import AuditResult, audit_output
+    from .formats.output_audit import (AuditResult, audit_output,
+                                       build_audit_context)
 
     buckets = {
         "pass": "audit_pass",
@@ -213,12 +217,13 @@ def _attach_output_audit(grp: "BatchReport", mapping,
         "error": "audit_errors",
         "no_text_layer": "audit_no_text",
     }
+    context = build_audit_context(mapping)
     for res in grp.results:
         if not res.ok or res.skipped or not res.output:
             continue
         try:
             outcome = audit_output(res.output, classify(res.source),
-                                   mapping, cfg)
+                                   mapping, cfg, context=context)
         except (OSError, ValueError, RuntimeError) as exc:
             # 自检自身异常也是可见失败，绝不静默算「通过」。
             outcome = AuditResult("error", 0,

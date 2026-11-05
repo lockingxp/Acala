@@ -2686,6 +2686,97 @@ def test_r97_output_audit() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r98_audit_index() -> None:
+    """第 32 节（r98 速度轮）：自检索引一次构建 + 多假名正确性守护。"""
+    import dataclasses
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from redact.formats import FileResult
+    from redact.formats import output_audit as oa
+    from redact.textnorm import normalize_for_key
+
+    print("\n=== 32. 自检索引与多假名正确性（r98）===")
+    tmp = Path(tempfile.mkdtemp(prefix="redact_r98_"))
+    cfg = RedactConfig(use_ner="off")
+    try:
+        # 同一个归一化原文键属于两个实体类型、对应两个不同假名。
+        key = normalize_for_key("辛店一村")
+        m = MappingStore()
+        m.entries[("ADDRESS", key)] = "乙村B"      # 产物里出现
+        m.entries[("PERSON", key)] = "甲村A"       # 产物里不出现
+        ctx = oa.build_audit_context(m)
+        check("r98 自检索引 keys 与 original_keys 同口径",
+              ctx.keys == oa.original_keys(m) and len(ctx.keys) == 1)
+        check("r98 自检索引保留同一键的全部假名",
+              ctx.pseudos[key] == frozenset({
+                  normalize_for_key("乙村B"), normalize_for_key("甲村A")}))
+        check("r98 自检索引不可变",
+              isinstance(ctx, oa.AuditContext)
+              and dataclasses.is_dataclass(ctx)
+              and ctx.__dataclass_params__.frozen)
+
+        mixed = tmp / "mixed.txt"
+        mixed.write_text("住辛店一村，联系人乙村B。", encoding="utf-8")
+        low = oa.audit_output(str(mixed), "text", m, cfg)
+        check("多假名时任一假名同在仍判低置信（旧单值字典会误升 residual）",
+              low.status == "suspect" and low.hits == 1)
+        check("传入 context 与不传结论一致",
+              oa.audit_output(str(mixed), "text", m, cfg,
+                              context=ctx).status == low.status)
+
+        clean = tmp / "clean.txt"
+        clean.write_text("住某某某村，联系人某某。", encoding="utf-8")
+        grp = pipeline.BatchReport()
+        for _ in range(3):
+            grp.results.append(FileResult(source=str(clean), output=str(clean),
+                                          ok=True, replaced=1))
+        original_builder = oa.build_audit_context
+        calls = []
+
+        def _counting_builder(mapping):
+            calls.append(1)
+            return original_builder(mapping)
+
+        oa.build_audit_context = _counting_builder
+        try:
+            pipeline._attach_output_audit(grp, m, cfg)
+        finally:
+            oa.build_audit_context = original_builder
+        check("一个输出根只构建一次自检索引（不随产物数线性增长）",
+              len(calls) == 1)
+        check("索引复用后分组汇总仍正确", grp.audit_pass == 3)
+
+        # r98：PdfReader 用上下文管理器释放解析缓存，合法 PDF 抽取不得回归。
+        from pypdf import PdfReader, PdfWriter
+        check("本机 PdfReader 支持上下文管理器",
+              hasattr(PdfReader, "__enter__") and hasattr(PdfReader, "__exit__"))
+        blank_pdf = tmp / "blank.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        with blank_pdf.open("wb") as fh:
+            writer.write(fh)
+        check("合法 PDF 走 with 抽取不抛异常",
+              isinstance(oa.extract_output_text(str(blank_pdf), "pdf"), str))
+        check("空白 PDF 记为无文本层而非通过",
+              oa.audit_output(str(blank_pdf), "pdf", m, cfg).status
+              == "no_text_layer")
+
+        sample = "当事人张骏良，身份证110101199001011237。"
+
+        def _sig(verify: bool):
+            c = RedactConfig(use_ner="off", verify_output=verify)
+            e = RedactionEngine(c, logger=lambda m: None)
+            return [(s.f_start, s.f_end, s.type, s.replacement)
+                    for s in e.find(FoldedText(sample), MappingStore())]
+
+        check("r98 改动不影响 spans（速度轮裁决红线）",
+              _sig(True) == _sig(False) and bool(_sig(True)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -2725,6 +2816,7 @@ def main() -> int:
     test_r94_speed_round_fixes()
     test_r95_ofd_and_faces()
     test_r97_output_audit()
+    test_r98_audit_index()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
