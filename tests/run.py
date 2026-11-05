@@ -3535,6 +3535,61 @@ def test_manual_fill() -> None:
               for m in rec.get("manual_entries", [])))
 
 
+def test_manual_suspect_no_contradiction() -> None:
+    """第 38 节（r105）：补录覆盖疑似区间后不再「既替换又报疑似」。
+
+    场景：校验位非法的 18 位身份证号，识别器按 r86 口径只标「疑似」不替换；
+    复核人确认它是真号、作为 ID_CARD 人工补录 → 重跑时该号应被补脱，
+    且脱敏报告不再把它列为「疑似」（find() 注释所警告的自相矛盾）。
+    同时守护：未补录的另一疑似号仍照常上报（防过度过滤，不弱化 r86）。
+    """
+    import shutil
+    import tempfile
+
+    from redact import review as review_mod
+    from redact.config import MAPPING_FILENAME
+
+    print("\n=== 38. 补录覆盖疑似区间（r105）===")
+    good = "110101199001011237"   # 校验位合法
+    bad_filled = "110101199001011234"   # 校验位非法 → 疑似，事后被补录
+    bad_left = "110101199001011235"     # 校验位非法 → 疑似，不补录
+    text = f"甲身份证{good} 乙身份证{bad_filled} 丙身份证{bad_left}。"
+    tmp = tempfile.mkdtemp(prefix="redact_r105_")
+    try:
+        src = os.path.join(tmp, "疑似.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.write_mapping = True
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        # 1) 无补录时疑似照常上报（r86 口径不变）
+        sus_plain = [s[0] for s in rep.suspect.get("ID_CARD_SUSPECT", [])]
+        check("r105 源脱敏两个疑似号照常上报",
+              sus_plain == [bad_filled, bad_left], f"suspect={sus_plain}")
+        out_txt = os.path.join(tmp, "疑似_脱敏.txt")
+        body = open(out_txt, encoding="utf-8").read() if os.path.isfile(out_txt) else ""
+        check("r105 源脱敏疑似号未被替换",
+              bad_filled in body and bad_left in body, body[:120])
+        map_path = os.path.join(tmp, MAPPING_FILENAME)
+
+        # 2) 补录 bad_filled 后重跑：被补脱、且不再报疑似
+        rep2 = review_mod.apply_review(
+            map_path, src, [], cfg, log=lambda m: None,
+            manual_entries=[review_mod.ManualEntry(type="ID_CARD",
+                                                   original=bad_filled)])
+        out2 = open(rep2.results[0].output, encoding="utf-8").read()
+        check("r105 补录后疑似号被补脱", bad_filled not in out2, out2[:80])
+        sus2 = [s[0] for s in rep2.suspect.get("ID_CARD_SUSPECT", [])]
+        check("r105 补录号不再报疑似（不自相矛盾）",
+              bad_filled not in sus2, f"suspect={sus2}")
+        # 3) 未补录的疑似号仍照常上报（只精准摘掉被补录的那条）
+        check("r105 未补录疑似号仍上报", sus2 == [bad_left], f"suspect={sus2}")
+        check("r105 补录不影响合法号替换", good not in out2)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -3581,6 +3636,7 @@ def main() -> int:
     test_webgui_review()
     test_review_edge_cases()
     test_manual_fill()
+    test_manual_suspect_no_contradiction()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

@@ -786,19 +786,6 @@ class RedactionEngine:
         real_cands = [c for c in all_cands if c.type != "ID_CARD_SUSPECT"]
         real_cands = self._promote_containing_address(real_cands)
         cands = self.arbitrate(real_cands)
-        if suspects:
-            for s in suspects:
-                # 已被其他类型命中并替换的区间不再报疑似——否则会出现
-                # 「这一串既被替换了、又提示未替换」的自相矛盾
-                # （实测：18 位数字可能同时命中执法证号规则）。
-                if any(not (s.end <= c.start or s.start >= c.end) for c in cands):
-                    continue
-                plain = strip_separators(folded.folded[s.start: s.end])
-                if not plain:
-                    continue
-                bucket = self.suspect.setdefault(s.type, [])
-                if len(bucket) < 200:
-                    bucket.append((plain, s.score))
         spans: List[Span] = []
         for c in cands:
             text = folded.folded[c.start: c.end]
@@ -827,6 +814,23 @@ class RedactionEngine:
         # 出现位置由这里主动检索补上（详见 _add_manual_spans）。
         if getattr(mapping, "manual_keys", None):
             self._add_manual_spans(folded, mapping, spans)
+        if suspects:
+            for s in suspects:
+                # 已被其他类型命中并替换的区间不再报疑似——否则会出现
+                # 「这一串既被替换了、又提示未替换」的自相矛盾
+                # （实测：18 位数字可能同时命中执法证号规则）。
+                # r105：过滤范围从仲裁候选扩展到最终 spans（含人工补录）——
+                # 复核人把疑似证件号补录为正式实体后，不应再同时报「疑似未替换」。
+                # 默认（无补录）时 spans 与 cands 区间完全一致，行为不变。
+                if any(not (s.end <= sp.f_start or s.start >= sp.f_end)
+                       for sp in spans):
+                    continue
+                plain = strip_separators(folded.folded[s.start: s.end])
+                if not plain:
+                    continue
+                bucket = self.suspect.setdefault(s.type, [])
+                if len(bucket) < 200:
+                    bucket.append((plain, s.score))
         return spans
 
     def _resolve_value(self, entity_type: str, plain: str, mapping) -> str:

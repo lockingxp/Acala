@@ -49,6 +49,9 @@ dist/_r94_profile.txt
 # r98 速度轮的 7 次中位数样本与 cProfile 文本（开发环境测量产物，不入库）
 dist/_r98_bench_*.json
 dist/_r98_profile.txt
+# r105 速度轮的 7 次中位数样本（同上）
+dist/_r105_bench_*.json
+dist/_r105_profile.txt
 dist/_tmp*
 dist/*.png
 
