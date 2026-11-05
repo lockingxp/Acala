@@ -803,18 +803,7 @@ class RedactionEngine:
         for c in cands:
             text = folded.folded[c.start: c.end]
             plain = strip_separators(text)
-            strategy = self.cfg.strategy_for(c.type)
-            if strategy == "mask":
-                value = self._masked(c.type, plain)
-            elif strategy == "surname" and c.type in ("PERSON", "OFFICER_NAME"):
-                # r92 公示隐名：保留姓氏 + 某。它是多对一映射（同姓不同名都变
-                # 「张某」），无法凭映射表还原，故**不写入 MappingStore**；
-                # 非中文姓名回退常规假名，保证等长与跨文件一致性。
-                hidden = surname_hidden_name(plain)
-                value = hidden if hidden is not None else mapping.get_or_create(
-                    c.type, plain, self.pseudo.generate)
-            else:
-                value = mapping.get_or_create(c.type, plain, self.pseudo.generate)
+            value = self._resolve_value(c.type, plain, mapping)
             # 注意：替换串要按 **原始文本** 的空白模式重建。
             # folded 里的 SEP 只是占位符，直接拿它当空白写回会把哨兵字符写进文件。
             raw_s, raw_e = folded.to_raw_span(c.start, c.end)
@@ -834,7 +823,74 @@ class RedactionEngine:
                 self.review.setdefault(c.type, []).append(
                     (plain, value, c.score, c.source)
                 )
+        # r104：人工补录漏项——映射表里标记为 manual 的键，识别器没覆盖到的
+        # 出现位置由这里主动检索补上（详见 _add_manual_spans）。
+        if getattr(mapping, "manual_keys", None):
+            self._add_manual_spans(folded, mapping, spans)
         return spans
+
+    def _resolve_value(self, entity_type: str, plain: str, mapping) -> str:
+        """按策略解析一条实体的最终替换值（候选与人工补录共用，保证口径一致）。
+
+        * mask 策略：等长遮罩（不看映射值，全局输出格式决策）；
+        * surname 策略且为姓名类：公示隐名（多对一、不入映射表），
+          非中文姓名回退常规假名；
+        * 其余：映射表取/建假名 —— 复核改写后的值、补录自定义值都从这里生效。
+        """
+        strategy = self.cfg.strategy_for(entity_type)
+        if strategy == "mask":
+            return self._masked(entity_type, plain)
+        if strategy == "surname" and entity_type in ("PERSON", "OFFICER_NAME"):
+            hidden = surname_hidden_name(plain)
+            if hidden is not None:
+                return hidden
+        return mapping.get_or_create(entity_type, plain, self.pseudo.generate)
+
+    def _add_manual_spans(self, folded: "FoldedText", mapping,
+                          spans: List[Span]) -> None:
+        """r104：人工补录漏项——在折叠文本中主动检索补录键的出现位置。
+
+        背景：映射表只在识别器产出候选后被查询，识别器漏掉的实体
+        （补录的全部意义）即使写进映射也不会命中。这里对映射表中
+        ``manual_keys`` 的每个键，用「允许字符间 0~1 个空白/连字符」的
+        精确模式（与识别同精度，不跨行）检索 folded 文本，把未覆盖的
+        出现补成 Span。
+
+        语义（填缝隙，安全优先）：
+          * 与任一已有 span **位置重叠**的出现一律跳过——该区域已被整体
+            替换，再叠加会破坏等长写入；人工未见的部分其实已被自动脱敏
+            覆盖（如补录「李四」落在已识别的「李四丰」里）。
+          * 补录之间也不重叠（按 (类型, 原文) 字典序先到先得，可复现）。
+          * 替换值经 _resolve_value 走同一策略路径；auto 补录（无自定义
+            值）由 get_or_create 在命中时自然生成假名，与普通实体同路径。
+        """
+        from .rules import build_loose_pattern
+
+        covered = [(s.f_start, s.f_end) for s in spans]
+        for key in sorted(getattr(mapping, "manual_keys", ())):
+            etype, original = key
+            if not original:
+                continue
+            pattern = build_loose_pattern(original, loose=False)
+            for m in pattern.finditer(folded.folded):
+                if any(not (m.end() <= cs or m.start() >= ce) for cs, ce in covered):
+                    continue
+                text = folded.folded[m.start(): m.end()]
+                plain = strip_separators(text)
+                if not plain:
+                    continue
+                value = self._resolve_value(etype, plain, mapping)
+                raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
+                raw_text = folded.raw[raw_s:raw_e]
+                replacement = rebuild_with_blank_pattern(raw_text, value)
+                spans.append(
+                    Span(m.start(), m.end(), etype, text, replacement, "manual", 1.0)
+                )
+                covered.append((m.start(), m.end()))
+                self.stats[etype] = self.stats.get(etype, 0) + 1
+                bucket = self.detected.setdefault(etype, [])
+                if len(bucket) < 200:
+                    bucket.append((plain, value, "manual", 1.0))
 
     def _masked(self, entity_type: str, plain: str) -> str:
         """等长遮罩：头尾保留位数按类型配置（执法证号为 0/0，整串全遮）。"""

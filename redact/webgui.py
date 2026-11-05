@@ -248,6 +248,17 @@ PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="card">
+      <div class="sec-title">2b. 人工补录漏项（r104）</div>
+      <div class="hint">识别器漏掉的实体可在此补录：填写类型与源文件中真实存在的文本，重跑时自动补缺；替换值留空=按类型自动生成假名。</div>
+      <div class="row">
+        <select id="rvMType" style="min-width:150px;"></select>
+        <input id="rvMText" type="text" placeholder="源文件中真实存在的文本（如漏识别的人名 / 地址片段）" style="flex:1;">
+        <input id="rvMPseudo" type="text" placeholder="替换值（留空=自动）" style="min-width:170px;">
+        <button id="rvMAdd" type="button">添加</button>
+      </div>
+      <div id="rvMList" class="hint">（无补录）</div>
+    </div>
+    <div class="card">
       <div class="sec-title">3. 选择源文件与导出复核稿</div>
       <div class="row">
         <input id="rvSource" type="text" placeholder="原始待脱敏源（本机文件夹或文件路径），用于重跑生成复核稿">
@@ -407,8 +418,16 @@ runR.addEventListener('click', async () => {
 function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => (
   {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
-// ---------------- 复核台（r102） ----------------
+// ---------------- 复核台（r102）+ 人工补录（r104） ----------------
 let rvPairs = [];
+let rvManuals = [];
+function rvInitManualTypes(){
+  const sel = document.getElementById('rvMType');
+  if (sel && !sel.options.length){
+    __RV_TYPES__.forEach(t=>{ const o=document.createElement('option');
+      o.value=t[0]; o.textContent=t[1]; sel.appendChild(o); });
+  }
+}
 function rvLoad(){
   const mapFile = document.getElementById('rvMap').files[0];
   const pw = document.getElementById('rvPassword').value;
@@ -451,6 +470,40 @@ function rvRenderTable(){
 function rvAllKeep(){
   document.querySelectorAll('#rvTable select').forEach(s=>s.value='keep');
 }
+function rvRenderManuals(){
+  const el = document.getElementById('rvMList');
+  if(!rvManuals.length){ el.textContent='（无补录）'; return; }
+  let h = '<table style="width:100%; border-collapse:collapse; font-size:13px;">'
+       + '<tr style="text-align:left;color:#6b7280;"><th>类型</th><th>原文</th><th>替换值</th><th></th></tr>';
+  rvManuals.forEach((m,i)=>{
+    h += '<tr>'
+       + '<td>'+htmlEscape(m.label)+'</td>'
+       + '<td>'+htmlEscape(m.original)+'</td>'
+       + '<td>'+htmlEscape(m.pseudonym||'自动')+'</td>'
+       + '<td><button type="button" data-mi="'+i+'" style="padding:2px 8px;">删除</button></td>'
+       + '</tr>';
+  });
+  h += '</table>';
+  el.innerHTML = h;
+  el.querySelectorAll('button[data-mi]').forEach(b=>b.addEventListener('click',()=>{
+    rvManuals.splice(parseInt(b.getAttribute('data-mi'),10),1);
+    rvRenderManuals();
+  }));
+}
+document.getElementById('rvMAdd').addEventListener('click', ()=>{
+  rvInitManualTypes();
+  const sel = document.getElementById('rvMType');
+  const t = sel.value, label = sel.options[sel.selectedIndex].textContent;
+  const text = document.getElementById('rvMText').value.trim();
+  const pseudo = document.getElementById('rvMPseudo').value.trim();
+  if(!t || !text){ document.getElementById('rvMList').innerHTML='<span class="bad">类型与原文不能为空</span>'; return; }
+  if(rvManuals.some(m=>m.type===t && m.original.replace(/\s/g,'')===text.replace(/\s/g,''))){
+    document.getElementById('rvMList').innerHTML='<span class="bad">该补录条目已存在</span>'; return;
+  }
+  rvManuals.push({type:t, label:label, original:text, pseudonym:pseudo});
+  rvRenderManuals();
+  document.getElementById('rvMText').value=''; document.getElementById('rvMPseudo').value='';
+});
 document.getElementById('rvLoad').addEventListener('click', rvLoad);
 document.getElementById('rvAllKeep').addEventListener('click', rvAllKeep);
 document.getElementById('rvExport').addEventListener('click', ()=>{
@@ -472,6 +525,7 @@ document.getElementById('rvExport').addEventListener('click', ()=>{
   fd.append('password', pw);
   fd.append('source', source);
   fd.append('decisions', JSON.stringify(decisions));
+  fd.append('manuals', JSON.stringify(rvManuals.map(m=>({type:m.type, original:m.original, pseudonym:m.pseudonym}))));
   const btn = document.getElementById('rvExport');
   btn.disabled = true; st.textContent='导出中…'; bar.style.width='8%';
   fetch('/api/review_export', {method:'POST', body: fd})
@@ -498,6 +552,10 @@ _TYPE_CHECKBOXES = "".join(
     for key, label in ENTITY_LABELS.items()
 )
 PAGE = PAGE.replace("__TYPE_CHECKBOXES__", _TYPE_CHECKBOXES)
+
+# r104：复核页补录区类型下拉数据（实体类型 -> 中文标签）
+_RV_TYPES_JSON = json.dumps(list(ENTITY_LABELS.items()), ensure_ascii=False)
+PAGE = PAGE.replace("__RV_TYPES__", _RV_TYPES_JSON)
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -780,6 +838,7 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
     map_path = os.path.join(tmp, "review_map.map")
     source = ""
     decisions_raw = "[]"
+    manuals_raw = "[]"
     password = opts.get("password") or ""
     for name, filename, body in parts:
         if filename and (name == "mapping" or filename.lower().endswith(".map")):
@@ -800,6 +859,12 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
                 decisions_raw = body.decode("utf-8", "ignore") or "[]"
             except Exception:
                 decisions_raw = "[]"
+        elif name == "manuals":
+            # r104：人工补录漏项（类型 + 原文，可选自定义替换值）
+            try:
+                manuals_raw = body.decode("utf-8", "ignore") or "[]"
+            except Exception:
+                manuals_raw = "[]"
     if not os.path.isfile(map_path):
         return {"ok": False, "error": "请上传映射表 .map"}
     password = opts.get("password") or ""
@@ -827,6 +892,20 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
             type=base.type, original=base.original, pseudonym=base.pseudonym,
             decision=decision,
             custom_pseudonym=custom if decision == ReviewDecision.CUSTOM else ""))
+    # r104：人工补录漏项
+    try:
+        mans = json.loads(manuals_raw) or []
+    except Exception as exc:
+        return {"ok": False, "error": f"补录数据解析失败：{exc}"}
+    manuals: List[review_mod.ManualEntry] = []
+    for m in mans:
+        entry = review_mod.ManualEntry(
+            type=str(m.get("type", "")),
+            original=str(m.get("original", "")),
+            pseudonym=str(m.get("pseudonym", "") or ""))
+        if not entry.is_valid():
+            return {"ok": False, "error": "补录条目的实体类型与原文不能为空"}
+        manuals.append(entry)
     cfg = _build_cfg({})
     cfg.write_mapping = True
     cfg.password = password
@@ -837,7 +916,8 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
                                 os.path.splitext(os.path.basename(source))[0] + "_脱敏_复核")
     try:
         report = review_mod.apply_review(
-            map_path, source, decisions, cfg, out_root_override=out_root)
+            map_path, source, decisions, cfg, out_root_override=out_root,
+            manual_entries=manuals)
     except Exception as exc:
         import traceback as _tb
         return {"ok": False, "error": f"{exc}\n{_tb.format_exc()}"}

@@ -3346,6 +3346,195 @@ def test_review_edge_cases() -> None:
               for p in rec["pairs"]))
 
 
+def test_manual_fill() -> None:
+    """第 37 节（r104）：人工补录漏项。
+
+    覆盖：ManualEntry 校验；build_patched_store 补录三态（自动值/自定义值/
+    已存在键）；端到端从源重跑——漏检文本被补脱、空白变体同键、与已脱敏
+    区间重叠时安全跳过、补录文本不存在时不崩；补录标记随映射表往返留存。
+    """
+    import json
+    import tempfile
+
+    from redact import review as review_mod
+    from redact.config import MAPPING_FILENAME
+    from redact.mapping import MappingStore
+    from redact.review import ReviewDecision
+
+    print("\n=== 37. 人工补录漏项（r104）===")
+
+    # ---- 1) ManualEntry 校验 ----
+    m_ok = review_mod.ManualEntry(type="PERSON", original="嘘哩喀啦")
+    check("r104 ManualEntry 自动值合法", m_ok.is_valid())
+    check("r104 ManualEntry 归一化去空白",
+          m_ok.normalized_original() == "嘘哩喀啦")
+    check("r104 ManualEntry 空白变体同键",
+          review_mod.ManualEntry(type="PERSON", original="嘘 哩 喀 啦"
+                                  ).normalized_original() == m_ok.normalized_original())
+    check("r104 ManualEntry 空原文非法", not review_mod.ManualEntry(
+        type="PERSON", original="   ").is_valid())
+    check("r104 ManualEntry 空类型非法", not review_mod.ManualEntry(
+        type="", original="嘘哩喀啦").is_valid())
+
+    # ---- 2) build_patched_store 补录三态 ----
+    base = MappingStore()
+    base.get_or_create("PERSON", "张伟", lambda t, o, s: "李四")
+    before = dict(base.entries)
+    before_order = list(base.order)
+
+    # 2a) 自动值：只登记 manual_keys，不预生成假名（由引擎命中时自然创建）
+    patched_auto = review_mod.build_patched_store(
+        base, [], [review_mod.ManualEntry(type="PERSON", original="嘘哩喀啦")])
+    check("r104 自动补录不预写 entries",
+          ("PERSON", "嘘哩喀啦") not in patched_auto.entries)
+    check("r104 自动补录登记 manual_keys",
+          ("PERSON", "嘘哩喀啦") in patched_auto.manual_keys)
+    check("r104 自动补录不改入参", dict(base.entries) == before
+          and list(base.order) == before_order and not base.manual_keys)
+
+    # 2b) 自定义值：写入 entries 并入序（与 CUSTOM 同写法）
+    patched_custom = review_mod.build_patched_store(
+        base, [], [review_mod.ManualEntry(type="ORG", original="神秘单位",
+                                          pseudonym="机构甲")])
+    check("r104 自定义补录写入 entries",
+          patched_custom.entries[("ORG", "神秘单位")] == "机构甲")
+    check("r104 自定义补录入序",
+          ("ORG", "神秘单位") in patched_custom.order)
+    check("r104 自定义补录标记 manual",
+          ("ORG", "神秘单位") in patched_custom.manual_keys)
+
+    # 2c) 已在映射表中的键：覆盖值但 order 不重复追加
+    patched_exist = review_mod.build_patched_store(
+        base, [], [review_mod.ManualEntry(type="PERSON", original="张伟",
+                                          pseudonym="王五")])
+    check("r104 已存在键补录覆盖值",
+          patched_exist.entries[("PERSON", "张伟")] == "王五")
+    check("r104 已存在键 order 不重复",
+          patched_exist.order.count(("PERSON", "张伟")) == 1)
+    check("r104 已存在键标记 manual",
+          ("PERSON", "张伟") in patched_exist.manual_keys)
+
+    # ---- 3) 端到端：漏检文本被补脱（自动假名）----
+    id_card = _valid_id_18("510104198801011234")
+    text = f"证人说：嘘哩喀啦曾经出现在现场，张伟也知情，身份证号{id_card}。"
+    tmp = tempfile.mkdtemp(prefix="redact_r104_")
+    src = os.path.join(tmp, "笔录.txt")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.write_mapping = True
+    rep = pipeline.run([src], cfg, log=lambda m: None)
+    map_path = os.path.join(tmp, MAPPING_FILENAME)
+    out_text = open(rep.results[0].output, encoding="utf-8").read()
+    check("r104 源脱敏漏掉补录目标（补录前提成立）", "嘘哩喀啦" in out_text)
+    check("r104 源脱敏表无该条目",
+          ("PERSON", "嘘哩喀啦") not in MappingStore.load(map_path).entries)
+
+    rep_review = review_mod.apply_review(
+        map_path, src, [], cfg, log=lambda m: None,
+        manual_entries=[review_mod.ManualEntry(type="PERSON", original="嘘哩喀啦")])
+    check("r104 补录重跑成功", rep_review.ok_count == 1,
+          str(rep_review.results[0].notes))
+    review_text = open(rep_review.results[0].output, encoding="utf-8").read()
+    check("r104 补录漏项已补脱（原文消失）", "嘘哩喀啦" not in review_text,
+          review_text[:80])
+    check("r104 补录不影响已脱敏条目（身份证仍在）", id_card not in review_text)
+    check("r104 补录不影响未决策条目（张伟仍脱敏）", "张伟" not in review_text)
+
+    # 复核稿映射表含补录条目且带 manual 标记（往返留存）
+    review_map = os.path.join(os.path.dirname(
+        os.path.abspath(rep_review.results[0].output)), MAPPING_FILENAME)
+    store2 = MappingStore.load(review_map)
+    check("r104 复核稿映射表含补录条目",
+          ("PERSON", "嘘哩喀啦") in store2.entries)
+    check("r104 复核稿映射表 manual 标记往返",
+          ("PERSON", "嘘哩喀啦") in store2.manual_keys)
+
+    # ---- 4) 空白变体同键补脱 ----
+    rep_blank = review_mod.apply_review(
+        map_path, src, [], cfg, log=lambda m: None,
+        manual_entries=[review_mod.ManualEntry(type="PERSON",
+                                               original="嘘 哩 喀 啦")])
+    blank_text = open(rep_blank.results[0].output, encoding="utf-8").read()
+    check("r104 空白变体补录同键补脱", "嘘哩喀啦" not in blank_text, blank_text[:80])
+
+    # ---- 5) 自定义替换值（短值按空白模式补＊，不泄漏原文）----
+    rep_custom = review_mod.apply_review(
+        map_path, src, [], cfg, log=lambda m: None,
+        manual_entries=[review_mod.ManualEntry(type="PERSON", original="嘘哩喀啦",
+                                               pseudonym="甲")])
+    custom_text = open(rep_custom.results[0].output, encoding="utf-8").read()
+    check("r104 补录自定义短值补＊对齐", "甲＊＊＊" in custom_text, custom_text[:80])
+    check("r104 补录自定义值不泄漏原文", "嘘哩喀啦" not in custom_text)
+    store3 = MappingStore.load(os.path.join(os.path.dirname(
+        os.path.abspath(rep_custom.results[0].output)), MAPPING_FILENAME))
+    check("r104 自定义补录值进复核稿映射表",
+          store3.entries.get(("PERSON", "嘘哩喀啦")) == "甲")
+
+    # ---- 6) 与已脱敏区间重叠时安全跳过（不重复替换、不破坏等长）----
+    src_overlap = os.path.join(tmp, "重叠.txt")
+    with open(src_overlap, "w", encoding="utf-8") as fh:
+        fh.write("张伟到此一游。")
+    rep_ov = pipeline.run([src_overlap], cfg, log=lambda m: None)
+    map_ov = os.path.join(tmp, "重叠_脱敏", MAPPING_FILENAME)
+    if not os.path.isfile(map_ov):
+        map_ov = review_mod.find_mapping_for_output(
+            os.path.dirname(os.path.abspath(rep_ov.results[0].output))) or map_ov
+    rep_no_manual = review_mod.apply_review(
+        map_ov, src_overlap, [], cfg, log=lambda m: None)
+    rep_with_manual = review_mod.apply_review(
+        map_ov, src_overlap, [], cfg, log=lambda m: None,
+        manual_entries=[review_mod.ManualEntry(type="PERSON", original="伟")])
+    out_no = open(rep_no_manual.results[0].output, encoding="utf-8").read()
+    out_with = open(rep_with_manual.results[0].output, encoding="utf-8").read()
+    check("r104 重叠补录安全跳过（结果与无补录一致）", out_no == out_with,
+          f"{out_no!r} vs {out_with!r}")
+    check("r104 重叠补录不泄漏原文", "张伟" not in out_with and "伟" not in out_with)
+
+    # ---- 7) 补录文本不存在于源：不崩、输出不变 ----
+    rep_phantom = review_mod.apply_review(
+        map_path, src, [], cfg, log=lambda m: None,
+        manual_entries=[review_mod.ManualEntry(type="PERSON",
+                                               original="根本不存在的文本")])
+    phantom_text = open(rep_phantom.results[0].output, encoding="utf-8").read()
+    base_text = open(rep_review.results[0].output, encoding="utf-8").read()
+    check("r104 幻影补录不崩且输出不变", phantom_text == base_text)
+
+    # ---- 8) apply_review 入参校验 ----
+    raised_type = False
+    try:
+        review_mod.apply_review(
+            map_path, src, [], cfg, log=lambda m: None,
+            manual_entries=[review_mod.ManualEntry(type="外星类型", original="张伟")])
+    except ValueError:
+        raised_type = True
+    check("r104 补录未知类型抛 ValueError（不静默）", raised_type)
+    raised_empty = False
+    try:
+        review_mod.apply_review(
+            map_path, src, [], cfg, log=lambda m: None,
+            manual_entries=[review_mod.ManualEntry(type="PERSON", original=" ")])
+    except ValueError:
+        raised_empty = True
+    check("r104 补录空原文抛 ValueError（不静默）", raised_empty)
+
+    # ---- 9) 复核记录含补录明细 ----
+    rec_path = os.path.join(tmp, "补录复核记录.json")
+    manuals_out = [review_mod.ManualEntry(type="PERSON", original="嘘哩喀啦"),
+                   review_mod.ManualEntry(type="ORG", original="神秘单位",
+                                          pseudonym="机构甲")]
+    review_mod.export_review_record(
+        [review_mod.ReviewPair(type="PERSON", original="张伟", pseudonym="李四",
+                               decision=ReviewDecision.KEEP)],
+        rec_path, source_root=src, output_root=tmp, manual_entries=manuals_out)
+    rec = json.load(open(rec_path, encoding="utf-8"))
+    check("r104 复核记录含补录明细", len(rec.get("manual_entries", [])) == 2)
+    check("r104 复核记录补录字段齐备",
+          all(set(m) >= {"type", "original", "pseudonym"}
+              for m in rec.get("manual_entries", [])))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -3391,6 +3580,7 @@ def main() -> int:
     test_review_workbench()
     test_webgui_review()
     test_review_edge_cases()
+    test_manual_fill()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

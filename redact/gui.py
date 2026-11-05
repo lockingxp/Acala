@@ -882,6 +882,34 @@ class MainWindow(QMainWindow):
         self.review_table.setColumnWidth(3, 120)
         v.addWidget(self.review_table, 1)
 
+        # r104：人工补录漏项——复核人指出识别器漏掉的实体，
+        # 重跑时引擎对漏检的出现位置主动补缺（填补缝隙，不碰已脱敏区间）。
+        gm = QGroupBox("人工补录漏项（r104）")
+        fm = QFormLayout(gm)
+        self.cb_manual_type = QComboBox()
+        for t, lab in ENTITY_LABELS.items():
+            self.cb_manual_type.addItem(lab, t)
+        self.ed_manual_text = QLineEdit()
+        self.ed_manual_text.setPlaceholderText("源文件中真实存在的文本（如漏识别的人名 / 地址片段）")
+        self.ed_manual_pseudo = QLineEdit()
+        self.ed_manual_pseudo.setPlaceholderText("留空 = 按类型自动生成假名；填写 = 自定义替换值")
+        fm.addRow("实体类型：", self.cb_manual_type)
+        fm.addRow("原文：", self.ed_manual_text)
+        fm.addRow("替换值：", self.ed_manual_pseudo)
+        hm = QHBoxLayout()
+        self.btn_manual_add = QPushButton("添加补录")
+        self.btn_manual_add.clicked.connect(self._review_manual_add)
+        self.btn_manual_del = QPushButton("删除选中")
+        self.btn_manual_del.clicked.connect(self._review_manual_del)
+        hm.addWidget(self.btn_manual_add)
+        hm.addWidget(self.btn_manual_del)
+        hm.addStretch(1)
+        fm.addRow(hm)
+        self.manual_list = QListWidget()
+        self.manual_list.setMaximumHeight(96)
+        fm.addRow(self.manual_list)
+        v.addWidget(gm)
+
         self.review_log = QTextEdit()
         self.review_log.setReadOnly(True)
         self.review_log.setFont(QFont("Consolas", 9))
@@ -895,6 +923,7 @@ class MainWindow(QMainWindow):
 
         self.review_pairs: list = []      # 当前载入的原始 ReviewPair 列表
         self.review_rows: list = []       # 每行控件：(combo, custom_edit)
+        self.review_manuals: list = []    # r104：人工补录条目 ManualEntry 列表
         return w
 
     def _pick_review_map(self) -> None:
@@ -935,6 +964,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "该映射表没有可复核条目。")
             return
         self.review_pairs = pairs
+        self.review_manuals = []
+        self._review_manual_render()
         self.review_table.setRowCount(len(pairs))
         self.review_rows = []
         counts: dict = {}
@@ -964,6 +995,45 @@ class MainWindow(QMainWindow):
     def _review_all_keep(self) -> None:
         for combo, _ in self.review_rows:
             combo.setCurrentIndex(0)
+
+    # ---------------- r104：人工补录 ----------------
+
+    def _review_manual_add(self) -> None:
+        from . import review as review_mod
+
+        etype = self.cb_manual_type.currentData()
+        text = self.ed_manual_text.text().strip()
+        pseudo = self.ed_manual_pseudo.text().strip()
+        entry = review_mod.ManualEntry(type=etype, original=text, pseudonym=pseudo)
+        if not entry.is_valid():
+            QMessageBox.information(self, "提示", "补录的实体类型与原文不能为空。")
+            return
+        if any(m.type == entry.type and m.normalized_original() == entry.normalized_original()
+               for m in self.review_manuals):
+            QMessageBox.information(self, "提示", "该补录条目已存在（类型与原文归一化后相同）。")
+            return
+        self.review_manuals.append(entry)
+        self._review_manual_render()
+        self.ed_manual_text.clear()
+        self.ed_manual_pseudo.clear()
+        self._review_log(
+            f"已添加补录：{ENTITY_LABELS.get(entry.type, entry.type)} / "
+            f"{entry.original}" + (f" / 自定义值：{entry.pseudonym}" if entry.pseudonym else " / 自动假名"))
+
+    def _review_manual_del(self) -> None:
+        row = self.manual_list.currentRow()
+        if 0 <= row < len(self.review_manuals):
+            self.review_manuals.pop(row)
+            self._review_manual_render()
+
+    def _review_manual_render(self) -> None:
+        self.manual_list.clear()
+        for m in self.review_manuals:
+            label = f"{ENTITY_LABELS.get(m.type, m.type)} ｜ {m.original}" \
+                    + (f" ｜ 自定义值：{m.pseudonym}" if m.pseudonym else " ｜ 自动假名")
+            self.manual_list.addItem(label)
+
+    # ---------------- 决策收集 ----------------
 
     def _review_decisions(self):
         from . import review as review_mod
@@ -995,7 +1065,7 @@ class MainWindow(QMainWindow):
             return
         review_mod.export_review_record(
             decisions, rec_path, source_root=self.ed_review_source.text().strip(),
-            output_root=out_root)
+            output_root=out_root, manual_entries=list(self.review_manuals))
         QMessageBox.information(self, "完成", f"复核记录已导出：{rec_path}")
 
     def _review_export(self) -> None:
@@ -1015,6 +1085,7 @@ class MainWindow(QMainWindow):
                for d in decisions):
             QMessageBox.information(self, "提示", "「修改假名」的条目必须填写自定义值。")
             return
+        manuals = list(self.review_manuals)
         # 复核重跑沿用「脱敏」页当前设置（策略/跳过开关等）；若与原脱敏设置不同，
         # 未改条目可能略有差异——此处强制生成映射表，保持与「可用复核台」口径一致。
         cfg = self._config_from_ui()
@@ -1031,7 +1102,7 @@ class MainWindow(QMainWindow):
         def fn(log, progress, cancel, page_progress=None):
             return review_mod.apply_review(
                 map_path, source, decisions, cfg, log=log,
-                out_root_override=out_root_override)
+                out_root_override=out_root_override, manual_entries=manuals)
 
         self._worker = Worker(fn)
         self._worker.logLine.connect(self._review_log)
