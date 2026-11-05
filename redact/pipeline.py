@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import sys
@@ -763,8 +764,21 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         mapping_path: Optional[str] = None,
         cancel: Optional[Callable[[], bool]] = None,
         max_workers: Optional[int] = None,
-        page_progress_callback: Optional[Callable[[int, int, str], None]] = None) -> BatchReport:
-    """执行批处理。"""
+        page_progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        mapping_override: Optional["MappingStore"] = None,
+        out_root_override: Optional[str] = None) -> BatchReport:
+    """执行批处理。
+
+    Args:
+        mapping_override: r102 复核台专用。传入一个已按人工决策改写过值的
+            MappingStore，直接作为本输出根的唯一映射（不再新建、也不从
+            mapping_path 载入）。引擎 find() 经 get_or_create 拿到改写后的值
+            作替换串——实现「授权回填=值设为原文 / 改假名=设自定义值」，
+            且全程不触碰白名单，无子串误伤。
+        out_root_override: 把所有产物的输出根重定向到该目录（内部镜像子目录
+            树），用于把「复核稿」写到 ``<输出根>_复核/`` 而不破坏原脱敏稿。
+            不传则行为与原版完全一致。
+    """
     global _LOG_PATH
     # r94：每次批处理重置日志路径缓存，保证「一次运行一个日志文件」。
     with _LOG_LOCK:
@@ -787,9 +801,26 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
     # r93：默认不落盘映射表、不写报告原文节选。内存 MappingStore 仍保留，
     # 用于跨文件一致性（同原文 -> 同假名），识别层与 spans 零变化。
     # 显式传入 mapping_path（沿用历史映射）视为用户已表达还原意图，照旧写出。
-    should_write = bool(getattr(cfg, "write_mapping", False)) or bool(mapping_path)
+    should_write = (bool(getattr(cfg, "write_mapping", False))
+                    or bool(mapping_path) or bool(mapping_override))
     report.write_mapping = should_write
     pairs = plan(inputs, cfg.recursive)
+    # r102：复核台把产物重定向到独立的「_复核」输出根，避免覆盖原脱敏稿。
+    # 仅改写 (src, dst, root) 三元组的输出侧，源与分组逻辑不变。
+    if out_root_override:
+        ov = os.path.abspath(out_root_override)
+        try:
+            os.makedirs(ov, exist_ok=True)
+        except OSError:
+            pass
+        rewritten = []
+        for src, dst, root in pairs:
+            if root:
+                rel = os.path.relpath(dst, root)
+            else:
+                rel = os.path.basename(dst)
+            rewritten.append((src, os.path.join(ov, rel), ov))
+        pairs = rewritten
     per_group: Dict[str, BatchReport] = {}
 
     # 按输出根分组
@@ -809,7 +840,10 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
 
     for root, items in groups.items():
         # 每个输出根一份映射表 —— 同一案件全卷一致
-        if mapping_path and os.path.isfile(mapping_path):
+        if mapping_override is not None:
+            # r102：直接使用改写后的映射（深拷贝以免外部对象被重跑污染）。
+            mapping = copy.deepcopy(mapping_override)
+        elif mapping_path and os.path.isfile(mapping_path):
             try:
                 mapping = MappingStore.load(mapping_path, cfg.password)
                 _log(f"已载入历史映射表：{mapping_path}（{len(mapping)} 条）")

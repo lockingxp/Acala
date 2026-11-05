@@ -515,6 +515,75 @@ def test_webgui_pure():
     check("多部件解析出文件", ("files", "a.docx") in names, str(names))
 
 
+def test_webgui_review() -> None:
+    """第 35b 节（r102）：WebGUI 复核接口纯函数（无需起服务）。"""
+    import json as _json
+    import tempfile as _tf
+
+    from redact import webgui
+    from redact.review import ReviewDecision
+
+    print("\n=== 35b. WebGUI 复核接口（r102）===")
+    id_card = _valid_id_18("510104198801011234")
+    text = f"当事人：张  伟，身份证号{id_card}，联系电话 13800138000。"
+    orig_person = "张  伟"
+
+    tmp = _tf.mkdtemp(prefix="redact_web_r102_")
+    src = os.path.join(tmp, "笔录.txt")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.write_mapping = True
+    rep = pipeline.run([src], cfg, log=lambda m: None)
+    map_path = rep.mapping_files[0]
+    check("r102 web 源脱敏已生成映射表", os.path.isfile(map_path), map_path)
+    map_bytes = open(map_path, "rb").read()
+
+    # 1) 载入条目
+    parts_load = [("mapping", "m.map", map_bytes), ("password", None, b"")]
+    loaded = webgui._review_load_pairs(parts_load)
+    check("r102 web 载入返回 ok", loaded.get("ok") is True, str(loaded))
+    pairs = loaded.get("pairs", [])
+    check("r102 web 载入条目非空", len(pairs) > 0, str(len(pairs)))
+    person_idx = next((p["i"] for p in pairs
+                       if p["type"] == "PERSON" and p["original"] == "张伟"), None)
+    check("r102 web 载入到 PERSON 条目（归一化原文）",
+          person_idx is not None, str(person_idx))
+
+    # 2) 导出复核稿：授权回填 PERSON
+    decisions = _json.dumps([{"i": person_idx, "decision": ReviewDecision.RESTORE,
+                              "custom": ""}]).encode("utf-8")
+    parts_export = [
+        ("mapping", "m.map", map_bytes),
+        ("password", None, b""),
+        ("source", None, src.encode("utf-8")),
+        ("decisions", None, decisions),
+    ]
+    exported = webgui._process_review(parts_export, {})
+    check("r102 web 导出返回 ok", exported.get("ok") is True, str(exported))
+    out_root = exported.get("out_dir", "")
+    check("r102 web 复核输出根已生成", os.path.isdir(out_root), out_root)
+    reviewed_file = None
+    for root, _d, fnames in os.walk(out_root):
+        for fn in fnames:
+            if fn.endswith(".txt") and "_脱敏" in fn:
+                reviewed_file = os.path.join(root, fn)
+    check("r102 web 复核稿含 _脱敏.txt", reviewed_file is not None, str(reviewed_file))
+    if reviewed_file:
+        body = open(reviewed_file, encoding="utf-8").read()
+        check("r102 web 授权回填：原文恢复", orig_person in body, body[:80])
+        check("r102 web 身份证仍脱敏", id_card not in body, body[:80])
+
+    # 3) 自定义但留空应被拒绝
+    bad = _json.dumps([{"i": person_idx, "decision": ReviewDecision.CUSTOM,
+                        "custom": ""}]).encode("utf-8")
+    parts_bad = [("mapping", "m.map", map_bytes), ("password", None, b""),
+                 ("source", None, src.encode("utf-8")), ("decisions", None, bad)]
+    res_bad = webgui._process_review(parts_bad, {})
+    check("r102 web 改假名留空被拒", res_bad.get("ok") is False, str(res_bad))
+
+
 # ---------------------------------------------------------------- 测试 4：thulac 优雅回退
 
 def test_thulac_fallback():
@@ -3026,6 +3095,114 @@ def test_r100_cnfont() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_review_workbench() -> None:
+    """第 35 节（r102）：交互式人工复核工作台核心。
+
+    覆盖：① 可用性判定（默认无 .map 不可用）；② 载入条目；③ 纯函数改写映射；
+    ④ 端到端「授权回填/改假名」从源重跑导出复核稿，且未改条目不变。
+    """
+    import json
+    import tempfile
+
+    from redact import review as review_mod
+    from redact.config import MAPPING_FILENAME
+    from redact.review import ReviewDecision
+
+    print("\n=== 35. 交互式人工复核工作台（r102）===")
+
+    id_card = _valid_id_18("510104198801011234")
+    text = f"当事人：张  伟，身份证号{id_card}，联系电话 13800138000。"
+    orig_person = "张  伟"
+
+    # ---- 1) 生成带映射表的脱敏输出 ----
+    tmp = tempfile.mkdtemp(prefix="redact_r102_")
+    src = os.path.join(tmp, "笔录.txt")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.write_mapping = True
+    rep = pipeline.run([src], cfg, log=lambda m: None)
+    check("r102 源脱敏成功", rep.ok_count == 1, str(rep.results[0].notes))
+    map_path = os.path.join(tmp, MAPPING_FILENAME)
+    check("r102 已生成映射表（复核台可用前提）", os.path.isfile(map_path), map_path)
+    check("r102 find_mapping_for_output 命中", review_mod.find_mapping_for_output(tmp) == map_path)
+    check("r102 无映射表的根返回 None（默认不可用）",
+          review_mod.find_mapping_for_output(os.path.join(tmp, "nope")) is None)
+
+    out_text = rep.results[0].output and open(rep.results[0].output, encoding="utf-8").read()
+    check("r102 源脱敏稿原文已消失", orig_person not in out_text and id_card not in out_text)
+
+    # ---- 2) 载入条目 + 纯函数改写 ----
+    pairs = review_mod.load_review_pairs(map_path)
+    person_pair = next(p for p in pairs if p.type == "PERSON" and p.original == "张伟")
+    check("r102 载入到 PERSON 条目", person_pair is not None)
+    check("r102 默认决策为 keep", person_pair.decision == ReviewDecision.KEEP)
+    check("r102 默认替换值非原文", person_pair.pseudonym != person_pair.original,
+          person_pair.pseudonym)
+
+    restore_decision = review_mod.ReviewPair(
+        type=person_pair.type, original=person_pair.original,
+        pseudonym=person_pair.pseudonym, decision=ReviewDecision.RESTORE)
+    patched = review_mod.build_patched_store(
+        MappingStore.load(map_path), [restore_decision])
+    key = (person_pair.type, "张伟")
+    check("r102 纯函数：RESTORE 把值改写为原文", patched.entries[key] == "张伟")
+    check("r102 纯函数：未决策条目保持原值",
+          patched.entries[(next(p for p in pairs if p.type == "ID_CARD").type,
+                           next(p for p in pairs if p.type == "ID_CARD").original)]
+          == next(p for p in pairs if p.type == "ID_CARD").pseudonym)
+
+    # ---- 3) 端到端：授权回填，从源重跑导出复核稿 ----
+    rep_review = review_mod.apply_review(
+        map_path, src, [restore_decision], cfg, log=lambda m: None)
+    check("r102 复核稿跑通", rep_review.ok_count == 1, str(rep_review.results[0].notes))
+    review_dst = rep_review.results[0].output
+    check("r102 复核稿落在独立 _复核/ 目录（不破坏原稿）",
+          "_复核" in os.path.dirname(review_dst) and review_dst != rep.results[0].output,
+          review_dst)
+    review_text = open(review_dst, encoding="utf-8").read()
+    check("r102 授权回填：原文「张  伟」已恢复", orig_person in review_text, review_text[:80])
+    check("r102 未改条目（身份证）仍脱敏", id_card not in review_text, review_text[:80])
+    check("r102 复核稿自带改写后映射表", os.path.isfile(
+        os.path.join(os.path.dirname(review_dst), MAPPING_FILENAME)))
+
+    # ---- 4) 端到端：修改假名（自定义等长假名）----
+    custom_val = "赵钱"  # 2 字，rebuild 会按原文空白模式插入空格 -> 「赵  钱」
+    custom_decision = review_mod.ReviewPair(
+        type=person_pair.type, original=person_pair.original,
+        pseudonym=person_pair.pseudonym, decision=ReviewDecision.CUSTOM,
+        custom_pseudonym=custom_val)
+    rep_custom = review_mod.apply_review(
+        map_path, src, [custom_decision], cfg, log=lambda m: None,
+        out_root_override=os.path.join(tmp, "笔录_脱敏_自定义"))
+    custom_text = open(rep_custom.results[0].output, encoding="utf-8").read()
+    check("r102 改假名：原文已替换为自定义值（按空白模式对齐）",
+          custom_val in custom_text.replace(" ", ""), custom_text[:80])
+    check("r102 改假名：身份证仍脱敏", id_card not in custom_text)
+
+    # ---- 5) 自定义但留空应被拒绝 ----
+    bad = review_mod.ReviewPair(
+        type=person_pair.type, original=person_pair.original,
+        pseudonym=person_pair.pseudonym, decision=ReviewDecision.CUSTOM,
+        custom_pseudonym="")
+    raised = False
+    try:
+        review_mod.apply_review(map_path, src, [bad], cfg, log=lambda m: None)
+    except ValueError:
+        raised = True
+    check("r102 改假名留空抛 ValueError（不静默）", raised)
+
+    # ---- 6) 复核记录导出（含敏感信息标注）----
+    rec_path = os.path.join(tmp, "复核记录.json")
+    review_mod.export_review_record([restore_decision, custom_decision], rec_path,
+                                    source_root=src, output_root=tmp)
+    check("r102 复核记录已导出", os.path.isfile(rec_path))
+    rec = json.load(open(rec_path, encoding="utf-8"))
+    check("r102 复核记录含外发警告", "不得随脱敏稿" in rec["notice"])
+    check("r102 复核记录含 RESTORE 决策", any(p["decision"] == "restore" for p in rec["pairs"]))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -3068,6 +3245,8 @@ def main() -> int:
     test_r98_audit_index()
     test_r99_sync_desktop()
     test_r100_cnfont()
+    test_review_workbench()
+    test_webgui_review()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
