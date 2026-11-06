@@ -172,6 +172,9 @@ PAGE = r"""<!DOCTYPE html>
         <div><label>强制脱敏词库（每行一个词，# 注释；优先于白名单）</label><br>
           <textarea id="blacklist" name="blacklist" rows="3" style="min-width:240px;"
             placeholder="每行一个词，不填即不启用；识别器漏掉的命中会被强制遮罩">__BLACKLIST_TEXT__</textarea></div>
+        <div><label>豁免词库（白名单，每行一个词，# 注释；这些词不脱敏）</label><br>
+          <textarea id="whitelist" name="whitelist" rows="3" style="min-width:240px;"
+            placeholder="每行一个词，不填即不启用；如需保留的机关全称">__WHITELIST_TEXT__</textarea></div>
         <div><label>映射表密码（可留空）</label><br>
           <input id="password" type="password" style="min-width:160px;"></div>
         <div><label>扫描件 OCR</label><br>
@@ -334,6 +337,7 @@ function opts(){
     write_mapping: document.getElementById('writeMapping').checked,
     officers: document.getElementById('officers').value,
     blacklist: document.getElementById('blacklist').value,
+    whitelist: document.getElementById('whitelist').value,
     password: document.getElementById('password').value,
     ocr: document.getElementById('ocr').value === 'on',
     types: Array.from(document.querySelectorAll('input[name=ptype]:checked'))
@@ -573,6 +577,17 @@ except OSError:
     _BL_TEXT = ""
 PAGE = PAGE.replace("__BLACKLIST_TEXT__", html.escape(_BL_TEXT))
 
+# r109：豁免词库（白名单）textarea 同口径预填
+try:
+    _WL_FILE = _wordlist_mod.default_path(_wordlist_mod.WHITELIST_FILENAME)
+    _WL_TEXT = ""
+    if os.path.isfile(_WL_FILE):
+        with open(_WL_FILE, "r", encoding="utf-8", errors="replace") as _fh:
+            _WL_TEXT = _fh.read()
+except OSError:
+    _WL_TEXT = ""
+PAGE = PAGE.replace("__WHITELIST_TEXT__", html.escape(_WL_TEXT))
+
 # r104：复核页补录区类型下拉数据（实体类型 -> 中文标签）
 _RV_TYPES_JSON = json.dumps(list(ENTITY_LABELS.items()), ensure_ascii=False)
 PAGE = PAGE.replace("__RV_TYPES__", _RV_TYPES_JSON)
@@ -614,16 +629,20 @@ def _build_cfg(opts: dict) -> RedactConfig:
         offs = [x.strip() for x in offs.split(",") if x.strip()]
     cfg.officer_names = offs
     # r107：强制脱敏词库——表单文本按换行/逗号拆词后清洗（去注释/过短/去重）。
+    # r109：豁免词库（白名单）同口径。
     from . import wordlist
 
+    def _wl_words(raw):
+        if isinstance(raw, str):
+            return [x.strip() for x in re.split(r"[,\n]", raw) if x.strip()]
+        if isinstance(raw, (list, tuple)):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        return []
+
     bl = opts.get("blacklist", "")
-    if isinstance(bl, str):
-        bl_words = [x.strip() for x in re.split(r"[,\n]", bl) if x.strip()]
-    elif isinstance(bl, (list, tuple)):
-        bl_words = [str(x).strip() for x in bl if str(x).strip()]
-    else:
-        bl_words = []
-    cfg.blacklist = wordlist.prepare(bl_words)
+    cfg.blacklist = wordlist.prepare(_wl_words(bl))
+    wl = opts.get("whitelist", "")
+    cfg.whitelist = wordlist.prepare(_wl_words(wl))
     cfg.password = opts.get("password", "")
     # 实体类型：前端勾选集合即 cfg.enabled；未提供时保持默认启用集
     types = opts.get("types")
@@ -766,7 +785,8 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
                 form[name] = ""
 
     merged = dict(opts)
-    for k in ("strategy", "ner", "pdf_mode", "officers", "blacklist", "password", "ocr",
+    for k in ("strategy", "ner", "pdf_mode", "officers", "blacklist", "whitelist",
+              "password", "ocr",
               "detect_seals", "write_mapping", "face_mode"):
         if k in form and form[k] != "":
             merged[k] = form[k]

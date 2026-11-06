@@ -1993,9 +1993,11 @@ def test_surname_strategy() -> None:
             return fh.read()
 
     check("CLI choices 含 surname", '"surname"' in _src("redact/cli.py"))
-    # r107：GUI 策略由下拉改平铺单选按钮
+    # r107：GUI 策略由下拉改平铺单选按钮；r109：per_type 标签写明实际效果
     check("GUI 策略平铺单选含 surname",
           '"公示隐名（保留姓氏＋某，不可还原）", "surname"' in _src("redact/gui.py"))
+    check("GUI per_type 标签写明实际效果（混合脱敏）",
+          "混合脱敏（姓名假名 / 证件号遮罩）" in _src("redact/gui.py"))
     check("WebGUI 策略下拉含 surname",
           'value="surname"' in _src("redact/webgui.py"))
 
@@ -3630,6 +3632,15 @@ def test_blacklist_wordlist() -> None:
     check("r107 prepare 上限截断",
           len(wordlist.prepare("w%d" % i for i in range(6000))) == wordlist.MAX_WORDS)
     check("r107 CUSTOM 已登记类型标签", _EL.get("CUSTOM") == "强制脱敏词")
+    # r109：示例词库全注释 → 零生效词（默认零行为红线延续）；白名单文件名
+    check("r109 示例词库全注释、parse/prepare 后零生效词",
+          wordlist.parse_lines(wordlist.example_text().splitlines()) == []
+          and wordlist.prepare(wordlist.parse_lines(
+              wordlist.example_text().splitlines())) == [])
+    check("r109 白名单文件名与默认路径同源",
+          wordlist.WHITELIST_FILENAME == "豁免词库.txt"
+          and wordlist.default_path(wordlist.WHITELIST_FILENAME).endswith(
+              wordlist.WHITELIST_FILENAME))
 
     # ---- 2) 词库文件 round-trip ----
     tmp = tempfile.mkdtemp(prefix="redact_r107_")
@@ -3770,6 +3781,77 @@ def test_blacklist_wordlist() -> None:
         check("r107 WebGUI 缺省字段不启用", cfgw3.blacklist == [])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_r109_gui_wordlist_ui() -> None:
+    """第 41 节（r109）：白名单按钮化 + 执法人员栏提示 + 黑名单示例预填。
+
+    守护口径：
+      1) GUI：白名单由文本框改为「豁免词库…」按钮（btn_whitelist），不再有
+         ed_whitelist 文本框；_config_from_ui 从豁免词库文件读白名单；
+         执法人员栏 placeholder 写明逗号分隔；per_type 标签写明实际效果；
+         黑名单对话框在无用户词库时预填注释示例（零生效词）；
+      2) WebGUI：_build_cfg 解析豁免词库文本（同黑名单口径）；
+      3) 引擎口径不变：白名单词加载后走 _whitelist_all，与 r107 黑名单优先
+         级测试（第 39 节）互补。
+    """
+    print("\n=== 41. 白名单按钮化与 GUI 词库统一（r109）===")
+    import re as _re
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _src(rel):
+        with open(os.path.join(root, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    gui_src = _src("redact/gui.py")
+    check("r109 GUI 有豁免词库按钮", 'self.btn_whitelist = QPushButton("豁免词库…")' in gui_src)
+    check("r109 GUI 不再有白名单文本框 ed_whitelist", "self.ed_whitelist" not in gui_src)
+    check("r109 执法人员栏写明逗号分隔",
+          "多个名字用英文逗号分隔" in gui_src)
+    check("r109 GUI 白名单从豁免词库文件读取",
+          "WHITELIST_FILENAME" in gui_src and "wordlist.load(" in gui_src)
+    check("r109 黑名单对话框预填注释示例",
+          "wordlist.example_text()" in gui_src)
+
+    # WebGUI：豁免词库文本解析（注释/空行/逗号同口径）
+    from redact.webgui import _build_cfg
+
+    cfgw = _build_cfg({"blacklist": "现场检查\n# 备注\n李四",
+                       "whitelist": "烟台市农业农村局\n# 注释\n蓬莱区"})
+    check("r109 WebGUI 豁免词库按行解析去注释",
+          cfgw.whitelist == ["烟台市农业农村局", "蓬莱区"], str(cfgw.whitelist))
+    cfgw2 = _build_cfg({"whitelist": "  "})
+    check("r109 WebGUI 空豁免词库不启用", cfgw2.whitelist == [])
+    cfgw3 = _build_cfg({})
+    check("r109 WebGUI 缺省豁免字段不启用", cfgw3.whitelist == [])
+
+    # GUI 交互层（无 PySide6 环境则跳过本节后半）
+    try:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+    except Exception as exc:                                    # noqa: BLE001
+        check("GUI 环境可用（无 PySide6 则跳过）", True, f"skip: {exc}")
+        return
+
+    from redact.gui import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.show()
+    check("r109 GUI 豁免词库按钮存在", hasattr(win, "btn_whitelist"))
+    check("r109 GUI 无 ed_whitelist 控件", not hasattr(win, "ed_whitelist"))
+    check("r109 执法人员栏有逗号分隔提示",
+          "逗号" in win.ed_officers.placeholderText())
+    # 白名单走词库文件：默认文件不存在 → cfg.whitelist 为空
+    check("r109 默认无豁免词库文件 → cfg.whitelist 为空",
+          win._config_from_ui().whitelist == [])
+    # per_type 仍是 4 个单选之一（标签改写、能力不砍）
+    btns = win._strategy_buttons.buttons()
+    check("r109 策略仍为 4 项单选（含混合脱敏）",
+          len(btns) == 4 and any("混合脱敏" in b.text() for b in btns))
+    win.deleteLater()
+    app.processEvents()
 
 
 def test_about_and_strategy() -> None:
@@ -3917,6 +3999,7 @@ def main() -> int:
     test_manual_fill()
     test_manual_suspect_no_contradiction()
     test_blacklist_wordlist()
+    test_r109_gui_wordlist_ui()
     test_about_and_strategy()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0

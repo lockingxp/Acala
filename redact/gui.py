@@ -369,7 +369,9 @@ class MainWindow(QMainWindow):
         for label, data in (
             ("假名替换（全案一致，可还原）", "pseudonym"),
             ("等长遮罩（保留版式，不可还原）", "mask"),
-            ("按类型分别配置", "per_type"),
+            # r109：原标签「按类型分别配置」意义不明——实际是固定混合策略
+            # （姓名/机构/地址类→假名，证号/账号类→遮罩），改写明实际效果。
+            ("混合脱敏（姓名假名 / 证件号遮罩）", "per_type"),
             # r92：公示隐名（保留姓氏 + 某）。默认仍是 pseudonym，绝不改默认。
             ("公示隐名（保留姓氏＋某，不可还原）", "surname"),
         ):
@@ -539,22 +541,27 @@ class MainWindow(QMainWindow):
         self.cb_ner.addItem("仅规则层（零模型依赖，质量接近但更慢）", "off")
         f.addRow("模式：", self.cb_ner)
         self.ed_officers = QLineEdit()
-        self.ed_officers.setPlaceholderText("例：张三,李四")
-        self.ed_whitelist = QLineEdit()
-        self.ed_whitelist.setPlaceholderText("例：烟台市农业农村局")
-        # r90：执法人员与白名单同一行（原先上下两行 → 省一行高度）
+        # r109：写明多个名字的连接方式（英文逗号分隔），消除歧义。
+        self.ed_officers.setPlaceholderText("多个名字用英文逗号分隔，例：张伟，李 明")
+        # r109：白名单由逗号文本框改为「豁免词库…」按钮 + 对话框，
+        # 与黑名单（强制脱敏词库）风格统一；词库文件豁免词库.txt。
+        self.btn_whitelist = QPushButton("豁免词库…")
+        self.btn_whitelist.setToolTip(
+            "维护「不脱敏」的词（本地纯文本文件，离线）。\n"
+            "命中这些词的候选会被整体放行；强制脱敏词库的命中优先于白名单。")
+        self.btn_whitelist.clicked.connect(self._open_whitelist)
+        # r90：执法人员与词库按钮同一行（原先上下两行 → 省一行高度）
         # r107：行尾追加「强制脱敏词库」按钮（对话框编辑，不加表单行，
         # 保 r90 零滚动布局不变）。
         row_ner = QHBoxLayout()
         row_ner.addWidget(QLabel("执法人员："))
         row_ner.addWidget(self.ed_officers, 1)
-        row_ner.addWidget(QLabel("白名单："))
-        row_ner.addWidget(self.ed_whitelist, 1)
+        row_ner.addWidget(self.btn_whitelist)
         self.btn_blacklist = QPushButton("强制脱敏词库…")
         self.btn_blacklist.setToolTip(
             "维护「必须脱敏」的词（本地纯文本文件，离线）。\n"
             "识别器漏掉的词会被强制遮罩；命中优先于白名单豁免。\n"
-            "默认不提供词库文件，留空即不启用。")
+            "默认只给注释示例，删掉行首 # 才生效。")
         self.btn_blacklist.clicked.connect(self._open_blacklist)
         row_ner.addWidget(self.btn_blacklist)
         f.addRow(row_ner)
@@ -1275,6 +1282,7 @@ class MainWindow(QMainWindow):
 
         词库存为本地纯文本文件（exe 同级 / 当前目录的 强制脱敏词库.txt），
         跨批次持久生效；保存失败（如目录只读）弹明确警告，不静默丢词。
+        r109：用户词库文件不存在时预填注释示例（全注释 → 零生效词）。
         """
         from . import wordlist
 
@@ -1287,6 +1295,59 @@ class MainWindow(QMainWindow):
             "按原样匹配（区分大小写与全/半角），允许字间 0~1 个空白/连字符；\n"
             "去分隔符后不足 2 字符的词自动忽略。识别器漏掉的命中会被强制\n"
             "遮罩，且优先于白名单豁免；与已识别区间重叠的出现按已替换处理。" % path)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(hint)
+        te = QPlainTextEdit()
+        te.setMinimumWidth(420)
+        te.setMinimumHeight(220)
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    te.setPlainText(fh.read())
+            else:
+                te.setPlainText(wordlist.example_text())
+        except OSError:
+            pass
+        v.addWidget(te)
+        bb = QHBoxLayout()
+        save = QPushButton("保存并关闭")
+        cancel = QPushButton("取消")
+        bb.addStretch(1)
+        bb.addWidget(save)
+        bb.addWidget(cancel)
+        v.addLayout(bb)
+        save.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() == QDialog.Accepted:
+            words = wordlist.prepare(wordlist.parse_lines(te.toPlainText().splitlines()))
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    if words:
+                        fh.write("\n".join(words) + "\n")
+                    else:
+                        fh.write("")
+                self._log(f"强制脱敏词库已保存：{path}（{len(words)} 个生效词）")
+            except OSError as exc:
+                QMessageBox.warning(self, "词库保存失败",
+                                    f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
+
+    def _open_whitelist(self) -> None:
+        """r109：豁免词库（白名单）维护对话框——与黑名单风格统一。
+
+        词库存为本地纯文本文件（豁免词库.txt），跨批次持久生效；保存失败
+        弹明确警告，不静默丢词。
+        """
+        from . import wordlist
+
+        path = wordlist.default_path(wordlist.WHITELIST_FILENAME)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("豁免词库（白名单）")
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "每行一个词，# 开头为注释，空行忽略。文件：\n%s\n"
+            "这些词整体不脱敏（如需要保留的机关全称）；空白按子串匹配。\n"
+            "注意：强制脱敏词库的命中优先于白名单——必脱的词填黑名单。" % path)
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
         v.addWidget(hint)
@@ -1317,7 +1378,7 @@ class MainWindow(QMainWindow):
                         fh.write("\n".join(words) + "\n")
                     else:
                         fh.write("")
-                self._log(f"强制脱敏词库已保存：{path}（{len(words)} 个生效词）")
+                self._log(f"豁免词库已保存：{path}（{len(words)} 个生效词）")
             except OSError as exc:
                 QMessageBox.warning(self, "词库保存失败",
                                     f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
@@ -1350,7 +1411,15 @@ class MainWindow(QMainWindow):
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）
         cfg.enabled = [t for t, ck in self.ck_types.items() if ck.isChecked()]
         cfg.officer_names = [x.strip() for x in self.ed_officers.text().split(",") if x.strip()]
-        cfg.whitelist = [x.strip() for x in self.ed_whitelist.text().split(",") if x.strip()]
+        # r109：白名单由逗号文本框改为词库文件（豁免词库.txt），与黑名单统一；
+        # 文件不存在 = 空白名单（零行为）。 Officers 仍用逗号分隔的文本框。
+        from . import wordlist
+
+        try:
+            cfg.whitelist = wordlist.load(
+                wordlist.default_path(wordlist.WHITELIST_FILENAME))
+        except OSError:
+            cfg.whitelist = []
         cfg.password = self.ed_password.text()
         if cfg.strategy == "per_type":
             cfg.per_type_strategy = {
