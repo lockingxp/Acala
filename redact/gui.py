@@ -1479,9 +1479,11 @@ class MainWindow(QMainWindow):
         if self._worker is not None:
             self._worker.cancel()
             self.btn_cancel.setEnabled(False)
-            # r85：明确告知取消的语义——撤回未开始的任务、等运行中的文件完成，
-            # 而不是「点完立刻停」。pipeline 的第二检查点会尽快收尾。
-            self._log("已请求取消：撤回未开始的任务，等待运行中的文件处理完毕…")
+            # r111：取消语义升级为「撤回未开始 + 尽快中断运行中」。
+            # 未开始的文件直接撤回；运行中的 PDF 会在**当前页 OCR 完成后**
+            # 中断（页边界，通常数秒）、不产出该文件；docx/图片等秒级类型
+            # 在文件边界停止。不再无脑等整个文件跑完。
+            self._log("已请求取消：未开始的文件已撤回；运行中的 PDF 将在当前页完成后中断（不产出）。")
 
     def _clear_list(self) -> None:
         """r85：清空列表的联动保护。

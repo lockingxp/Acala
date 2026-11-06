@@ -28,12 +28,14 @@ from __future__ import annotations
 import io
 import os
 import re
+import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..textnorm import FoldedText
+from . import CancelledByUser
 
 # r78：reportlab 默认 `rl_config.useA85=1`，对每个图像/内容流再套一层
 # ASCII85 编码，而其实现是**纯 Python 的 `_py_asciiBase85Encode`**（逐 4 字节
@@ -72,6 +74,86 @@ _TEXT_SHOW_OPS = (b"Tj", b"TJ", b"'", b'"')
 _HSCALE_MIN = 55.0
 _HSCALE_MAX = 145.0
 
+# r111：pdfium（FPDF）多线程并发安全。
+# 实证（本机 i3-6100/4 核，真实案卷扫描 PDF）：3 个线程各自 PdfDocument 并发
+# 处理时必现 native 崩溃——rc=0x80000003 STATUS_BREAKPOINT 或
+# 0xc000001d STATUS_ILLEGAL_INSTRUCTION，进程被直接带走（Python 无法捕获，
+# try/except 形同虚设，stdout 缓冲随之丢失）；关掉 OCR 并发仍崩，与 ORT 无关。
+# pypdfium2 的 PdfDocument 不是线程安全的，必须把 pdfium 调用在进程级
+# 串行化。粗粒度方案（锁住整个 with）虽稳，但会把 PDF 批次打回单核串行
+# （5 个扫描 PDF 实测 27 分钟），不可接受——OCR 才是耗时主体而它不走
+# pdfium。故取**细粒度**：_SafePdfDocument(hold=False) 只锁「构造/关闭」，
+# 每段 pdfium 调用用 _pdfium_section() 短锁包住；OCR（rapidocr）、涂黑
+# （PIL）、文本层装配（reportlab/pypdf）全部在锁外——单文件内多页 OCR 与
+# 文件间 OCR 都能重叠，并发安全与吞吐兼得。analyze/restore/残留自检等
+# 纯 pdfium 小函数用 hold=True 整段持锁（无 OCR 交错，简单即可）。
+# RLock 允许同线程嵌套（如 section 内调别的 section）。
+_PDF_LOCK = threading.RLock()
+
+
+@contextmanager
+def _pdfium_section():
+    """进入一段 pdfium 调用（r111）：期间持进程级锁，离开即释放。"""
+    _PDF_LOCK.acquire()
+    try:
+        yield
+    finally:
+        _PDF_LOCK.release()
+
+
+class _SafePdfDocument:
+    """线程安全的 PdfDocument 上下文包装（r111）。
+
+    与 `with pdfium.PdfDocument(path)` 用法一致。
+
+    - hold=False（默认，redact_pdf 用）：__enter__ 只锁「构造」、__exit__
+      只锁「关闭」，期间**不持锁**——调用方需用 _pdfium_section() 包住
+      每个 pdfium 操作片段，OCR 等非 pdfium 工作即可与他文件并行。
+    - hold=True（analyze/restore 等）：__enter__ 持锁直到 __exit__，
+      整段串行（这些函数短小且无 OCR 交错）。
+    """
+
+    def __init__(self, path, *args, hold: bool = False, **kwargs):
+        self._path = path
+        self._args = args
+        self._kwargs = kwargs
+        self._hold = hold
+        self._doc = None
+
+    def __enter__(self):
+        import pypdfium2 as pdfium
+
+        _PDF_LOCK.acquire()
+        try:
+            self._doc = pdfium.PdfDocument(self._path, *self._args, **self._kwargs)
+            if not self._hold:
+                _PDF_LOCK.release()
+            return self._doc
+        except BaseException:
+            _PDF_LOCK.release()
+            raise
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._hold:
+            try:
+                if self._doc is not None:
+                    try:
+                        self._doc.close()
+                    except Exception:
+                        pass
+            finally:
+                _PDF_LOCK.release()
+                self._doc = None
+            return False
+        with _pdfium_section():
+            if self._doc is not None:
+                try:
+                    self._doc.close()
+                except Exception:
+                    pass
+        self._doc = None
+        return False
+
 
 def _has_text(page_text: str) -> bool:
     """判断页面是否为文字型（有足够的可提取文本）。"""
@@ -82,10 +164,8 @@ def _has_text(page_text: str) -> bool:
 
 def analyze(path: str) -> List[bool]:
     """返回每页是否为文字型。"""
-    import pypdfium2 as pdfium
-
     flags: List[bool] = []
-    with pdfium.PdfDocument(path) as pdf:
+    with _SafePdfDocument(path, hold=True) as pdf:
         for i in range(len(pdf)):
             page = pdf[i]
             tp = page.get_textpage()
@@ -590,12 +670,7 @@ def _verify_output(path: str, secrets: Sequence[str]) -> List[str]:
     if not secrets:
         return []
     try:
-        import pypdfium2 as pdfium
-    except Exception:
-        return []
-
-    try:
-        with pdfium.PdfDocument(path) as pdf:
+        with _SafePdfDocument(path, hold=True) as pdf:
             text = "\n".join(pdf[i].get_textpage().get_text_range()
                              for i in range(len(pdf)))
     except Exception:
@@ -682,7 +757,7 @@ def _scan_policy(mem: Dict) -> Dict:
 
 
 def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
-               page_progress=None) -> tuple:
+               page_progress=None, cancel=None) -> tuple:
     """
     PDF 脱敏主入口。返回 (替换总数, 备注列表)。
 
@@ -690,6 +765,10 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
         page_progress: 可选逐页进度回调，签名 (done:int, total:int, note:str)。
             每处理完一页调用一次，便于 GUI 展示「第 X/Y 页」与状态；
             CLI 下可映射为日志。r80 新增。
+        cancel: 可选取消回调（r111）。返回 True 时，主循环在**当前页边界**
+            抛 CancelledByUser——dst 不写盘（无半成品），_dispatch 将该文件
+            标记为「已取消」。粒度=页（扫描页 OCR 单页数秒），既非无脑等完，
+            也非强杀线程（Windows 上杀线程会泄漏 pdfium/ORT 资源，不可行）。
 
     扫描页 OCR 并行策略（r66 引入，r69 针对「超长扫描件」加固，r73 针对
     「8GB 机器的物理内存限制」加固）：
@@ -703,7 +782,6 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
       · 超长 PDF（如 100 页扫描案卷）另有逐页进度日志，避免长时间无反馈。
       · 8GB 机器物理内存有限，r73 按物理内存背调自动下调并发度/窗口/DPI。
     """
-    import pypdfium2 as pdfium
     from pypdf import PdfReader, PdfWriter
 
     notes: List[str] = []
@@ -740,18 +818,19 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     reader = PdfReader(src)
     writer = PdfWriter()
 
-    with pdfium.PdfDocument(src) as pdf:
+    with _SafePdfDocument(src) as pdf:
         n_pages = len(pdf)
         pages_out = [reader.pages[i] for i in range(n_pages)]
 
         # ---- 预分类：哪些页是文字页（供预取窗口判断；~0.02s/页，成本可忽略）----
         is_text_pages: List[bool] = []
-        for _i in range(n_pages):
-            _fp = pdf[_i]
-            _tp = _fp.get_textpage()
-            is_text_pages.append(_has_text(_tp.get_text_range()))
-            _tp.close()
-            _fp.close()
+        with _pdfium_section():
+            for _i in range(n_pages):
+                _fp = pdf[_i]
+                _tp = _fp.get_textpage()
+                is_text_pages.append(_has_text(_tp.get_text_range()))
+                _tp.close()
+                _fp.close()
         scan_indices = [i for i in range(n_pages) if not is_text_pages[i]]
 
         # OCR 组件可用时再起池；否则扫描页整页原样保留并记备注
@@ -788,23 +867,30 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
             if ocr_pool is None:
                 return
             while len(inflight) < window and _sp < len(scan_indices):
+                if cancel is not None and cancel():
+                    raise CancelledByUser("用户取消")
                 _i = scan_indices[_sp]
                 _sp += 1
-                _fp = pdf[_i]
-                _img = _render_page(_fp, scale=scale)
-                _fp.close()
+                with _pdfium_section():
+                    _fp = pdf[_i]
+                    _img = _render_page(_fp, scale=scale)
+                    _fp.close()
                 inflight.append((_i, _img, ocr_pool.submit(_ocr_word_boxes, _img, log)))
 
         try:
             for page_index in range(n_pages):
+                if cancel is not None and cancel():
+                    raise CancelledByUser("用户取消")
                 src_page = reader.pages[page_index]
-                fpage = pdf[page_index]
+                with _pdfium_section():
+                    fpage = pdf[page_index]
                 page_note = "处理中"
 
                 if is_text_pages[page_index]:
                     # ---- 文字页：串行查 span + 装配（调用 engine.find）----
-                    tp = fpage.get_textpage()
-                    page_text = tp.get_text_range()
+                    with _pdfium_section():
+                        tp = fpage.get_textpage()
+                        page_text = tp.get_text_range()
                     folded = FoldedText(page_text)
                     spans = _find_spans_in_text(page_text, engine, mapping)
                     cover: List = [None] * len(page_text)
@@ -813,13 +899,16 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                         for i in range(rs, min(re_, len(page_text))):
                             cover[i] = sp
                         secrets.append(sp.plain)
-                    boxes = _all_char_boxes(tp, page_text)
-                    runs = _segment(page_text, cover, boxes)
                     total += len(spans)
+                    with _pdfium_section():
+                        boxes = _all_char_boxes(tp, page_text)
+                    runs = _segment(page_text, cover, boxes)
 
                     if mode == "raster":
-                        img = _render_page(fpage, scale=scale)
-                        _paint_boxes(img, runs, cfg, float(fpage.get_height()), scale)
+                        with _pdfium_section():
+                            img = _render_page(fpage, scale=scale)
+                            _ph = float(fpage.get_height())
+                        _paint_boxes(img, runs, cfg, _ph, scale)
                         pg = _image_to_pdf_page(img, src_page)
                         if pg is not None:
                             src_page = pg
@@ -854,7 +943,8 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                                 f"第 {page_index + 1} 页无法删除原文本绘制指令，"
                                 f"已退回覆盖层遮罩——该页底层文本仍在，需人工确认")
                     pages_out[page_index] = src_page
-                    tp.close()
+                    with _pdfium_section():
+                        tp.close()
                 else:
                     # ---- 扫描页：预取窗口保证 OCR 已在并行；本轮涂黑后立即释放图像 ----
                     if ocr_pool is None:
@@ -868,7 +958,8 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                             _idx, img, _fut = inflight.popleft()
                             boxes = _fut.result()
                         else:  # 防御性兜底（正常不会走到）
-                            img = _render_page(fpage, scale=scale)
+                            with _pdfium_section():
+                                img = _render_page(fpage, scale=scale)
                             boxes = _ocr_word_boxes(img, log)
                         n, note = _redact_image_with_boxes(
                             img, boxes, engine, mapping, cfg, log)
@@ -910,7 +1001,8 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                     except Exception:
                         pass
 
-                fpage.close()
+                with _pdfium_section():
+                    fpage.close()
         finally:
             if ocr_pool is not None:
                 ocr_pool.shutdown(wait=True)
@@ -1013,7 +1105,6 @@ def restore_pdf(src: str, dst: str, mapping, cfg=None, log=None) -> Tuple[int, L
     仅对 **假名替换(pseudonym)** 模式有效；**等长遮罩(mask)** 模式原文已被
     涂黑删除、不可恢复。返回 (还原段数, 备注列表)。
     """
-    import pypdfium2 as pdfium
     from pypdf import PdfReader, PdfWriter
 
     notes: List[str] = []
@@ -1031,7 +1122,7 @@ def restore_pdf(src: str, dst: str, mapping, cfg=None, log=None) -> Tuple[int, L
     total = 0
     n_restored = 0
 
-    with pdfium.PdfDocument(src) as pdf:
+    with _SafePdfDocument(src, hold=True) as pdf:
         for page_index in range(len(pdf)):
             src_page = reader.pages[page_index]
             fpage = pdf[page_index]
