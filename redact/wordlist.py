@@ -30,6 +30,23 @@ import sys
 from typing import Iterable, List, Optional, Sequence
 
 BLACKLIST_FILENAME = "强制脱敏词库.txt"
+# r109：白名单与黑名单风格统一——同为本地纯文本词库文件，GUI 均为按钮 +
+# 对话框编辑（此前白名单是逗号分隔文本框）。命名与「强制脱敏」对仗。
+WHITELIST_FILENAME = "豁免词库.txt"
+
+# r109：GUI 对话框在用户词库文件不存在时预填的**注释示例**——全部是 #
+# 开头的注释，prepare/parse_lines 都会剥离 → 生效词为 0，默认零行为红线
+# 延续；真实案卷实测默认链路无高频敏感漏脱（唯一滑脱是案卷专属简称，
+# 跨案不通用），故默认词库只给示例不给生效词（用户拍板口径）。
+EXAMPLE_TEXT = (
+    "# 强制脱敏词库（黑名单）：每行一个词，# 开头为注释，空行忽略。\n"
+    "# 命中按原样匹配（区分大小写与全/半角），字间允许 0~1 个空白/连字符；\n"
+    "# 去分隔符后不足 2 字的词自动忽略。\n"
+    "# 命中只补不抢（与已识别区间重叠按已替换处理），且优先于白名单豁免。\n"
+    "# 下面是示例（删掉行首 # 才生效），换成你自己案子里的简称 / 代号：\n"
+    "# 综合服务站\n"
+    "# 二号库房\n"
+)
 
 # 去分隔符后少于此长度的词不生效：单字/单字母误伤面过大。
 MIN_WORD_LEN = 2
@@ -39,17 +56,23 @@ MIN_WORD_LEN = 2
 MAX_WORDS = 5000
 
 
-def default_path() -> str:
+def default_path(name: str = BLACKLIST_FILENAME) -> str:
     """词库默认位置：打包后在 exe 同级目录，源码运行时为当前目录。
 
     exe 目录是目录版工具的用户数据自然落点；源码开发运行时用当前目录，
     词库文件只有在用户通过 GUI 保存时才会创建，不会主动污染工程目录。
+    r109：name 参数让白名单（豁免词库.txt）与黑名单共用同一落点逻辑。
     """
     if getattr(sys, "frozen", False):
         base = os.path.dirname(os.path.abspath(sys.executable))
     else:
         base = os.getcwd()
-    return os.path.join(base, BLACKLIST_FILENAME)
+    return os.path.join(base, name)
+
+
+def example_text() -> str:
+    """黑名单对话框的注释示例文本（r109）：全注释、零生效词。"""
+    return EXAMPLE_TEXT
 
 
 def parse_lines(lines: Iterable[str]) -> List[str]:
