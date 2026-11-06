@@ -32,6 +32,7 @@ from .dictionary import (
     POSITION_WORDS,
     SURNAMES,
 )
+from .textnorm import cn_digits_to_arabic
 
 
 # ---------------------------------------------------------------- 词表扫描加速
@@ -463,6 +464,21 @@ GS = r"[\x00 \-]?"
 # 这里不含汉字，所以不会跨字误匹配，放宽松是安全的。
 GX = r"[\x00\s\-‐-―]*"
 
+# r113：Unicode 硬化——中文数字混淆（把手机号写成「一三八〇〇一三八〇〇〇」
+# 绕过 \d 正则）。电话族正则的数字位换成下方字符类（\d 的超集），
+# **边界断言保持纯 \d**（逐字不变）：边界防的是「从更长 ASCII 数字串
+# 中部截取」这一真实误报源；中文数字字在自然文本里大量作名字/序数
+# 用字（「李四138…」「周四」），若纳入边界会把人名尾字误当长串中部，
+# 反而漏报。「更长中文数字串截取」无真实攻击动机（无人连写 12+ 位
+# 中文数字），不做防护。
+# 中文数字**不做全局折叠**——「张一」式人名会被破坏导致漏报，见
+# textnorm.CN_DIGIT_TABLE 注释。身份证/银行卡仍保持纯 \d（18 位全中文
+# 写法在真实文书里不存在，且校验位形态无法中文表达）。
+_DCN = "0-9〇一二三四五六七八九"   # 数字位（含中文数字）
+_D1 = "1一"                        # 手机号首位
+_D2 = "3-9三四五六七八九"          # 手机号第二位（不含「二」=2）
+_D0 = "0〇"                        # 座机首位
+
 # 复用型正则（模块级编译一次，避免热路径反复 re.compile，借鉴性能优化实践中
 # 「预编译正则」的通行做法；原 _clean / 校验函数每次调用都 re.compile，是被
 # cProfile 抓出的高频开销点）。
@@ -520,8 +536,12 @@ _PROVINCE_CODES = {
 
 
 def is_valid_id_card(text: str) -> bool:
-    """GB 11643 身份证校验码验证（18 位）+ 省级区划码合法性。"""
-    s = _RE_NON_ID.sub("", text).upper()
+    """GB 11643 身份证校验码验证（18 位）+ 省级区划码合法性。
+
+    r113：入口先把中文数字（若候选经中文数字路径送入）归一为 ASCII，
+    校验按数字语义执行。
+    """
+    s = _RE_NON_ID.sub("", cn_digits_to_arabic(text)).upper()
     if len(s) != 18:
         return False
     if not _RE_ID_SHAPE.match(s):
@@ -556,7 +576,7 @@ def is_valid_uscc(text: str) -> bool:
 
 def luhn_ok(text: str) -> bool:
     """Luhn 校验（银行卡号）。"""
-    digits = [int(c) for c in _RE_NON_DIGIT.sub("", text)]
+    digits = [int(c) for c in _RE_NON_DIGIT.sub("", cn_digits_to_arabic(text))]
     if not 13 <= len(digits) <= 20:
         return False
     total, parity = 0, len(digits) % 2
@@ -585,18 +605,29 @@ _ID15_CTX = ("身份证", "身份证明", "证件", "一代证", "旧证", "号�
 
 def is_valid_id_card_15(text: str) -> bool:
     """15 位旧版身份证：省级区划码合法 + 出生日期合法（年份视作 19YY）。"""
-    s = re.sub(r"\D", "", text)
+    s = re.sub(r"\D", "", cn_digits_to_arabic(text))
     if len(s) != 15 or not re.match(r"^[1-9]\d{5}\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}$", s):
         return False
     return s[:2] in _PROVINCE_CODES
 
-RE_PHONE_MOBILE = re.compile(r"(?<!\d)1[3-9]\d" + GS + r"\d{4}" + GS + r"\d{4}(?!\d)")
+RE_PHONE_MOBILE = re.compile(
+    r"(?<!\d)[" + _D1 + r"][" + _D2 + r"][" + _DCN + r"]"
+    + GS + r"[" + _DCN + r"]{4}" + GS + r"[" + _DCN + r"]{4}"
+    + r"(?!\d)"
+)
 # +86 / 86 国际前缀（可与其后号码以空白/连字符分隔）；
 # 与国内 11 位候选重叠时由仲裁按「更长优先」取整段
 RE_PHONE_INTL = re.compile(
-    r"(?<![\d+])(?:\+?86)" + GS + r"1[3-9]\d" + GS + r"\d{4}" + GS + r"\d{4}(?!\d)"
+    r"(?<![\d+])(?:\+?86)" + GS
+    + r"[" + _D1 + r"][" + _D2 + r"][" + _DCN + r"]" + GS
+    + r"[" + _DCN + r"]{4}" + GS + r"[" + _DCN + r"]{4}"
+    + r"(?!\d)"
 )
-RE_PHONE_LAND = re.compile(r"(?<!\d)0\d{2,3}" + GS + r"\d{7,8}(?!\d)")
+RE_PHONE_LAND = re.compile(
+    r"(?<!\d)[" + _D0 + r"][" + _DCN + r"]{2,3}"
+    + GS + r"[" + _DCN + r"]{7,8}"
+    + r"(?!\d)"
+)
 RE_PHONE_400 = re.compile(r"(?<!\d)400" + GS + r"\d{3}" + GS + r"\d{4}(?!\d)")
 
 # 统一社会信用代码：GB 32100 字符集（无 I/O/S/V/Z）。OCR 扫描件常见小写，
@@ -607,6 +638,9 @@ RE_USCC = re.compile(r"[0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{2}\d{6}[0-9A-HJ-NPQRTUW
 # 门控否定 ⇒ 对应正则族必无匹配（单向安全，只跳过不可能命中的段落）。
 _GATE_DIGIT = re.compile(r"\d")
 _GATE_ALNUM = re.compile(r"[A-Za-z0-9]")
+# r113：连续中文数字（≥4 位，电话族下限是 11 位故 4 绝对安全）才唤醒
+# 电话族扫描——「一个」「第一」这类单字不触发，性能与门控否定率不退化。
+_GATE_CN_RUN = re.compile(r"[〇一二三四五六七八九]{4,}")
 
 RE_BANK_CARD = re.compile(r"[1-9]\d{12,19}")
 
@@ -1270,6 +1304,8 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
     #     perf_diff 会逐字节校验开关前后语义一致。
     has_digit = _GATE_DIGIT.search(folded) is not None
     has_alnum = has_digit or _GATE_ALNUM.search(folded) is not None
+    # r113：中文数字电话唤醒（仅电话族，见上方门控注释）
+    has_cn_run = _GATE_CN_RUN.search(folded) is not None
     # CJK 族必要字门控（r54）：上部门控正则的否定 ⇒ 对应正则必无匹配
     has_org_suf = _GATE_ORG_SUF.search(folded) is not None
     has_addr_word = _GATE_ADDR_WORD.search(folded) is not None
@@ -1347,8 +1383,8 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if "执法" in ctx or "证号" in ctx or "证件" in ctx:
                 add("OFFICER_ID", m, 0.90, group=1)
 
-    # --- 电话
-    if has_digit and "PHONE" in enabled:
+    # --- 电话（r113：含中文数字混淆形态，门控单独放宽）
+    if (has_digit or has_cn_run) and "PHONE" in enabled:
         for m in RE_PHONE_INTL.finditer(folded):
             add("PHONE", m, 0.85)
         for m in RE_PHONE_MOBILE.finditer(folded):

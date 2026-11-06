@@ -4087,6 +4087,95 @@ def test_r111_pdf_threadsafe_cancel() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r113_unicode_hardening() -> None:
+    """r113：Unicode 硬化——中文数字 / NFKC 兼容字形绕过脱敏。
+
+    攻击面：用「一三八〇〇一三八〇〇〇」中文数字、①③⑧ 带圈、₁₃₈ 下标
+    等 NFKC 兼容字形书写电话号，绕过 \\d 正则。守护：
+      ① textnorm 中文数字工具与 NFKC 1:1 字形表（折叠后变 ASCII）；
+      ② 电话正则支持中文数字形态；
+      ③ 边界回归：12 位 ASCII 数字串仍不被截取（与历史行为一致）；
+      ④ engine 端到端：识别 + 等长假名 + 映射 key 归一
+        （全中文与混写两种写法归同一假名）；
+      ⑤ 人名不做全局中文数字折叠（张八仍识别 PERSON）；
+      ⑥ 校验函数对含中文数字输入不崩。
+    """
+    print("\n=== 44. Unicode 硬化：中文数字/混淆字形（r113）===")
+    from redact.textnorm import (
+        CN_DIGIT_TABLE, cn_digits_to_arabic, _HALFWIDTH_TABLE,
+    )
+    from redact.rules import (
+        RE_PHONE_MOBILE, RE_PHONE_LAND, luhn_ok, is_valid_id_card,
+    )
+
+    # ① 中文数字工具
+    check("中文数字 1:1 转换",
+          cn_digits_to_arabic("一三八〇〇") == "13800"
+          and cn_digits_to_arabic("张八") == "张8"     # 逐字替换，上下文不干扰
+          and cn_digits_to_arabic("李雷") == "李雷")   # 无中文数字原样返回
+    check("NFKC 1:1 字形入折叠表",
+          _HALFWIDTH_TABLE.get(ord("₁")) == ord("1")      # U+2081 下标 1
+          and _HALFWIDTH_TABLE.get(ord("①")) == ord("1")  # U+2460 带圈 1
+          and _HALFWIDTH_TABLE.get(ord("⑸")) == ord("5")  # U+2475 括号 5
+          and ord("⑩") not in _HALFWIDTH_TABLE)           # ⑩→"10" 非 1:1 不收
+
+    def fold(s: str) -> str:
+        return FoldedText(s).folded
+
+    check("NFKC 字形经折叠变 ASCII", fold("电①₃₈00138000") == "电13800138000")
+
+    # ② 中文电话形态识别
+    check("全中文手机号识别",
+          RE_PHONE_MOBILE.search(fold("一三八〇〇一三八〇〇〇")) is not None)
+    check("中文座机识别",
+          RE_PHONE_LAND.search(fold("〇二一六二三四五六七八")) is not None)
+    check("中英混写 11 位识别",
+          RE_PHONE_MOBILE.search(fold("一三八0013800〇")) is not None)
+    check("ASCII 手机号不受影响",
+          RE_PHONE_MOBILE.search(fold("13800138000")) is not None)
+
+    # ③ 边界回归：超长 ASCII 串不截取（边界断言保持纯 \d，新旧行为一致）
+    check("12 位 ASCII 数字不截取",
+          RE_PHONE_MOBILE.search(fold("138001380001")) is None)
+    check("人名尾字不拦电话（「李四」紧邻数字）",
+          RE_PHONE_MOBILE.search(fold("李四13900139000")) is not None)
+    check("电话后接中文字不拦（右边界只防 ASCII）",
+          RE_PHONE_MOBILE.search(fold("电话13800138000四楼"))
+          .group(0) == "13800138000")
+    check("首位「二」不匹配手机号",
+          RE_PHONE_MOBILE.search(fold("二三八〇〇一三八〇〇〇")) is None)
+
+    # ④ engine 端到端
+    eng = RedactionEngine(RedactConfig(), logger=lambda m: None)
+    doc = "电话：一三八〇〇一三八〇〇〇，再拨一三八〇〇一三八〇〇〇，" \
+          "混写一三八0013800〇，座机〇二一六二三四五六七八。"
+    ft = FoldedText(doc)
+    mp = MappingStore(os.path.join(tempfile.mkdtemp(prefix="r113_"), "m.map"))
+    spans = eng.find(ft, mp)
+    phones = [s for s in spans if s.type == "PHONE"]
+    check("中文电话全部识别（4 处）", len(phones) == 4,
+          f"got {len(phones)}")
+    check("假名与原文等长",
+          all(len(s.replacement) == len(ft.raw[
+              ft.to_raw_span(s.f_start, s.f_end)[0]:
+              ft.to_raw_span(s.f_start, s.f_end)[1]]) for s in phones))
+    # 全中文与混写应归同一映射键（ASCII 归一化）
+    keys = {k for (t, k) in mp.entries} if isinstance(mp.entries, dict) else set()
+    check("两种写法归同一映射键", keys == {"13800138000", "02162345678"},
+          f"keys={sorted(keys)}")
+
+    # ⑤ 人名不受全局中文数字转换影响
+    ft2 = FoldedText("联系人张八，电话：13800138000")
+    mp2 = MappingStore(os.path.join(tempfile.mkdtemp(prefix="r113n_"), "m.map"))
+    s2 = eng.find(ft2, mp2)
+    check("「张八」仍识别人名", any(x.type == "PERSON" for x in s2),
+          f"types={[x.type for x in s2]}")
+
+    # ⑥ 校验函数含中文数字输入不崩
+    check("luhn_ok 中文数字输入不崩", luhn_ok("六二二二 〇二一二") is False)
+    check("is_valid_id_card 中文输入不崩", is_valid_id_card("一一〇一〇四") is False)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -4139,6 +4228,7 @@ def main() -> int:
     test_about_and_strategy()
     test_r110_adaptive_workers()
     test_r111_pdf_threadsafe_cancel()
+    test_r113_unicode_hardening()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
