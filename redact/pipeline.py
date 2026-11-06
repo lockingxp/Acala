@@ -65,6 +65,15 @@ def _degraded_ocr_frames() -> int:
         return 0
 
 
+def _watermark_dropped_frames() -> int:
+    """取文本型水印剔除计数（r115）。模块缺失时按 0 处理。"""
+    try:
+        from .formats import ocr as _ocr_mod
+        return int(getattr(_ocr_mod, "watermark_dropped", lambda: 0)())
+    except Exception:
+        return 0
+
+
 # ---------------------------------------------------------------- 脱敏日志落盘
 #
 # r85（用户指令）：脱敏日志要保存在「脱敏工具目录下的 log 文件夹」。
@@ -252,6 +261,8 @@ class BatchReport:
     suspect: Dict[str, List[Tuple[str, float]]] = field(default_factory=dict)
     # r87：因资源不足而降级识别的图片张数（>0 表示可能漏脱，需人工复核）
     degraded_ocr: int = 0
+    # r115：剔除的文本型水印框数（>0 表示 OCR 输入侧已滤掉斜向重复水印）
+    watermark_dropped: int = 0
     # r88：本次自适应档的决策信息（档位 / 理由 / 机器画像）
     ner_info: dict = field(default_factory=dict)
     mapping_files: List[str] = field(default_factory=list)
@@ -417,6 +428,12 @@ class BatchReport:
             lines.append("--- ⚠ 资源受限提示（有图因内存不足降级识别，可能漏脱）---")
             lines.append(f"  本次有 {self.degraded_ocr} 张图因内存不足被迫降分辨率识别，")
             lines.append("  这些图上的小字可能未被识别。请核对原件，或在内存充裕的机器上重跑。")
+            lines.append("")
+        if self.watermark_dropped:
+            lines.append("--- ℹ 文本型水印处理（r115）---")
+            lines.append(f"  本次从扫描件/图片的 OCR 输入中剔除 {self.watermark_dropped} 个"
+                         "斜向重复文本型水印框，")
+            lines.append("  水印文字不再混入正文参与识别（防假实体）。")
             lines.append("")
         lines.append("--- 产物性质（去标识化 / 匿名化口径）---")
         if self.strategy == "surname":
@@ -862,6 +879,12 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         _ocr_mod.reset_degraded()
     except Exception:
         pass
+    # r115：清零水印剔除计数
+    try:
+        from .formats import ocr as _ocr_mod
+        _ocr_mod.reset_watermark()
+    except Exception:
+        pass
 
     def _log(msg: str) -> None:
         if log:
@@ -1026,6 +1049,7 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 _log(f"映射表保存失败：{exc}")
 
         grp.degraded_ocr = _degraded_ocr_frames()
+        grp.watermark_dropped = _watermark_dropped_frames()
         grp.ner_info = _last_ner_info()
         grp.blacklist_words = report.blacklist_words
         grp.stats = dict(engine.stats)
@@ -1050,6 +1074,9 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         for k, v in engine.suspect.items():
             report.suspect.setdefault(k, []).extend(v)
         report.degraded_ocr = max(report.degraded_ocr, grp.degraded_ocr)
+        # 全局单调计数（同 r87），跨输出根取最终值而非累加
+        report.watermark_dropped = max(report.watermark_dropped,
+                                        grp.watermark_dropped)
         report.groups.append(root)
 
     report.strategy = cfg.strategy
