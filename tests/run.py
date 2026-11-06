@@ -4176,6 +4176,136 @@ def test_r113_unicode_hardening() -> None:
     check("is_valid_id_card 中文输入不崩", is_valid_id_card("一一〇一〇四") is False)
 
 
+def _r115_tilted_box(x, y, w, h, ang=0.0):
+    """构造 4 点框（左上起顺时针）；ang>0 上沿绕左上点倾斜。"""
+    import math as _m
+    a = _m.radians(ang)
+    dx, dy = w * _m.cos(a), w * _m.sin(a)
+    return [[x, y], [x + dx, y + dy], [x + dx, y + dy + h], [x, y + h]]
+
+
+def test_r115_watermark_filter() -> None:
+    """r115：文本型水印 OCR 输入侧忽略（防假实体）。
+
+    全局门槛（正文主流水平 >= 3 框，扫描斜页不判）+ 两剔除路径
+    （A 重复文本 / B 共线簇覆盖 OCR 失真）。守护：
+      ① 纯函数：水印组剔除 / 表头不剔除 / 斜页不剔除 / 单水印不剔除；
+      ② 共线簇兜底失真文本；③ 不共线与不同角度保护不误删；
+      ④ word_boxes 端到端（依赖 OCR 与中文字体，不可用时显式 skip）。
+    """
+    print("\n=== 45. 文本型水印剔除（r115）===")
+    from redact.formats import ocr as _ocr
+
+    # --- 纯函数层（不依赖 OCR 引擎）
+    _ocr.reset_watermark()
+    boxes = [
+        (_r115_tilted_box(50, 100, 300, 30), "当事人张伟，电话13800138000", 0.9),
+        (_r115_tilted_box(50, 200, 300, 30), "承办人张伟，身份证11010119900301001X", 0.9),
+        (_r115_tilted_box(50, 300, 300, 30), "地址北京市海淀区中关村大街1号", 0.85),
+        (_r115_tilted_box(80, 420, 200, 26, ang=25), "内部使用", 0.5),
+        (_r115_tilted_box(240, 560, 200, 26, ang=24), "内部使用", 0.5),
+        (_r115_tilted_box(400, 700, 200, 26, ang=23), "大部使用", 0.5),
+    ]
+    kept, dropped = _ocr.filter_watermark_boxes(boxes)
+    check("斜向重复水印整组剔除（A+B 并集）", dropped == 3 and len(kept) == 3,
+          f"kept={len(kept)} dropped={dropped}")
+    check("剔除计数器累计", _ocr.watermark_dropped() == 3)
+
+    # 重复但水平（表格表头）→ 不剔除
+    _ocr.reset_watermark()
+    boxes2 = [
+        (_r115_tilted_box(50, 100, 300, 30), "当事人张伟", 0.9),
+        (_r115_tilted_box(50, 200, 300, 30), "承办人张伟", 0.9),
+        (_r115_tilted_box(50, 300, 300, 30), "张伟", 0.85),
+        (_r115_tilted_box(50, 400, 200, 26), "表头", 0.8),
+        (_r115_tilted_box(50, 500, 200, 26), "表头", 0.8),
+    ]
+    _, d2 = _ocr.filter_watermark_boxes(boxes2)
+    check("水平重复（表头）不剔除", d2 == 0)
+
+    # 整页斜（扫描歪了）→ 一律不剔除（防漏脱敏）
+    _ocr.reset_watermark()
+    boxes3 = [(_r115_tilted_box(50, 100 + i * 80, 300, 30, ang=20),
+               f"第{i}行内容", 0.9) for i in range(4)]
+    boxes3 += [(_r115_tilted_box(80, 420, 200, 26, ang=20), "重复词", 0.5),
+               (_r115_tilted_box(240, 560, 200, 26, ang=20), "重复词", 0.5)]
+    _, d3 = _ocr.filter_watermark_boxes(boxes3)
+    check("整页斜（扫描歪）不剔除", d3 == 0)
+
+    # 水印只 1 个（不满足重复/共线）→ 不剔除
+    _ocr.reset_watermark()
+    boxes4 = [
+        (_r115_tilted_box(50, 100, 300, 30), "正文一", 0.9),
+        (_r115_tilted_box(50, 200, 300, 30), "正文二", 0.9),
+        (_r115_tilted_box(50, 300, 300, 30), "正文三", 0.9),
+        (_r115_tilted_box(80, 420, 200, 26, ang=30), "孤零零水印", 0.5),
+    ]
+    _, d4 = _ocr.filter_watermark_boxes(boxes4)
+    check("单个斜水印不剔除（保守）", d4 == 0)
+
+    # 两斜同角度但不共线 → 不剔除（防误删正文斜排）
+    _ocr.reset_watermark()
+    boxes5 = [
+        (_r115_tilted_box(50, 100, 300, 30), "正文一", 0.9),
+        (_r115_tilted_box(50, 200, 300, 30), "正文二", 0.9),
+        (_r115_tilted_box(50, 300, 300, 30), "正文三", 0.9),
+        (_r115_tilted_box(80, 400, 160, 26, ang=20), "左侧斜字", 0.8),
+        (_r115_tilted_box(700, 400, 160, 26, ang=20), "右侧斜字", 0.8),
+    ]
+    _, d5 = _ocr.filter_watermark_boxes(boxes5)
+    check("同角度不共线不剔除", d5 == 0, f"dropped={d5}")
+
+    # --- OCR 端到端（合成真实水印图）
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        skip("45-OCR 合成图层", "PIL 不可用")
+        return
+    if not _ocr.available():
+        skip("45-OCR 合成图层", "OCR 组件（rapidocr-onnxruntime）未安装")
+        return
+    font_path = None
+    for cand in ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/simhei.ttf",
+                 "C:/Windows/Fonts/simsun.ttc"):
+        if os.path.exists(cand):
+            font_path = cand
+            break
+    if not font_path:
+        skip("45-OCR 合成图层", "无中文字体")
+        return
+
+    def _mk_watermark_img():
+        img = Image.new("RGB", (1400, 1000), "white")
+        d = ImageDraw.Draw(img)
+        f_body = ImageFont.truetype(font_path, 28)
+        f_wm = ImageFont.truetype(font_path, 36)
+        for i, line in enumerate([
+                "当事人张伟，电话13800138000",
+                "承办人李四，身份证11010119900301001X",
+                "地址北京市海淀区中关村大街1号2楼",
+                "执法证号15060519088"]):
+            d.text((60, 60 + i * 60), line, fill=(20, 20, 20), font=f_body)
+        tmp = Image.new("RGBA", (500, 100), (255, 255, 255, 0))
+        ImageDraw.Draw(tmp).text((10, 20), "内部使用",
+                                 fill=(150, 150, 150, 255), font=f_wm)
+        rot = tmp.rotate(25, expand=True, fillcolor=(0, 0, 0, 0))
+        for pos in [(150, 350), (550, 550), (950, 750)]:
+            img.paste(rot, pos, rot)
+        return img
+
+    _ocr.reset_watermark()
+    got = _ocr.word_boxes(_mk_watermark_img(), lambda m: None)
+    texts = [t for _, t, _ in got]
+    check("OCR 端到端：正文与 PII 全保",
+          any("13800138000" in t for t in texts)
+          and any("11010119900301001" in t for t in texts),
+          f"texts={texts}")
+    check("OCR 端到端：水印框被剔除",
+          not any("内部使用" in t or "大部使用" in t for t in texts)
+          and _ocr.watermark_dropped() >= 3,
+          f"texts={texts} dropped={_ocr.watermark_dropped()}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -4229,6 +4359,7 @@ def main() -> int:
     test_r110_adaptive_workers()
     test_r111_pdf_threadsafe_cancel()
     test_r113_unicode_hardening()
+    test_r115_watermark_filter()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

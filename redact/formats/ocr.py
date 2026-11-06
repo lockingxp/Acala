@@ -15,6 +15,8 @@ import os
 import re
 import threading
 
+import math
+
 import numpy as np
 
 # 进阶预处理（r75）用到 cv2；缺 cv2 时整块安全降级（OCR 容错优先）。
@@ -779,6 +781,157 @@ def detect(image, logger=None) -> List[Tuple[List, str, float]]:
     return _rescale_boxes(_repair_boxes(_parse_boxes(result)), inv)
 
 
+# ---------------------------------------------------------------------------
+# 文本型水印剔除（r115：防「水印文字混入正文产生假实体」）。
+#
+# 干扰面：扫描件常见浅色斜向重复水印（如「内部使用」「XXX 档案」），
+# OCR 会把水印文字当正文检出，混进文本流后与相邻正文拼接，可能造出
+# 假电话/假证件片段（误报），也打断正文相邻行的连续性。
+#
+# 两条剔除路径，均需先满足**全局门槛**：
+#   · 页面上存在 >= 3 个近水平框（证明正文主流方向水平；若整页所有框
+#     都倾斜 → 多半是扫描斜页，一律不判水印，防止漏脱敏）。
+#
+# 路径 A（文本重复）：归一化文本（去全部空白）重复 >= 2 次 **且** 该组
+#   所有框倾角 >= 8°。
+# 路径 B（共线簇，覆盖 OCR 失真）：斜框（倾角 >= 8°）中按角度 ±3° 聚簇，
+#   簇内 >= 3 个框且中心点共线（水印常沿对角线均匀排列；OCR 对浅色斜
+#   向文字常给出失真但不相同的文本，路径 A 漏掉时由 B 兜底）。簇内
+#   下限取 3：两点天然共线，两个同角度斜排正文不构成水印证据。
+# 两条路径都只剔除斜框，水平正文框永不受影响。
+# ---------------------------------------------------------------------------
+WATERMARK_MIN_ANGLE = 8.0
+WATERMARK_MIN_REPEAT = 2
+WATERMARK_MIN_MAINSTREAM = 3
+WATERMARK_ANGLE_TOL = 3.0      # 簇内角度容差（度）
+_WATERMARK_DROPPED = 0
+_WATERMARK_LOCK = threading.Lock()
+
+
+def _box_angle_deg(box) -> float:
+    """4 点框上沿与水平线的夹角绝对值（度）。解析失败返回 0（按水平处理）。"""
+    try:
+        x0, y0 = float(box[0][0]), float(box[0][1])
+        x1, y1 = float(box[1][0]), float(box[1][1])
+    except Exception:
+        return 0.0
+    dx = x1 - x0
+    if -1e-6 < dx < 1e-6:
+        return 90.0
+    return abs(math.degrees(math.atan2(y1 - y0, dx)))
+
+
+def _box_center(box):
+    """4 点框中心点。解析失败返回 (0, 0)。"""
+    try:
+        xs = [float(p[0]) for p in box]
+        ys = [float(p[1]) for p in box]
+    except Exception:
+        return (0.0, 0.0)
+    return (sum(xs) / 4.0, sum(ys) / 4.0)
+
+
+def _centers_collinear(centers, tol: float) -> bool:
+    """中心点是否近似共线（首末两点定线，各点到直线距离 <= tol）。
+
+    需 >= 3 个点：两点天然共线（连线即直线），簇内只有 2 个框时
+    不能据此判水印（两个同角度斜排正文不是水印）。
+    """
+    if len(centers) < 3:
+        return False
+    (x0, y0) = centers[0]
+    (x1, y1) = centers[-1]
+    dx, dy = x1 - x0, y1 - y0
+    length = math.hypot(dx, dy)
+    if length < 1e-6:
+        return False
+    for (x, y) in centers:
+        dist = abs(dy * (x - x0) - dx * (y - y0)) / length
+        if dist > tol:
+            return False
+    return True
+
+
+def filter_watermark_boxes(boxes):
+    """剔除文本型水印框。返回 (保留框列表, 剔除数)。
+
+    保守设计：对无水印页面零作用（全局水平主流门槛 + 两条路径均只
+    动斜框）。剔除数累计进全局计数器（线程安全，供报告提示）。
+    """
+    if not boxes:
+        return boxes, 0
+    # 全局门槛：正文主流方向必须水平，否则视为扫描斜页，不做任何剔除
+    angles = [_box_angle_deg(it[0]) for it in boxes]
+    mainstream = sum(1 for a in angles if a < WATERMARK_MIN_ANGLE)
+    if mainstream < WATERMARK_MIN_MAINSTREAM:
+        return boxes, 0
+
+    drop = set()
+    # 路径 A：重复文本组
+    groups: dict = {}
+    for idx, item in enumerate(boxes):
+        text = item[1] if len(item) > 1 else ""
+        if not isinstance(text, str):
+            continue
+        key = "".join(text.split())
+        if not key:
+            continue
+        groups.setdefault(key, []).append(idx)
+    for _key, idxs in groups.items():
+        if len(idxs) < WATERMARK_MIN_REPEAT:
+            continue
+        if all(angles[i] >= WATERMARK_MIN_ANGLE for i in idxs):
+            drop.update(idxs)
+
+    # 路径 B：斜框共线簇（覆盖 OCR 对同一水印给出失真文本的场景）。
+    # 在**全部**斜框上聚类（不排除路径 A 已判定的，否则 A 剔除部分后会
+    # 破坏 B 的簇，使失真的同组水印漏网；两路径取并集）。
+    slanted = [i for i in range(len(boxes)) if angles[i] >= WATERMARK_MIN_ANGLE]
+    if len(slanted) >= 3:
+        slanted.sort(key=lambda i: angles[i])
+        # 按角度连续分组（相邻差 <= 容差）
+        clusters: List[List[int]] = [[slanted[0]]]
+        for i in slanted[1:]:
+            if abs(angles[i] - angles[clusters[-1][-1]]) <= WATERMARK_ANGLE_TOL:
+                clusters[-1].append(i)
+            else:
+                clusters.append([i])
+        # 共线容差：平均框高（斜向水印框自身高度），下限 15px
+        tol = 15.0
+        for i in slanted:
+            try:
+                ys = [float(p[1]) for p in boxes[i][0]]
+                tol = max(tol, (max(ys) - min(ys)) * 0.6)
+            except Exception:
+                pass
+        for cl in clusters:
+            if len(cl) < 3:
+                continue
+            centers = [_box_center(boxes[i][0]) for i in cl]
+            if _centers_collinear(centers, tol):
+                drop.update(cl)
+
+    if not drop:
+        return boxes, 0
+    global _WATERMARK_DROPPED
+    with _WATERMARK_LOCK:
+        _WATERMARK_DROPPED += len(drop)
+    kept = [it for i, it in enumerate(boxes) if i not in drop]
+    return kept, len(drop)
+
+
+def watermark_dropped() -> int:
+    """累计剔除的水印框数（每次批处理开始时 reset）。"""
+    return _WATERMARK_DROPPED
+
+
+def reset_watermark() -> None:
+    """清零水印剔除计数（每次批处理开始时调用）。"""
+    global _WATERMARK_DROPPED
+    with _WATERMARK_LOCK:
+        _WATERMARK_DROPPED = 0
+
+
 def word_boxes(image, logger=None):
     """
     返回 (box, text, score) 列表。优先用 result（标准 [box,text,score] 结构）；
@@ -791,4 +944,6 @@ def word_boxes(image, logger=None):
     boxes = _rescale_boxes(_repair_boxes(_parse_boxes(result)), inv)
     if not boxes and word_result is not None:
         boxes = _rescale_boxes(_repair_boxes(_parse_boxes(word_result)), inv)
+    # r115：文本型水印剔除（斜向重复文本），防假实体；无水印页零作用
+    boxes, _dropped = filter_watermark_boxes(boxes)
     return boxes
