@@ -35,7 +35,7 @@ from .config import (
     SUPPORTED_EXT,
 )
 from .engine import RedactionEngine
-from .formats import FileResult, classify
+from .formats import CancelledByUser, FileResult, classify
 from .mapping import MappingStore, restore_text
 
 
@@ -280,7 +280,13 @@ class BatchReport:
 
     @property
     def ok_count(self) -> int:
-        return sum(1 for r in self.results if r.ok)
+        return sum(1 for r in self.results if r.ok and not r.skipped)
+
+    @property
+    def skipped_count(self) -> int:
+        # r111：取消的文件 skipped=True（含「忽略图片/不支持的类型」与「用户中止」
+        # 两种来源，后者 ok=True）。
+        return sum(1 for r in self.results if r.skipped)
 
     @property
     def replaced_total(self) -> int:
@@ -293,7 +299,9 @@ class BatchReport:
         lines.append("=" * 60)
         lines.append("执法案卷脱敏报告")
         lines.append("=" * 60)
-        lines.append(f"处理文件数：{len(self.results)}（成功 {self.ok_count}）")
+        lines.append(f"处理文件数：{len(self.results)}（成功 {self.ok_count}"
+                     + (f"，取消 {self.skipped_count}（未产出）" if self.skipped_count else "")
+                     + "）")
         lines.append(f"替换实体数：{self.replaced_total}")
         lines.append(f"耗时：{self.elapsed:.1f} 秒")
         lines.append("")
@@ -602,13 +610,18 @@ def plan(inputs: Sequence[str], recursive: bool = True) -> List[Tuple[str, str, 
 
 
 def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
-              page_progress=None) -> FileResult:
+              page_progress=None, cancel=None) -> FileResult:
     """按类型分发到具体处理器。
 
     Args:
         src/dst: 源/目标路径。
         engine/mapping/cfg/log: 引擎、映射表、配置、日志回调。
         page_progress: 可选逐页进度回调（仅 PDF 使用），签名见 redact_pdf。
+        cancel: 可选取消回调（r111）。目前仅 redact_pdf 接收——PDF 是唯一
+            单文件耗时常达分钟级的类型，页边界中断粒度足够；docx/图片等
+            秒级类型靠「提交前撤回 + 文件边界」即可。若处理器抛
+            CancelledByUser，本函数将其转成「已取消」（skipped，未产出），
+            不计为失败。
     """
     from .formats import docx_handler, image_handler, ole_handler
     from .formats import ofd_handler, pdf_handler, txt_handler, xlsx_handler
@@ -679,7 +692,7 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
         elif kind == "pdf":
             n, notes = pdf_handler.redact_pdf(
                 src, dst, engine, mapping, cfg, log,
-                page_progress=page_progress)
+                page_progress=page_progress, cancel=cancel)
             res.replaced = n
             res.notes.extend(notes)
             res.ok = True
@@ -699,6 +712,13 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             res.replaced = n
             res.notes.extend(notes)
             res.ok = True
+    except CancelledByUser:
+        # r111：运行中文件被用户取消——处理器已在页边界抛出，dst 未写盘。
+        # 记为 skipped（未产出），不计失败，不掩盖错误。
+        res.ok = True
+        res.skipped = True
+        res.notes.append("已取消（用户中止），未产出文件")
+        return res
     except Exception as exc:
         res.ok = False
         res.notes.append(f"{type(exc).__name__}: {exc}")
@@ -950,7 +970,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 progress(cur, total_files, os.path.basename(src))
             _log(f"[{cur}/{total_files}] {os.path.basename(src)}")
             res = _dispatch(src, dst, eng, mapping, cfg, log,
-                           page_progress=page_progress_callback)
+                           page_progress=page_progress_callback,
+                           cancel=cancel)
             with _state_lock:
                 report.results.append(res)
                 grp.results.append(res)

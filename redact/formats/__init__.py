@@ -34,6 +34,11 @@ class FileResult:
     audit_note: str = ""
 
 
+class CancelledByUser(Exception):
+    """用户取消（r111）：长任务（PDF 逐页）在检查点抛出，_dispatch 捕获后
+    将该文件标记为「已取消（未产出）」。dst 不会写盘（无半成品）。"""
+
+
 def classify(path: str) -> str:
     """判断文件类型：word_zip / word_ole / sheet / pdf / image / text / ofd / unknown"""
     ext = os.path.splitext(path)[1].lower()

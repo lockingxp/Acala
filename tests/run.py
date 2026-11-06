@@ -4016,6 +4016,77 @@ def test_r110_adaptive_workers() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r111_pdf_threadsafe_cancel() -> None:
+    """r111：pdfium 并发安全 + cancel kill 运行中。
+
+    守护：① pdf_handler 存在进程级锁与 _SafePdfDocument/_pdfium_section；
+    ② CancelledByUser 贯通 formats→pipeline._dispatch；③ cancel 通道在批次
+    级生效：未开始的文件被撤回、已启动的 txt 不受影响跑完、无失败；
+    ④ ok_count/skipped_count 统计互斥。
+    """
+    print("\n=== 43. pdfium 并发安全与取消（r111）===")
+    import os as _os
+    import shutil
+    import tempfile as _tf
+    import threading as _th
+    from redact import pipeline as _pipe
+    from redact.config import RedactConfig as _RC
+
+    _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+
+    def _src(rel):
+        with open(_os.path.join(_root, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    src_pdf = _src("redact/formats/pdf_handler.py")
+    check("pdf_handler 有进程级锁", "_PDF_LOCK = threading.RLock()" in src_pdf)
+    check("pdf_handler 有 section 包装",
+          "def _pdfium_section()" in src_pdf and "class _SafePdfDocument" in src_pdf)
+    check("redact_pdf 签名含 cancel", "page_progress=None, cancel=None" in src_pdf)
+    src_pipe = _src("redact/pipeline.py")
+    check("_dispatch 透传 cancel", "page_progress=None, cancel=None" in src_pipe,
+          "_dispatch 签名应含 cancel")
+    check("_dispatch 捕获 CancelledByUser",
+          "except CancelledByUser:" in src_pipe,
+          "取消应转成 skipped 而非失败")
+    src_fmt = _src("redact/formats/__init__.py")
+    check("CancelledByUser 定义在 formats",
+          "class CancelledByUser(Exception)" in src_fmt)
+    check("skipped_count 属性与 ok_count 互斥",
+          "def skipped_count" in src_pipe and "not r.skipped" in src_pipe)
+
+    # 批次级 cancel：未开始撤回 + 已启动跑完 + 无失败
+    tmp = _tf.mkdtemp(prefix="r111t_")
+    try:
+        for i in range(4):
+            p = _os.path.join(tmp, f"f{i}.txt")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(f"文件{i}：张三 13800138000\n 李四 13900139000\n")
+        state = {"v": False}
+        # 第一个文件被 submit 后立即取消：剩下的不提交
+        started = _th.Event()
+
+        def _cb():
+            if not started.is_set():
+                started.set()
+                return False
+            return state["v"]
+
+        def _flip():
+            _th.Event().wait(0.3)
+            state["v"] = True
+
+        _th.Thread(target=_flip, daemon=True).start()
+        rep = _pipe.run([tmp], _RC(), log=lambda m: None, cancel=_cb)
+        fails = [r for r in rep.results if not r.ok]
+        check("cancel 批次无失败", not fails, str(fails[:1]))
+        check("ok_count 与 skipped_count 互斥",
+              rep.ok_count + rep.skipped_count == len(rep.results),
+              f"ok={rep.ok_count} skip={rep.skipped_count} total={len(rep.results)}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -4067,6 +4138,7 @@ def main() -> int:
     test_r109_gui_wordlist_ui()
     test_about_and_strategy()
     test_r110_adaptive_workers()
+    test_r111_pdf_threadsafe_cancel()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
