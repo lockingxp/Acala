@@ -273,6 +273,8 @@ class BatchReport:
     audit_skipped: int = 0
     audit_errors: int = 0
     audit_no_text: int = 0
+    # r107：强制脱敏词库（黑名单）生效词数。默认 0 → 报告不显示该节。
+    blacklist_words: int = 0
     started: float = 0.0
     elapsed: float = 0.0
 
@@ -386,6 +388,13 @@ class BatchReport:
             if not self.write_mapping:
                 lines.append("  （默认不记录号码本体；请回源文件核对该处）")
             lines.append("")
+        if self.blacklist_words:
+            lines.append("--- 强制脱敏词库（黑名单）---")
+            lines.append(f"  本次生效词 {self.blacklist_words} 个，命中 "
+                         f"{self.stats.get('CUSTOM', 0)} 处（类型「强制脱敏词」）")
+            lines.append("  词库为本地纯文本，命中强制脱敏并优先于白名单豁免；")
+            lines.append("  与已识别区间重叠的出现按已替换处理，不重复遮罩。")
+            lines.append("")
         if self.ner_info:
             lines.append("--- 本机能力与 NER 档位选择 ---")
             lines.append("  可用提交额度：%d MB ｜ CPU：%s"
@@ -418,6 +427,11 @@ class BatchReport:
         lines.append("  第 73 条意义上「无法识别且不能复原」的匿名化；产物仍可能")
         lines.append("  被关联识别，对外公示或提供前须人工复核并按本单位制度审批。")
         lines.append("  个人信息匿名化相关国家标准尚在制定 / 批准过程中，本声明不构成合规认定。")
+        lines.append("")
+        lines.append("--- 参考标准（仅引用，不构成合规认定）---")
+        lines.append("  GB/T 45574-2025《数据安全技术 敏感个人信息处理安全要求》(2025-12-01 实施)")
+        lines.append("  TC260-PG-20244A《网络安全标准实践指南——敏感个人信息识别指南》")
+        lines.append("  本工具参考上述标准界定敏感个人信息范围与处理要求，不宣称符合或通过认证。")
         lines.append("")
         lines.append("--- 产物残留自检（写盘后只读复核）---")
         audited = (self.audit_pass + self.audit_residual + self.audit_suspect
@@ -798,6 +812,12 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         _append_log_file(msg)
 
     report = BatchReport(started=time.time())
+    # r107：强制脱敏词库生效词数（清洗后口径，与引擎构造时的口径一致；
+    # 默认 0 → 报告不显示该节，默认链路报告改动为零）。
+    from . import wordlist as _wordlist_mod
+
+    report.blacklist_words = len(
+        _wordlist_mod.prepare(getattr(cfg, "blacklist", None) or ()))
     # r93：默认不落盘映射表、不写报告原文节选。内存 MappingStore 仍保留，
     # 用于跨文件一致性（同原文 -> 同假名），识别层与 spans 零变化。
     # 显式传入 mapping_path（沿用历史映射）视为用户已表达还原意图，照旧写出。
@@ -947,6 +967,7 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
 
         grp.degraded_ocr = _degraded_ocr_frames()
         grp.ner_info = _last_ner_info()
+        grp.blacklist_words = report.blacklist_words
         grp.stats = dict(engine.stats)
         grp.detected = {k: list(v) for k, v in engine.detected.items()}
         grp.review = {k: list(v) for k, v in engine.review.items()}

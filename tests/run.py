@@ -483,9 +483,11 @@ def test_webgui_pure():
     # 实体类型开关（r61）：前端勾选集合 -> cfg.enabled；未知类型过滤；缺省回默认
     import re as _re
 
-    check("webgui 类型复选框已注入 PAGE",
+    # r107：CUSTOM（强制脱敏词）不进类型复选框——由词库驱动而非识别器
+    check("webgui 类型复选框已注入 PAGE（CUSTOM 除外）",
           "__TYPE_CHECKBOXES__" not in webgui.PAGE
-          and webgui.PAGE.count('name="ptype"') == len(ENTITY_LABELS))
+          and webgui.PAGE.count('name="ptype"') == len(ENTITY_LABELS) - 1)
+    check("webgui CUSTOM 不在类型复选框里", 'value="CUSTOM"' not in webgui.PAGE)
     checked = _re.findall(r'value="([A-Z_]+)" checked', webgui.PAGE)
     check("webgui 默认勾选 = DEFAULT_ENABLED", checked == DEFAULT_ENABLED, str(checked))
     cfg_t = webgui._build_cfg({"types": ["PERSON", "COORD", "NOT_A_TYPE"]})
@@ -1123,7 +1125,10 @@ def test_gui_types_box():
     win.show()
 
     ck = win.ck_types
-    check("类型复选框齐全", len(ck) == len(ENTITY_LABELS), f"count={len(ck)}")
+    # r107：CUSTOM（强制脱敏词）由词库驱动，不进类型开关区
+    check("类型复选框齐全（CUSTOM 除外）",
+          len(ck) == len(ENTITY_LABELS) - 1, f"count={len(ck)}")
+    check("CUSTOM 不在类型开关区", "CUSTOM" not in ck)
     check("默认勾选 = DEFAULT_ENABLED",
           [t for t, c in ck.items() if c.isChecked()] == DEFAULT_ENABLED)
     cfg = win._config_from_ui()
@@ -1988,8 +1993,9 @@ def test_surname_strategy() -> None:
             return fh.read()
 
     check("CLI choices 含 surname", '"surname"' in _src("redact/cli.py"))
-    check("GUI 策略下拉含 surname",
-          'addItem("公示隐名' in _src("redact/gui.py"))
+    # r107：GUI 策略由下拉改平铺单选按钮
+    check("GUI 策略平铺单选含 surname",
+          '"公示隐名（保留姓氏＋某，不可还原）", "surname"' in _src("redact/gui.py"))
     check("WebGUI 策略下拉含 surname",
           'value="surname"' in _src("redact/webgui.py"))
 
@@ -3590,6 +3596,279 @@ def test_manual_suspect_no_contradiction() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_blacklist_wordlist() -> None:
+    """第 39 节（r107）：强制脱敏词库（黑名单）。
+
+    守护口径：
+      1) 默认零行为：空词表不产出任何 CUSTOM span、_allowed 不触发；
+      2) 基本强制脱敏：识别器没覆盖的词被补 span、等长替换、产物无原文；
+      3) 黑名单优先于白名单（_allowed 直接验证 + e2e）；
+      4) 填缝隙：与已识别区间重叠的出现跳过，不破坏既有替换；
+      5) 词表清洗：注释/空行解析、过短丢弃、归一化去重、上限截断；
+      6) 匹配精度：按原样（区分大小写）、长词优先（张三不截张三丰）、
+         字间 0~1 分隔符；
+      7) 映射表一致性：同词跨次 find 同值；
+      8) e2e：报告含词库小节与参考标准号、默认不写词原文（r93）；
+      9) WebGUI 表单解析。
+    """
+    import shutil
+    import tempfile
+
+    from redact import wordlist
+    from redact.config import MAPPING_FILENAME, ENTITY_LABELS as _EL
+    from redact.engine import apply_spans_to_chars
+
+    print("\n=== 39. 强制脱敏词库（r107）===")
+
+    # ---- 1) 词表清洗 ----
+    check("r107 注释与空行解析",
+          wordlist.parse_lines(["# 注释", "", "  张三  ", "李四"]) == ["张三", "李四"])
+    check("r107 prepare 过短丢弃 + 归一化去重",
+          wordlist.prepare(["a", "ab", "张三", "张 三", " 张三 "]) == ["ab", "张三"])
+    check("r107 prepare 统一剥离 # 注释",
+          wordlist.prepare(["# 备注", "现场检查", "# 机密"]) == ["现场检查"])
+    check("r107 prepare 上限截断",
+          len(wordlist.prepare("w%d" % i for i in range(6000))) == wordlist.MAX_WORDS)
+    check("r107 CUSTOM 已登记类型标签", _EL.get("CUSTOM") == "强制脱敏词")
+
+    # ---- 2) 词库文件 round-trip ----
+    tmp = tempfile.mkdtemp(prefix="redact_r107_")
+    try:
+        wl = os.path.join(tmp, "wordlist.txt")
+        with open(wl, "w", encoding="utf-8") as fh:
+            fh.write("# 备注\n现场检查\n\n  李四  \n秀儿\n")
+        check("r107 load 解析注释/空行/前后空白",
+              wordlist.load(wl) == ["现场检查", "李四", "秀儿"])
+        check("r107 load 文件不存在返回空表", wordlist.load(os.path.join(tmp, "nope.txt")) == [])
+        check("r107 load 路径为空返回空表", wordlist.load("") == [])
+
+        # ---- 3) 默认零行为 ----
+        cfg0 = RedactConfig()
+        cfg0.use_ner = "off"
+        eng0 = RedactionEngine(cfg0, ner=None)
+        text = "他把现场检查记录交给张伟，身份证11010119900307239X。"
+        folded = FoldedText(text)
+        spans0 = eng0.find(folded, MappingStore())
+        check("r107 默认无词库不产出 CUSTOM",
+              all(s.type != "CUSTOM" for s in spans0),
+              str([s.type for s in spans0]))
+        check("r107 默认 _blacklist_all 为空", not eng0._blacklist_all)
+
+        # ---- 4) 基本强制脱敏（识别器没覆盖的词）----
+        cfg1 = RedactConfig()
+        cfg1.use_ner = "off"
+        cfg1.blacklist = ["现场检查", "# 被解析成词就糟了"]  # 注释行在 prepare 里不会留下
+        eng1 = RedactionEngine(cfg1, ner=None)
+        mapping = MappingStore()
+        spans1 = eng1.find(folded, mapping)
+        bl = [s for s in spans1 if s.type == "CUSTOM"]
+        check("r107 词库命中产出 CUSTOM span", len(bl) == 1,
+              str([(s.text, s.source) for s in bl]))
+        check("r107 span 来源为 blacklist", bool(bl) and bl[0].source == "blacklist")
+        check("r107 替换串与原文等长",
+              bool(bl) and len(bl[0].replacement) == len(bl[0].text))
+        chars = list(folded.raw)
+        apply_spans_to_chars(folded, spans1, chars)
+        out = "".join(chars)
+        check("r107 产物不含黑名单词", "现场检查" not in out, out)
+        check("r107 CUSTOM 计入 stats/detected",
+              eng1.stats.get("CUSTOM") == 1
+              and eng1.detected.get("CUSTOM", [])[0][2] == "blacklist")
+
+        # ---- 5) 映射表一致性：同词跨次 find 同值 ----
+        value1 = mapping.entries.get(("CUSTOM", "现场检查"))
+        eng1.find(folded, mapping)
+        check("r107 同词跨次 find 映射值一致",
+              value1 is not None
+              and mapping.entries.get(("CUSTOM", "现场检查")) == value1,
+              str(value1))
+
+        # ---- 6) 填缝隙：与已识别区间重叠的出现跳过 ----
+        # 用合法校验位的身份证号：非法校验位会被归为 ID_CARD_SUSPECT（不替换、
+        # 无 span），词库前缀落在其内部就不构成重叠而被补替——达不到测试目的。
+        id_ok = _valid_id_18("11010119900307239")
+        cfg2 = RedactConfig()
+        cfg2.use_ner = "off"
+        cfg2.blacklist = ["110101"]   # 恰在身份证号内部
+        eng2 = RedactionEngine(cfg2, ner=None)
+        spans2 = eng2.find(FoldedText("身份证%s。" % id_ok), MappingStore())
+        check("r107 与已识别区间重叠的命中被跳过",
+              all(s.type != "CUSTOM" for s in spans2)
+              and "ID_CARD" in eng2.stats,
+              str([s.type for s in spans2]))
+
+        # ---- 7) 白名单优先级（黑名单胜出）----
+        cfgw = RedactConfig()
+        cfgw.use_ner = "off"
+        cfgw.whitelist = ["蓬莱"]
+        engw = RedactionEngine(cfgw, ner=None)
+        check("r107 白名单单独存在时豁免候选",
+              not engw._allowed("ADDRESS", "蓬莱市"))
+        cfgw.blacklist = ["蓬莱"]
+        engw2 = RedactionEngine(cfgw, ner=None)
+        check("r107 黑名单覆盖白名单豁免", engw2._allowed("ADDRESS", "蓬莱市"))
+
+        # ---- 8) 匹配精度：长词优先 / 大小写敏感 / 分隔符 ----
+        cfg3 = RedactConfig()
+        cfg3.use_ner = "off"
+        cfg3.blacklist = ["丰禾", "丰禾农业"]
+        eng3 = RedactionEngine(cfg3, ner=None)
+        sp3 = eng3.find(FoldedText("他去了丰禾农业一趟。"), MappingStore())
+        cust3 = [s for s in sp3 if s.type == "CUSTOM"]
+        check("r107 长词优先（不被短词截前缀）",
+              len(cust3) == 1 and cust3[0].text == "丰禾农业",
+              str([s.text for s in cust3]))
+        cfg4 = RedactConfig()
+        cfg4.use_ner = "off"
+        cfg4.blacklist = ["ABC"]
+        eng4 = RedactionEngine(cfg4, ner=None)
+        sp4 = eng4.find(FoldedText("代码 abc 与 ABC 不同。"), MappingStore())
+        check("r107 大小写敏感（abc 不被 ABC 命中）",
+              [s.text for s in sp4 if s.type == "CUSTOM"] == ["ABC"],
+              str([s.text for s in sp4]))
+        cfg5 = RedactConfig()
+        cfg5.use_ner = "off"
+        cfg5.blacklist = ["现场检查"]
+        eng5 = RedactionEngine(cfg5, ner=None)
+        sp5 = eng5.find(FoldedText("先做现场 检查再汇报。"), MappingStore())
+        check("r107 字间分隔符容错（0~1 个）",
+              [s.type for s in sp5].count("CUSTOM") == 1,
+              str([s.text for s in sp5]))
+
+        # ---- 9) e2e：报告小节 + 参考标准 + r93 默认不写词原文 ----
+        src = os.path.join(tmp, "词库测试.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("先做现场检查，再找李四核实。")
+        cfg6 = RedactConfig()
+        cfg6.use_ner = "off"
+        cfg6.blacklist = ["现场检查", "李四"]
+        rep = pipeline.run([src], cfg6, log=lambda m: None)
+        out_txt = os.path.join(tmp, "词库测试_脱敏.txt")
+        body = open(out_txt, encoding="utf-8").read() if os.path.isfile(out_txt) else ""
+        check("r107 e2e 产物不含黑名单词",
+              "现场检查" not in body and "李四" not in body, body)
+        check("r107 e2e 替换数计入 CUSTOM", rep.stats.get("CUSTOM", 0) >= 2,
+              str(rep.stats))
+        report_txt = open(os.path.join(tmp, "脱敏报告.txt"), encoding="utf-8").read()
+        check("r107 报告含强制脱敏词库小节",
+              "强制脱敏词库" in report_txt and "生效词 2 个" in report_txt)
+        check("r107 报告含参考标准号",
+              "GB/T 45574-2025" in report_txt and "TC260-PG-20244A" in report_txt)
+        check("r107 默认不写词原文（r93 口径）", "现场检查" not in report_txt)
+        check("r107 e2e 不落盘映射表（默认）",
+              not os.path.isfile(os.path.join(tmp, MAPPING_FILENAME)))
+
+        # ---- 10) WebGUI 表单解析 ----
+        from redact.webgui import _build_cfg
+
+        cfgw1 = _build_cfg({"blacklist": "现场检查\n# 备注\n李四"})
+        check("r107 WebGUI 表单按换行解析",
+              cfgw1.blacklist == ["现场检查", "李四"], str(cfgw1.blacklist))
+        cfgw2 = _build_cfg({"blacklist": "  "})
+        check("r107 WebGUI 空表单不启用", cfgw2.blacklist == [])
+        cfgw3 = _build_cfg({})
+        check("r107 WebGUI 缺省字段不启用", cfgw3.blacklist == [])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_about_and_strategy() -> None:
+    """第 40 节（r107）：关于页（作者/版权/README/WHATSNEW）+ 策略平铺单选。
+
+    守护口径：
+      1) about 模块：作者/版权常量、摘要含版本号；源码模式读工程根文件；
+         内嵌副本非占位（打包后兜底，由 _pack_patch 刷新）；
+      2) _pack_patch：有 --refresh-about 入口、行首锚定定位标记块（docstring
+         里也提到标记名，find() 会误命中）；
+      3) GUI：策略 4 个平铺单选按钮、默认假名、不再有下拉框；切遮罩字符
+         联动可用/禁用；5 个标签页含「关于」，关于页含 README 与更新记录
+         两个文档浏览器，头部含作者与版权声明。
+    """
+    print("\n=== 40. 关于页与策略平铺单选（r107）===")
+    import re as _re
+
+    from redact import about
+
+    check("about 作者与版权常量非空",
+          bool(about.AUTHOR) and bool(about.COPYRIGHT))
+    summary = about.summary_text("1.0.61-20261106")
+    check("about 摘要含版本号/作者/版权",
+          "1.0.61-20261106" in summary and about.AUTHOR in summary
+          and about.COPYRIGHT in summary,
+          summary.replace("\n", " | "))
+    # 源码模式下工程根文件就是最新内容
+    root_readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    root_wn = open(os.path.join(ROOT, "WHATSNEW.md"), encoding="utf-8").read()
+    check("about 源码模式读工程根 README", about.readme_text() == root_readme)
+    check("about 源码模式读工程根 WHATSNEW", about.whatsnew_text() == root_wn)
+    # 内嵌副本必须已被 _pack_patch 刷新过（打包后 exe 的唯一文档来源）
+    check("about 内嵌 README 非占位",
+          len(about.README_DOC) > 500 and "占位" not in about.README_DOC)
+    check("about 内嵌 WHATSNEW 非占位",
+          len(about.WHATSNEW_DOC) > 500 and "占位" not in about.WHATSNEW_DOC)
+
+    # 打包器的刷新入口与行首锚定（docstring 亦提及标记名，find() 会误命中）
+    pack_src = open(os.path.join(ROOT, "_pack_patch.py"), encoding="utf-8").read()
+    check("打包器有 --refresh-about 入口", "--refresh-about" in pack_src)
+    check("打包器行首锚定定位标记块",
+          "@pack-docs-begin@" in pack_src and "_re.M" in pack_src)
+    about_src = open(os.path.join(ROOT, "redact", "about.py"),
+                     encoding="utf-8").read()
+    check("about.py 标记块顶格独占两行",
+          bool(_re.search(r"^# @pack-docs-begin@$", about_src, _re.M))
+          and bool(_re.search(r"^# @pack-docs-end@$", about_src, _re.M)))
+
+    # ---- GUI（无 PySide6 环境则跳过本节后半） ----
+    try:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+    except Exception as exc:                                    # noqa: BLE001
+        check("GUI 环境可用（无 PySide6 则跳过）", True, f"skip: {exc}")
+        return
+
+    from PySide6.QtWidgets import QLabel, QRadioButton, QTextBrowser
+
+    from redact.gui import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.show()
+
+    btns = win._strategy_buttons.buttons()
+    check("策略为平铺单选按钮（4 个）",
+          len(btns) == 4 and all(isinstance(b, QRadioButton) for b in btns))
+    check("策略默认选中假名（默认不变）", win._strategy_value() == "pseudonym")
+    check("策略默认恰有一个选中",
+          sum(1 for b in btns if b.isChecked()) == 1)
+    check("不再使用策略下拉框 cb_strategy", not hasattr(win, "cb_strategy"))
+    for b in btns:
+        if win._strategy_data[b] == "mask":
+            b.setChecked(True)
+    check("切到等长遮罩后遮罩字符可用",
+          win._strategy_value() == "mask" and win.ed_mask_char.isEnabled())
+    check("cfg.strategy 与单选一致（mask）",
+          win._config_from_ui().strategy == "mask")
+    for b in btns:
+        if win._strategy_data[b] == "surname":
+            b.setChecked(True)
+    check("公示隐名下遮罩字符禁用",
+          win._strategy_value() == "surname" and not win.ed_mask_char.isEnabled())
+
+    tw = win.centralWidget()
+    check("GUI 含 5 个标签页且末页为「关于」",
+          tw.count() == 5 and tw.tabText(tw.count() - 1) == "关于")
+    about_w = tw.widget(tw.count() - 1)
+    texts = [b.toPlainText() for b in about_w.findChildren(QTextBrowser)]
+    check("关于页文档含 README（能力一览）与更新记录",
+          any("能力一览" in t for t in texts)
+          and any("更新记录" in t for t in texts))
+    labels = [l.text() for l in about_w.findChildren(QLabel)]
+    check("关于页头部含作者与版权声明",
+          any(about.AUTHOR in t and about.COPYRIGHT in t for t in labels))
+    win.deleteLater()
+    app.processEvents()
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -3637,6 +3916,8 @@ def main() -> int:
     test_review_edge_cases()
     test_manual_fill()
     test_manual_suspect_no_contradiction()
+    test_blacklist_wordlist()
+    test_about_and_strategy()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

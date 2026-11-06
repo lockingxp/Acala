@@ -245,8 +245,53 @@ def _write_meta(cur_files: dict, changed: list, added: list, removed: list,
 
 # ---------------------------------------------------------------- 主流程
 
+_ABOUT_PATH = os.path.join(SRC_DIR, "about.py")
+_DOC_BEGIN, _DOC_END = "# @pack-docs-begin@", "# @pack-docs-end@"
+
+
+def refresh_about_docs() -> None:
+    """把工程根 README.md / WHATSNEW.md 内嵌进 redact/about.py（r107）。
+
+    打包后的 exe / 目录版拿不到工程根目录的文档，GUI「关于」页依赖内嵌
+    副本兜底。每次生成补丁前自动刷新，补丁随之携带最新文档（单一信源，
+    无需手动同步两份）。文档若含三引号会直接报错——内嵌只用原始三引号
+    定界，含三引号会写出语法错误的 about.py。
+    """
+    if not os.path.isfile(_ABOUT_PATH):
+        print("redact/about.py 不存在，跳过文档内嵌。")
+        return
+    with open(_ABOUT_PATH, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    # 行首锚定匹配：模块 docstring 里也会提及本标记（反引号包裹、带缩进），
+    # find() 会误命中 docstring 而破坏文件。
+    m_begin = _re.search(r"^# @pack-docs-begin@$", src, _re.M)
+    m_end = _re.search(r"^# @pack-docs-end@$", src, _re.M)
+    if not m_begin or not m_end or m_end.start() < m_begin.start():
+        raise SystemExit("redact/about.py 中找不到文档标记块（@pack-docs-begin/end）")
+    i, j = m_begin.start(), m_end.start()
+    blocks = []
+    for name, var in (("README.md", "README_DOC"), ("WHATSNEW.md", "WHATSNEW_DOC")):
+        path = os.path.join(ROOT, name)
+        if not os.path.isfile(path):
+            print(f"  跳过：工程根没有 {name}")
+            continue
+        with open(path, "r", encoding="utf-8") as fh:
+            body = fh.read()
+        if '"""' in body:
+            raise SystemExit(
+                f"{name} 含三引号，无法内嵌进 about.py；请先消除（或改用单引号代码块）")
+        blocks.append(f"{var} = r\"\"\"\n{body.rstrip()}\"\"\"")
+    if not blocks:
+        return
+    src = src[:i] + _DOC_BEGIN + "\n" + "\n\n".join(blocks) + "\n" + src[j:]
+    with open(_ABOUT_PATH, "w", encoding="utf-8") as fh:
+        fh.write(src)
+    print(f"已内嵌文档至 redact/about.py：{', '.join(b.split(' = ')[0] for b in blocks)}")
+
 
 def make_patch() -> None:
+    # r107：先刷新 about.py 内嵌文档，再 diff——补丁才能携带最新 README/WHATSNEW。
+    refresh_about_docs()
     baseline = _load_baseline()
     base_files: dict = baseline["files"]
     cur_files = _collect_sources()
@@ -327,9 +372,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="生成/维护执法案卷脱敏工具的更新补丁")
     ap.add_argument("--baseline", action="store_true",
                     help="把当前源码设为补丁基线（发布全量包后执行）")
+    ap.add_argument("--refresh-about", action="store_true",
+                    help="只把 README/WHATSNEW 内嵌进 redact/about.py，不打包")
     args = ap.parse_args()
     if args.baseline:
         _write_baseline()
+    elif args.refresh_about:
+        refresh_about_docs()
     else:
         make_patch()
 

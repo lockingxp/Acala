@@ -38,6 +38,7 @@ from .textnorm import (
     strip_separators,
 )
 from .rules import is_plausible_person_name
+from . import wordlist
 
 _USCC_CHARSET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
 _USCC_WEIGHTS = [1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28]
@@ -573,6 +574,12 @@ class RedactionEngine:
         self._cand_cache_max = 32
         # 白名单合并表（默认 + 用户自定义），构造时算一次
         self._whitelist_all = tuple(DEFAULT_WHITELIST) + tuple(self.cfg.whitelist or ())
+        # r107：强制脱敏词库（黑名单）——清洗后的生效词表。默认空 tuple →
+        # _allowed 中一次真值检查即返回，find() 中 if 直接短路，
+        # 不进任何默认热路径（默认产物逐字节不变红线的延续）。
+        self._blacklist_all = tuple(
+            wordlist.prepare(getattr(cfg, "blacklist", None) or ()))
+        self._blacklist_re: Optional["re.Pattern"] = None  # 惰性编译，空词表永不编译
 
     def _log(self, msg: str) -> None:
         if self.logger:
@@ -689,6 +696,10 @@ class RedactionEngine:
         # 一篇文档要调用上千次，纯浪费）。
         for w in self._whitelist_all:
             if w and w in plain:
+                # r107：黑名单优先于白名单——用户明确要求必脱的词不再豁免
+                # （白名单是防误伤的被动豁免，黑名单是主动强制，后者后生效）。
+                if self._blacklist_all and any(b in plain for b in self._blacklist_all):
+                    break
                 return False
         # 过短的数字串不脱敏（避免把"2026年"里的年份、序号误伤）
         if entity_type in ("PHONE", "BANK_CARD", "ACCOUNT", "OFFICER_ID", "ID_CARD", "USCC"):
@@ -814,6 +825,10 @@ class RedactionEngine:
         # 出现位置由这里主动检索补上（详见 _add_manual_spans）。
         if getattr(mapping, "manual_keys", None):
             self._add_manual_spans(folded, mapping, spans)
+        # r107：强制脱敏词库（黑名单）——识别器没覆盖到的出现由这里补上
+        # （填缝隙语义，与人工补录一致；与已有 span 重叠一律跳过）。
+        if self._blacklist_all:
+            self._add_blacklist_spans(folded, mapping, spans)
         if suspects:
             for s in suspects:
                 # 已被其他类型命中并替换的区间不再报疑似——否则会出现
@@ -895,6 +910,50 @@ class RedactionEngine:
                 bucket = self.detected.setdefault(etype, [])
                 if len(bucket) < 200:
                     bucket.append((plain, value, "manual", 1.0))
+
+    def _add_blacklist_spans(self, folded: "FoldedText", mapping,
+                             spans: List[Span]) -> None:
+        """r107：强制脱敏词库（黑名单）——在折叠文本中补上词库命中的出现。
+
+        背景：词库里的词是用户**事前**指定必脱的（与 r104 补录的「事后
+        纠错」互补）。识别器可能完全没见过这些词（如本地项目代号、
+        特定单位简称），若只靠识别则永远不会被覆盖。
+
+        语义（填缝隙，与人工补录完全一致，安全优先）：
+          * 与任一已有 span **位置重叠**的出现一律跳过——该区域已被整体
+            替换，再叠加会破坏等长写入；被覆盖的部分其实已被自动脱敏。
+          * 全部词编译成**单个**交替正则、一次 finditer 扫描（长词优先，
+            避免「张三」吃掉「张三丰」的前缀），默认空词表时本方法不进入。
+          * 命中统一记 CUSTOM（强制脱敏词），替换值经 _resolve_value 走
+            同一策略路径（pseudonym 下为通用等长遮罩）。
+          * 黑名单还在 _allowed 中优先于白名单豁免（见该方法）。
+        """
+        if self._blacklist_re is None:
+            self._blacklist_re = wordlist.build_pattern(self._blacklist_all)
+        pattern = self._blacklist_re
+        if pattern is None:
+            return
+        covered = [(s.f_start, s.f_end) for s in spans]
+        for m in pattern.finditer(folded.folded):
+            if any(not (m.end() <= cs or m.start() >= ce) for cs, ce in covered):
+                continue
+            text = folded.folded[m.start(): m.end()]
+            plain = strip_separators(text)
+            if not plain:
+                continue
+            value = self._resolve_value("CUSTOM", plain, mapping)
+            raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
+            raw_text = folded.raw[raw_s: raw_e]
+            replacement = rebuild_with_blank_pattern(raw_text, value)
+            spans.append(
+                Span(m.start(), m.end(), "CUSTOM", text, replacement,
+                     "blacklist", 1.0)
+            )
+            covered.append((m.start(), m.end()))
+            self.stats["CUSTOM"] = self.stats.get("CUSTOM", 0) + 1
+            bucket = self.detected.setdefault("CUSTOM", [])
+            if len(bucket) < 200:
+                bucket.append((plain, value, "blacklist", 1.0))
 
     def _masked(self, entity_type: str, plain: str) -> str:
         """等长遮罩：头尾保留位数按类型配置（执法证号为 0/0，整串全遮）。"""

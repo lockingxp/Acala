@@ -169,6 +169,9 @@ PAGE = r"""<!DOCTYPE html>
           </select></div>
         <div><label>执法人员姓名（逗号分隔，强制脱敏）</label><br>
           <input id="officers" type="text" placeholder="如 张伟,李洋" style="min-width:200px;"></div>
+        <div><label>强制脱敏词库（每行一个词，# 注释；优先于白名单）</label><br>
+          <textarea id="blacklist" name="blacklist" rows="3" style="min-width:240px;"
+            placeholder="每行一个词，不填即不启用；识别器漏掉的命中会被强制遮罩">__BLACKLIST_TEXT__</textarea></div>
         <div><label>映射表密码（可留空）</label><br>
           <input id="password" type="password" style="min-width:160px;"></div>
         <div><label>扫描件 OCR</label><br>
@@ -330,6 +333,7 @@ function opts(){
     face_mode: document.getElementById('faceMode').value,
     write_mapping: document.getElementById('writeMapping').checked,
     officers: document.getElementById('officers').value,
+    blacklist: document.getElementById('blacklist').value,
     password: document.getElementById('password').value,
     ocr: document.getElementById('ocr').value === 'on',
     types: Array.from(document.querySelectorAll('input[name=ptype]:checked'))
@@ -544,14 +548,30 @@ document.getElementById('rvExport').addEventListener('click', ()=>{
 
 # 实体类型复选框：默认启用项勾选，可选项（日期/金额/账号/权属证书/坐标）不勾。
 # 注入 PAGE 占位符——与桌面 GUI 的类型开关区保持一致（r61）。
+# r107：CUSTOM（强制脱敏词）不进类型复选框——它由词库驱动而非识别器，
+# 勾选/取消都不影响词库命中，放在这里会误导用户（与 GUI 类型框同口径）。
 _TYPE_CHECKBOXES = "".join(
     '<label class="tchk"><input type="checkbox" name="ptype" value="%s" %s>'
     '<span title="%s">%s</span></label>' % (
         key, "checked" if key in DEFAULT_ENABLED else "", key, label,
     )
-    for key, label in ENTITY_LABELS.items()
+    for key, label in ENTITY_LABELS.items() if key != "CUSTOM"
 )
 PAGE = PAGE.replace("__TYPE_CHECKBOXES__", _TYPE_CHECKBOXES)
+
+# r107：词库 textarea 预填当前词库文件内容（纯本地读取，离线）。
+# 文件默认不存在 → textarea 留空（=不启用），与 GUI 对话框同口径。
+from . import wordlist as _wordlist_mod
+
+try:
+    _BL_FILE = _wordlist_mod.default_path()
+    _BL_TEXT = ""
+    if os.path.isfile(_BL_FILE):
+        with open(_BL_FILE, "r", encoding="utf-8", errors="replace") as _fh:
+            _BL_TEXT = _fh.read()
+except OSError:
+    _BL_TEXT = ""
+PAGE = PAGE.replace("__BLACKLIST_TEXT__", html.escape(_BL_TEXT))
 
 # r104：复核页补录区类型下拉数据（实体类型 -> 中文标签）
 _RV_TYPES_JSON = json.dumps(list(ENTITY_LABELS.items()), ensure_ascii=False)
@@ -593,6 +613,17 @@ def _build_cfg(opts: dict) -> RedactConfig:
     if isinstance(offs, str):
         offs = [x.strip() for x in offs.split(",") if x.strip()]
     cfg.officer_names = offs
+    # r107：强制脱敏词库——表单文本按换行/逗号拆词后清洗（去注释/过短/去重）。
+    from . import wordlist
+
+    bl = opts.get("blacklist", "")
+    if isinstance(bl, str):
+        bl_words = [x.strip() for x in re.split(r"[,\n]", bl) if x.strip()]
+    elif isinstance(bl, (list, tuple)):
+        bl_words = [str(x).strip() for x in bl if str(x).strip()]
+    else:
+        bl_words = []
+    cfg.blacklist = wordlist.prepare(bl_words)
     cfg.password = opts.get("password", "")
     # 实体类型：前端勾选集合即 cfg.enabled；未提供时保持默认启用集
     types = opts.get("types")
@@ -735,7 +766,7 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
                 form[name] = ""
 
     merged = dict(opts)
-    for k in ("strategy", "ner", "pdf_mode", "officers", "password", "ocr",
+    for k in ("strategy", "ner", "pdf_mode", "officers", "blacklist", "password", "ocr",
               "detect_seals", "write_mapping", "face_mode"):
         if k in form and form[k] != "":
             merged[k] = form[k]

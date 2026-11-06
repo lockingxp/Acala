@@ -33,6 +33,10 @@ ENTITY_LABELS: Dict[str, str] = {
     "SOCIAL": "微信/QQ/社交账号",
     "PROPERTY_CERT": "权属证书编号",
     "COORD": "经纬度坐标",
+    # r107：强制脱敏词库命中的词。不进 NER 识别链（无候选来源），
+    # 只由词库匹配产生；不进类型开关区（见 GUI/WebGUI 的排除），
+    # 替换走通用等长遮罩（PseudonymGenerator._generic）。
+    "CUSTOM": "强制脱敏词",
 }
 
 # 默认启用（日期/金额默认关闭——把案情要素一起脱掉会让脱敏稿失去可用性）
@@ -89,6 +93,8 @@ MASK_KEEP: Dict[str, tuple] = {
     "ACCOUNT": (0, 0),
     "DOC_NO": (0, 0),
     "SOCIAL": (0, 0),
+    # r107：强制脱敏词一律整串遮罩（本就无假名可生成）
+    "CUSTOM": (0, 0),
 }
 
 DEFAULT_MASK_CHAR = "＊"   # 全角星号：视觉宽度接近汉字，遮罩后版式更稳
@@ -207,6 +213,14 @@ class RedactConfig:
     # 关掉它不会改变脱敏结果，只少一层「看似成功但含原文」的防线。
     verify_output: bool = True
 
+    # r107：强制脱敏词库（黑名单）。用户事前指定「必须脱敏」的词：
+    #   * 识别器漏掉的出现在 find() 末尾按填缝隙语义强制遮罩；
+    #   * 命中优先于白名单豁免（_allowed 中黑名单胜出）；
+    #   * 完全离线：词表来自本地纯文本文件或界面表单，无任何联网。
+    # 默认空 → 引擎行为零变化（默认产物逐字节不变）。GUI 从
+    # 强制脱敏词库.txt（exe/当前目录）读取，CLI 用 --blacklist-file。
+    blacklist: List[str] = field(default_factory=list)
+
     # PDF 处理模式：
     #   clean   —— 真清洗（默认）。删除原文本绘制指令 + 重绘脱敏文本，
     #               底层不留原文，矢量图形与版式保留。
@@ -294,6 +308,8 @@ def save_config_template(path: str) -> None:
         "pdf_rasterize_scan": True,
         "officer_names": [],
         "whitelist": [],
+        # r107：强制脱敏词库（默认空；GUI/ CLI 用词库文件维护）
+        "blacklist": [],
     }
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
