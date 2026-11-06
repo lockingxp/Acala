@@ -37,6 +37,14 @@ dist/_r8*.py
 dist/_r9*.py
 # r100~r102 各轮一次性脚本（测量/收口动作，不入库）
 dist/_r1*.py
+# r110 速度轮测量产物（bench json / cProfile / 调度实验，不入库）
+dist/_r110_bench_*.json
+dist/_r110_profile.*
+dist/_r110_cls_ab.py
+dist/_r110_ocr_sched.py
+dist/_r110_phase_break.py
+dist/_r110_intra_det.py
+dist/_r110_rec_ab.py
 # r100 OCR 测评独立环境：wheel 解包 + 依赖 + 结果（不进交付包、不入库）
 dist/_r100_ocr_eval/
 # r101 GLiNER 测评独立环境：venv(torch+transformers，约 935MB) + 脚本 + 结果（不进交付包、不入库）

@@ -3951,6 +3951,71 @@ def test_about_and_strategy() -> None:
     app.processEvents()
 
 
+def test_r110_adaptive_workers() -> None:
+    """r110：机器自适应文件级并发（不再对所有机器一律封顶 3）。
+
+    守护三条：① 4 核及以下档与 r66 起口径逐字一致（本机基线 = 默认产物逐字节
+    不变红线的档）；② 多核档按内存 8/12 封顶；③ 用户显式 max_workers 仍生效。
+    """
+    print("\n=== 42. 机器自适应并发（r110）===")
+    import os as _os
+    from redact import pipeline as _pipe
+
+    real_cpu = _os.cpu_count
+    base = _pipe._default_workers()
+    check("本机基线档（≤4 核 → min(cpu,3)）与历史口径一致",
+          base == min(real_cpu() or 1, 3) and base <= 3, f"workers={base}")
+    try:
+        for fake, expect in ((2, 2), (4, 3)):
+            _os.cpu_count = lambda: fake
+            check(f"假 {fake} 核 → 小核档 {expect}",
+                  _pipe._default_workers() == expect)
+        _os.cpu_count = lambda: 16
+        w16 = _pipe._default_workers()
+        check("假 16 核 → 大核档封顶 8（本机内存 ≤16GB 归档）", w16 == 8, f"workers={w16}")
+        _os.cpu_count = lambda: 64
+        check("假 64 核 → 仍受档封顶（≤16GB 档为 8）",
+              _pipe._default_workers() == 8)
+    finally:
+        _os.cpu_count = real_cpu
+    # 源码级断言：run() 的默认走 _default_workers、显式值不被覆盖
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "redact", "pipeline.py"), encoding="utf-8") as fh:
+        src = fh.read()
+    check("run 默认 worker 走 _default_workers()",
+          "_default_workers()" in src and "min(os.cpu_count() or 1, 3)" not in src)
+    # 集成层：显式 max_workers=1 走串行且结果正确
+    import shutil
+    import tempfile
+    from redact.config import RedactConfig
+    tmp = tempfile.mkdtemp(prefix="r110w_")
+    try:
+        p1 = os.path.join(tmp, "a.txt")
+        p2 = os.path.join(tmp, "b.txt")
+        with open(p1, "w", encoding="utf-8") as fh:
+            fh.write("当事人张伟，电话13800138000。\n")
+        with open(p2, "w", encoding="utf-8") as fh:
+            fh.write("另一份：李四 13900139000。\n")
+        cfg = RedactConfig()
+        rep = _pipe.run([tmp], cfg, log=lambda m: None, max_workers=1)
+        ok_files = sum(1 for r in rep.results if r.ok)
+        total_rep = rep.replaced_total
+        check("max_workers=1 串行两文件全部成功", ok_files == 2, f"ok={ok_files}")
+        check("串行替换数正确（≥3）", total_rep >= 3, f"replaced={total_rep}")
+        out_root = os.path.join(os.path.dirname(tmp),
+                                os.path.basename(tmp) + "_脱敏")
+        outs = [p for p in _os.listdir(out_root) if p.endswith(".txt")]
+        check("串行产物已落盘到镜像输出根", bool(outs), f"files={outs}")
+        if outs:
+            with open(os.path.join(out_root, outs[0]), encoding="utf-8") as fh:
+                after = fh.read()
+            check("串行产物已脱敏",
+                  "13800138000" not in after and "13900139000" not in after
+                  and "张伟" not in after)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -4001,6 +4066,7 @@ def main() -> int:
     test_blacklist_wordlist()
     test_r109_gui_wordlist_ui()
     test_about_and_strategy()
+    test_r110_adaptive_workers()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
