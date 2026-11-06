@@ -23,8 +23,10 @@ from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -36,14 +38,17 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -189,6 +194,8 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._build_restore_tab(), "还原")
         tabs.addTab(self._build_audit_tab(), "审计（r77）")
         tabs.addTab(self._build_review_tab(), "复核（r102）")
+        # r107：关于页（作者 / 版权 / README / 更新记录），放最后。
+        tabs.addTab(self._build_about_tab(), "关于")
         self.setCentralWidget(tabs)
 
     # ------------------------------------------------------------ 脱敏页
@@ -347,41 +354,60 @@ class MainWindow(QMainWindow):
         self.setFocus(Qt.OtherFocusReason)
 
     def _build_strategy_box(self) -> QGroupBox:
-        """脱敏策略（r90 重排）。
+        """脱敏策略（r107：下拉改平铺单选）。
 
-        遮罩字符只在「等长遮罩」策略下生效 → 联动启用/禁用，
+        原 QComboBox 只显示一行，其余三个选项被藏在折叠列表里（用户反馈
+        不知道还有「公示隐名」等选项）；改为平铺单选按钮后四个策略一次
+        可见、点选即切。遮罩字符只在「等长遮罩」下生效 → 联动禁用，
         避免用户看到永远不生效的输入框。
         """
         g = QGroupBox("脱敏策略")
         f = QFormLayout(g)
-        self.cb_strategy = QComboBox()
-        self.cb_strategy.addItem("假名替换（全案一致，可还原）", "pseudonym")
-        self.cb_strategy.addItem("等长遮罩（保留版式，不可还原）", "mask")
-        self.cb_strategy.addItem("按类型分别配置", "per_type")
-        # r92：公示隐名（保留姓氏 + 某）。默认仍是 pseudonym，绝不改默认。
-        self.cb_strategy.addItem("公示隐名（保留姓氏＋某，不可还原）", "surname")
-        self.cb_strategy.setToolTip(
+        self._strategy_data = {}
+        self._strategy_buttons = QButtonGroup(self)
+        self._strategy_buttons.setExclusive(True)
+        for label, data in (
+            ("假名替换（全案一致，可还原）", "pseudonym"),
+            ("等长遮罩（保留版式，不可还原）", "mask"),
+            ("按类型分别配置", "per_type"),
+            # r92：公示隐名（保留姓氏 + 某）。默认仍是 pseudonym，绝不改默认。
+            ("公示隐名（保留姓氏＋某，不可还原）", "surname"),
+        ):
+            rb = QRadioButton(label)
+            if data == "pseudonym":
+                rb.setChecked(True)
+            self._strategy_data[rb] = data
+            self._strategy_buttons.addButton(rb)
+            f.addRow(rb)
+        g.setToolTip(
             "假名替换＝去标识化，可凭映射表还原；等长遮罩不可逆但未做匿名化评价；"
             "公示隐名＝保留姓氏、其余逐字替换为「某」，同姓不同名会合并，不可还原。\n"
             "三者都不是《个人信息保护法》意义上的匿名化，对外公示前须人工复核，"
             "并另行处理肖像与印章。")
         self.ed_mask_char = QLineEdit("＊")
         self.ed_mask_char.setMaximumWidth(60)
-        # r90：策略与遮罩字符同一行横排（原先上下两行 → 省一行高度）
-        row_strategy = QHBoxLayout()
-        row_strategy.addWidget(self.cb_strategy, 1)
-        row_strategy.addWidget(QLabel("遮罩字符："))
-        row_strategy.addWidget(self.ed_mask_char)
-        f.addRow(row_strategy)
+        # r90 起：遮罩字符单独一行（策略平铺后不再与下拉挤同一行）
+        row_mask = QHBoxLayout()
+        row_mask.addWidget(QLabel("遮罩字符："))
+        row_mask.addWidget(self.ed_mask_char)
+        row_mask.addStretch(1)
+        f.addRow(row_mask)
         # 联动：非 mask 策略时禁用遮罩字符输入
-        self.cb_strategy.currentIndexChanged.connect(self._sync_mask_enabled)
+        self._strategy_buttons.buttonToggled.connect(self._sync_mask_enabled)
         self._sync_mask_enabled()
         return g
 
-    def _sync_mask_enabled(self) -> None:
+    def _strategy_value(self) -> str:
+        """当前选中的脱敏策略（r107：平铺单选按钮组的取值，默认兜底假名）。"""
+        btn = self._strategy_buttons.checkedButton()
+        if btn is None:
+            return "pseudonym"
+        return self._strategy_data.get(btn, "pseudonym")
+
+    def _sync_mask_enabled(self, *args) -> None:
         """仅「等长遮罩」策略下允许编辑遮罩字符（r90）。"""
         try:
-            is_mask = self.cb_strategy.currentData() == "mask"
+            is_mask = self._strategy_value() == "mask"
         except Exception:
             is_mask = False
         self.ed_mask_char.setEnabled(is_mask)
@@ -517,11 +543,20 @@ class MainWindow(QMainWindow):
         self.ed_whitelist = QLineEdit()
         self.ed_whitelist.setPlaceholderText("例：烟台市农业农村局")
         # r90：执法人员与白名单同一行（原先上下两行 → 省一行高度）
+        # r107：行尾追加「强制脱敏词库」按钮（对话框编辑，不加表单行，
+        # 保 r90 零滚动布局不变）。
         row_ner = QHBoxLayout()
         row_ner.addWidget(QLabel("执法人员："))
         row_ner.addWidget(self.ed_officers, 1)
         row_ner.addWidget(QLabel("白名单："))
         row_ner.addWidget(self.ed_whitelist, 1)
+        self.btn_blacklist = QPushButton("强制脱敏词库…")
+        self.btn_blacklist.setToolTip(
+            "维护「必须脱敏」的词（本地纯文本文件，离线）。\n"
+            "识别器漏掉的词会被强制遮罩；命中优先于白名单豁免。\n"
+            "默认不提供词库文件，留空即不启用。")
+        self.btn_blacklist.clicked.connect(self._open_blacklist)
+        row_ner.addWidget(self.btn_blacklist)
         f.addRow(row_ner)
         # r93：新开关塞进原本「映射表密码」那一行，表单行数不变，
         # r90 的零滚动布局（配置区 376px / 视口 389px）不受影响。
@@ -589,8 +624,12 @@ class MainWindow(QMainWindow):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(2)
         # r90：6 列（整行宽度下 22 项 = 4 行；半栏 3 列需 8 行会被裁）
+        # r107：CUSTOM（强制脱敏词）不进类型开关——它由词库驱动而非识别器，
+        # 勾选/取消都不影响词库命中，放这里会误导用户。
         cols = 6
         for i, (type_key, label) in enumerate(ENTITY_LABELS.items()):
+            if type_key == "CUSTOM":
+                continue
             ck = QCheckBox(label)
             ck.setChecked(type_key in DEFAULT_ENABLED)
             ck.setToolTip(type_key)
@@ -1138,6 +1177,47 @@ class MainWindow(QMainWindow):
         self.review_log.append(tb)
         QMessageBox.critical(self, "出错", "导出复核稿异常，详见日志。")
 
+    # ------------------------------------------------------------ 关于页（r107）
+
+    def _build_about_tab(self) -> QWidget:
+        """关于：作者 / 版权声明 / README / 更新记录，全部本地离线内容。
+
+        文档由 redact.about 提供：源码模式读工程根文件，目录版 / exe
+        回退到打包时内嵌进 about.py 的副本（_pack_patch.py 自动刷新）。
+        """
+        from . import about as _about
+
+        w = QWidget()
+        root = QVBoxLayout(w)
+        root.setContentsMargins(14, 12, 14, 12)
+
+        head = QLabel(_about.summary_text(_PKG_VERSION))
+        head.setStyleSheet("font-size:13px;")
+        head.setWordWrap(True)
+        root.addWidget(head)
+
+        root.addSpacing(6)
+
+        tabs = QTabWidget()
+        tabs.addTab(self._doc_browser(_about.readme_text()), "说明（README）")
+        tabs.addTab(self._doc_browser(_about.whatsnew_text()), "更新记录")
+        root.addWidget(tabs, 1)
+        return w
+
+    @staticmethod
+    def _doc_browser(text: str) -> QTextBrowser:
+        """只读文档视图：按 Markdown 渲染（表格 / 列表 / 代码块），纯文本兜底。"""
+        tb = QTextBrowser()
+        tb.setOpenExternalLinks(True)
+        try:
+            tb.setMarkdown(text)
+        except Exception:
+            tb.setPlainText(text)
+        # setMarkdown 对空内容不报错但无意义，统一兜底为纯文本
+        if not tb.toPlainText().strip():
+            tb.setPlainText(text)
+        return tb
+
     # ------------------------------------------------------------ 槽函数
 
     def _sync_page_progress_visible(self) -> None:
@@ -1190,6 +1270,58 @@ class MainWindow(QMainWindow):
         if p:
             self.ed_restore_map.setText(p)
 
+    def _open_blacklist(self) -> None:
+        """r107：强制脱敏词库（黑名单）维护对话框。
+
+        词库存为本地纯文本文件（exe 同级 / 当前目录的 强制脱敏词库.txt），
+        跨批次持久生效；保存失败（如目录只读）弹明确警告，不静默丢词。
+        """
+        from . import wordlist
+
+        path = wordlist.default_path()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("强制脱敏词库（黑名单）")
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "每行一个词，# 开头为注释，空行忽略。文件：\n%s\n"
+            "按原样匹配（区分大小写与全/半角），允许字间 0~1 个空白/连字符；\n"
+            "去分隔符后不足 2 字符的词自动忽略。识别器漏掉的命中会被强制\n"
+            "遮罩，且优先于白名单豁免；与已识别区间重叠的出现按已替换处理。" % path)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(hint)
+        te = QPlainTextEdit()
+        te.setMinimumWidth(420)
+        te.setMinimumHeight(220)
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    te.setPlainText(fh.read())
+        except OSError:
+            pass
+        v.addWidget(te)
+        bb = QHBoxLayout()
+        save = QPushButton("保存并关闭")
+        cancel = QPushButton("取消")
+        bb.addStretch(1)
+        bb.addWidget(save)
+        bb.addWidget(cancel)
+        v.addLayout(bb)
+        save.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() == QDialog.Accepted:
+            words = wordlist.prepare(wordlist.parse_lines(te.toPlainText().splitlines()))
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    if words:
+                        fh.write("\n".join(words) + "\n")
+                    else:
+                        fh.write("")
+                self._log(f"强制脱敏词库已保存：{path}（{len(words)} 个生效词）")
+            except OSError as exc:
+                QMessageBox.warning(self, "词库保存失败",
+                                    f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
+
     def _log(self, msg: str) -> None:
         self.log.append(msg)
 
@@ -1197,7 +1329,7 @@ class MainWindow(QMainWindow):
 
     def _config_from_ui(self) -> RedactConfig:
         cfg = RedactConfig()
-        cfg.strategy = self.cb_strategy.currentData() or "pseudonym"
+        cfg.strategy = self._strategy_value()
         cfg.mask_char = (self.ed_mask_char.text() or "＊").strip()[:1] or "＊"
         cfg.recursive = self.ck_recursive.isChecked()
         cfg.use_ocr = self.ck_ocr.isChecked()
@@ -1247,6 +1379,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "请先拖入或选择要脱敏的文件/文件夹")
             return
         cfg = self._config_from_ui()
+        # r107：从词库文件加载强制脱敏词（对话框维护的持久文件；默认无文件=空）。
+        try:
+            from . import wordlist
+
+            cfg.blacklist = wordlist.load(wordlist.default_path())
+        except OSError as exc:
+            self._log(f"强制脱敏词库读取失败，已按空词库继续：{exc}")
         self.btn_run.setEnabled(False)
         self.btn_cancel.setEnabled(True)
         self.log.clear()

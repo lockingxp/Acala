@@ -81,6 +81,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--officers", default="",
                    help="执法人员姓名，逗号分隔；这些姓名在任何位置都强制脱敏")
     r.add_argument("--whitelist", default="", help="白名单词，逗号分隔，不脱敏")
+    r.add_argument("--blacklist", default="",
+                   help="强制脱敏词（黑名单），逗号分隔；命中强制脱敏并优先于白名单")
+    r.add_argument("--blacklist-file", default="",
+                   help="强制脱敏词库文件（UTF-8，每行一个词，# 注释）；与 --blacklist 合并生效")
     r.add_argument("--no-verify-output", action="store_true",
                    help="关闭产物残留自检（默认开启：写盘后重新抽文本核对原文是否残留）")
     r.add_argument("--write-mapping", action="store_true",
@@ -205,6 +209,16 @@ def _run_redact(args) -> int:
     cfg.verify_output = not args.no_verify_output
     cfg.officer_names = [x.strip() for x in args.officers.split(",") if x.strip()]
     cfg.whitelist = [x.strip() for x in args.whitelist.split(",") if x.strip()]
+    # r107：强制脱敏词库——文件优先，再并入逗号分隔的 --blacklist。
+    # 文件不可读时 wordlist.load 返回空表（不在此抛异常，让脱敏继续）。
+    bl = []
+    if getattr(args, "blacklist_file", ""):
+        from . import wordlist
+
+        bl = wordlist.load(args.blacklist_file)
+    if getattr(args, "blacklist", ""):
+        bl = bl + [x.strip() for x in args.blacklist.split(",") if x.strip()]
+    cfg.blacklist = bl
     cfg.password = args.password
 
     # 执法证号：无论怎么配，尾部一律不保留
