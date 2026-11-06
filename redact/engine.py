@@ -33,6 +33,7 @@ from .dictionary import (
 )
 from .textnorm import (
     FoldedText,
+    cn_digits_to_arabic,
     is_blank,
     rebuild_with_blank_pattern,
     strip_separators,
@@ -454,6 +455,8 @@ def _reclassify_structured(text: str) -> Optional[str]:
     plain = strip_separators(text)
     if not plain:
         return None
+    # r113：中文数字（一三八…）归一为 ASCII 再做结构校验
+    plain = cn_digits_to_arabic(plain)
     # 身份证：18 位（17 数字 + 校验位），GB11643 全格式 + 校验位
     if len(plain) == 18 and re.fullmatch(r"[\dXx]{18}", plain) \
             and rules.is_valid_id_card(plain):
@@ -472,6 +475,13 @@ def _reclassify_structured(text: str) -> Optional[str]:
 _STRONG_STRUCTURED_TYPES = frozenset({
     "ID_CARD", "USCC", "PHONE", "EMAIL", "BANK_CARD", "ACCOUNT",
     "PLATE", "CASE_NO", "PASSPORT", "OFFICER_ID", "URL", "IP_ADDR", "DOC_NO",
+})
+
+# r113：数字类实体——命中串可能用中文数字（一三八〇〇…）书写，
+# 统一在入口归一为 ASCII，使位数校验/假名生成/映射 key 与 ASCII 写法
+# 完全一致（同一手机号的「一三八〇〇…」与「13800…」归同一条映射）。
+_NUMERIC_TYPES = frozenset({
+    "PHONE", "BANK_CARD", "ACCOUNT", "OFFICER_ID", "ID_CARD", "USCC",
 })
 
 # 上下文置信度增强（r58，借鉴 Presidio ContextAwareEnhancer 思路）：
@@ -703,7 +713,8 @@ class RedactionEngine:
                 return False
         # 过短的数字串不脱敏（避免把"2026年"里的年份、序号误伤）
         if entity_type in ("PHONE", "BANK_CARD", "ACCOUNT", "OFFICER_ID", "ID_CARD", "USCC"):
-            digits = re.sub(r"\D", "", plain)
+            # r113：中文数字（一三八…）计位——纯人名/白名单路径不受影响
+            digits = re.sub(r"\D", "", cn_digits_to_arabic(plain))
             # 身份证纯数字，位数不足即拒；统一社会信用代码含字母，须按总长判断
             if entity_type == "ID_CARD" and len(digits) < 15:
                 return False
@@ -801,6 +812,10 @@ class RedactionEngine:
         for c in cands:
             text = folded.folded[c.start: c.end]
             plain = strip_separators(text)
+            if c.type in _NUMERIC_TYPES:
+                # r113：中文数字电话（一三八〇〇…）归一为 ASCII 再走
+                # 假名/映射/位数校验——两种写法归同一映射键
+                plain = cn_digits_to_arabic(plain)
             value = self._resolve_value(c.type, plain, mapping)
             # 注意：替换串要按 **原始文本** 的空白模式重建。
             # folded 里的 SEP 只是占位符，直接拿它当空白写回会把哨兵字符写进文件。
