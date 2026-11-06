@@ -745,6 +745,45 @@ class _ThreadSafeEngine:
         return self._engine.suspect
 
 
+def _default_workers() -> int:
+    """默认文件级并发数（r110 起按机器分档，不再对所有机器一律封顶 3）。
+
+    ・4 核及以下：``min(cpu, 3)``——与 r66 起的口径**逐字不变**（4 核机上 W=3 为
+      实测最优；W=4 因 GIL 争用 + ORT 超订反而 26s→52s）。本档同时是默认产物
+      逐字节不变红线的基线档：``_apply_ort_thread_tuning`` 的 intra = cpu//workers
+      在此档与历史完全一致（4//3 = 1）。
+    ・更多核：OCR 推理（onnxruntime）释放 GIL，文件级并行是多核机器上的主要
+      吞吐杠杆；按物理内存分档 8 / 12 封顶，为在途文档树与并发 OCR 会话留出
+      内存余量。Windows 用 GlobalMemoryStatusEx 探测，探测失败按 16GB 归档。
+    用户仍可用 ``max_workers`` 显式覆盖（含传 1 走纯串行）。
+    """
+    cpu = os.cpu_count() or 1
+    if cpu <= 4:
+        return min(cpu, 3)
+    total_gb = 16.0
+    try:
+        import ctypes
+
+        class _MEMSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        stat = _MEMSTATUSEX()
+        stat.dwLength = ctypes.sizeof(stat)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+        total_gb = stat.ullTotalPhys / (2**30)
+    except Exception:
+        pass
+    return min(cpu, 8 if total_gb <= 16 else 12)
+
+
 def _apply_ort_thread_tuning(workers: int) -> None:
     """限制 ORT 单会话 intra-op 线程，避免并行 OCR 抢占全部 CPU 反而变慢。
 
@@ -889,10 +928,10 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         # 文件级并行：同一输出根下的文件共享映射表，需保证「同原文->同假名」。
         # 检测是纯函数、不依赖映射状态，故 spans 与并行无关；仅 engine.find 写
         # 共享状态，用 _ThreadSafeEngine 串行化 find，OCR 在锁外真正并行。
-        # 默认并发上限 3：实测 4 核机上 W=4 会因 GIL 争用（栅格化/规则是 GIL 密集）
-        # 与 ORT 超订反而变慢（26s→52s）；W=3 为实测最优且稳定。更大机器也按 3 封顶，
-        # 安全优先；用户可显式传 max_workers 自行权衡。
-        workers = max_workers if max_workers is not None else min(os.cpu_count() or 1, 3)
+        # 默认并发上限按机器分档（r110）：4 核机 min(cpu,3) 与历史口径逐字一致
+        # （此为默认产物逐字节不变红线的基线档）；更多核按内存 8/12 封顶——OCR
+        # 推理释放 GIL，文件级并行是多核吞吐杠杆。用户可显式传 max_workers 覆盖。
+        workers = max_workers if max_workers is not None else _default_workers()
         parallel = workers > 1 and len(items) > 1
         if parallel:
             _apply_ort_thread_tuning(workers)
