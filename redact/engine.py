@@ -35,6 +35,7 @@ from .textnorm import (
     FoldedText,
     cn_digits_to_arabic,
     is_blank,
+    reapply_thousands,
     rebuild_with_blank_pattern,
     strip_separators,
 )
@@ -94,6 +95,16 @@ class Candidate:
 _CASE_FAKE_CHARS = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
 # 案号骨架虚词（号/字/第）零辨别力、决定文体可读性，保留不换。
 _CASE_KEEP = frozenset("号字第")
+
+# 月份天数表（非闰年；闰年在 _days_in_month 内单独判）
+_MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+def _days_in_month(year: int, month: int) -> int:
+    """该月真实天数（含闰年二月），month 为 1-12。"""
+    if month == 2 and (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
+        return 29
+    return _MONTH_DAYS[month - 1]
 
 
 class PseudonymGenerator:
@@ -419,8 +430,31 @@ class PseudonymGenerator:
         return _mask_structure_plain(plain)
 
     def _date(self, plain: str, seq: int) -> str:
-        """日期：保持 年/月/日 结构，数字位替换。"""
-        return re.sub(r"\d", lambda m: str((int(m.group(0)) + 3 + seq) % 10), plain)
+        """日期：保持 年/月/日 结构与其余分隔符，数字位替换。
+
+        r117：旧版逐位替换会产生 56月75日 这类**不存在**的日历日期，
+        产物是坏数据。改为生成真实存在的日期：解析年/月/日（兼容
+        ``2026年5月12日`` 与 ``2025-11-01`` 两种分隔），年/月/日各自
+        在合法范围内做确定性漂移，并保持各字段**原位数**（年 4 位、
+        月日 1-2 位）以维持整体等长。解析失败（非日期形态）时回退
+        逐位替换，保证任何输入都有输出。
+        """
+        m = re.match(r"^(\d{4})\s*(\D{1,2})\s*(\d{1,2})\s*(\D{1,2})\s*(\d{1,2})(日?)$", plain)
+        if m is None:
+            return re.sub(r"\d", lambda c: str((int(c.group(0)) + 3 + seq) % 10), plain)
+        y, sep1, mo, sep2, d, tail = (
+            int(m.group(1)), m.group(2), int(m.group(3)),
+            m.group(4), int(m.group(5)), m.group(6),
+        )
+        # 年：在 [1920, 2099] 内确定性漂移，保持 4 位
+        y2 = 1920 + (y - 1920 + seq * 37 + 5) % 180
+        # 月：1-12 内漂移，保持原位数（原 1 位则限 1-9，避免补零变长）
+        mo2 = (mo - 1 + seq * 5 + 2) % min(12, 10 ** len(m.group(3)) - 1) + 1
+        # 日：与年月联动取该月真实天数上限，1..maxd 内漂移；
+        # 同样按原位数限界（「8」→「26」合法，「8」→「17」则变长）
+        maxd = min(_days_in_month(y2, mo2), 10 ** len(m.group(5)) - 1)
+        d2 = (d - 1 + seq * 11 + 7) % maxd + 1
+        return f"{y2:04d}{sep1}{mo2:0{len(m.group(3))}d}{sep2}{d2:0{len(m.group(5))}d}{tail}"
 
     def _amount(self, plain: str, seq: int) -> str:
         """金额：保持格式（货币符号、千分位、单位），数字位替换。"""
@@ -817,11 +851,20 @@ class RedactionEngine:
                 # 假名/映射/位数校验——两种写法归同一映射键
                 plain = cn_digits_to_arabic(plain)
             value = self._resolve_value(c.type, plain, mapping)
-            # 注意：替换串要按 **原始文本** 的空白模式重建。
-            # folded 里的 SEP 只是占位符，直接拿它当空白写回会把哨兵字符写进文件。
+            # r117：金额跨写法归一映射键后，假名的千分位书写形态可能与
+            # 当前原文不一致。先把原文与假名的逗号都临时剥离、按空白
+            # 模式对齐，再按原文逗号位置插回，避免「34,567.8 9」错位串。
             raw_s, raw_e = folded.to_raw_span(c.start, c.end)
             raw_text = folded.raw[raw_s: raw_e]
-            replacement = rebuild_with_blank_pattern(raw_text, value)
+            if c.type == "AMOUNT":
+                skeleton = raw_text.replace(",", "")
+                aligned = rebuild_with_blank_pattern(
+                    skeleton, value.replace(",", ""))
+                replacement = reapply_thousands(raw_text, aligned)
+            else:
+                # 注意：替换串要按 **原始文本** 的空白模式重建。
+                # folded 里的 SEP 只是占位符，直接拿它当空白写回会把哨兵字符写进文件。
+                replacement = rebuild_with_blank_pattern(raw_text, value)
             spans.append(
                 Span(c.start, c.end, c.type, text, replacement, c.source, c.score)
             )
