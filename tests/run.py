@@ -4306,6 +4306,139 @@ def test_r115_watermark_filter() -> None:
           f"texts={texts} dropped={_ocr.watermark_dropped()}")
 
 
+def test_r117_amount_and_dates() -> None:
+    """r117：金额/日期脱敏强化。
+
+    四件事：
+      ① _date 生成真实合法日历日期（旧版逐位漂移会产 9758年89月89日）；
+      ② RE_AMOUNT 连写金额整段匹配（旧版把 12345.67 拆成 123+45.67）；
+      ③ 千分位/连写两种写法归同一映射键、同一假名、各自书写形态自洽；
+      ④ 点分隔多段数字（损坏日期/IP/版本号）不被 RE_AMOUNT 误匹配；
+      ⑤ xlsx 数值单元格（日期/货币样式）受开关控制识别（需 openpyxl，
+         不可用时跳过）。
+    """
+    import calendar
+    import datetime as _dt
+
+    print("\n=== 46. 金额/日期脱敏强化（r117）===")
+    from redact.engine import PseudonymGenerator
+    from redact.rules import RE_AMOUNT, RE_IP
+    from redact.textnorm import FoldedText, normalize_for_key, reapply_thousands
+    from redact.config import DEFAULT_ENABLED, RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+
+    gen = PseudonymGenerator.__new__(PseudonymGenerator)
+
+    # ① 合法日期
+    for txt in ("2026年5月12日", "2025-11-01", "2024年2月29日", "2025/3/8"):
+        out = gen._date(txt, 3)
+        import re as _re
+
+        mm = _re.match(r"^(\d{4})\D(\d{1,2})\D(\d{1,2})", out)
+        ok = mm is not None and len(out) == len(txt) and (
+            1 <= int(mm.group(2)) <= 12
+            and 1 <= int(mm.group(3)) <= calendar.monthrange(
+                int(mm.group(1)), int(mm.group(2)))[1])
+        check(f"_date 合法日期 {txt} -> {out}", ok)
+
+    # ② RE_AMOUNT 连写整段匹配
+    for txt, exp in (("12345.67", "12345.67"), ("12345.67元", "12345.67元"),
+                     ("12,345.67", "12,345.67"), ("500元", "500元")):
+        m = RE_AMOUNT.search(txt)
+        check(f"RE_AMOUNT 整段匹配 {txt}", m is not None and m.group(0) == exp)
+
+    # ③ 跨写法映射一致
+    cfg = RedactConfig()
+    cfg.enabled = DEFAULT_ENABLED + ["AMOUNT"]
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+    ms = MappingStore(tempfile.mkdtemp(prefix="r117t_") + "/m.map")
+    got = []
+    for doc in ("罚款 12,345.67 元", "又罚 12345.67 元"):
+        ft = FoldedText(doc)
+        for sp in eng.find(ft, ms):
+            got.append((doc, sp.replacement))
+    check("跨写法归同一假名", len(got) == 2 and got[0][1].replace(",", "") == got[1][1].replace(",", ""),
+          f"got={got}")
+    check("千分位归一键", normalize_for_key("12,345.67元") == normalize_for_key("12345.67元"))
+    check("各自书写形态自洽",
+          "," in got[0][1] and "," not in got[1][1], f"got={got}")
+    check("映射条目唯一", sum(1 for k in ms.entries if k[0] == "AMOUNT") == 1)
+    # 等长
+    oklen = True
+    ms2 = MappingStore(tempfile.mkdtemp(prefix="r117t2_") + "/m.map")
+    for doc in ("罚款 12,345.67 元", "又罚 12345.67 元", "三罚 1,234,567.89"):
+        ft = FoldedText(doc)
+        for sp in eng.find(ft, ms2):
+            rs, re_ = ft.to_raw_span(sp.f_start, sp.f_end)
+            oklen &= len(ft.raw[rs:re_]) == len(sp.replacement)
+    check("金额替换等长", oklen)
+
+    # ④ 点分隔多段数字不误匹配
+    for txt in ("9758.89.89", "1.2.3.4", "192.168.1.100"):
+        check(f"点分隔不误匹配 {txt}", RE_AMOUNT.search(txt) is None)
+    check("IP 仍识别", RE_IP.search("192.168.1.100") is not None)
+
+    # ⑤ xlsx 数值单元格（需 openpyxl 构造夹具）
+    try:
+        import openpyxl
+    except ImportError:
+        openpyxl = None
+        print("  [SKIP] openpyxl 不可用，跳过数值单元格测试")
+    if openpyxl is not None:
+        import os as _os
+        import zipfile as _zf
+        from lxml import etree as _etree
+
+        from redact.formats import xlsx_handler
+        from redact.formats.xlsx_handler import S as _S
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws["A1"] = "罚款金额"
+        ws["B1"] = 12345.67
+        ws["B1"].number_format = "¥#,##0.00"
+        ws["A2"] = "处罚日期"
+        ws["B2"] = _dt.date(2026, 5, 12)
+        ws["B2"].number_format = "yyyy-mm-dd"
+        ws["A3"] = "案件数量"
+        ws["B3"] = 42
+        src = _os.path.join(tempfile.mkdtemp(prefix="r117x_"), "n.xlsx")
+        wb.save(src)
+
+        def _run(extra):
+            tmpd = tempfile.mkdtemp(prefix="r117x_")
+            dst = _os.path.join(tmpd, "out.xlsx")
+            c2 = RedactConfig()
+            c2.enabled = DEFAULT_ENABLED + extra
+            e2 = RedactionEngine(c2, logger=lambda m: None)
+            m2 = MappingStore(_os.path.join(tmpd, "m.map"))
+            n2 = xlsx_handler.redact_xlsx(src, dst, e2, m2, c2)
+            with _zf.ZipFile(dst) as z:
+                sh = z.read("xl/worksheets/sheet1.xml")
+            root = _etree.fromstring(sh)
+            vals = {}
+            for cEl in root.iter("{%s}c" % _S):
+                vEl = cEl.find("{%s}v" % _S)
+                if vEl is not None and (vEl.text or "").strip():
+                    vals[cEl.get("r")] = vEl.text
+            return n2, vals
+
+        n0, v0 = _run([])
+        check("默认配置数值单元格零作用", v0.get("B1") == "12345.67" and v0.get("B2") == "46154",
+              f"v={v0}")
+        n1, v1 = _run(["AMOUNT"])
+        check("金额数值单元格识别", v1.get("B1") != "12345.67", f"v={v1}")
+        check("日期数值零作用（DATE 未开）", v1.get("B2") == "46154", f"v={v1}")
+        n2, v2 = _run(["DATE"])
+        d2 = _dt.date(1899, 12, 30) + _dt.timedelta(days=int(v2.get("B2", "0") or 0))
+        check("日期数值单元格识别", v2.get("B2") != "46154"
+              and 1900 <= d2.year <= 2100, f"v={v2} -> {d2}")
+        # 零假名残留
+        nums = [v for k, v in v2.items() if k in ("B1", "B3")]
+        check("普通计数数值不动", "42" in nums, f"nums={nums}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -4360,6 +4493,7 @@ def main() -> int:
     test_r111_pdf_threadsafe_cancel()
     test_r113_unicode_hardening()
     test_r115_watermark_filter()
+    test_r117_amount_and_dates()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

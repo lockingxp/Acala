@@ -295,11 +295,84 @@ def strip_separators(text: str) -> str:
     return _SEPARATOR_RE.sub("", text)
 
 
+# r117：千分位逗号归一——仅「数字,三位数字」模式。
+# 金额的两种写法（12,345.67 / 12345.67）指同一实体，映射键需要归一，
+# 否则跨文件/跨写法会生成两个假名，报告与复核台口径分裂。
+# 只处理 \d,\d{3} 模式：中文逗号与「你好,世界」这类文本不受影响。
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}\b)")
+
+
 def normalize_for_key(text: str) -> str:
     """映射表用的归一化：去空白/分隔符 + 全角转半角 + 大写。
 
     性能：全角转半角走 C 层 translate 表（_HALFWIDTH_TABLE 与 _halfwidth
     的映射完全一致），替代逐字符 Python 函数调用——每个映射条目都会
     调用本函数，一篇文档累计数千次。
+
+    r117：另做千分位逗号归一（12,345.67 -> 12345.67），让金额两种写法
+    归同一映射键。电话/身份证/人名等现有实体文本不含逗号，零影响。
     """
-    return strip_separators(text).translate(_HALFWIDTH_TABLE).upper()
+    s = strip_separators(text).translate(_HALFWIDTH_TABLE)
+    if "," in s:
+        s = _THOUSANDS_COMMA_RE.sub("", s)
+    return s.upper()
+
+
+def reapply_thousands(original: str, value: str) -> str:
+    """r117：按原文的千分位逗号模式重建金额假名的数字分段。
+
+    场景：金额两种写法（12,345.67 / 12345.67）归一映射键后，假名只在
+    **首次命中的书写形态**上生成。若首次带逗号而当前原文不带（或反之），
+    机械字符对齐会写出「34,567.8 9」这类错位串。本函数把原文与假名都
+    折成「纯数字串 + 各自的非数字字符」，数字部分等长时**按原文的逗号
+    位置**重新分段假名，使两种写法各自显示自洽、且互不为同一字符串。
+
+    非金额或数字结构不等长时原样返回 value。
+    """
+    if not original or not value:
+        return value
+    o_digits = "".join(c for c in original if c.isdigit() or c == ".")
+    v_digits = "".join(c for c in value if c.isdigit() or c == ".")
+    if not o_digits or not v_digits or len(o_digits) != len(v_digits):
+        return value   # 数字结构不一致（位数/小数点不同），不强行重排
+    # 原文里数字字符后是否跟逗号（千分位模式）
+    pattern = []
+    for i, ch in enumerate(original):
+        if ch.isdigit() or ch == ".":
+            nxt_ch = original[i + 1] if i + 1 < len(original) else ""
+            pattern.append(nxt_ch == ",")
+    if not any(pattern):
+        return value   # 原文无千分位
+    # 把 value 数字字符按 pattern 插入逗号，非数字字符按原位保留
+    out: list = []
+    di = 0
+    for ch in value:
+        if ch.isdigit() or ch == ".":
+            out.append(v_digits[di] if di < len(v_digits) else ch)
+            if di < len(pattern) and pattern[di]:
+                out.append(",")
+            di += 1
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+"""
+文本折叠（whitespace folding）—— 本工具识别能力的核心。
+
+解决问题：
+    "张  伟"  / "张 伟" / "张　伟"（全角空格）/ "张\t伟" 都要能识别成人名；
+    "5101 0419 8801 0112 34"（分组书写的身份证）也要能识别。
+
+做法：
+    把原文中的**连续空白折叠成单个哨兵字符 SEP**，得到 folded 串，
+    同时保留 folded 下标 -> 原始下标的映射表。
+    所有正则都跑在 folded 上，正则中在字符之间允许 `\x00?`（0 或 1 个 SEP）。
+    命中后把 folded 区间映射回原始区间，再按「原有空白模式」重建替换串。
+
+这样做的好处：
+    * 一处实现，全局生效（人名/身份证/证号/地址/机构 全部自动容错空格）
+    * 不会因为去掉空格而把 "张三 和 李四" 误连成 "张三和李四"
+    * 替换时保留原有的空格排版，长度不变 -> 版式不跳、doc 二进制安全
+    * 再配合「跨 run 拼接」（docx 里一个词被拆进多个 run）一并解决
+"""

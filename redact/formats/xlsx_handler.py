@@ -34,6 +34,11 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 
     with zipfile.ZipFile(src, "r") as zin:
         names = zin.namelist()
+        # r117：解析样式表供数值单元格判定日期/金额格式（失败返回 {} 不影响主流程）
+        try:
+            engine._xlsx_styles = _parse_styles(zin)
+        except Exception:
+            engine._xlsx_styles = {}
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for name in names:
                 info = zin.getinfo(name)
@@ -85,6 +90,9 @@ def _process_sheet(data: bytes, engine, mapping) -> tuple:
                 el.text = new_text
                 count += n
 
+    # 3) r117：数值型单元格的日期/金额识别（样式判定，受开关控制）
+    count += _redact_numeric_cells(root, engine, mapping)
+
     if not count:
         return data, 0
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True), count
@@ -125,3 +133,164 @@ def _clean_docprops(data: bytes) -> bytes:
     if not changed:
         return data
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+# ---------------------------------------------------------------- r117
+# 数值型单元格的日期/金额识别。
+#
+# 背景：案卷 Excel 里日期常以 DATE() 公式或日期序列号（46154=2026-05-12）
+# 存储、金额常以数字单元格存储；二者在 <v> 里都是纯数字，现有规则只跑
+# 字符串文本，数值全部漏过。此处按单元格样式（numFmt 日期/货币格式）
+# 判定语义，渲染成文本走识别；命中后把假名解析回数值写回 <v>，保持单元
+# 格数值类型与原显示格式不变（Excel 打开仍是日期/金额，只是值变了）。
+# 仅在用户启用 DATE/AMOUNT 时生效，默认零行为变化。
+
+_BUILTIN_DATE_FMT_IDS = frozenset(range(14, 23))   # ECMA-376 内置日期格式
+
+
+def _fmt_is_date(code: str) -> bool:
+    """formatCode 是否为日期格式（含 y/m/d 且不含货币符号）。"""
+    import re
+
+    if not code:
+        return False
+    if any(c in code for c in "¥￥$"):
+        return False
+    # [DBNum1] 等条件段内的 y/m/d 不算显示位，先剥离
+    low = re.sub(r"\[[^\]]*\]", "", code).lower()
+    return any(t in low for t in ("yyyy", "yy", "mm", "dd", "m/d", "d/m"))
+
+
+def _fmt_is_amount(code: str) -> bool:
+    """formatCode 是否为金额格式（含货币符号，或 #,##0.0 千分位带小数）。"""
+    import re
+
+    if not code:
+        return False
+    stripped = re.sub(r"\[[^\]]*\]", "", code)
+    if any(c in stripped for c in "¥￥$"):
+        return True
+    # 纯计数也可能用千分位，要求带小数位才算金额
+    return bool(re.search(r"#,##0\.0", stripped))
+
+
+def _parse_styles(zip_in) -> dict:
+    """解析 styles.xml：cellXfs 下标 -> (is_date, is_amount)。
+
+    单元格的 s 属性是 cellXfs 下标，其 numFmtId 决定显示格式：14-22
+    为日期；>=164 自定义格式按 formatCode 判。解析失败返回 {}（退化为
+    不识别数值单元格，主流程不受影响）。
+    """
+    from lxml import etree
+
+    try:
+        data = zip_in.read("xl/styles.xml")
+    except KeyError:
+        return {}
+    try:
+        root = etree.fromstring(data, etree.XMLParser(remove_blank_text=False))
+    except Exception:
+        return {}
+    custom: dict = {}
+    for fmt in root.iter("{%s}numFmt" % S):
+        try:
+            custom[int(fmt.get("numFmtId"))] = fmt.get("formatCode") or ""
+        except (TypeError, ValueError):
+            continue
+    out: dict = {}
+    xfs = root.find("{%s}cellXfs" % S)
+    if xfs is None:
+        return out
+    for idx, xf in enumerate(xfs):
+        if xf.tag != "{%s}xf" % S:
+            continue
+        try:
+            fid = int(xf.get("numFmtId") or 0)
+        except ValueError:
+            fid = 0
+        code = custom.get(fid, "")
+        if fid in _BUILTIN_DATE_FMT_IDS or _fmt_is_date(code):
+            out[idx] = (True, False)
+        elif _fmt_is_amount(code):
+            out[idx] = (False, True)
+    return out
+
+
+def _redact_numeric_cells(root, engine, mapping) -> int:
+    """数值型单元格：样式为日期/金额时渲染文本识别，命中写回数值。
+
+    保守原则：① 样式不是日期/金额格式的一律不碰（普通计数数值误伤风险
+    极高）；② 受 DATE/AMOUNT 实体开关控制，默认关；③ 假名解析回数值
+    （日期反解序列号、金额提数字），单元格类型与显示格式不变；④ 解析
+    失败不写（宁可漏不破坏文件）。
+    """
+    enabled = list(getattr(getattr(engine, "cfg", None), "enabled", None) or [])
+    want_date = "DATE" in enabled
+    want_amount = "AMOUNT" in enabled
+    if not (want_date or want_amount):
+        return 0
+    styles = getattr(engine, "_xlsx_styles", None)
+    if not styles:
+        return 0
+    import datetime as _dt
+    import re
+
+    total = 0
+    for cell in root.iter("{%s}c" % S):
+        style_idx = cell.get("s")
+        if style_idx is None:
+            continue
+        try:
+            spec = styles.get(int(style_idx))
+        except ValueError:
+            continue
+        if not spec:
+            continue
+        is_date, is_amount = spec
+        if is_date and not want_date:
+            continue
+        if is_amount and not want_amount:
+            continue
+        v = cell.find("{%s}v" % S)
+        if v is None or not (v.text or "").strip():
+            continue
+        if cell.get("t") not in (None, "n"):
+            continue   # 字符串/布尔/错误型不在此处理
+        try:
+            num = float((v.text or "").strip())
+        except ValueError:
+            continue
+        if is_date:
+            # 1900 纪元：46154 = 2026-05-12；序列号 -> 日期文本走识别
+            try:
+                d = _dt.date(1899, 12, 30) + _dt.timedelta(days=num)
+            except OverflowError:
+                continue
+            text = "%d年%d月%d日" % (d.year, d.month, d.day)
+        else:
+            # 金额渲染成带千分位数字文本（识别器认 1,234.56 形态）
+            if abs(num - round(num)) < 1e-9:
+                text = "{:,}".format(int(num))
+            else:
+                text = "{:,.2f}".format(num)
+        new_text, n = redact_plain_text(text, engine, mapping)
+        if not n:
+            continue
+        try:
+            if is_date:
+                mm = re.match(r"^(\d{4})年(\d{1,2})月(\d{1,2})日", new_text)
+                if not mm:
+                    continue
+                y2, mo2, d2 = int(mm.group(1)), int(mm.group(2)), int(mm.group(3))
+                v.text = str(
+                    (_dt.date(y2, mo2, d2) - _dt.date(1899, 12, 30)).days)
+            else:
+                digits = re.sub(r"[^\d.]", "", new_text)
+                if not digits or digits.count(".") > 1:
+                    continue
+                v.text = str(int(float(digits))) if "." not in digits \
+                    else str(float(digits))
+            total += n
+        except (ValueError, OverflowError):
+            continue
+    return total
