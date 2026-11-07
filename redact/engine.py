@@ -40,7 +40,7 @@ from .textnorm import (
     strip_separators,
 )
 from .rules import is_plausible_person_name
-from . import wordlist
+from . import material, wordlist
 
 _USCC_CHARSET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
 _USCC_WEIGHTS = [1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28]
@@ -795,6 +795,30 @@ class RedactionEngine:
         # 只在 find 串行区内读写（见模块注释）。
         self._birth_link: Dict[str, str] = {}
         self._birth_link_seeded = False
+        # r121：材料路由——开关开时预建每类材料的 cfg 视图（只改 enabled），
+        # 之后 find 只做一次 dict 查表；默认关时字典为空、零额外开销。
+        # 用 replace 复制而非共享 mutable list，避免任何跨文件串味。
+        self._material_cfgs: Dict[str, RedactConfig] = {}
+        if getattr(cfg, "material_routing", False):
+            from dataclasses import replace
+
+            for key in material.PROFILES:
+                enabled = list(material.effective_enabled(cfg.enabled, key))
+                self._material_cfgs[key] = replace(cfg, enabled=enabled)
+
+    def _find_cfg(self) -> Tuple[RedactConfig, Optional[str]]:
+        """返回本次 find 应使用的 cfg 与材料类型标记（缓存分桶用）。
+
+        默认关：直接返回 (self.cfg, None)，缓存键保持纯字符串、热路径零变化。
+        开启时从 contextvar 读当前文件类型（由 pipeline._process_one 设置），
+        拿到预建的 cfg 视图；未知 key 一律回退 general，绝不抛异常。
+        """
+        if not getattr(self.cfg, "material_routing", False):
+            return self.cfg, None
+        key = material.MATERIAL_CTX.get()
+        if not key or key not in self._material_cfgs:
+            return self._material_cfgs.get("general", self.cfg), "general"
+        return self._material_cfgs[key], key
 
     def _log(self, msg: str) -> None:
         if self.logger:
@@ -802,28 +826,37 @@ class RedactionEngine:
 
     # ------------------------------------------------------------ 候选收集
 
-    def candidates(self, folded: FoldedText) -> List[Candidate]:
-        """识别候选实体（带 LRU 缓存：同一段文本的识别结果确定可复用）。"""
-        key = folded.folded
+    def candidates(self, folded: FoldedText, cfg: Optional[RedactConfig] = None,
+                   profile_tag: Optional[str] = None) -> List[Candidate]:
+        """识别候选实体（带 LRU 缓存：同一段文本在同一策略下结果确定可复用）。
+
+        r121：材料路由开启时不同 profile 的启用实体集合不同，同一段文本必须
+        分桶缓存，否则「笔录启用 DATE」的段会复用「通用」缓存而漏掉日期。
+        默认 tag 为 None → key 仍是纯字符串，与旧实现逐字一致。
+        """
+        cfg = cfg if cfg is not None else self.cfg
+        key = folded.folded if profile_tag is None else (profile_tag, folded.folded)
         cache = self._cand_cache
         hit = cache.get(key)
         if hit is not None:
             cache.move_to_end(key)
             return hit
-        result = self._candidates_uncached(folded)
+        result = self._candidates_uncached(folded, cfg)
         cache[key] = result
         if len(cache) > self._cand_cache_max:
             cache.popitem(last=False)
         return result
 
-    def _candidates_uncached(self, folded: FoldedText) -> List[Candidate]:
+    def _candidates_uncached(self, folded: FoldedText,
+                             cfg: Optional[RedactConfig] = None) -> List[Candidate]:
         from . import rules
 
+        cfg = cfg if cfg is not None else self.cfg
         out: List[Candidate] = []
 
         # 1) 规则先行（极快，且覆盖身份证/电话/USCC/地址等大头文本）
         rule_hits = []
-        for hit in rules.match_rules(folded.folded, self.cfg):
+        for hit in rules.match_rules(folded.folded, cfg):
             if hit.type == "ID_CARD_SUSPECT":
                 # 疑似候选（校验位不过的身份证号）：留在候选集里以便随
                 # LRU 缓存一起复用，但**不进排除区**（它没被替换，不该让
@@ -847,17 +880,19 @@ class RedactionEngine:
         exclude_strong = [(h.start, h.end) for h in rule_hits
                           if h.type in _STRONG_STRUCTURED_TYPES]
 
-        if self.ner is not None and self.cfg.use_ner != "off":
+        # r121：本函数所有 cfg 读取改用「本次 find 的 cfg 视图」——材料路由
+        # 开启时不同文件的启用实体集合不同，不能混用全局 self.cfg。
+        if self.ner is not None and cfg.use_ner != "off":
             try:
                 for etype, s, e, sc in self.ner.predict(folded.folded,
                                                         exclude=exclude,
                                                         exclude_strong=exclude_strong):
-                    if not self.cfg.is_enabled(etype):
+                    if not cfg.is_enabled(etype):
                         continue
                     text = folded.folded[s:e]
                     # threshold 阶段（双阈值，借鉴 pii.engineer）：
                     # 低于丢弃线的候选直接不要——噪声连 review 桶都不值得进。
-                    if sc < self.cfg.drop_line:
+                    if sc < cfg.drop_line:
                         continue
                     # reclassify：NER 误标的结构化标识符重分类为强类型
                     rety = _reclassify_structured(text)
@@ -874,18 +909,22 @@ class RedactionEngine:
             except Exception as exc:
                 self._log(f"NER 推理异常，已忽略：{exc}")
 
-        if self.cfg.context_enhance:
-            self._boost_by_context(folded, out)
+        if cfg.context_enhance:
+            self._boost_by_context(folded, out, cfg)
         return out
 
-    def _boost_by_context(self, folded: FoldedText, cands: List[Candidate]) -> None:
+    def _boost_by_context(self, folded: FoldedText, cands: List[Candidate],
+                          cfg: Optional[RedactConfig] = None) -> None:
         """按类型匹配的上下文标签词给候选提分（仅提不降，候选集合与去重结果不变）。
 
         遍历 folded.folded 的窗口，命中候选类型的专属标签词则 c.score += 0.25
         （上限 1.0）。规则候选本就 1.0 不受影响，受益的是 0.65~0.75 的 NER 候选——
         把它们抬出「低置信复核」桶，净化人工复核列表。
+
+        r121：cfg 参数与 candidates 保持同一份视图，避免材料路由下串味。
         """
-        if not self.cfg.context_enhance:
+        cfg = cfg if cfg is not None else self.cfg
+        if not cfg.context_enhance:
             return
         text = folded.folded
         for c in cands:
@@ -1005,7 +1044,10 @@ class RedactionEngine:
 
     def find(self, folded: FoldedText, mapping) -> List[Span]:
         """返回可直接用来替换的 Span 列表。"""
-        all_cands = self.candidates(folded)
+        # r121：材料路由按文件（contextvar）取本次识别的 cfg 视图；默认关时
+        # 直接返回 (self.cfg, None)，candidates 的缓存键与旧版逐字一致。
+        _cfg, _tag = self._find_cfg()
+        all_cands = self.candidates(folded, _cfg, _tag)
         # r86：疑似候选先摘出——它们**不参与仲裁、不替换原文**，只记入
         # 疑似清单交人工判断。放在仲裁前摘出，避免它们占位挤掉真命中。
         suspects = [c for c in all_cands if c.type == "ID_CARD_SUSPECT"]

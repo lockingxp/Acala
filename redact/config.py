@@ -218,6 +218,11 @@ class RedactConfig:
     # 复用涂黑已算好的 spans，不重复 engine.find，零额外 OCR 成本。
     # 无扫描页（或 OCR 未启用）时不产出文件。默认关。
     ocr_sidecar: bool = False
+    # r121：材料类型自动路由——按文件名判定文书类型（笔录/决定书/报告/
+    # 合同/检测/裁判文书），文件级额外启用该类高频的**可选**实体。
+    # 只增不减（绝不抑制默认启用类型，避免漏脱）；默认关 → 产物逐字节不变。
+    # 实现在 redact/material.py，用 contextvars 保证文件级并行隔离。
+    material_routing: bool = False
 
     # r107：强制脱敏词库（黑名单）。用户事前指定「必须脱敏」的词：
     #   * 识别器漏掉的出现在 find() 末尾按填缝隙语义强制遮罩；
@@ -310,6 +315,7 @@ def save_config_template(path: str) -> None:
         "write_mapping": False,
         "verify_output": True,
         "ocr_sidecar": False,
+        "material_routing": False,
         "pdf_mode": "clean",
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,

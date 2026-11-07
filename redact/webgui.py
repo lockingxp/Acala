@@ -154,7 +154,8 @@ PAGE = r"""<!DOCTYPE html>
         <div><label>还原凭据</label><br>
           <label style="font-weight:normal"><input id="writeMapping" type="checkbox"> 生成映射表与报告原文节选（可还原）</label></div>
         <div><label>附加工件</label><br>
-          <label style="font-weight:normal"><input id="ocrSidecar" type="checkbox"> 扫描型 PDF 附带 OCR 文字版（<code>_脱敏_OCR.txt</code>，文本已脱敏）</label></div>
+          <label style="font-weight:normal"><input id="ocrSidecar" type="checkbox"> 扫描型 PDF 附带 OCR 文字版（<code>_脱敏_OCR.txt</code>，文本已脱敏）</label><br>
+          <label style="font-weight:normal"><input id="materialRouting" type="checkbox"> 按材料类型自动调整识别策略（只增不减）</label></div>
         <div><label>中文 NER</label><br>
           <select id="ner">
             <option value="auto">自动（词典优先）</option>
@@ -338,6 +339,7 @@ function opts(){
     face_mode: document.getElementById('faceMode').value,
     write_mapping: document.getElementById('writeMapping').checked,
     ocr_sidecar: document.getElementById('ocrSidecar').checked,
+    material_routing: document.getElementById('materialRouting').checked,
     officers: document.getElementById('officers').value,
     blacklist: document.getElementById('blacklist').value,
     whitelist: document.getElementById('whitelist').value,
@@ -625,6 +627,8 @@ def _build_cfg(opts: dict) -> RedactConfig:
     cfg.write_mapping = _as_bool(opts.get("write_mapping", False))
     # r119：扫描型 PDF 附带 OCR 文字版（默认关）
     cfg.ocr_sidecar = _as_bool(opts.get("ocr_sidecar", False))
+    # r121：材料类型自动路由（默认关，只增不减）
+    cfg.material_routing = _as_bool(opts.get("material_routing", False))
     cfg.use_ner = opts.get("ner", "auto")
     cfg.pdf_mode = opts.get("pdf_mode", "clean")
     cfg.use_ocr = _as_bool(opts.get("ocr", True))
@@ -792,7 +796,8 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
     merged = dict(opts)
     for k in ("strategy", "ner", "pdf_mode", "officers", "blacklist", "whitelist",
               "password", "ocr",
-              "detect_seals", "write_mapping", "face_mode", "ocr_sidecar"):
+              "detect_seals", "write_mapping", "face_mode", "ocr_sidecar",
+              "material_routing"):
         if k in form and form[k] != "":
             merged[k] = form[k]
     merged["recursive"] = True

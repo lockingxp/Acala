@@ -37,6 +37,7 @@ from .config import (
 from .engine import RedactionEngine
 from .formats import CancelledByUser, FileResult, classify
 from .mapping import MappingStore, restore_text
+from .material import MATERIAL_CTX, detect_material, note_for
 
 
 # 疑似类型的显示名（不注册进 ENTITY_LABELS：它不是可脱敏类型，
@@ -992,9 +993,23 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             if progress:
                 progress(cur, total_files, os.path.basename(src))
             _log(f"[{cur}/{total_files}] {os.path.basename(src)}")
-            res = _dispatch(src, dst, eng, mapping, cfg, log,
-                           page_progress=page_progress_callback,
-                           cancel=cancel)
+            # r121：材料类型路由。文件级 contextvar：线程池每个任务在各自
+            # 线程内 set/reset 成对，同一线程内嵌套任务也不会互相污染；
+            # engine.find 读取该值选策略，handler 无需改动。默认关时零行为。
+            _mtoken = None
+            _mkey = None
+            if getattr(cfg, "material_routing", False):
+                _mkey = detect_material(os.path.basename(src))
+                _mtoken = MATERIAL_CTX.set(_mkey)
+            try:
+                res = _dispatch(src, dst, eng, mapping, cfg, log,
+                               page_progress=page_progress_callback,
+                               cancel=cancel)
+            finally:
+                if _mtoken is not None:
+                    MATERIAL_CTX.reset(_mtoken)
+            if _mkey is not None:
+                res.notes.insert(0, note_for(_mkey))
             with _state_lock:
                 report.results.append(res)
                 grp.results.append(res)

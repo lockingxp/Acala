@@ -4947,6 +4947,218 @@ def test_r119_switch_matrix() -> None:
         shutil.rmtree(td_c, ignore_errors=True)
 
 
+def test_r121_material_routing() -> None:
+    """r121：材料类型自动路由（文件级、默认关、只增不减、并行隔离）。"""
+    import shutil
+    import zipfile
+    from pathlib import Path
+
+    from lxml import etree
+
+    from redact import material
+    from redact.config import OPTIONAL_ENTITIES, RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.pipeline import run
+    from redact.textnorm import FoldedText
+
+    print("\n=== 50. 材料类型自动路由（r121）===")
+
+    # ① 默认关闭（产物逐字节不变红线）
+    check("material_routing 默认关", RedactConfig().material_routing is False,
+          f"got={RedactConfig().material_routing}")
+
+    # ② 文件名判定：有序关键词表、具体词优先、泛词兜底
+    cases = {
+        "询问笔录5环众.docx": "record",
+        "现场检查笔录.docx": "record",
+        "调查笔录.docx": "record",
+        "决定05.docx": "decision",
+        "行政处罚决定书.docx": "decision",
+        "调查终结报告05.doc": "report",
+        "结案报告.docx": "report",
+        "采购合同2026.pdf": "contract",
+        "保密协议.txt": "contract",
+        "检验报告.docx": "lab",
+        "监测报告2026.docx": "lab",
+        "民事判决书.docx": "judgment",
+        "裁定书.docx": "judgment",
+        "询问 笔录 5.docx": "record",   # 空格归一化
+        "随便一个文件.txt": "general",
+        "": "general",
+        "扫 描件001.pdf": "general",
+    }
+    bad = {name: material.detect_material(name) for name, want in cases.items()
+           if material.detect_material(name) != want}
+    check("17 个文件名判定全部正确", not bad, f"got={bad}")
+    check("正文标题兜底生效",
+          material.detect_material("扫描件001.pdf", "行政处罚决定书\n当事人张三丰…")
+          == "decision")
+    check("文件名优先于正文（不误判）",
+          material.detect_material("询问笔录.docx", "采购合同金额若干")
+          == "record")
+
+    # ③ 策略表：只增不减、只启用可选实体、去重、确定性
+    base = tuple(RedactConfig().enabled)
+    optional = frozenset(OPTIONAL_ENTITIES)
+    illegal = [(p.key, e) for p in material.PROFILES.values()
+               for e in p.extra_enabled if e not in optional or e in base]
+    check("策略表只额外启用可选实体（绝不抑制默认类型）", not illegal,
+          f"got={illegal}")
+    check("策略表无重复 key / label 非空",
+          len(material.PROFILES) == 7
+          and all(p.label and p.reason for p in material.PROFILES.values()))
+    check("effective_enabled 只增不减且保持原顺序",
+          material.effective_enabled(base, "contract")[:len(base)] == base
+          and all(e in material.effective_enabled(base, "contract") for e in base))
+    check("effective_enabled 去重",
+          len(material.effective_enabled(("DATE", "AMOUNT"), "decision")) == 2)
+    check("effective_enabled 确定性",
+          material.effective_enabled(base, "report")
+          == material.effective_enabled(base, "report"))
+    check("general / 未知 key 回退全局开关",
+          material.effective_enabled(base, "general") == base
+          and material.effective_enabled(base, None) == base
+          and material.effective_enabled(base, "no_such_key") == base)
+    check("note_for 不含原文路径且含中文标签",
+          "材料类型路由" in material.note_for("record")
+          and "日期" in material.note_for("record")
+          and "材料类型路由" in material.note_for(None))
+
+    # ④ 引擎层：默认零开销 + contextvar 切换 + 缓存分桶
+    cfg_off = RedactConfig(use_ner="off")
+    eng_off = RedactionEngine(cfg_off, logger=lambda m: None)
+    c0, t0 = eng_off._find_cfg()
+    check("默认关 _find_cfg 返回原 cfg 与 None 标记",
+          c0 is cfg_off and t0 is None and not eng_off._material_cfgs)
+    eng_off.find(FoldedText("张三丰，电话13800138000。"), MappingStore())
+    default_keys = list(eng_off._cand_cache.keys())
+    check("默认关缓存键保持纯字符串（热路径不变）",
+          bool(default_keys) and all(isinstance(k, str) for k in default_keys),
+          f"got={[type(k).__name__ for k in default_keys]}")
+
+    cfg_on = RedactConfig(use_ner="off")
+    cfg_on.material_routing = True
+    eng_on = RedactionEngine(cfg_on, logger=lambda m: None)
+    check("开启后预建全部 7 类 cfg 视图",
+          set(eng_on._material_cfgs) == set(material.PROFILES))
+    text = "询问时间2026年3月15日，罚款12345.67元。"
+    folded = FoldedText(text)
+    tok = material.MATERIAL_CTX.set("general")
+    try:
+        c1, t1 = eng_on._find_cfg()
+        general_hits = [c.type for c in eng_on.candidates(folded, c1, t1)]
+    finally:
+        material.MATERIAL_CTX.reset(tok)
+    tok = material.MATERIAL_CTX.set("decision")
+    try:
+        c2, t2 = eng_on._find_cfg()
+        decision_hits = [c.type for c in eng_on.candidates(folded, c2, t2)]
+    finally:
+        material.MATERIAL_CTX.reset(tok)
+    check("profile 切换改变启用实体集合",
+          "DATE" in c2.enabled and "AMOUNT" in c2.enabled
+          and "DATE" not in c1.enabled and "AMOUNT" not in c1.enabled)
+    check("同一段文本在不同 profile 下候选不同（缓存未串味）",
+          "DATE" in decision_hits and "DATE" not in general_hits,
+          f"general={general_hits} decision={decision_hits}")
+    check("缓存按 profile 分桶（键为二元组）",
+          any(isinstance(k, tuple) and k[0] == "decision"
+              for k in eng_on._cand_cache))
+
+    # ⑤ 端到端：默认关零变化 / 开启按文件类型生效 / 并行隔离
+    rec_lines = [
+        "被询问人张三丰，出生日期1970年01月01日，身份证号110101199001011237。",
+        "联系电话13800138000，询问时间2026年3月15日。",
+    ]
+    contract_text = (
+        "合同金额12345.67元，收款账号6222020200001234567，"
+        "签订日期2026年05月12日。\n")
+
+    def _read_docx(path: Path) -> str:
+        with zipfile.ZipFile(path) as z:
+            return "".join(etree.fromstring(
+                z.read("word/document.xml")).itertext())
+
+    def _one(enabled: bool, workers: int):
+        td = Path(tempfile.mkdtemp(prefix="r121_test_"))
+        try:
+            case = td / "案"
+            case.mkdir()
+            _mkdocx.make_docx(str(case / "询问笔录测试.docx"), rec_lines)
+            (case / "采购合同测试.txt").write_text(
+                contract_text, encoding="utf-8")
+            # 与合同内容完全相同，用于证明缓存分桶与文件级隔离
+            (case / "普通文件.txt").write_text(contract_text, encoding="utf-8")
+            cfg = RedactConfig(use_ner="off")
+            cfg.material_routing = enabled
+            out = td / "out"
+            report = run([str(case)], cfg, log=lambda m: None,
+                         out_root_override=str(out), max_workers=workers)
+            res = {
+                "record": _read_docx(out / "询问笔录测试_脱敏.docx"),
+                "contract": (out / "采购合同测试_脱敏.txt").read_text(
+                    encoding="utf-8"),
+                "general": (out / "普通文件_脱敏.txt").read_text(
+                    encoding="utf-8"),
+                "notes": sorted(n for r in report.results for n in r.notes
+                                if "材料类型路由" in n),
+            }
+            return res
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    off = _one(False, 1)
+    on1 = _one(True, 1)
+    on3 = _one(True, 3)
+
+    check("默认关：笔录询问时间原文保留",
+          "2026年3月15日" in off["record"])
+    check("默认关：合同金额与账号原文保留",
+          "12345.67" in off["contract"]
+          and "6222020200001234567" in off["contract"])
+    check("默认关不写路由备注", not off["notes"])
+    check("开启：笔录启用日期脱敏",
+          "2026年3月15日" not in on1["record"])
+    check("开启：合同启用金额/账号脱敏",
+          "12345.67" not in on1["contract"]
+          and "6222020200001234567" not in on1["contract"])
+    check("开启：通用材料沿用全局开关（金额/账号不脱）",
+          "12345.67" in on1["general"]
+          and "6222020200001234567" in on1["general"])
+    check("通用材料产物与默认关逐字节一致",
+          on1["general"] == off["general"])
+    check("替换等长（日期/金额不破坏版式）",
+          len(on1["record"]) == len(off["record"])
+          and len(on1["contract"]) == len(off["contract"]))
+    check("每个文件恰一条路由备注", len(on1["notes"]) == 3,
+          f"got={on1['notes']}")
+    check("备注含三类标签",
+          any("询问/调查笔录" in n for n in on1["notes"])
+          and any("合同/协议" in n for n in on1["notes"])
+          and any("通用材料" in n for n in on1["notes"]))
+    # 注意：假名值依赖共享映射表的分配顺序（文件级并行下哪个文件先抢到
+    # seq 不确定），这是 r85 以来的既有设计，不能拿字节比较。这里比的是
+    # 「哪些实体被脱敏 + 长度 + 备注」结构指纹；若 contextvar 串味，
+    # 通用文件会被误脱敏、或合同文件漏脱，指纹必然不同。
+    def _fingerprint(res):
+        return (
+            "2026年3月15日" in res["record"],
+            "12345.67" in res["contract"],
+            "6222020200001234567" in res["contract"],
+            "12345.67" in res["general"],
+            "6222020200001234567" in res["general"],
+            len(res["record"]), len(res["contract"]), len(res["general"]),
+            tuple(res["notes"]),
+        )
+
+    check("并行 workers=3 与串行脱敏结构一致（contextvar 不串味）",
+          _fingerprint(on3) == _fingerprint(on1),
+          f"serial={_fingerprint(on1)} parallel={_fingerprint(on3)}")
+    check("并行下通用材料仍逐字节等于默认关",
+          on3["general"] == off["general"])
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -5005,6 +5217,7 @@ def main() -> int:
     test_r119_birthday_link()
     test_r119_ocr_sidecar()
     test_r119_switch_matrix()
+    test_r121_material_routing()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
