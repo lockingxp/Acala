@@ -465,6 +465,15 @@ class MainWindow(QMainWindow):
             "扫描件脱敏稿是位图、不可检索；勾选后在脱敏稿旁再输出一个"
             "_脱敏_OCR.txt（OCR 识别文本，已按同一批脱敏结果处理），"
             "便于检索与摘录。默认关闭；文字页本身有文本层，不重复导出。")
+        # r121：材料类型自动路由（默认关）。第 10 个复选框恰好补齐双列网格
+        # 第 5 行，不增加配置区高度（r90 零滚动不变）。
+        self.ck_material_routing = QCheckBox("按材料类型自动调整识别策略")
+        self.ck_material_routing.setChecked(False)
+        self.ck_material_routing.setToolTip(
+            "按文件名判断文书类型（询问笔录、处罚决定书、调查报告、合同、"
+            "检测报告、裁判文书等），额外启用该类高频的可选实体。"
+            "只增不减：绝不会关掉任何默认脱敏类型。默认关闭；"
+            "开启后产物会比默认链路更严格，报告里会写明每个文件的判定结果。")
         # r95：肖像处理用三态下拉而非复选框——mask 会不可逆涂黑，
         # 误勾一次就可能毁掉正文，下拉能明确表达「选了哪种」。
         self.cb_face_mode = QComboBox()
@@ -482,7 +491,8 @@ class MainWindow(QMainWindow):
         grid.setVerticalSpacing(2)
         checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
                   self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
-                  self.ck_detect_seals, self.ck_ocr_sidecar)
+                  self.ck_detect_seals, self.ck_ocr_sidecar,
+                  self.ck_material_routing)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
         # 第 5 行跨两列放肖像处理，宽度够放下完整文案，不挤占其他控件。
@@ -1413,6 +1423,7 @@ class MainWindow(QMainWindow):
         cfg.skip_ofd = not self.ck_process_ofd.isChecked()
         cfg.detect_seals = self.ck_detect_seals.isChecked()
         cfg.ocr_sidecar = self.ck_ocr_sidecar.isChecked()
+        cfg.material_routing = self.ck_material_routing.isChecked()
         cfg.face_mode = self.cb_face_mode.currentData() or "off"
         cfg.write_mapping = self.ck_write_mapping.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"
