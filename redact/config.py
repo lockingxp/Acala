@@ -212,6 +212,12 @@ class RedactConfig:
     # 默认开；命中只记数量不记原文；图片/扫描页与 overlay 模式按设计跳过。
     # 关掉它不会改变脱敏结果，只少一层「看似成功但含原文」的防线。
     verify_output: bool = True
+    # r119：扫描型 PDF 附带 OCR 文字版——脱敏稿（位图，不可检索）旁再输出
+    # 一个 <名>_脱敏_OCR.txt，内容为 OCR 识别文本**应用同一批 spans 后的
+    # 脱敏文本**（不是原始 OCR 文本，否则等于把敏感信息另存一份明文）。
+    # 复用涂黑已算好的 spans，不重复 engine.find，零额外 OCR 成本。
+    # 无扫描页（或 OCR 未启用）时不产出文件。默认关。
+    ocr_sidecar: bool = False
 
     # r107：强制脱敏词库（黑名单）。用户事前指定「必须脱敏」的词：
     #   * 识别器漏掉的出现在 find() 末尾按填缝隙语义强制遮罩；
@@ -303,6 +309,7 @@ def save_config_template(path: str) -> None:
         "face_mode": "off",
         "write_mapping": False,
         "verify_output": True,
+        "ocr_sidecar": False,
         "pdf_mode": "clean",
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,

@@ -87,6 +87,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="强制脱敏词库文件（UTF-8，每行一个词，# 注释）；与 --blacklist 合并生效")
     r.add_argument("--no-verify-output", action="store_true",
                    help="关闭产物残留自检（默认开启：写盘后重新抽文本核对原文是否残留）")
+    r.add_argument("--ocr-sidecar", action="store_true",
+                   help="扫描型 PDF 脱敏稿旁再输出一个 OCR 识别后的文字版"
+                        "（<名>_脱敏_OCR.txt，文本已脱敏；文字页本身有文本层不重复导出）")
     r.add_argument("--write-mapping", action="store_true",
                    help="生成脱敏映射表，并在报告中写入「原文 -> 替换值」节选"
                         "（默认关闭：产物不可还原，也不另存一份原文清单）")
@@ -207,6 +210,7 @@ def _run_redact(args) -> int:
     cfg.pdf_mode = args.pdf_mode
     cfg.pdf_dpi = args.pdf_dpi
     cfg.verify_output = not args.no_verify_output
+    cfg.ocr_sidecar = args.ocr_sidecar
     cfg.officer_names = [x.strip() for x in args.officers.split(",") if x.strip()]
     cfg.whitelist = [x.strip() for x in args.whitelist.split(",") if x.strip()]
     # r107：强制脱敏词库——文件优先，再并入逗号分隔的 --blacklist。
