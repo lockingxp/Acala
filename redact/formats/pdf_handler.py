@@ -34,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from ..engine import apply_spans_to_chars
 from ..textnorm import FoldedText
 from . import CancelledByUser
 
@@ -528,8 +529,14 @@ def _ocr_low_quality(boxes: List) -> bool:
     return ocr._is_low_quality_box_count(len(boxes))
 
 
-def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None) -> Tuple[int, str]:
-    """给定 OCR 结果，在图上涂黑敏感区（串行，调用 engine.find）。返回 (命中数, 备注)。"""
+def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None,
+                              out_lines: Optional[List[str]] = None) -> Tuple[int, str]:
+    """给定 OCR 结果，在图上涂黑敏感区（串行，调用 engine.find）。返回 (命中数, 备注)。
+
+    r119：out_lines 非空时，把每行 OCR 文本**应用同一批 spans 后**的脱敏文本
+    追加进去（供 ocr_sidecar 写文字版）。spans 复用涂黑已算好的结果，不重复
+    engine.find；无命中行原样保留（脱敏稿本来就可以含非敏感正文）。
+    """
     from PIL import ImageDraw
 
     draw = ImageDraw.Draw(img)
@@ -538,6 +545,13 @@ def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None) -> Tupl
         if not text or not text.strip():
             continue
         spans = _find_spans_in_text(text, engine, mapping)
+        if out_lines is not None:
+            # 文字版：同套 spans 应用到该行字符（等长写回，含原文空白模式）
+            chars = list(text)
+            if spans:
+                folded = FoldedText(text)
+                apply_spans_to_chars(folded, spans, chars)
+            out_lines.append("".join(chars))
         if not spans:
             continue
         xs = [p[0] for p in box]
@@ -814,6 +828,9 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     n_raster = 0
     n_overlay = 0
     secrets: List[str] = []
+    # r119：OCR 文字版 sidecar——仅扫描页 OCR 文本（文字页本身有可复制文本层）
+    sidecar_on = bool(getattr(cfg, "ocr_sidecar", False))
+    sidecar_pages: List[Tuple[int, List[str]]] = []
 
     reader = PdfReader(src)
     writer = PdfWriter()
@@ -961,8 +978,13 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                             with _pdfium_section():
                                 img = _render_page(fpage, scale=scale)
                             boxes = _ocr_word_boxes(img, log)
+                        # r119：ocr_sidecar——收集本页 OCR 文本（脱敏后）
+                        page_lines: List[str] = [] if sidecar_on else None  # type: ignore[assignment]
                         n, note = _redact_image_with_boxes(
-                            img, boxes, engine, mapping, cfg, log)
+                            img, boxes, engine, mapping, cfg, log,
+                            out_lines=page_lines)
+                        if page_lines:
+                            sidecar_pages.append((page_index + 1, page_lines))
                         total += n
                         # r73：低质量 OCR 门控——页面框数极少但无命中，说明图
                         # 可能被 OCR 漏读（糊扫/反白/暗底），不可当作干净页。
@@ -1036,6 +1058,23 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
         notes.append(f"{n_raster} 页为像素级光栅化脱敏（不可逆）。")
     if n_overlay:
         notes.append(f"{n_overlay} 页仅做覆盖层遮罩，底层文本仍在，需人工确认。")
+
+    # r119：OCR 文字版 sidecar（扫描页）。无 OCR 内容时不产出文件，避免空文件。
+    if sidecar_on and sidecar_pages:
+        sidecar_path = os.path.splitext(dst)[0] + "_OCR.txt"
+        try:
+            with open(sidecar_path, "w", encoding="utf-8") as fh:
+                for page_no, lines in sidecar_pages:
+                    fh.write(f"— 第 {page_no} 页 —\n")
+                    fh.write("\n".join(lines))
+                    fh.write("\n\n")
+            n_pages_txt = len(sidecar_pages)
+            notes.append(
+                f"已输出 OCR 文字版（{sidecar_path}，{n_pages_txt} 个扫描页，"
+                f"文本已脱敏）。注：文字页本身含可复制文本层，未重复导出。")
+        except OSError as exc:
+            # sidecar 是附赠产物，失败不阻断主链路；明确提示而非静默
+            notes.append(f"OCR 文字版输出失败：{type(exc).__name__}: {exc}")
 
     notes.extend(_cnfont.drain_font_warnings())
     return total, notes

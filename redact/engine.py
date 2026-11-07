@@ -107,6 +107,160 @@ def _days_in_month(year: int, month: int) -> int:
     return _MONTH_DAYS[month - 1]
 
 
+# ---------------------------------------------------------------- r119 生日链
+
+# 身份证号 <-> 出生日期 假名一致性（birthday link）。
+#
+# 案卷里同一个人的身份证号与出生日期常成对出现（询问笔录标准句式：
+# 「出生日期1943.08.16，身份证号码370622194308163117」）。r117 后日期
+# 假名是真实合法日历日期，但身份证假名的生日段（_fake_id 的 seq 算术）
+# 与日期假名各自独立生成——校对者一眼就能看出「这两处不是同一个人」。
+#
+# 方案：RedactionEngine 上维护一张「真生日 -> 假生日」注册表（纯内存、
+# 不落盘、不改映射表结构、不影响 seq 分配与 restore_text 语义）：
+#   * 身份证假名的生日段改为按真实生日段查注册表，命中即用、未命中则
+#     确定性漂移后登记；
+#   * 日期假名解析出真实生日后查注册表，命中则把假生日按原串形态重排
+#     （等长），未命中走 _date 原路径并把可解析的结果回填注册表；
+#   * find() 在解析循环前先对本块所有身份证候选预登记（先信映射表已存
+#     假名，其次漂移），使「日期在前、身份证在后」的同段句式也对齐。
+# 跨块/跨文件顺序差异是流式处理的固有边界，同一段落内保证一致。
+# 注册表只在 _resolve_value / find 预链接（均在 _ThreadSafeEngine 串行
+# 区内）读写，线程安全。
+
+# 与 _date 完全相同的日期解析（分隔符 \D{1,2} 兼容「年/月/日」与「.」
+# 「/」「-」去除后的形态）；plain 已 strip_separators，无 \s 出现。
+_BIRTH_RE = re.compile(r"^(\d{4})(\D{1,2})(\d{1,2})(\D{1,2})(\d{1,2})(日?)$")
+# 出生年月（无日，RE_DATE_YM 形态）：「1970年1月」。
+_BIRTH_YM_RE = re.compile(r"^(\d{4})(\D{1,2})(\d{1,2})(月?)$")
+
+
+@dataclass
+class _DateParts:
+    """解析后的完整日期：字段 + 原串形态（分隔符与各字段原位数）。"""
+
+    y: int
+    mo: int
+    d: int
+    mo_w: int          # 原串月位数（1 或 2）
+    d_w: int           # 原串日位数（1 或 2）
+    sep1: str
+    sep2: str
+    tail: str
+
+    @property
+    def canon(self) -> str:
+        return f"{self.y:04d}{self.mo:02d}{self.d:02d}"
+
+
+@dataclass
+class _DateYmParts:
+    """解析后的出生年月（无日）。"""
+
+    y: int
+    mo: int
+    mo_w: int
+    sep: str
+    tail: str
+
+    @property
+    def canon6(self) -> str:
+        return f"{self.y:04d}{self.mo:02d}"
+
+
+def _parse_date_parts(plain: str) -> Optional[_DateParts]:
+    m = _BIRTH_RE.match(plain)
+    if m is None:
+        return None
+    return _DateParts(
+        y=int(m.group(1)), mo=int(m.group(3)), d=int(m.group(5)),
+        mo_w=len(m.group(3)), d_w=len(m.group(5)),
+        sep1=m.group(2), sep2=m.group(4), tail=m.group(6),
+    )
+
+
+def _parse_date_ym_parts(plain: str) -> Optional[_DateYmParts]:
+    m = _BIRTH_YM_RE.match(plain)
+    if m is None:
+        return None
+    return _DateYmParts(
+        y=int(m.group(1)), mo=int(m.group(3)),
+        mo_w=len(m.group(3)), sep=m.group(2), tail=m.group(4),
+    )
+
+
+def _id_birth_canon(s: str) -> Optional[str]:
+    """从身份证号提取 8 位生日段 YYYYMMDD。
+
+    18 位：第 7-14 位；15 位一代证：第 7-12 位（YYMMDD，年份取 19YY）。
+    RE_ID_CARD 正则只约束年份头两位与位数，不校验月日日历合法性
+    （如 20260231 也能过正则与校验位），故这里按真实日历兜底校验，
+    非法日历或非身份证形态一律返回 None（回退 legacy 假名路径）。
+    """
+    if len(s) == 18 and s[:17].isdigit() and s[17] in "0123456789Xx":
+        b = s[6:14]
+    elif len(s) == 15 and s.isdigit():
+        b = "19" + s[6:12]
+    else:
+        return None
+    if len(b) != 8 or not b.isdigit():
+        return None
+    y, mo, d = int(b[:4]), int(b[4:6]), int(b[6:8])
+    if not (1920 <= y <= 2099 and 1 <= mo <= 12
+            and 1 <= d <= _days_in_month(y, mo)):
+        return None
+    return b
+
+
+def _birth_drift_ymd(canon: str, seq: int, y_hi: int = 2099) -> str:
+    """真实生日 canon(YYYYMMDD) -> 假生日。与 _date 同族漂移公式（确定性），
+    月按 2 位完整空间漂移（假身份证生日段固定位数）；漂移结果恰等于
+    原值时换种子重试，绝不登记身份等同（假名 == 原文即泄漏）。
+
+    y_hi 为假年份上界：15 位一代证只能表达 19YY，由其发起的漂移传 1999，
+    使「YY 后缀」与联动日期展示的世纪一致（20xx 年用在一代证上会让
+    生日段读作 19xx，与出生日期对不上）。"""
+    span = min(180, y_hi - 1920 + 1)
+    y, mo, d = int(canon[:4]), int(canon[4:6]), int(canon[6:8])
+    for attempt in range(8):
+        s = seq + attempt * 17
+        y2 = 1920 + (y - 1920 + s * 37 + 5) % span
+        mo2 = (mo - 1 + s * 5 + 2) % 12 + 1
+        maxd = _days_in_month(y2, mo2)
+        d2 = (d - 1 + s * 11 + 7) % maxd + 1
+        out = f"{y2:04d}{mo2:02d}{d2:02d}"
+        if out != canon:
+            return out
+    # 兜底（8 次重试全撞的概率约 1/10^13）：年份进一位
+    return f"{min(y + 1, y_hi):04d}{mo:02d}{d:02d}"
+
+
+def _format_birth_from_canon(canon: str, parts: _DateParts) -> Optional[str]:
+    """把假生日 canon 按目标日期串的形态重排（等长）。
+
+    月/日放不进原位数（如假月 11 遇到 1 位月原串）或日历非法时返回
+    None，由调用方回退各自原路径——1 位写法只能表达 1-9 月/日，属于
+    书写形态的固有限制，不强行补零破坏等长。
+    """
+    mo, d = int(canon[4:6]), int(canon[6:8])
+    y = int(canon[:4])
+    if mo >= 10 ** parts.mo_w or d >= 10 ** parts.d_w:
+        return None
+    if d > _days_in_month(y, mo):
+        return None
+    return (f"{y:04d}{parts.sep1}{mo:0{parts.mo_w}d}"
+            f"{parts.sep2}{d:0{parts.d_w}d}{parts.tail}")
+
+
+def _format_birth_ym_from_canon(canon6: str,
+                                ymp: _DateYmParts) -> Optional[str]:
+    """假生日 canon 的年月部分按目标出生年月串形态重排（等长）。"""
+    mo = int(canon6[4:6])
+    if mo >= 10 ** ymp.mo_w:
+        return None
+    return f"{canon6[:4]}{ymp.sep}{mo:0{ymp.mo_w}d}{ymp.tail}"
+
+
 class PseudonymGenerator:
     """
     生成与原文**等长**、且不残留原文特征的假名。
@@ -223,19 +377,31 @@ class PseudonymGenerator:
             out[0] = str(1 + (seq % 8))
         return "".join(out)
 
-    def _fake_id(self, plain: str, seq: int) -> str:
-        """生成校验位合法的假身份证号（长度与原串一致）。"""
+    def _fake_id(self, plain: str, seq: int,
+                 birth: Optional[str] = None) -> str:
+        """生成校验位合法的假身份证号（长度与原串一致）。
+
+        r119：birthday link——birth 为与同一人出生日期一致的假生日段
+        （8 位 YYYYMMDD，来自 RedactionEngine._birth_link 注册表），
+        由调用方显式传入；不传时保持旧版 seq 算术生日段（mask 策略等
+        不经引擎联动的路径，以及 _id_birth_canon 判不出的非常规号段）。
+        """
         n = len(plain)
         if n == 18:
             # 6 位地区码 + 8 位生日 + 3 位顺序码
             head = self._digits(6, seq + 1)
-            year = "19" + str(60 + (seq % 40))
-            month = f"{(seq % 12) + 1:02d}"
-            day = f"{(seq % 28) + 1:02d}"
+            if birth is None:
+                birth = ("19" + str(60 + (seq % 40))
+                         + f"{(seq % 12) + 1:02d}{(seq % 28) + 1:02d}")
             seq3 = self._digits(3, seq + 5, first_nonzero=False)
-            body = head + year + month + day + seq3
+            body = head + birth + seq3
             total = sum(int(body[i]) * _ID_WEIGHTS[i] for i in range(17))
             return body + _ID_CHECK[total % 11]
+        if n == 15 and birth is not None:
+            # 一代证：6 地区 + 6 位生日(YYMMDD) + 3 顺序码，无校验位
+            head = self._digits(6, seq + 1)
+            seq3 = self._digits(3, seq + 5, first_nonzero=False)
+            return head + birth[2:] + seq3
         return self._digits(n, seq)
 
     def _officer_id(self, plain: str, seq: int) -> str:
@@ -624,6 +790,11 @@ class RedactionEngine:
         self._blacklist_all = tuple(
             wordlist.prepare(getattr(cfg, "blacklist", None) or ()))
         self._blacklist_re: Optional["re.Pattern"] = None  # 惰性编译，空词表永不编译
+        # r119：生日链注册表。真生日（YYYYMMDD，8 位键）或真年月
+        # （YYYYMM，6 位键）-> 假生日同构。纯内存、随 engine 生命周期，
+        # 只在 find 串行区内读写（见模块注释）。
+        self._birth_link: Dict[str, str] = {}
+        self._birth_link_seeded = False
 
     def _log(self, msg: str) -> None:
         if self.logger:
@@ -842,6 +1013,16 @@ class RedactionEngine:
         real_cands = [c for c in all_cands if c.type != "ID_CARD_SUSPECT"]
         real_cands = self._promote_containing_address(real_cands)
         cands = self.arbitrate(real_cands)
+        # r119：预链接——解析循环前先登记本块全部身份证的真->假生日，
+        # 使「出生日期...身份证号码...」这类日期在前的同段句式也对齐
+        # （循环内先解析的日期拿到的才是已登记的假生日）。
+        self._seed_birth_link_once(mapping)
+        for c in cands:
+            if c.type == "ID_CARD":
+                text = folded.folded[c.start: c.end]
+                # 与解析循环同一归一（r113：中文数字身份证归一为 ASCII）
+                self._link_id_birthday(
+                    mapping, cn_digits_to_arabic(strip_separators(text)))
         spans: List[Span] = []
         for c in cands:
             text = folded.folded[c.start: c.end]
@@ -913,6 +1094,11 @@ class RedactionEngine:
         * surname 策略且为姓名类：公示隐名（多对一、不入映射表），
           非中文姓名回退常规假名；
         * 其余：映射表取/建假名 —— 复核改写后的值、补录自定义值都从这里生效。
+
+        r119：DATE / ID_CARD 在 pseudonym 策略下走生日链感知工厂
+        （_birth_aware_generate），保证同一人的假身份证生日段与假出生
+        日期一致；已存映射键优先命中映射表，工厂不被调用，行为与旧版
+        完全一致（即加载历史映射重跑时既有产物逐字节不变）。
         """
         strategy = self.cfg.strategy_for(entity_type)
         if strategy == "mask":
@@ -921,7 +1107,114 @@ class RedactionEngine:
             hidden = surname_hidden_name(plain)
             if hidden is not None:
                 return hidden
+        if entity_type in ("DATE", "ID_CARD"):
+            self._seed_birth_link_once(mapping)
+            return mapping.get_or_create(
+                entity_type, plain, self._birth_aware_generate)
         return mapping.get_or_create(entity_type, plain, self.pseudo.generate)
+
+    # ------------------------------------------------------------ r119 生日链
+
+    def _seed_birth_link_once(self, mapping) -> None:
+        """首次使用时从映射表已存的身份证假名回灌注册表（历史映射兼容）。
+
+        --mapping 载入历史表重跑新文件时，新解析的出生日期能对齐到历史
+        假身份证的生日段，而不是另起一个假生日。entries 的 key 是已归一
+        化串、value 是假名原串，两侧都过 _id_birth_canon 提取；
+        假名==原文（异常数据）或解析失败一律跳过。只执行一次（惰性），
+        调用点均在 find 串行区内。
+        """
+        if self._birth_link_seeded:
+            return
+        self._birth_link_seeded = True
+        for (etype, key), value in list(mapping.entries.items()):
+            if etype != "ID_CARD":
+                continue
+            canon_real = _id_birth_canon(key)
+            canon_fake = _id_birth_canon(value)
+            if canon_real and canon_fake and canon_real != canon_fake:
+                self._birth_link.setdefault(canon_real, canon_fake)
+                self._birth_link.setdefault(canon_real[:6], canon_fake[:6])
+
+    def _link_id_birthday(self, mapping, plain: str) -> None:
+        """登记一个身份证号的真->假生日（find 预链接调用）。
+
+        优先级：映射表已存假名 > 已登记 > 确定性漂移新建。
+        映射表里假名与原文生日段相同视为异常（如手动覆写成原号），不登记。
+        """
+        canon_real = _id_birth_canon(plain)
+        if canon_real is None or canon_real in self._birth_link:
+            return
+        stored = mapping.get("ID_CARD", plain)
+        if stored is not None:
+            canon_fake = _id_birth_canon(stored)
+            if canon_fake is not None and canon_fake != canon_real:
+                self._birth_link[canon_real] = canon_fake
+                self._birth_link.setdefault(canon_real[:6], canon_fake[:6])
+                return
+        # 无可用已存假名：确定性漂移（种子取当前映射规模，保证可复现）。
+        # 15 位一代证只能表达 19YY，漂移钳到 1999，使 YY 后缀与联动日期
+        # 展示的世纪一致。
+        y_hi = 1999 if len(plain) == 15 else 2099
+        linked = _birth_drift_ymd(canon_real, len(mapping.order) + 1, y_hi=y_hi)
+        self._birth_link[canon_real] = linked
+        self._birth_link.setdefault(canon_real[:6], linked[:6])
+
+    def _birth_aware_generate(self, entity_type: str, plain: str, seq: int) -> str:
+        """映射表工厂：DATE / ID_CARD 假名走生日链（签名同 pseudo.generate）。
+
+        DATE：解析出真实生日后查注册表，命中则按原串形态重排假生日（等长）；
+        未命中走 pseudo.generate 原路径，再把可解析为合法日历的结果回填
+        注册表（回填值与实际展示的假名严格一致；假名与原生日相同则不登记，
+        避免身份等同泄漏）。出生年月（无日）作同样查询但不回填——其 legacy
+        生成是逐位替换，不保证日历合法，不能作为注册表来源。
+
+        ID_CARD：_id_birth_canon 判出生日段则按注册表假生日段构造假证；
+        判不出（非常规号段）回退 pseudo.generate。
+        """
+        if entity_type == "ID_CARD":
+            canon_real = _id_birth_canon(plain)
+            if canon_real is None:
+                return self.pseudo.generate(entity_type, plain, seq)
+            linked = self._birth_link.get(canon_real)
+            if linked is None or linked == canon_real:
+                y_hi = 1999 if len(plain) == 15 else 2099
+                linked = _birth_drift_ymd(canon_real, seq, y_hi=y_hi)
+                self._birth_link[canon_real] = linked
+                self._birth_link.setdefault(canon_real[:6], linked[:6])
+            fake = self.pseudo._fake_id(plain, seq, birth=linked)
+            if len(fake) == len(plain) and fake != plain:
+                return fake
+            return self.pseudo.generate(entity_type, plain, seq)
+
+        # ---- DATE ----
+        parts = _parse_date_parts(plain)
+        if parts is not None:
+            linked = self._birth_link.get(parts.canon)
+            if linked is not None:
+                out = _format_birth_from_canon(linked, parts)
+                if out is not None:
+                    return out
+            value = self.pseudo.generate(entity_type, plain, seq)
+            # 回填：只登记实际展示值能解析为合法日历的情形
+            vparts = _parse_date_parts(value)
+            if vparts is not None:
+                y2, mo2, d2 = vparts.y, vparts.mo, vparts.d
+                canon_fake = f"{y2:04d}{mo2:02d}{d2:02d}"
+                if (canon_fake != parts.canon
+                        and 1 <= mo2 <= 12
+                        and 1 <= d2 <= _days_in_month(y2, mo2)):
+                    self._birth_link.setdefault(parts.canon, canon_fake)
+                    self._birth_link.setdefault(parts.canon[:6], canon_fake[:6])
+            return value
+        ymp = _parse_date_ym_parts(plain)
+        if ymp is not None:
+            linked = self._birth_link.get(ymp.canon6)
+            if linked is not None:
+                out = _format_birth_ym_from_canon(linked[:6], ymp)
+                if out is not None:
+                    return out
+        return self.pseudo.generate(entity_type, plain, seq)
 
     def _add_manual_spans(self, folded: "FoldedText", mapping,
                           spans: List[Span]) -> None:

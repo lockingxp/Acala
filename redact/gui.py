@@ -458,6 +458,13 @@ class MainWindow(QMainWindow):
         self.ck_detect_seals.setToolTip(
             "检测图片中疑似红色印章区域并计数，只写入报告、不改动图像；"
             "默认关闭。人脸处理是下方独立选项。")
+        # r119：扫描型 PDF 附带 OCR 文字版（默认关）
+        self.ck_ocr_sidecar = QCheckBox("扫描型 PDF 附带 OCR 文字版")
+        self.ck_ocr_sidecar.setChecked(False)
+        self.ck_ocr_sidecar.setToolTip(
+            "扫描件脱敏稿是位图、不可检索；勾选后在脱敏稿旁再输出一个"
+            "_脱敏_OCR.txt（OCR 识别文本，已按同一批脱敏结果处理），"
+            "便于检索与摘录。默认关闭；文字页本身有文本层，不重复导出。")
         # r95：肖像处理用三态下拉而非复选框——mask 会不可逆涂黑，
         # 误勾一次就可能毁掉正文，下拉能明确表达「选了哪种」。
         self.cb_face_mode = QComboBox()
@@ -475,7 +482,7 @@ class MainWindow(QMainWindow):
         grid.setVerticalSpacing(2)
         checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
                   self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
-                  self.ck_detect_seals)
+                  self.ck_detect_seals, self.ck_ocr_sidecar)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
         # 第 5 行跨两列放肖像处理，宽度够放下完整文案，不挤占其他控件。
@@ -1405,6 +1412,7 @@ class MainWindow(QMainWindow):
         cfg.skip_pdf = not self.ck_process_pdf.isChecked()
         cfg.skip_ofd = not self.ck_process_ofd.isChecked()
         cfg.detect_seals = self.ck_detect_seals.isChecked()
+        cfg.ocr_sidecar = self.ck_ocr_sidecar.isChecked()
         cfg.face_mode = self.cb_face_mode.currentData() or "off"
         cfg.write_mapping = self.ck_write_mapping.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"

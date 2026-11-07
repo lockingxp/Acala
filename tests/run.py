@@ -4439,6 +4439,514 @@ def test_r117_amount_and_dates() -> None:
         check("普通计数数值不动", "42" in nums, f"nums={nums}")
 
 
+def test_r119_birthday_link() -> None:
+    """r119：身份证号 <-> 出生日期假名一致性（birthday link）。
+
+    案卷标准句式「出生日期1943.08.16，身份证号码370622194308163117」：
+    假身份证的第 7-14 位生日段必须与同一人的假出生日期（去分隔后逐位）
+    一致，否则校对者一眼就能看出「这两处不是同一个人」。
+    六件事：
+      ① 同段「日期在前 / 证在前」两种顺序都一致（find 预链接兜底）；
+      ② 同一真生日的三种写法（点 / 年月日 / 斜线）联动同一假生日；
+      ③ 15 位一代证 YYMMDD 与联动日期世纪一致（漂移钳到 19xx）；
+      ④ 假身份证校验位合法、等长不变、与原文不同；
+      ⑤ 历史映射表已存假证 -> 新段落日期对齐（_seed_birth_link_once）；
+      ⑥ 无身份证的日期 / 非法生日段证号 -> legacy 路径，零行为变化。
+    """
+    import calendar
+
+    print("\n=== 47. 身份证号与出生日期假名一致性（r119）===")
+    from redact.engine import PseudonymGenerator
+    from redact.rules import is_valid_id_card
+    from redact.textnorm import strip_separators
+
+    def _run(text, cfg=None, ms=None):
+        c = cfg or RedactConfig(use_ner="off")
+        e = RedactionEngine(c, logger=lambda m: None)
+        m = ms if ms is not None else MappingStore()
+        spans = e.find(FoldedText(text), m)
+        return [(s.type, s.replacement) for s in spans], m
+
+    def _digits(s):
+        return "".join(c for c in s if c.isdigit())
+
+    def _checksum_ok(s):
+        """GB11643 校验位直接校验（不含 is_valid_id_card 的省份码形态检查
+        —— _fake_id 的随机头从未保证过省份前缀，这是旧版既有行为）。"""
+        total = sum(int(s[i]) * [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9,
+                                 10, 5, 8, 4, 2][i] for i in range(17))
+        return "10X98765432"[total % 11] == s[17]
+
+    # ① 两种顺序
+    good_a = _valid_id_18("37062219430816311")   # 校验位合法
+    for text in (f"出生日期1943.08.16，身份证号码{good_a}。",
+                 f"身份证号码{good_a}，出生于1943.08.16。"):
+        res, _ = _run(text)
+        ids = [v for t, v in res if t == "ID_CARD"]
+        das = [v for t, v in res if t == "DATE"]
+        check(f"同段日期/证双向一致（{'日期在前' if text.startswith('出生') else '证在前'}）",
+              len(ids) == 1 and len(das) == 1 and ids[0][6:14] == _digits(das[0]),
+              f"got={res}")
+        check("假证等长且校验位合法",
+              len(ids[0]) == 18 and _checksum_ok(ids[0]), ids[0])
+        check("假证与真证不同", ids[0] != good_a, ids[0])
+        check("假日期等长", len(das[0]) == len("1943.08.16"), das[0])
+
+    # ② 同一真生日的三种写法（年月日 / 斜线）联动同一假生日
+    #     DATE 默认关闭，这里显式开启让三种写法都被识别
+    text = (f"出生日期1943年08月16日；另一处1943/08/16；"
+            f"身份证号码{good_a}。")
+    cfg_d = RedactConfig(use_ner="off")
+    cfg_d.enabled = list(cfg_d.enabled) + ["DATE"]
+    res, _ = _run(text, cfg=cfg_d)
+    idv = [v for t, v in res if t == "ID_CARD"]
+    dates = [v for t, v in res if t == "DATE"]
+    canon = idv[0][6:14] if idv else ""
+    check("三种写法联动同一假生日",
+          len(dates) == 2 and len(idv) == 1
+          and all(_digits(d) == canon for d in dates),
+          f"dates={dates} canon={canon}")
+
+    # ③ 15 位一代证：YYMMDD 世纪一致
+    res15, _ = _run("身份证110101700101123，出生1970年01月01日。")
+    ids = [v for t, v in res15 if t == "ID_CARD"]
+    das = [v for t, v in res15 if t == "DATE"]
+    check("15 位证联动", len(ids) == 1 and len(das) == 1 and len(ids[0]) == 15,
+          f"got={res15}")
+    if ids and das:
+        check("15 位证 YYMMDD 与联动日期同世纪",
+              "19" + ids[0][6:12] == _digits(das[0]),
+              f"id={ids[0]} date={das[0]}")
+        y, mo, d = int(das[0][:4]), int(_digits(das[0])[4:6]), int(_digits(das[0])[6:8])
+        check("联动日期日历合法",
+              1920 <= y <= 1999 and 1 <= mo <= 12
+              and 1 <= d <= calendar.monthrange(y, mo)[1], das[0])
+
+    # ④ 假生日段日历合法（真值是漂移公式产物）
+    res, _ = _run(f"出生1943.08.16，身份证{good_a}。")
+    idv = [v for t, v in res if t == "ID_CARD"][0]
+    by, bm, bd = int(idv[6:10]), int(idv[10:12]), int(idv[12:14])
+    check("假证生日段日历合法",
+          1920 <= by <= 2099 and 1 <= bm <= 12
+          and 1 <= bd <= calendar.monthrange(by, bm)[1], idv)
+
+    # ⑤ 历史映射表已存假证 -> 新日期对齐
+    from redact.textnorm import normalize_for_key
+
+    ms_h = MappingStore()
+    ms_h.entries[("ID_CARD", normalize_for_key(good_a))] = "999888197001015566"
+    ms_h.order.append(("ID_CARD", normalize_for_key(good_a)))
+    res, _ = _run("新段落：出生日期1943.08.16。", ms=ms_h)
+    das = [v for t, v in res if t == "DATE"]
+    check("历史假证回灌对齐新日期",
+          das and _digits(das[0]) == "19700101", f"got={res}")
+
+    # ⑥a 无身份证的日期走 legacy 公式（与旧版逐字节一致）
+    cfg = RedactConfig(use_ner="off")
+    cfg.enabled = list(cfg.enabled) + ["DATE"]
+    e2 = RedactionEngine(cfg, logger=lambda m: None)
+    sp = e2.find(FoldedText("会议于2026年05月12日召开。"), MappingStore())
+    val = [s.replacement for s in sp if s.type == "DATE"]
+    gen = PseudonymGenerator.__new__(PseudonymGenerator)
+    expect = gen._date("2026年05月12日", 1)
+    check("无证日期与 _date 公式逐位一致", val == [expect], f"got={val} expect={expect}")
+    check("无证日期不联动日历合法",
+          len(val) == 1 and val[0] == expect, val)
+
+    # ⑥b 生日段非法的证号（校验位合法但日历超界：19430231）-> legacy
+    bad = _valid_id_18("37062219430231111")
+    res, _ = _run(f"身份证{bad}。")
+    ids = [v for t, v in res if t == "ID_CARD"]
+    # 非法生日段不进注册表，证走 _fake_id 旧路径（等长 18、校验合法）
+    check("非法生日段证号走 legacy",
+          bool(ids) and len(ids[0]) == 18 and is_valid_id_card(ids[0]),
+          f"got={ids}")
+
+    # ⑦ 两个人各自联动、互不串号
+    p1 = _valid_id_18("37062219700101312")
+    p2 = _valid_id_18("11010119850620305")
+    res, _ = _run(f"甲出生1970.01.01，证{p1}；乙出生1985.06.20，证{p2}。")
+    ids = [v for t, v in res if t == "ID_CARD"]
+    das = [v for t, v in res if t == "DATE"]
+    pairs = list(zip(das, ids))
+    ok = (len(pairs) == 2
+          and _digits(pairs[0][0]) == pairs[0][1][6:14]
+          and _digits(pairs[1][0]) == pairs[1][1][6:14]
+          and pairs[0][1][6:14] != pairs[1][1][6:14])
+    check("两人各自联动不串号", ok, f"got={res}")
+
+
+def test_r119_ocr_sidecar() -> None:
+    """r119：扫描型 PDF 附带 OCR 文字版（ocr_sidecar 开关）。
+
+    用户的真实痛点：扫描件脱敏稿是位图，不可检索、不可摘录。
+    开关开启后，扫描页 OCR 文本**应用同一批 spans 脱敏后**写入
+    <名>_脱敏_OCR.txt（绝不能写原始 OCR 文本——那等于把敏感信息
+    另存一份明文）。四件事：
+      ① 开关开：sidecar 文件产出、含页码标记、文本可读；
+      ② sidecar 不含任何原文敏感串（人名/证号/电话脱敏后才出现）；
+      ③ 开关关（默认）：不产出 sidecar（默认链路零变化红线）；
+      ④ 开关不影响主链路：同一输入 sidecar 开/关，脱敏稿逐字节一致。
+    """
+    print("\n=== 48. 扫描型 PDF OCR 文字版（r119）===")
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        skip("OCR 文字版", "Pillow 不可用")
+        return
+    try:
+        from redact.formats import ocr as _ocr_mod
+        if not _ocr_mod.available():
+            skip("OCR 文字版", "OCR 引擎不可用")
+            return
+    except Exception as exc:
+        skip("OCR 文字版", "OCR 模块不可用：%s" % str(exc)[:120])
+        return
+
+    import shutil
+    from pathlib import Path
+
+    from redact.config import RedactConfig
+    from redact.pipeline import plan, run
+
+    # 造一张「扫描页」：人名 + 身份证 + 电话渲染成像素
+    img = Image.new("RGB", (1200, 800), "white")
+    d = ImageDraw.Draw(img)
+    try:
+        f = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 28)
+    except Exception:
+        f = ImageFont.load_default()
+    d.text((60, 60), "询问笔录", fill="black", font=f)
+    d.text((60, 140), "被询问人：张三丰，身份证号110101199001011237", fill="black", font=f)
+    d.text((60, 220), "联系电话：13800138000", fill="black", font=f)
+
+    tmp = Path(tempfile.mkdtemp(prefix="sidecar_t_"))
+    try:
+        src = tmp / "scan.pdf"
+        img.save(str(src), "PDF", resolution=150)
+
+        # ③ 默认（关）：不产出 sidecar
+        cfg0 = RedactConfig(use_ner="off")
+        root0 = Path(plan([str(tmp)], True)[0][2])
+        run([str(tmp)], cfg0, log=lambda m: None)
+        have_sc0 = any(p.name.endswith("_OCR.txt") for p in root0.rglob("*.txt"))
+        check("默认不产出 OCR 文字版", not have_sc0)
+
+        # ①②④ 开：产出、无原文、主链路逐字节一致
+        cfg1 = RedactConfig(use_ner="off")
+        cfg1.ocr_sidecar = True
+        out1 = tmp / "run_sidecar"
+        run([str(tmp)], cfg1, log=lambda m: None, out_root_override=str(out1))
+        sc = out1 / "scan_脱敏_OCR.txt"
+        check("开关开产出 OCR 文字版", sc.is_file())
+        if sc.is_file():
+            body = sc.read_text(encoding="utf-8")
+            check("含页码标记", "第 1 页" in body, body[:80])
+            check("sidecar 不含原文敏感串",
+                  not any(s in body for s in
+                          ("张三丰", "110101199001011237", "13800138000")),
+                  body[:200])
+            check("sidecar 含脱敏后可读文本",
+                  "询问笔录" in body and "身份证号" in body, body[:200])
+        p0 = root0 / "scan_脱敏.pdf"
+        p1 = out1 / "scan_脱敏.pdf"
+        check("开关不影响主链路（脱敏稿逐字节一致）",
+              p0.is_file() and p1.is_file() and p0.read_bytes() == p1.read_bytes())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            shutil.rmtree(pipeline.out_root_for(str(tmp)), ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _pairwise_matrix(params: dict) -> list:
+    """贪心成对覆盖（pairwise / all-pairs）：返回组合列表，使任意两个参数的
+    任意取值组合至少被一个用例覆盖。
+
+    背景（r119 开关组合测试）：全部排列组合随参数指数增长——本文 12 个开关
+    全排列即 4 × 2^11 = 8192 种，单跑数小时；业界（IEEE 24765 / ACTS /
+    pairwise.org）对配置空间验证的通行降维是成对覆盖：绝大多数缺陷由
+    **两个参数的交互**触发，两两覆盖后剩余风险主要靠 targeted 全排列
+    （见本节 B 组 strategy × write_mapping × verify_output 全笛卡尔）。
+    结果确定（同参数表必得同矩阵），可复现。
+    """
+    names = list(params)
+    uncovered = set()
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            for va in params[a]:
+                for vb in params[b]:
+                    uncovered.add((a, va, b, vb))
+
+    def _covered(combo, pairs):
+        return {p for p in pairs
+                if p[0] in combo and p[2] in combo
+                and combo[p[0]] == p[1] and combo[p[2]] == p[3]}
+
+    combos = []
+    while uncovered:
+        combo = {}
+        for n in names:
+            best, best_n = params[n][0], -1
+            for v in params[n]:
+                trial = dict(combo)
+                trial[n] = v
+                k = len(_covered(trial, uncovered))
+                if k > best_n:
+                    best, best_n = v, k
+            combo[n] = best
+        if not _covered(combo, uncovered):
+            # 回退（多值参数下贪心可能 0 新覆盖）：直接钉住一对未覆盖取值。
+            # 必须 sorted()：集合迭代顺序受 PYTHONHASHSEED 影响，跨进程
+            # 不确定会让同一参数表产出不同矩阵（实测 18↔19 组），破坏可复现性。
+            a, va, b, vb = sorted(uncovered)[0]
+            combo = {n: params[n][0] for n in names}
+            combo[a], combo[b] = va, vb
+        combos.append(combo)
+        uncovered -= _covered(combo, uncovered)
+    return combos
+
+
+def test_r119_switch_matrix() -> None:
+    """r119：配置开关排列组合矩阵。
+
+    工具的可配置开关已增至 12+ 个，两两组合的乘积空间巨大。本节：
+      A. 快矩阵（pairwise）：strategy/use_ner/context_enhance/clean_metadata/
+         write_mapping/verify_output/detect_seals/face_mode/可选类型/
+         黑名单/白名单/recursive —— docx+txt 语料，断言「不崩溃 + 默认强类型
+         必脱 + 开关门控正确（日期/金额/词库）+ 映射表随开关产出/不产出」；
+      B. 全笛卡尔（4×2×2=16）：strategy × write_mapping × verify_output
+         —— 这三者的交互是最容易出 bug 的地方（遮罩下无假名、无映射表时
+         审计键不同、复核改写与开关交叉），直接跑满；
+      C. OCR 矩阵（pairwise）：use_ocr/ocr_sidecar/skip_pdf/skip_images/
+         pdf_mode/face_mode —— 扫描 PDF + 文本 PDF + 图片 + txt，
+         断言 sidecar 产出条件、主链路稳定、无原文泄漏。
+    """
+    import shutil
+    from pathlib import Path
+
+    print("\n=== 49. 配置开关排列组合矩阵（r119）===")
+    from redact.config import MAPPING_FILENAME, REPORT_FILENAME
+    from redact.pipeline import out_root_for, run
+    from tests._mkdocx import make_docx
+
+    # 语料（固定已知敏感串，供「必脱」断言）
+    LINES = [
+        "当事人张三丰，身份证号110101199001011237，电话13800138000。",
+        "住址：北京市朝阳区青年路12号，单位烟台环众农业服务有限公司。",
+        "统一社会信用代码91370614MA7DHLNE2J，邮箱zhang@163.com。",
+        "出生日期1970年01月01日，本案于2026年3月15日作出。",
+        "罚款12345.67元，另有绝密代号X事项。",
+    ]
+    STRONG = ["110101199001011237", "13800138000", "91370614MA7DHLNE2J",
+              "zhang@163.com", "1970年01月01日"]
+
+    def _texts_of(root: Path):
+        """收集产出里全部可读文本（txt + docx 正文）。"""
+        out = []
+        for p in root.rglob("*"):
+            if not p.is_file() or "_脱敏" not in p.name:
+                continue
+            if p.suffix == ".txt":
+                out.append(p.read_text(encoding="utf-8", errors="ignore"))
+            elif p.suffix == ".docx":
+                import zipfile
+                from lxml import etree
+                try:
+                    with zipfile.ZipFile(p) as z:
+                        d = z.read("word/document.xml")
+                    if b"<w:t" in d:
+                        out.append("".join(etree.fromstring(d).itertext()))
+                except Exception:
+                    pass
+        return out
+
+    def _run_one(label, cfg, corpus_dir, expect_sidecar=False,
+                 gated_absent=(), gated_present=()):
+        """跑一个组合：不崩溃 + 强类型必脱 + 门控串 + 映射表开关。"""
+        td = Path(tempfile.mkdtemp(prefix="mtx_"))
+        try:
+            case = td / "案"
+            shutil.copytree(corpus_dir, case)
+            try:
+                rep = run([str(case)], cfg, log=lambda m: None)
+            except Exception as exc:                                     # noqa: BLE001
+                check(f"[{label}] 运行不崩溃", False, f"{type(exc).__name__}: {exc}")
+                return
+            root = Path(out_root_for(str(case)))
+            check(f"[{label}] 运行不崩溃", rep is not None)
+            bad = [r.source for r in rep.results if not r.ok and not r.skipped]
+            check(f"[{label}] 无失败文件", not bad, str(bad))
+            texts = _texts_of(root)
+            joined = "\n".join(texts)
+            leaks = [s for s in STRONG if s in joined]
+            check(f"[{label}] 默认强类型全部脱净", not leaks, str(leaks))
+            for s in gated_absent:
+                check(f"[{label}] 门控串已处理：{s}", s not in joined)
+            for s in gated_present:
+                check(f"[{label}] 白名单保护生效：{s}", s in joined)
+            map_path = root / MAPPING_FILENAME
+            check(f"[{label}] 映射表随开关产出/不产出",
+                  map_path.is_file() == cfg.write_mapping)
+            check(f"[{label}] 脱敏报告产出", (root / REPORT_FILENAME).is_file())
+            if expect_sidecar:
+                sc = [p for p in root.rglob("*_OCR.txt")]
+                ok_sc = bool(sc) and not any(
+                    s in p.read_text(encoding="utf-8", errors="ignore")
+                    for p in sc for s in STRONG)
+                check(f"[{label}] sidecar 产出且无原文泄漏", ok_sc)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    # ---- A. 快矩阵（pairwise）----
+    params_a = {
+        "strategy": ["pseudonym", "mask", "surname", "per_type"],
+        "use_ner": ["off", "dict"],
+        "context_enhance": [True, False],
+        "clean_metadata": [True, False],
+        "write_mapping": [True, False],
+        "verify_output": [True, False],
+        "detect_seals": [True, False],
+        "face_mode": ["off", "report"],
+        "opt_types": ["off", "on"],
+        "blacklist": ["off", "on"],
+        "whitelist": ["off", "on"],
+        "recursive": [True, False],
+    }
+    matrix_a = _pairwise_matrix(params_a)
+
+    td_a = Path(tempfile.mkdtemp(prefix="mtx_corpus_"))
+    try:
+        case = td_a / "案"
+        case.mkdir()
+        make_docx(str(case / "笔录.docx"), LINES)
+        (case / "正文.txt").write_text("\n".join(LINES), encoding="utf-8")
+
+        for i, combo in enumerate(matrix_a):
+            cfg = RedactConfig()
+            cfg.strategy = combo["strategy"]
+            if combo["strategy"] == "per_type":
+                cfg.per_type_strategy = {"ID_CARD": "mask", "PERSON": "pseudonym"}
+            cfg.use_ner = combo["use_ner"]
+            cfg.context_enhance = combo["context_enhance"]
+            cfg.clean_metadata = combo["clean_metadata"]
+            cfg.write_mapping = combo["write_mapping"]
+            cfg.verify_output = combo["verify_output"]
+            cfg.detect_seals = combo["detect_seals"]
+            cfg.face_mode = combo["face_mode"]
+            cfg.enabled = list(cfg.enabled) + (
+                ["DATE", "AMOUNT"] if combo["opt_types"] == "on" else [])
+            if combo["blacklist"] == "on":
+                cfg.blacklist = ["绝密代号X"]
+            if combo["whitelist"] == "on":
+                cfg.whitelist = ["青年路"]
+            cfg.recursive = combo["recursive"]
+            label = "A%02d" % (i + 1)
+            gated_absent, gated_present = [], []
+            if combo["opt_types"] == "on":
+                gated_absent += ["2026年3月15日", "12345.67"]
+            if combo["blacklist"] == "on":
+                gated_absent.append("绝密代号X")
+            if combo["whitelist"] == "on":
+                gated_present.append("青年路12号")
+            _run_one(label, cfg, case,
+                     gated_absent=tuple(gated_absent),
+                     gated_present=tuple(gated_present))
+        print("  A 组 pairwise 用例数：%d（全排列为 %d 种）"
+              % (len(matrix_a),
+                 4 * 2 ** (len(params_a) - 1)))
+    finally:
+        shutil.rmtree(td_a, ignore_errors=True)
+
+    # ---- B. 全笛卡尔：strategy × write_mapping × verify_output ----
+    td_b = Path(tempfile.mkdtemp(prefix="mtx_corpus_b_"))
+    try:
+        case = td_b / "案"
+        case.mkdir()
+        (case / "正文.txt").write_text("\n".join(LINES), encoding="utf-8")
+        n_b = 0
+        for strategy in ("pseudonym", "mask", "surname", "per_type"):
+            for wm in (False, True):
+                for vo in (False, True):
+                    cfg = RedactConfig(use_ner="off", strategy=strategy,
+                                       write_mapping=wm, verify_output=vo)
+                    if strategy == "per_type":
+                        cfg.per_type_strategy = {"ID_CARD": "mask"}
+                    _run_one("B%d" % (n_b + 1), cfg, case)
+                    n_b += 1
+        print("  B 组全笛卡尔用例数：%d" % n_b)
+    finally:
+        shutil.rmtree(td_b, ignore_errors=True)
+
+    # ---- C. OCR 矩阵（pairwise）----
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        skip("C 组 OCR 矩阵", "Pillow 不可用")
+        return
+    try:
+        from redact.formats import ocr as _ocr_mod
+        if not _ocr_mod.available():
+            skip("C 组 OCR 矩阵", "OCR 引擎不可用")
+            return
+    except Exception as exc:
+        skip("C 组 OCR 矩阵", "OCR 模块不可用：%s" % str(exc)[:120])
+        return
+
+    # 扫描页 + 图片夹具（同 48 节生成方式）
+    def _piii_image():
+        img = Image.new("RGB", (1200, 600), "white")
+        d = ImageDraw.Draw(img)
+        try:
+            f = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 28)
+        except Exception:
+            f = ImageFont.load_default()
+        d.text((60, 60), "被询问人：张三丰", fill="black", font=f)
+        d.text((60, 140), "身份证号110101199001011237", fill="black", font=f)
+        d.text((60, 220), "联系电话13800138000", fill="black", font=f)
+        return img
+
+    td_c = Path(tempfile.mkdtemp(prefix="mtx_corpus_c_"))
+    try:
+        case = td_c / "案"
+        case.mkdir()
+        _piii_image().save(str(case / "scan.pdf"), "PDF", resolution=150)
+        _piii_image().save(str(case / "photo.jpg"), quality=90)
+        (case / "正文.txt").write_text("\n".join(LINES), encoding="utf-8")
+        # 文本型 PDF（需要中文字体；不可用时跳过它的断言）
+        from redact.formats import cnfont
+        has_cn_font = cnfont.register_cn_font("CN_FIXTURE")[0] is not None
+        if has_cn_font:
+            _make_pdf(str(case / "doc.pdf"),
+                      "执法人员 张  伟 执法证号15060519088 电话13800138000")
+
+        params_c = {
+            "use_ocr": [True, False],
+            "ocr_sidecar": [True, False],
+            "skip_pdf": [False, True],
+            "skip_images": [False, True],
+            "pdf_mode": ["clean", "overlay"],
+            "face_mode": ["off", "report", "mask"],
+        }
+        matrix_c = _pairwise_matrix(params_c)
+        for i, combo in enumerate(matrix_c):
+            cfg = RedactConfig(use_ner="off")
+            cfg.use_ocr = combo["use_ocr"]
+            cfg.ocr_sidecar = combo["ocr_sidecar"]
+            cfg.skip_pdf = combo["skip_pdf"]
+            cfg.skip_images = combo["skip_images"]
+            cfg.pdf_mode = combo["pdf_mode"]
+            cfg.face_mode = combo["face_mode"]
+            expect_sc = (combo["use_ocr"] and combo["ocr_sidecar"]
+                         and not combo["skip_pdf"])
+            _run_one("C%02d" % (i + 1), cfg, case, expect_sidecar=expect_sc)
+        print("  C 组 pairwise 用例数：%d（全排列为 %d 种）"
+              % (len(matrix_c), 2 ** 4 * 3 * 2))
+    finally:
+        shutil.rmtree(td_c, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -4494,6 +5002,9 @@ def main() -> int:
     test_r113_unicode_hardening()
     test_r115_watermark_filter()
     test_r117_amount_and_dates()
+    test_r119_birthday_link()
+    test_r119_ocr_sidecar()
+    test_r119_switch_matrix()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
