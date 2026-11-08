@@ -34,9 +34,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from ..engine import apply_spans_to_chars
 from ..textnorm import FoldedText
 from . import CancelledByUser
+# r124：OCR 文字版统一到共享模块（脱敏行生成 + 写前残留闸门 + 原子写），
+# 扫描页与独立图片不再各写一套。
+from .ocr_sidecar import (SidecarEmptyError, SidecarLeakError, redacted_line,
+                          write_sidecar)
 
 # r78：reportlab 默认 `rl_config.useA85=1`，对每个图像/内容流再套一层
 # ASCII85 编码，而其实现是**纯 Python 的 `_py_asciiBase85Encode`**（逐 4 字节
@@ -536,6 +539,7 @@ def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None,
     r119：out_lines 非空时，把每行 OCR 文本**应用同一批 spans 后**的脱敏文本
     追加进去（供 ocr_sidecar 写文字版）。spans 复用涂黑已算好的结果，不重复
     engine.find；无命中行原样保留（脱敏稿本来就可以含非敏感正文）。
+    r124：行生成改走 ocr_sidecar.redacted_line，与独立图片共用同一套口径。
     """
     from PIL import ImageDraw
 
@@ -547,11 +551,7 @@ def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None,
         spans = _find_spans_in_text(text, engine, mapping)
         if out_lines is not None:
             # 文字版：同套 spans 应用到该行字符（等长写回，含原文空白模式）
-            chars = list(text)
-            if spans:
-                folded = FoldedText(text)
-                apply_spans_to_chars(folded, spans, chars)
-            out_lines.append("".join(chars))
+            out_lines.append(redacted_line(text, spans))
         if not spans:
             continue
         xs = [p[0] for p in box]
@@ -1059,21 +1059,24 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     if n_overlay:
         notes.append(f"{n_overlay} 页仅做覆盖层遮罩，底层文本仍在，需人工确认。")
 
-    # r119：OCR 文字版 sidecar（扫描页）。无 OCR 内容时不产出文件，避免空文件。
+    # r119/r124：OCR 文字版 sidecar（扫描页）。共享模块负责写前残留闸门
+    # 与原子写；任何拒绝/失败都只写报告备注，绝不阻断主链路、绝不静默。
     if sidecar_on and sidecar_pages:
-        sidecar_path = os.path.splitext(dst)[0] + "_OCR.txt"
         try:
-            with open(sidecar_path, "w", encoding="utf-8") as fh:
-                for page_no, lines in sidecar_pages:
-                    fh.write(f"— 第 {page_no} 页 —\n")
-                    fh.write("\n".join(lines))
-                    fh.write("\n\n")
+            sc_path, sc_check = write_sidecar(
+                dst, sidecar_pages, mapping, paged=True)
             n_pages_txt = len(sidecar_pages)
+            extra = (f"；低置信疑似 {sc_check.suspect_hits} 处（仅计数）"
+                     if sc_check.suspect_hits else "")
             notes.append(
-                f"已输出 OCR 文字版（{sidecar_path}，{n_pages_txt} 个扫描页，"
-                f"文本已脱敏）。注：文字页本身含可复制文本层，未重复导出。")
+                f"已输出 OCR 文字版（{sc_path}，{n_pages_txt} 个扫描页，"
+                f"文本已脱敏{extra}）。注：文字页本身含可复制文本层，未重复导出。")
+        except SidecarLeakError as exc:
+            # fail-closed：宁可不给可检索文本，也不另存一份含原文的明文
+            notes.append(f"OCR 文字版已阻止输出（{exc}）")
+        except SidecarEmptyError as exc:
+            notes.append(f"OCR 文字版未产出（{exc}）")
         except OSError as exc:
-            # sidecar 是附赠产物，失败不阻断主链路；明确提示而非静默
             notes.append(f"OCR 文字版输出失败：{type(exc).__name__}: {exc}")
 
     notes.extend(_cnfont.drain_font_warnings())

@@ -96,6 +96,13 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         img.save(dst)
         return 0, notes
 
+    # r124：独立图片同样支持 OCR 文字版。与扫描型 PDF 共用一套实现——
+    # 逐词框的 spans 是涂黑已经算过的，这里只复用，不重复 engine.find。
+    from .ocr_sidecar import (SidecarEmptyError, SidecarLeakError,
+                              redacted_line, write_sidecar)
+
+    sidecar_on = bool(getattr(cfg, "ocr_sidecar", False))
+    sidecar_lines: List[str] | None = [] if sidecar_on else None
     draw = ImageDraw.Draw(img)
     hits = 0
     for box, raw_text, _score in boxes:
@@ -106,6 +113,9 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         # 故涂黑区域与不改完全一致，仅「能否识别成 PII」不同。
         text = ocr.normalize_ocr_text(raw_text)
         spans = _find_spans(text, engine, mapping)
+        if sidecar_lines is not None:
+            # 文字版只写脱敏后的行；无命中行原样保留（非敏感正文可留）
+            sidecar_lines.append(redacted_line(text, spans))
         if not spans:
             continue
         xs = [p[0] for p in box]
@@ -138,4 +148,23 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         img.save(dst, quality=95)
     else:
         img.save(dst)
+
+    # r124：文字版是主产物之外的附赠件，写在主产物落盘之后。共享模块负责
+    # 写前残留闸门（fail-closed）与原子写；拒绝/失败只写备注，不阻断脱敏。
+    if sidecar_lines:
+        try:
+            sc_path, sc_check = write_sidecar(
+                dst, [(None, sidecar_lines)], mapping, paged=False)
+            extra = (f"；低置信疑似 {sc_check.suspect_hits} 处（仅计数）"
+                     if sc_check.suspect_hits else "")
+            notes.append(
+                f"已输出 OCR 文字版（{sc_path}，{len(sidecar_lines)} 行，"
+                f"文本已脱敏{extra}）")
+        except SidecarLeakError as exc:
+            # 纯文本比位图更易被全文检索；有高置信原文残留就宁可不产出
+            notes.append(f"OCR 文字版已阻止输出（{exc}）")
+        except SidecarEmptyError as exc:
+            notes.append(f"OCR 文字版未产出（{exc}）")
+        except OSError as exc:
+            notes.append(f"OCR 文字版输出失败：{type(exc).__name__}: {exc}")
     return hits, notes

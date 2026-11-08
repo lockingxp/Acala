@@ -88,8 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-verify-output", action="store_true",
                    help="关闭产物残留自检（默认开启：写盘后重新抽文本核对原文是否残留）")
     r.add_argument("--ocr-sidecar", action="store_true",
-                   help="扫描型 PDF 脱敏稿旁再输出一个 OCR 识别后的文字版"
-                        "（<名>_脱敏_OCR.txt，文本已脱敏；文字页本身有文本层不重复导出）")
+                   help="扫描件（扫描型 PDF / 独立图片）脱敏稿旁再输出一个 OCR 文字版"
+                        "（<名>_脱敏_OCR.txt，文本已脱敏且写盘前检查原文残留；"
+                        "文字页本身有文本层不重复导出）")
     r.add_argument("--material-routing", action="store_true",
                    help="按文件名识别材料类型并额外启用该类高频可选实体"
                         "（笔录/决定书/报告/合同/检测/裁判文书；只增不减，默认关）")
