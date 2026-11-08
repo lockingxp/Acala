@@ -458,13 +458,15 @@ class MainWindow(QMainWindow):
         self.ck_detect_seals.setToolTip(
             "检测图片中疑似红色印章区域并计数，只写入报告、不改动图像；"
             "默认关闭。人脸处理是下方独立选项。")
-        # r119：扫描型 PDF 附带 OCR 文字版（默认关）
-        self.ck_ocr_sidecar = QCheckBox("扫描型 PDF 附带 OCR 文字版")
+        # r119/r124：扫描件（扫描型 PDF 与独立图片）附带 OCR 文字版（默认关）
+        self.ck_ocr_sidecar = QCheckBox("扫描件附带 OCR 文字版")
         self.ck_ocr_sidecar.setChecked(False)
         self.ck_ocr_sidecar.setToolTip(
             "扫描件脱敏稿是位图、不可检索；勾选后在脱敏稿旁再输出一个"
             "_脱敏_OCR.txt（OCR 识别文本，已按同一批脱敏结果处理），"
-            "便于检索与摘录。默认关闭；文字页本身有文本层，不重复导出。")
+            "便于检索与摘录。适用于扫描型 PDF 与独立图片；写盘前会检查"
+            "原文残留，发现高置信残留则不产出。默认关闭；文字页本身有"
+            "文本层，不重复导出。")
         # r121：材料类型自动路由（默认关）。第 10 个复选框恰好补齐双列网格
         # 第 5 行，不增加配置区高度（r90 零滚动不变）。
         self.ck_material_routing = QCheckBox("按材料类型自动调整识别策略")

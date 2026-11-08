@@ -154,7 +154,7 @@ PAGE = r"""<!DOCTYPE html>
         <div><label>还原凭据</label><br>
           <label style="font-weight:normal"><input id="writeMapping" type="checkbox"> 生成映射表与报告原文节选（可还原）</label></div>
         <div><label>附加工件</label><br>
-          <label style="font-weight:normal"><input id="ocrSidecar" type="checkbox"> 扫描型 PDF 附带 OCR 文字版（<code>_脱敏_OCR.txt</code>，文本已脱敏）</label><br>
+          <label style="font-weight:normal"><input id="ocrSidecar" type="checkbox"> 扫描件（PDF / 图片）附带 OCR 文字版（<code>_脱敏_OCR.txt</code>，文本已脱敏、写前查残留）</label><br>
           <label style="font-weight:normal"><input id="materialRouting" type="checkbox"> 按材料类型自动调整识别策略（只增不减）</label></div>
         <div><label>中文 NER</label><br>
           <select id="ner">
@@ -625,7 +625,7 @@ def _build_cfg(opts: dict) -> RedactConfig:
     face_mode = opts.get("face_mode", "off")
     cfg.face_mode = face_mode if face_mode in VALID_FACE_MODES else "off"
     cfg.write_mapping = _as_bool(opts.get("write_mapping", False))
-    # r119：扫描型 PDF 附带 OCR 文字版（默认关）
+    # r119/r124：扫描件（扫描型 PDF 与独立图片）附带 OCR 文字版（默认关）
     cfg.ocr_sidecar = _as_bool(opts.get("ocr_sidecar", False))
     # r121：材料类型自动路由（默认关，只增不减）
     cfg.material_routing = _as_bool(opts.get("material_routing", False))

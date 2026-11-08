@@ -5159,6 +5159,175 @@ def test_r121_material_routing() -> None:
           on3["general"] == off["general"])
 
 
+def test_r124_image_ocr_sidecar() -> None:
+    """r124：OCR 文字版覆盖独立图片 + 写盘前残留闸门 + 原子写。
+
+    r119 只做了扫描型 PDF；案卷里真正的扫描主体是独立图片。本轮把两条
+    链路统一到 ocr_sidecar.py，并给纯文本产物加一道「写盘前」防线：
+      ① 默认关不产出；开启后 PNG/JPEG 都产出且命名一致；
+      ② 文字版不含原文敏感串、含脱敏后可读文本、单图不带页码标记；
+      ③ 开关不影响主链路：同一 PNG 脱敏稿逐字节一致；
+      ④ 未启用 OCR 时不产出（不能凭空造文本）；
+      ⑤ 闸门 fail-closed：高置信原文残留拒绝落盘，空文本不产空文件；
+      ⑥ 原子写失败不留半成品 / 临时文件；PDF 分页格式与 r119 逐字一致。
+    """
+    print("\n=== 51. 独立图片 OCR 文字版与残留闸门（r124）===")
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        skip("图片 OCR 文字版", "Pillow 不可用")
+        return
+    try:
+        from redact.formats import ocr as _ocr_mod
+        if not _ocr_mod.available():
+            skip("图片 OCR 文字版", "OCR 引擎不可用")
+            return
+    except Exception as exc:
+        skip("图片 OCR 文字版", "OCR 模块不可用：%s" % str(exc)[:120])
+        return
+
+    import shutil
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from redact.config import RedactConfig
+    from redact.formats import ocr_sidecar as sc
+    from redact.pipeline import run
+
+    img = Image.new("RGB", (1200, 800), "white")
+    d = ImageDraw.Draw(img)
+    try:
+        f = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 28)
+    except Exception:
+        f = ImageFont.load_default()
+    d.text((60, 60), "询问笔录", fill="black", font=f)
+    d.text((60, 140), "被询问人：张三丰，身份证号110101199001011237",
+           fill="black", font=f)
+    d.text((60, 220), "联系电话：13800138000", fill="black", font=f)
+
+    tmp = Path(tempfile.mkdtemp(prefix="img_sidecar_"))
+    try:
+        case_on = tmp / "case_on"
+        case_off = tmp / "case_off"
+        case_noocr = tmp / "case_noocr"
+        for case in (case_on, case_off, case_noocr):
+            case.mkdir()
+        img.save(str(case_on / "scan.png"))
+        img.save(str(case_on / "photo.jpg"), quality=90)
+        img.save(str(case_off / "scan.png"))
+        img.save(str(case_noocr / "scan.png"))
+
+        # ① 默认关
+        cfg_off = RedactConfig(use_ner="off")
+        run([str(case_off)], cfg_off, log=lambda m: None,
+            out_root_override=str(tmp / "out_off"))
+        out_off = tmp / "out_off"
+        check("默认关：图片不产出 OCR 文字版",
+              not list(out_off.rglob("*_OCR.txt")))
+        png_off = out_off / "scan_脱敏.png"
+
+        # ②③ 开关开：两种保存分支都产出，且主链路字节不变
+        cfg_on = RedactConfig(use_ner="off")
+        cfg_on.ocr_sidecar = True
+        rep_on = run([str(case_on)], cfg_on, log=lambda m: None,
+                     out_root_override=str(tmp / "out_on"))
+        out_on = tmp / "out_on"
+        sc_png = out_on / "scan_脱敏_OCR.txt"
+        sc_jpg = out_on / "photo_脱敏_OCR.txt"
+        check("开关开：PNG 图片产出 OCR 文字版", sc_png.is_file())
+        check("开关开：JPEG 图片产出 OCR 文字版", sc_jpg.is_file())
+        for label, p in (("PNG", sc_png), ("JPEG", sc_jpg)):
+            if p.is_file():
+                body = p.read_text(encoding="utf-8")
+                check("[%s] 文字版不含原文敏感串" % label,
+                      not any(s in body for s in
+                              ("张三丰", "110101199001011237", "13800138000")),
+                      body[:200])
+                check("[%s] 文字版含脱敏后可读文本" % label,
+                      "询问笔录" in body and "身份证号" in body, body[:200])
+        check("开关不影响主链路（PNG 逐字节一致）",
+              png_off.is_file() and (out_on / "scan_脱敏.png").is_file()
+              and png_off.read_bytes() == (out_on / "scan_脱敏.png").read_bytes())
+        check("单图无页码标记",
+              sc_png.is_file()
+              and "— 第 1 页 —" not in sc_png.read_text(encoding="utf-8"))
+        check("报告备注写明文字版已输出",
+              any("已输出 OCR 文字版" in n
+                  for r in rep_on.results for n in r.notes))
+
+        # ④ 未启用 OCR
+        cfg_noocr = RedactConfig(use_ner="off", use_ocr=False)
+        cfg_noocr.ocr_sidecar = True
+        run([str(case_noocr)], cfg_noocr, log=lambda m: None,
+            out_root_override=str(tmp / "out_noocr"))
+        check("未启用 OCR 时不产出文字版",
+              not list((tmp / "out_noocr").rglob("*_OCR.txt")))
+
+        # ---- 共享模块单元级契约 ----
+        safe = SimpleNamespace(entries={})
+        path_paged, chk = sc.write_sidecar(
+            str(tmp / "unit_脱敏.pdf"),
+            [(1, ["甲", "乙"]), (2, ["丙"])], safe, paged=True)
+        check("PDF 分页格式与 r119 逐字一致",
+              Path(path_paged).read_text(encoding="utf-8")
+              == "— 第 1 页 —\n甲\n乙\n\n— 第 2 页 —\n丙\n\n")
+        check("无可比对键时闸门不误拦", not chk.blocked)
+
+        path_flat, _ = sc.write_sidecar(
+            str(tmp / "unit_脱敏.jpg"), [(None, ["甲", "乙"])], safe,
+            paged=False)
+        check("图片扁平格式",
+              Path(path_flat).read_text(encoding="utf-8") == "甲\n乙\n")
+
+        leak_map = SimpleNamespace(entries={
+            ("ID_CARD", "110101199001011237"): "110101199001011238",
+            ("PERSON", "张三丰"): "李四光",
+        })
+        blocked = sc.check_leak(
+            ["被询问人：张三丰，身份证号110101199001011237"], leak_map)
+        check("⑤ 闸门识别原文残留",
+              blocked.blocked and blocked.high_hits >= 1)
+        p_leak = tmp / "leak_脱敏.jpg"
+        try:
+            sc.write_sidecar(
+                str(p_leak),
+                [(None, ["身份证号110101199001011237"])], leak_map,
+                paged=False)
+            check("⑤ 高置信残留时拒绝产出", False, "未抛 SidecarLeakError")
+        except sc.SidecarLeakError:
+            check("⑤ 高置信残留时拒绝产出且不落盘",
+                  not Path(sc.sidecar_path(str(p_leak))).exists())
+
+        ok_map = SimpleNamespace(entries={
+            ("ID_CARD", "110101199001011237"): "110101199001011238",
+        })
+        clean = sc.check_leak(["身份证号110101199001011238"], ok_map)
+        check("替换后文本通过闸门", not clean.blocked and clean.high_hits == 0)
+
+        try:
+            sc.write_sidecar(str(tmp / "empty_脱敏.jpg"),
+                             [(None, [])], safe, paged=False)
+            check("空 OCR 文本不产出空文件", False, "未抛 SidecarEmptyError")
+        except sc.SidecarEmptyError:
+            check("空 OCR 文本不产出空文件", True)
+
+        # ⑥ 原子写：替换阶段失败必须可见且不留半成品
+        p_atomic = tmp / "atomic_脱敏_OCR.txt"
+        with mock.patch.object(sc.os, "replace",
+                               side_effect=OSError("disk full")):
+            try:
+                sc._atomic_write(str(p_atomic), "x")
+                check("原子写失败可见", False, "未抛 OSError")
+            except OSError:
+                check("原子写失败可见", True)
+        check("原子写失败不留临时文件",
+              not list(tmp.glob(".ocr_sidecar_*.tmp")))
+        check("原子写失败不留半成品", not p_atomic.exists())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -5218,6 +5387,7 @@ def main() -> int:
     test_r119_ocr_sidecar()
     test_r119_switch_matrix()
     test_r121_material_routing()
+    test_r124_image_ocr_sidecar()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
