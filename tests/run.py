@@ -5498,6 +5498,96 @@ def test_r125_split_ocr_sidecar() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r128_pdfium_status() -> None:
+    """r128：随包 PDFium 安全基线运行时自检（只读、异常回退、关于页可见、零联网）。
+
+    覆盖四条硬口径：① build >= 8100 判为已含 CVE-2026-110155 修复，
+    低于则给出升级包提示；② 非法 JSON / 非对象 / 缺文件 / 字段类型错误
+    一律回退 unknown 而不抛异常；③ 关于页展示状态行且不含任何案卷原文；
+    ④ dep_audit 模块本身无联网、无写文件调用。
+    """
+    print("\n=== 53. 随包 PDFium 版本自检（r128）===")
+    import json
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from redact import about, dep_audit
+
+    check("① 修复基线常量为 8100",
+          dep_audit.CVE_FIX_FIRST_BUILD == 8100)
+    tmp = Path(tempfile.mkdtemp(prefix="r128_dep_"))
+    try:
+        def _write(name: str, text: str) -> Path:
+            p = tmp / name
+            p.write_text(text, encoding="utf-8")
+            return p
+
+        fixed = _write("v8149.json", json.dumps({
+            "major": 159, "minor": 0, "build": 8149, "patch": 0,
+            "origin": "sourcebuild-toolchained"}))
+        s = dep_audit.status_from_version_json(fixed)
+        check("① build 8149 判为已修复",
+              s.available and s.has_cve_fix and s.build == 8149
+              and "已含" in s.note)
+        check("① 版本号含 8149 且说明构建来源",
+              "8149" in s.version and "sourcebuild" in s.note)
+
+        old = _write("v8076.json", json.dumps({
+            "major": 156, "minor": 0, "build": 8076, "patch": 0,
+            "origin": "pdfium-binaries"}))
+        s2 = dep_audit.status_from_version_json(old)
+        check("① build 8076 判为未修复并提示离线升级包",
+              s2.available and not s2.has_cve_fix
+              and "⚠" in s2.note and "5.15.1" in s2.note)
+        check("① 未修复文案含 CVE 编号",
+              dep_audit.CVE_ID in s2.note)
+
+        edge = _write("v8100.json", json.dumps({"build": 8100}))
+        check("① 边界 build 8100 判为已修复",
+              dep_audit.status_from_version_json(edge).has_cve_fix)
+
+        cases = [
+            ("非法 JSON", _write("bad.json", "{not json"), "JSONDecodeError"),
+            ("顶层非对象", _write("list.json", "[1, 2]"), "ValueError"),
+            ("缺 build 字段", _write("nobuild.json", json.dumps({"major": 159})), "KeyError"),
+            ("build 类型错误", _write("badtype.json", json.dumps({"build": "abc"})), "ValueError"),
+            ("文件不存在", tmp / "missing.json", "FileNotFoundError"),
+            ("空文件", _write("empty.json", ""), "JSONDecodeError"),
+        ]
+        for label, path, _kind in cases:
+            r = dep_audit.status_from_version_json(path)
+            check("② %s 回退 unknown 且不抛异常" % label,
+                  not r.available and r.build is None
+                  and "无法判断" in r.note)
+
+        check("② read_pdfium_status 支持注入路径",
+              dep_audit.read_pdfium_status(fixed).has_cve_fix)
+        real = dep_audit.read_pdfium_status()
+        check("② 真实安装可读到版本（或明确 unknown）",
+              (real.available and real.build is not None)
+              or (not real.available and "无法判断" in real.note))
+
+        txt = about.summary_text("1.0.72-20261108")
+        check("③ 关于页含版本号与完全离线声明",
+              "1.0.72-20261108" in txt and "完全离线" in txt)
+        check("③ 关于页含 PDFium 状态行", "PDFium" in txt)
+        check("③ 状态行不携带任何案卷原文",
+              all(w not in txt for w in (
+                  "迟荣海", "370102196301024517", "13805311234")))
+
+        src = Path(dep_audit.__file__).read_text(encoding="utf-8")
+        check("④ dep_audit 无联网关键词",
+              not any(k in src for k in (
+                  "urlopen", "requests.", "http.client", "socket.",
+                  "httpx", "urllib.request")))
+        check("④ dep_audit 无写文件调用",
+              ".write_text(" not in src and ".write_bytes(" not in src
+              and "os.replace" not in src)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -5559,6 +5649,7 @@ def main() -> int:
     test_r121_material_routing()
     test_r124_image_ocr_sidecar()
     test_r125_split_ocr_sidecar()
+    test_r128_pdfium_status()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
