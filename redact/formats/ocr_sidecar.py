@@ -23,10 +23,10 @@ r119 只在 ``pdf_handler`` 里实现了「扫描页脱敏后另存一份可检�
 from __future__ import annotations
 
 import os
-import tempfile
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
+from ..atomic import atomic_write
 from ..engine import apply_spans_to_chars
 from ..textnorm import FoldedText, normalize_for_key
 # 口径单一来源：与 r97 产物残留自检共用同一套索引与高置信阈值，
@@ -105,28 +105,13 @@ def check_leak(lines: Sequence[str], mapping) -> SidecarCheck:
 
 
 def _atomic_write(path: str, body: str) -> None:
-    """同目录临时文件写完后原子替换，避免写一半留下半成品。"""
-    directory = os.path.dirname(os.path.abspath(path)) or "."
-    fd = -1
-    tmp_path = ""
-    try:
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=".ocr_sidecar_", suffix=".tmp", dir=directory)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1  # fd 已由文件对象接管，finally 不再重复 close
-            fh.write(body)
-        os.replace(tmp_path, path)
-        tmp_path = ""  # 已成功搬移，finally 无需再清理
-    finally:
-        if fd != -1:
-            os.close(fd)
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                # finally 里的清理失败绝不能覆盖主链路异常；临时文件带固定
-                # 前缀便于人工识别，且位于产物目录、不含原文（已通过闸门）。
-                pass
+    """同目录临时文件写完后原子替换，避免写一半留下半成品。
+
+    r133 起复用 ``redact.atomic.atomic_write`` 统一信源；保留
+    ``.ocr_sidecar_`` 前缀与「不做 fsync」的既有语义，使 r119 起
+    OCR 文字版产物逐字节不变（含 Windows CRLF）。
+    """
+    atomic_write(path, body, prefix=".ocr_sidecar_", fsync=False)
 
 
 def write_sidecar(dst: str, pages: Sequence[PageLines], mapping, *,

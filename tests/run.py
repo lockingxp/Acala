@@ -5836,6 +5836,227 @@ def test_r128_pdfium_status() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r133_atomic_and_progress_limits() -> None:
+    """第 55 节（r133）：统一原子写信源 + 复核进度 fail-closed 加固。
+
+    硬口径：① 临时文件名由 mkstemp 唯一生成，消除 r132 记录的 pid 固定名
+    并发竞态；② 文本写入保留平台换行语义，OCR 文字版产物逐字节不变；
+    ③ 进度文件增加大小/条目上限、重复摘要冲突拒绝，零原文口径不回退；
+    ④ atomic 与 review_enhance 都不进 pipeline 默认链路，配置字段不增加。
+    """
+    import json as _json
+    import os as _os
+    import tempfile as _tf
+    import threading as _threading
+    from pathlib import Path as _Path
+    from unittest import mock as _mock
+
+    from redact import atomic
+    from redact import review_enhance as re_mod
+    from redact.formats import ocr_sidecar as sc
+    from redact.review import ReviewDecision, ReviewPair
+
+    def _raises(fn, exc_type):
+        try:
+            fn()
+        except exc_type:
+            return True
+        except Exception:
+            return False
+        return False
+
+    print("\n=== 55. 原子写统一信源 / 进度上限与冲突拒绝（r133）===")
+    tmp = _Path(_tf.mkdtemp(prefix="redact_r133_"))
+    try:
+        # ---- 1) 统一信源基础行为 ----
+        p_text = tmp / "t.txt"
+        atomic.atomic_write(str(p_text), "a\nb\n",
+                            prefix=".review_progress_", fsync=False)
+        check("① 文本写入内容正确",
+              "a\nb\n" in p_text.read_text(encoding="utf-8"))
+        p_bytes = tmp / "b.bin"
+        atomic.atomic_write(str(p_bytes), b"\x00\x01\x02")
+        check("① 字节写入逐字节一致", p_bytes.read_bytes() == b"\x00\x01\x02")
+        check("① 文本模式保留平台换行语义",
+              p_text.read_bytes() == "a\nb\n".encode("utf-8").replace(
+                  b"\n", _os.linesep.encode()))
+        check("① 写后无临时文件残留",
+              not list(tmp.glob(".review_progress_*.tmp")))
+
+        # ---- 2) 唯一临时名：同目录并发写不同目标，互不覆盖 ----
+        errors = []
+        results = {}
+
+        def _concurrent_write(i):
+            target = tmp / ("con_%d.txt" % i)
+            try:
+                atomic.atomic_write(str(target), "payload-%d" % i,
+                                    prefix=".review_progress_", fsync=False)
+                results[i] = target.read_text(encoding="utf-8")
+            except Exception as exc:  # 并发断言只收集，不吞掉断言本身
+                errors.append(exc)
+
+        threads = [_threading.Thread(target=_concurrent_write, args=(i,))
+                   for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check("② 并发写无异常", not errors)
+        check("② 并发写各自内容正确（pid 固定名会互踩）",
+              all(results.get(i) == "payload-%d" % i for i in range(8)))
+        check("② 并发写无临时文件残留",
+              not list(tmp.glob(".review_progress_*.tmp")))
+
+        # ---- 3) 失败路径：replace 抛错时不留半成品 ----
+        p_fail = tmp / "fail.txt"
+        with _mock.patch.object(atomic.os, "replace",
+                                side_effect=OSError("disk full")):
+            check("③ 原子写失败可见",
+                  _raises(lambda: atomic.atomic_write(
+                      str(p_fail), "x", prefix=".review_progress_",
+                      fsync=False), OSError))
+        check("③ 失败后无临时文件",
+              not list(tmp.glob(".review_progress_*.tmp")))
+        check("③ 失败后无半成品", not p_fail.exists())
+
+        # ---- 4) 参数校验 ----
+        check("④ 非法 payload 类型拒绝",
+              _raises(lambda: atomic.atomic_write(str(tmp / "x"), 123),
+                      TypeError))
+        check("④ 含路径分隔符的前缀拒绝",
+              _raises(lambda: atomic.atomic_write(
+                  str(tmp / "x"), "x", prefix="../bad"), ValueError))
+
+        # ---- 5) sidecar 复用统一信源且产物字节不变 ----
+        p_sc = tmp / "sc.txt"
+        sc._atomic_write(str(p_sc), "第一行\n第二行\n")
+        expected = ("第一行\n第二行\n".encode("utf-8")
+                    .replace(b"\n", _os.linesep.encode()))
+        check("⑤ sidecar 换行与编码逐字节不变",
+              p_sc.read_bytes() == expected)
+        check("⑤ sidecar 临时文件已清理",
+              not list(tmp.glob(".ocr_sidecar_*.tmp")))
+        check("⑤ sidecar 已复用统一信源",
+              "atomic_write" in _Path(sc.__file__).read_text(encoding="utf-8"))
+
+        # ---- 6) 进度文件上限与冲突 ----
+        mb = b"r133-map-bytes"
+        pairs = [ReviewPair("PERSON", "张伟", "张某"),
+                 ReviewPair("PHONE", "13800138000", "139****0000")]
+        raw = re_mod.build_progress_bytes(mb, pairs, enabled=True)
+        check("⑥ 进度文件仍零原文", "张伟" not in raw.decode("utf-8"))
+        check("⑥ 上限常量取值合理",
+              re_mod.MAX_PROGRESS_BYTES >= 1024 * 1024
+              and re_mod.MAX_PROGRESS_ENTRIES >= 1000)
+        too_big = b"x" * (re_mod.MAX_PROGRESS_BYTES + 1)
+        check("⑥ 解析超大字节拒绝",
+              _raises(lambda: re_mod.parse_progress_bytes(
+                  too_big, mb, pairs, enabled=True),
+                  re_mod.ReviewProgressError))
+        with _mock.patch.object(re_mod, "MAX_PROGRESS_BYTES", 16):
+            check("⑥ 生成字节超上限拒绝",
+                  _raises(lambda: re_mod.build_progress_bytes(
+                      mb, pairs, enabled=True), re_mod.ReviewProgressError))
+            check("⑥ 解析字节超上限拒绝",
+                  _raises(lambda: re_mod.parse_progress_bytes(
+                      raw, mb, pairs, enabled=True),
+                      re_mod.ReviewProgressError))
+        with _mock.patch.object(re_mod, "MAX_PROGRESS_ENTRIES", 1):
+            check("⑥ 生成条目数超上限拒绝",
+                  _raises(lambda: re_mod.build_progress_bytes(
+                      mb, pairs, enabled=True), re_mod.ReviewProgressError))
+            check("⑥ 恢复条目数超上限拒绝",
+                  _raises(lambda: re_mod.parse_progress_bytes(
+                      raw, mb, pairs, enabled=True),
+                      re_mod.ReviewProgressError))
+
+        payload = _json.loads(raw.decode("utf-8"))
+        conflict = dict(payload["entries"][0])
+        conflict["d"] = ReviewDecision.CUSTOM
+        conflict["v"] = "冲突值"
+        payload["entries"][1] = conflict
+        conflicted = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        check("⑥ 重复摘要冲突拒绝恢复",
+              _raises(lambda: re_mod.parse_progress_bytes(
+                  conflicted, mb, pairs, enabled=True),
+                  re_mod.ReviewProgressError))
+        dup_bad = [
+            ReviewPair("PERSON", "张伟", "张某",
+                       decision=ReviewDecision.CUSTOM, custom_pseudonym="甲"),
+            ReviewPair("PERSON", "张伟", "张某",
+                       decision=ReviewDecision.CUSTOM, custom_pseudonym="乙"),
+        ]
+        check("⑥ 保存时冲突决策拒绝",
+              _raises(lambda: re_mod.build_progress_bytes(
+                  mb, dup_bad, enabled=True), re_mod.ReviewProgressError))
+        dup_ok = [dup_bad[0], dup_bad[0]]
+        check("⑥ 重复摘要但决策一致不误伤",
+              bool(re_mod.build_progress_bytes(mb, dup_ok, enabled=True)))
+        big_path = tmp / "big.review.json"
+        big_path.write_bytes(b"x" * (re_mod.MAX_PROGRESS_BYTES + 1))
+        check("⑥ 桌面读盘前拦截超大文件",
+              _raises(lambda: re_mod.restore_review_progress(
+                  str(big_path), mb, pairs, enabled=True),
+                  re_mod.ReviewProgressError))
+
+        # ---- 7) 并发保存进度不互踩（r132 已知边界 ② 已修）----
+        save_errors = []
+        save_paths = {}
+
+        def _concurrent_save(i):
+            target = tmp / ("progress_%d.json" % i)
+            try:
+                re_mod.save_review_progress(
+                    str(target), mb, pairs, 0, enabled=True)
+                save_paths[i] = target.read_bytes()
+            except Exception as exc:
+                save_errors.append(exc)
+
+        threads = [_threading.Thread(target=_concurrent_save, args=(i,))
+                   for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check("⑦ 并发保存无异常", not save_errors)
+        check("⑦ 并发保存每份都可解析",
+              all(i in save_paths and re_mod.parse_progress_bytes(
+                  save_paths[i], mb, pairs, enabled=True)[1] == 0
+                  for i in range(6)))
+        check("⑦ 并发保存无临时文件残留",
+              not list(tmp.glob(".review_progress_*.tmp")))
+
+        # ---- 8) 静态守护 ----
+        root = _Path(re_mod.__file__).resolve().parents[1]
+        pipeline_src = (root / "redact" / "pipeline.py").read_text(
+            encoding="utf-8")
+        check("⑧ pipeline 不引用 atomic / review_enhance",
+              "atomic" not in pipeline_src
+              and "review_enhance" not in pipeline_src)
+        atomic_src = (root / "redact" / "atomic.py").read_text(
+            encoding="utf-8")
+        check("⑧ atomic 零联网关键词",
+              not any(k in atomic_src for k in (
+                  "requests", "urllib", "httpx", "socket",
+                  "http://", "https://", "urlopen", "aiohttp")))
+        from dataclasses import fields as _fields
+        from redact.config import RedactConfig as _Cfg
+        names = {f.name for f in _fields(_Cfg)}
+        check("⑧ RedactConfig 未新增 r133 开关",
+              not any(k in names for k in (
+                  "atomic_write", "review_progress", "r133_enabled")))
+        saved = re_mod.save_review_progress(
+            str(tmp / "final.json"), mb, pairs, 0, enabled=True)
+        disk = _Path(saved).read_text(encoding="utf-8")
+        check("⑧ 写盘后仍零原文与默认假名",
+              all(s not in disk for s in (
+                  "张伟", "张某", "13800138000", "139****0000")))
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -5899,6 +6120,7 @@ def main() -> int:
     test_r125_split_ocr_sidecar()
     test_r128_pdfium_status()
     test_r131_review_enhance()
+    test_r133_atomic_and_progress_limits()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

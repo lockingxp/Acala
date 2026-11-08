@@ -16,9 +16,17 @@
   * **不进 RedactConfig**：本模块只在复核台（write_mapping=True 才可用）
     链路被显式调用，默认脱敏链路逐字不变，第 49 节开关组合矩阵零影响。
 
+r133 加固（不改变上述任何口径）：
+  * 写盘改用 ``redact.atomic.atomic_write`` 统一信源，临时文件名由
+    ``tempfile.mkstemp`` 唯一生成，消除 r132 记录的 pid 固定名并发竞态；
+  * 进度文件增加 ``MAX_PROGRESS_BYTES`` / ``MAX_PROGRESS_ENTRIES`` 上限，
+    桌面端读盘前先查大小，拒绝畸形或被放大的文件；
+  * 同一 ``(类型, 归一化原文)`` 摘要若对应不同决策，保存与恢复均
+    fail-closed 拒绝，避免按字典存储时静默覆盖导致决策丢失。
+
 异常：
-  * ``ReviewProgressError``：格式损坏 / 指纹不符 / 字段非法 / 默认关时调用，
-    调用方写报告备注或提示用户，绝不静默、绝不阻断主链路。
+  * ``ReviewProgressError``：格式损坏 / 指纹不符 / 字段非法 / 超限 / 冲突 /
+    默认关时调用，调用方写报告备注或提示用户，绝不静默、绝不阻断主链路。
   * ``OSError``：写盘失败，由调用方捕获后写备注（不在此吞异常）。
 """
 from __future__ import annotations
@@ -29,12 +37,18 @@ import os
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Sequence, Tuple
 
+from .atomic import atomic_write
 from .review import ReviewDecision, ReviewPair
 from .textnorm import normalize_for_key
 
 FORMAT = "redact-review-progress"
 SCHEMA_VERSION = 1
 MAX_HISTORY = 64
+# r133 fail-closed 上限：进度文件只含摘要/决策，正常案卷远小于此；
+# 上限用于拒绝畸形或被放大的文件，避免一次读入吃掉内存。
+MAX_PROGRESS_BYTES = 8 * 1024 * 1024
+MAX_PROGRESS_ENTRIES = 100_000
+ATOMIC_PREFIX = ".review_progress_"
 # 进度文件禁止出现的字段：一旦发现即拒绝加载（fail-closed），
 # 防止旧版/被篡改的文件把原文带进来。
 FORBIDDEN_KEYS = frozenset({
@@ -198,6 +212,25 @@ def build_progress_bytes(map_bytes: bytes,
         raise ReviewProgressDisabled("复核进度保存未启用（需显式勾选）")
     if not isinstance(map_bytes, (bytes, bytearray)) or not map_bytes:
         raise ReviewProgressError("映射表内容为空")
+    if len(pairs) > MAX_PROGRESS_ENTRIES:
+        raise ReviewProgressError(
+            f"复核条目数 {len(pairs)} 超过上限 {MAX_PROGRESS_ENTRIES}")
+
+    # 同一 (类型, 归一化原文) 摘要若对应不同决策，按字典存会静默覆盖、
+    # 恢复时丢决策 —— fail-closed 直接拒绝，不猜测取哪个。
+    entries = []
+    seen = {}
+    for item in pairs:
+        h = _key_digest(item)
+        d = item.decision
+        v = (item.custom_pseudonym
+             if d == ReviewDecision.CUSTOM else "")
+        prev = seen.get(h)
+        if prev is not None and prev != (d, v):
+            raise ReviewProgressError("同一条目存在冲突决策，已拒绝保存进度")
+        seen[h] = (d, v)
+        entries.append({"h": h, "d": d, "v": v})
+
     payload = {
         "format": FORMAT,
         "schema_version": SCHEMA_VERSION,
@@ -208,17 +241,13 @@ def build_progress_bytes(map_bytes: bytes,
         "manual_count": int(manual_count),
         "manual_notice": ("人工补录条目含原文，未写入本文件；"
                           "恢复进度后需重新录入补录项。"),
-        "entries": [
-            {
-                "h": _key_digest(p),
-                "d": p.decision,
-                "v": (p.custom_pseudonym
-                      if p.decision == ReviewDecision.CUSTOM else ""),
-            }
-            for p in pairs
-        ],
+        "entries": entries,
     }
-    return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(raw) > MAX_PROGRESS_BYTES:
+        raise ReviewProgressError(
+            f"进度文件 {len(raw)} B 超过上限 {MAX_PROGRESS_BYTES} B，已拒绝保存")
+    return raw
 
 
 def parse_progress_bytes(progress_bytes: bytes,
@@ -234,6 +263,9 @@ def parse_progress_bytes(progress_bytes: bytes,
     """
     if not enabled:
         raise ReviewProgressDisabled("复核进度恢复未启用（需显式勾选）")
+    if len(progress_bytes) > MAX_PROGRESS_BYTES:
+        raise ReviewProgressError(
+            f"进度文件超过 {MAX_PROGRESS_BYTES} B 上限，已拒绝恢复")
     try:
         payload = json.loads(progress_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -261,6 +293,9 @@ def parse_progress_bytes(progress_bytes: bytes,
     if len(entries) != count or count != len(pairs):
         raise ReviewProgressError(
             f"条目数不一致（进度 {count} / 当前 {len(pairs)}），已拒绝恢复")
+    if count > MAX_PROGRESS_ENTRIES:
+        raise ReviewProgressError(
+            f"进度条目数 {count} 超过上限 {MAX_PROGRESS_ENTRIES}")
 
     lookup = {}
     for item in entries:
@@ -275,7 +310,10 @@ def parse_progress_bytes(progress_bytes: bytes,
             raise ReviewProgressError("进度条目自定义值类型非法")
         if decision == ReviewDecision.CUSTOM and not value.strip():
             raise ReviewProgressError("进度条目为「修改假名」但自定义值为空")
-        lookup[h] = (decision, value if decision == ReviewDecision.CUSTOM else "")
+        normalized = (decision, value if decision == ReviewDecision.CUSTOM else "")
+        if h in lookup and lookup[h] != normalized:
+            raise ReviewProgressError("进度文件存在冲突条目，已拒绝恢复")
+        lookup[h] = normalized
 
     out: List[ReviewPair] = []
     unmatched = 0
@@ -301,22 +339,9 @@ def save_review_progress(path: str,
     """桌面端原子写盘，返回路径。失败不吞异常（OSError 由调用方处理）。"""
     data = build_progress_bytes(map_bytes, pairs, manual_count, enabled=enabled)
     target = os.path.abspath(path)
-    directory = os.path.dirname(target) or "."
-    tmp = os.path.join(directory, f".review_progress_{os.getpid()}.tmp")
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, target)
-    finally:
-        if os.path.isfile(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                # 唯一静默边界：临时文件清理失败不影响已写入的成品，
-                # 与 r93 的 _append_log_file 同口径。
-                pass
+    # r133：改用统一原子写信源（mkstemp 唯一临时名），消除 r132 记录的
+    # 基于 pid 固定名的理论并发竞态；前缀与 fsync 语义保持不变。
+    atomic_write(target, data, prefix=ATOMIC_PREFIX, fsync=True)
     return target
 
 
@@ -328,6 +353,9 @@ def restore_review_progress(path: str,
     """桌面端读盘恢复，语义同 ``parse_progress_bytes``。"""
     if not enabled:
         raise ReviewProgressDisabled("复核进度恢复未启用（需显式勾选）")
+    if os.path.getsize(path) > MAX_PROGRESS_BYTES:
+        raise ReviewProgressError(
+            f"进度文件超过 {MAX_PROGRESS_BYTES} B 上限，已拒绝恢复")
     with open(path, "rb") as fh:
         data = fh.read()
     return parse_progress_bytes(data, map_bytes, pairs, enabled=True)
