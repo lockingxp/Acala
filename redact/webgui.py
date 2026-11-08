@@ -154,7 +154,8 @@ PAGE = r"""<!DOCTYPE html>
         <div><label>还原凭据</label><br>
           <label style="font-weight:normal"><input id="writeMapping" type="checkbox"> 生成映射表与报告原文节选（可还原）</label></div>
         <div><label>附加工件</label><br>
-          <label style="font-weight:normal"><input id="ocrSidecar" type="checkbox"> 扫描件（PDF / 图片）附带 OCR 文字版（<code>_脱敏_OCR.txt</code>，文本已脱敏、写前查残留）</label><br>
+          <label style="font-weight:normal"><input id="ocrSidecar" type="checkbox"> 扫描型 PDF 附带 OCR 文字版（<code>_脱敏_OCR.txt</code>，文本已脱敏、写前查残留）</label><br>
+          <label style="font-weight:normal"><input id="ocrSidecarImages" type="checkbox"> 独立图片附带 OCR 文字版（证据材料图片一般无需开启，默认关）</label><br>
           <label style="font-weight:normal"><input id="materialRouting" type="checkbox"> 按材料类型自动调整识别策略（只增不减）</label></div>
         <div><label>中文 NER</label><br>
           <select id="ner">
@@ -339,6 +340,7 @@ function opts(){
     face_mode: document.getElementById('faceMode').value,
     write_mapping: document.getElementById('writeMapping').checked,
     ocr_sidecar: document.getElementById('ocrSidecar').checked,
+    ocr_sidecar_images: document.getElementById('ocrSidecarImages').checked,
     material_routing: document.getElementById('materialRouting').checked,
     officers: document.getElementById('officers').value,
     blacklist: document.getElementById('blacklist').value,
@@ -625,8 +627,9 @@ def _build_cfg(opts: dict) -> RedactConfig:
     face_mode = opts.get("face_mode", "off")
     cfg.face_mode = face_mode if face_mode in VALID_FACE_MODES else "off"
     cfg.write_mapping = _as_bool(opts.get("write_mapping", False))
-    # r119/r124：扫描件（扫描型 PDF 与独立图片）附带 OCR 文字版（默认关）
+    # r119/r125：扫描型 PDF 与独立图片各自独立开关，互不联动、默认关
     cfg.ocr_sidecar = _as_bool(opts.get("ocr_sidecar", False))
+    cfg.ocr_sidecar_images = _as_bool(opts.get("ocr_sidecar_images", False))
     # r121：材料类型自动路由（默认关，只增不减）
     cfg.material_routing = _as_bool(opts.get("material_routing", False))
     cfg.use_ner = opts.get("ner", "auto")
@@ -797,7 +800,7 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
     for k in ("strategy", "ner", "pdf_mode", "officers", "blacklist", "whitelist",
               "password", "ocr",
               "detect_seals", "write_mapping", "face_mode", "ocr_sidecar",
-              "material_routing"):
+              "ocr_sidecar_images", "material_routing"):
         if k in form and form[k] != "":
             merged[k] = form[k]
     merged["recursive"] = True

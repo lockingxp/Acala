@@ -452,23 +452,30 @@ class MainWindow(QMainWindow):
         self.ck_process_ofd.setToolTip(
             "OFD（GB/T 33190-2016）按等长假名替换，版式与坐标不变；"
             "取消勾选则跳过")
-        # r92 P1：只检测 + 计数，不改动图像；作为第 8 个复选框恰好补齐
-        # 双列网格的最后一行，不增加配置区高度（r90 零滚动不变）。
+        # r92 P1：只检测 + 计数，不改动图像；放在所有 OCR 早退分支之前。
+        # r125：网格行号改为按控件数动态推导，不再依赖「恰好补齐某一行」。
         self.ck_detect_seals = QCheckBox("报告疑似印章区域（只提示）")
         self.ck_detect_seals.setToolTip(
             "检测图片中疑似红色印章区域并计数，只写入报告、不改动图像；"
             "默认关闭。人脸处理是下方独立选项。")
-        # r119/r124：扫描件（扫描型 PDF 与独立图片）附带 OCR 文字版（默认关）
-        self.ck_ocr_sidecar = QCheckBox("扫描件附带 OCR 文字版")
+        # r119/r125：扫描型 PDF 附带 OCR 文字版（默认关）。r125 起与独立图片
+        # 彻底拆开——案卷图片多为证据材料，不需要逐张转文字。
+        self.ck_ocr_sidecar = QCheckBox("扫描型 PDF 附带 OCR 文字版")
         self.ck_ocr_sidecar.setChecked(False)
         self.ck_ocr_sidecar.setToolTip(
-            "扫描件脱敏稿是位图、不可检索；勾选后在脱敏稿旁再输出一个"
+            "扫描页脱敏稿是位图、不可检索；勾选后在脱敏稿旁再输出一个"
             "_脱敏_OCR.txt（OCR 识别文本，已按同一批脱敏结果处理），"
-            "便于检索与摘录。适用于扫描型 PDF 与独立图片；写盘前会检查"
-            "原文残留，发现高置信残留则不产出。默认关闭；文字页本身有"
-            "文本层，不重复导出。")
-        # r121：材料类型自动路由（默认关）。第 10 个复选框恰好补齐双列网格
-        # 第 5 行，不增加配置区高度（r90 零滚动不变）。
+            "便于检索与摘录。写盘前会检查原文残留，发现高置信残留则不产出。"
+            "默认关闭；文字页本身有文本层不重复导出。"
+            "本开关只作用于扫描型 PDF，不影响独立图片。")
+        # r125：独立图片的 OCR 文字版单独一个开关，默认关，与上面互不联动。
+        self.ck_ocr_sidecar_images = QCheckBox("独立图片附带 OCR 文字版")
+        self.ck_ocr_sidecar_images.setChecked(False)
+        self.ck_ocr_sidecar_images.setToolTip(
+            "案卷里的图片多为证据材料，一般不需要转成可检索文字；文字版是"
+            "纯文本，多一份副本就多一份暴露面，故默认关闭。仅在确需检索"
+            "图片上的文字时勾选。与「扫描型 PDF」开关互相独立。")
+        # r121：材料类型自动路由（默认关）。
         self.ck_material_routing = QCheckBox("按材料类型自动调整识别策略")
         self.ck_material_routing.setChecked(False)
         self.ck_material_routing.setToolTip(
@@ -494,14 +501,15 @@ class MainWindow(QMainWindow):
         checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
                   self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
                   self.ck_detect_seals, self.ck_ocr_sidecar,
-                  self.ck_material_routing)
+                  self.ck_ocr_sidecar_images, self.ck_material_routing)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
-        # 第 5 行跨两列放肖像处理，宽度够放下完整文案，不挤占其他控件。
+        # r125：肖像行放到复选框之后的下一行，行号按控件数推导。此前硬编码
+        # 为 4，r121 增加复选框后与末行两个控件同格重叠，这里一并修正。
         face_row = QHBoxLayout()
         face_row.addWidget(QLabel("肖像处理："))
         face_row.addWidget(self.cb_face_mode, 1)
-        grid.addLayout(face_row, 4, 0, 1, 2)
+        grid.addLayout(face_row, (len(checks) + 1) // 2, 0, 1, 2)
         outer.addLayout(grid)
 
         # PDF 子分组：与常规项分离，避免「跳过 PDF」和「PDF 模式」并列
@@ -1424,7 +1432,8 @@ class MainWindow(QMainWindow):
         cfg.skip_pdf = not self.ck_process_pdf.isChecked()
         cfg.skip_ofd = not self.ck_process_ofd.isChecked()
         cfg.detect_seals = self.ck_detect_seals.isChecked()
-        cfg.ocr_sidecar = self.ck_ocr_sidecar.isChecked()
+        cfg.ocr_sidecar = self.ck_ocr_sidecar.isChecked()          # 扫描型 PDF
+        cfg.ocr_sidecar_images = self.ck_ocr_sidecar_images.isChecked()  # 独立图片
         cfg.material_routing = self.ck_material_routing.isChecked()
         cfg.face_mode = self.cb_face_mode.currentData() or "off"
         cfg.write_mapping = self.ck_write_mapping.isChecked()
