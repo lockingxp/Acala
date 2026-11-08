@@ -88,9 +88,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-verify-output", action="store_true",
                    help="关闭产物残留自检（默认开启：写盘后重新抽文本核对原文是否残留）")
     r.add_argument("--ocr-sidecar", action="store_true",
-                   help="扫描件（扫描型 PDF / 独立图片）脱敏稿旁再输出一个 OCR 文字版"
+                   help="扫描型 PDF 脱敏稿旁再输出一个 OCR 文字版"
                         "（<名>_脱敏_OCR.txt，文本已脱敏且写盘前检查原文残留；"
-                        "文字页本身有文本层不重复导出）")
+                        "文字页本身有文本层不重复导出；不影响独立图片）")
+    r.add_argument("--ocr-sidecar-images", action="store_true",
+                   help="独立图片（jpg/png 等证据材料）脱敏稿旁再输出一个 OCR 文字版；"
+                        "与 --ocr-sidecar 互相独立，默认关。案卷图片通常无需转文字，"
+                        "仅在确需检索图片文字时开启")
     r.add_argument("--material-routing", action="store_true",
                    help="按文件名识别材料类型并额外启用该类高频可选实体"
                         "（笔录/决定书/报告/合同/检测/裁判文书；只增不减，默认关）")
@@ -214,7 +218,8 @@ def _run_redact(args) -> int:
     cfg.pdf_mode = args.pdf_mode
     cfg.pdf_dpi = args.pdf_dpi
     cfg.verify_output = not args.no_verify_output
-    cfg.ocr_sidecar = args.ocr_sidecar
+    cfg.ocr_sidecar = args.ocr_sidecar                  # 只管扫描型 PDF
+    cfg.ocr_sidecar_images = args.ocr_sidecar_images    # 只管独立图片（r125）
     cfg.material_routing = args.material_routing
     cfg.officer_names = [x.strip() for x in args.officers.split(",") if x.strip()]
     cfg.whitelist = [x.strip() for x in args.whitelist.split(",") if x.strip()]

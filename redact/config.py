@@ -217,10 +217,16 @@ class RedactConfig:
     # 脱敏文本**（不是原始 OCR 文本，否则等于把敏感信息另存一份明文）。
     # 复用涂黑已算好的 spans，不重复 engine.find，零额外 OCR 成本。
     # 无扫描页（或 OCR 未启用）时不产出文件。默认关。
-    # r124：同一开关覆盖**独立图片**（jpg/png 等，案卷扫描主体），实现统一到
-    # redact/formats/ocr_sidecar.py；写盘前加原文残留闸门（高置信残留则不产出）
-    # 与原子写。默认关时两条链路都全短路，产物逐字节不变。
+    # r124：实现统一到 redact/formats/ocr_sidecar.py，写盘前加原文残留闸门
+    #（高置信残留则不产出）与原子写。
+    # r125：**本开关只管扫描型 PDF**，独立图片由 ocr_sidecar_images 单独控制，
+    # 两者不联动。字段名沿用 r119 以保持历史 config.json / CLI 兼容。
     ocr_sidecar: bool = False
+    # r125：独立图片（jpg/png 等）附带 OCR 文字版，与 PDF 开关完全独立。
+    # 案卷里的图片多为证据材料，逐张生成可检索文本既无必要，又多出一份
+    # 纯文本副本的暴露面，故单独设开关且默认关；只有确实需要检索图片
+    # 文字时才开。实现复用 ocr_sidecar.py；默认关时图片侧连模块都不导入。
+    ocr_sidecar_images: bool = False
     # r121：材料类型自动路由——按文件名判定文书类型（笔录/决定书/报告/
     # 合同/检测/裁判文书），文件级额外启用该类高频的**可选**实体。
     # 只增不减（绝不抑制默认启用类型，避免漏脱）；默认关 → 产物逐字节不变。
@@ -317,7 +323,8 @@ def save_config_template(path: str) -> None:
         "face_mode": "off",
         "write_mapping": False,
         "verify_output": True,
-        "ocr_sidecar": False,
+        "ocr_sidecar": False,          # 扫描型 PDF 专用
+        "ocr_sidecar_images": False,   # 独立图片专用（r125）
         "material_routing": False,
         "pdf_mode": "clean",
         "pdf_dpi": 180,

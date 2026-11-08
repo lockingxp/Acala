@@ -828,7 +828,9 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     n_raster = 0
     n_overlay = 0
     secrets: List[str] = []
-    # r119：OCR 文字版 sidecar——仅扫描页 OCR 文本（文字页本身有可复制文本层）
+    # r119/r125：OCR 文字版 sidecar——仅扫描页 OCR 文本（文字页本身有可复制
+    # 文本层）。r125 起 ocr_sidecar 只管扫描型 PDF；独立图片由
+    # ocr_sidecar_images 单独控制，两者不联动。
     sidecar_on = bool(getattr(cfg, "ocr_sidecar", False))
     sidecar_pages: List[Tuple[int, List[str]]] = []
 

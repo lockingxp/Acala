@@ -4719,9 +4719,11 @@ def test_r119_switch_matrix() -> None:
       B. 全笛卡尔（4×2×2=16）：strategy × write_mapping × verify_output
          —— 这三者的交互是最容易出 bug 的地方（遮罩下无假名、无映射表时
          审计键不同、复核改写与开关交叉），直接跑满；
-      C. OCR 矩阵（pairwise）：use_ocr/ocr_sidecar/skip_pdf/skip_images/
-         pdf_mode/face_mode —— 扫描 PDF + 文本 PDF + 图片 + txt，
-         断言 sidecar 产出条件、主链路稳定、无原文泄漏。
+      C. OCR 矩阵（pairwise）：use_ocr/ocr_sidecar/ocr_sidecar_images/
+         skip_pdf/skip_images/pdf_mode/face_mode —— 扫描 PDF + 文本 PDF +
+         图片 + txt，断言 sidecar 产出条件、主链路稳定、无原文泄漏。
+         r125：PDF 与图片两个开关各自独立，任一开启且对应文件类型未被
+         跳过时才应有文字版。
     """
     import shutil
     from pathlib import Path
@@ -4924,6 +4926,7 @@ def test_r119_switch_matrix() -> None:
         params_c = {
             "use_ocr": [True, False],
             "ocr_sidecar": [True, False],
+            "ocr_sidecar_images": [True, False],
             "skip_pdf": [False, True],
             "skip_images": [False, True],
             "pdf_mode": ["clean", "overlay"],
@@ -4933,16 +4936,18 @@ def test_r119_switch_matrix() -> None:
         for i, combo in enumerate(matrix_c):
             cfg = RedactConfig(use_ner="off")
             cfg.use_ocr = combo["use_ocr"]
-            cfg.ocr_sidecar = combo["ocr_sidecar"]
+            cfg.ocr_sidecar = combo["ocr_sidecar"]          # 只管扫描型 PDF
+            cfg.ocr_sidecar_images = combo["ocr_sidecar_images"]  # 只管独立图片
             cfg.skip_pdf = combo["skip_pdf"]
             cfg.skip_images = combo["skip_images"]
             cfg.pdf_mode = combo["pdf_mode"]
             cfg.face_mode = combo["face_mode"]
-            expect_sc = (combo["use_ocr"] and combo["ocr_sidecar"]
-                         and not combo["skip_pdf"])
+            expect_sc = combo["use_ocr"] and (
+                (combo["ocr_sidecar"] and not combo["skip_pdf"])
+                or (combo["ocr_sidecar_images"] and not combo["skip_images"]))
             _run_one("C%02d" % (i + 1), cfg, case, expect_sidecar=expect_sc)
         print("  C 组 pairwise 用例数：%d（全排列为 %d 种）"
-              % (len(matrix_c), 2 ** 4 * 3 * 2))
+              % (len(matrix_c), 2 ** 5 * 3 * 2))
     finally:
         shutil.rmtree(td_c, ignore_errors=True)
 
@@ -5162,8 +5167,9 @@ def test_r121_material_routing() -> None:
 def test_r124_image_ocr_sidecar() -> None:
     """r124：OCR 文字版覆盖独立图片 + 写盘前残留闸门 + 原子写。
 
-    r119 只做了扫描型 PDF；案卷里真正的扫描主体是独立图片。本轮把两条
-    链路统一到 ocr_sidecar.py，并给纯文本产物加一道「写盘前」防线：
+    r119 只做了扫描型 PDF；r124 把独立图片接进同一实现并加写盘前闸门。
+    r125 把图片侧开关改为独立的 ocr_sidecar_images（本节断言同步换字段，
+    行为不变）；两开关互斥独立性见第 52 节。本轮验证：
       ① 默认关不产出；开启后 PNG/JPEG 都产出且命名一致；
       ② 文字版不含原文敏感串、含脱敏后可读文本、单图不带页码标记；
       ③ 开关不影响主链路：同一 PNG 脱敏稿逐字节一致；
@@ -5229,7 +5235,7 @@ def test_r124_image_ocr_sidecar() -> None:
 
         # ②③ 开关开：两种保存分支都产出，且主链路字节不变
         cfg_on = RedactConfig(use_ner="off")
-        cfg_on.ocr_sidecar = True
+        cfg_on.ocr_sidecar_images = True
         rep_on = run([str(case_on)], cfg_on, log=lambda m: None,
                      out_root_override=str(tmp / "out_on"))
         out_on = tmp / "out_on"
@@ -5258,7 +5264,7 @@ def test_r124_image_ocr_sidecar() -> None:
 
         # ④ 未启用 OCR
         cfg_noocr = RedactConfig(use_ner="off", use_ocr=False)
-        cfg_noocr.ocr_sidecar = True
+        cfg_noocr.ocr_sidecar_images = True
         run([str(case_noocr)], cfg_noocr, log=lambda m: None,
             out_root_override=str(tmp / "out_noocr"))
         check("未启用 OCR 时不产出文字版",
@@ -5328,6 +5334,170 @@ def test_r124_image_ocr_sidecar() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r125_split_ocr_sidecar() -> None:
+    """r125：PDF 与图片 OCR 文字版拆成两个互不联动的开关。
+
+    用户口径：案卷里的图片都是证据材料，不需要逐张转成可检索文字；功能
+    可以保留，但必须能从 PDF 开关里独立出来。验证四件事：
+      ① 四种组合精确验证产出文字版的文件名集合（不是「至少有一个」）；
+      ② 两个开关都不改变主链路产物（PDF / 图片脱敏稿逐字节一致）；
+      ③ 历史配置只写 ocr_sidecar 时，图片侧默认关，绝不隐式联动；
+      ④ 配置模板/加载、CLI、GUI、网页、图片处理器五处接线齐全。
+    """
+    print("\n=== 52. PDF / 图片 OCR 文字版双开关（r125）===")
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        skip("双开关", "Pillow 不可用")
+        return
+    try:
+        from redact.formats import ocr as _ocr_mod
+        if not _ocr_mod.available():
+            skip("双开关", "OCR 引擎不可用")
+            return
+    except Exception as exc:
+        skip("双开关", "OCR 模块不可用：%s" % str(exc)[:120])
+        return
+
+    import json
+    import shutil
+    from pathlib import Path
+
+    from redact.cli import build_parser
+    from redact.config import RedactConfig, load_config, save_config_template
+    from redact.pipeline import run
+    from redact.webgui import _build_cfg
+
+    # ---- ④ 配置层：两个字段独立、默认都关 ----
+    cfg_default = RedactConfig(use_ner="off")
+    check("默认：PDF 开关关", cfg_default.ocr_sidecar is False)
+    check("默认：图片开关关", cfg_default.ocr_sidecar_images is False)
+    check("两个开关是独立字段",
+          "ocr_sidecar_images" in cfg_default.__dict__
+          and "ocr_sidecar" in cfg_default.__dict__)
+
+    tmp = Path(tempfile.mkdtemp(prefix="split_sc_"))
+    try:
+        tpl = tmp / "config_tpl.json"
+        save_config_template(str(tpl))
+        tpl_data = json.loads(tpl.read_text(encoding="utf-8"))
+        check("配置模板含图片开关且默认关",
+              tpl_data.get("ocr_sidecar_images") is False)
+
+        legacy = tmp / "config_legacy.json"
+        legacy.write_text(json.dumps({"ocr_sidecar": True}, ensure_ascii=False),
+                          encoding="utf-8")
+        cfg_legacy = load_config(str(legacy))
+        check("③ 历史配置：PDF 开 / 图片默认关",
+              cfg_legacy.ocr_sidecar is True
+              and cfg_legacy.ocr_sidecar_images is False)
+        new_cfg = tmp / "config_new.json"
+        new_cfg.write_text(json.dumps({"ocr_sidecar_images": True},
+                                      ensure_ascii=False), encoding="utf-8")
+        cfg_new = load_config(str(new_cfg))
+        check("新配置：只开图片不动 PDF",
+              cfg_new.ocr_sidecar_images is True
+              and cfg_new.ocr_sidecar is False)
+
+        # ---- CLI / 网页接线 ----
+        # CLI 是子命令结构，redact 子命令要求 -i；仅验证参数解析，不执行。
+        base_argv = ["redact", "-i", "dummy"]
+        a_img = build_parser().parse_args(base_argv + ["--ocr-sidecar-images"])
+        a_pdf = build_parser().parse_args(base_argv + ["--ocr-sidecar"])
+        a_none = build_parser().parse_args(base_argv)
+        check("CLI：图片开关独立",
+              a_img.ocr_sidecar_images is True and a_img.ocr_sidecar is False)
+        check("CLI：PDF 开关独立",
+              a_pdf.ocr_sidecar is True and a_pdf.ocr_sidecar_images is False)
+        check("CLI：默认两个都关",
+              a_none.ocr_sidecar is False and a_none.ocr_sidecar_images is False)
+
+        w_img = _build_cfg({"ocr_sidecar_images": True})
+        w_pdf = _build_cfg({"ocr_sidecar": True})
+        w_false = _build_cfg({"ocr_sidecar_images": "false"})
+        check("网页：只开图片不动 PDF",
+              w_img.ocr_sidecar_images is True and w_img.ocr_sidecar is False)
+        check("网页：只开 PDF 不动图片",
+              w_pdf.ocr_sidecar is True and w_pdf.ocr_sidecar_images is False)
+        check("网页：字符串 false 不当成开启",
+              w_false.ocr_sidecar_images is False)
+
+        web_src = (Path(ROOT) / "redact/webgui.py").read_text(encoding="utf-8")
+        check("网页：表单/收集/白名单三处接线",
+              'id="ocrSidecarImages"' in web_src
+              and "ocr_sidecar_images:" in web_src
+              and '"ocr_sidecar_images",' in web_src)
+        gui_src = (Path(ROOT) / "redact/gui.py").read_text(encoding="utf-8")
+        check("GUI：独立复选框与赋值接线",
+              "ck_ocr_sidecar_images" in gui_src
+              and "cfg.ocr_sidecar_images" in gui_src)
+        img_src = (Path(ROOT) / "redact/formats/image_handler.py").read_text(
+            encoding="utf-8")
+        check("图片处理器只认图片开关",
+              'getattr(cfg, "ocr_sidecar_images", False)' in img_src
+              and 'getattr(cfg, "ocr_sidecar", False)' not in img_src)
+
+        # ---- ①② 四种组合，语料同时含扫描 PDF 与独立图片 ----
+        img = Image.new("RGB", (1200, 800), "white")
+        d = ImageDraw.Draw(img)
+        try:
+            f = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 28)
+        except Exception:
+            f = ImageFont.load_default()
+        d.text((60, 60), "询问笔录", fill="black", font=f)
+        d.text((60, 140), "被询问人：张三丰，身份证号110101199001011237",
+               fill="black", font=f)
+        d.text((60, 220), "联系电话：13800138000", fill="black", font=f)
+
+        seed = tmp / "seed"
+        seed.mkdir()
+        img.save(str(seed / "scan.pdf"), "PDF", resolution=150)
+        img.save(str(seed / "photo.jpg"), quality=90)
+
+        combos = (
+            ("both_off", False, False, set()),
+            ("pdf_only", True, False, {"scan_脱敏_OCR.txt"}),
+            ("img_only", False, True, {"photo_脱敏_OCR.txt"}),
+            ("both_on", True, True,
+             {"scan_脱敏_OCR.txt", "photo_脱敏_OCR.txt"}),
+        )
+        products = {}
+        for name, pdf_on, img_on, expect in combos:
+            case = tmp / ("case_" + name)
+            shutil.copytree(seed, case)
+            out = tmp / ("out_" + name)
+            cfg = RedactConfig(use_ner="off")
+            cfg.ocr_sidecar = pdf_on
+            cfg.ocr_sidecar_images = img_on
+            rep = run([str(case)], cfg, log=lambda m: None,
+                      out_root_override=str(out))
+            names = ({p.name for p in out.rglob("*_OCR.txt")}
+                     if out.is_dir() else set())
+            check("[%s] 文字版产出精确匹配" % name, names == expect,
+                  str(sorted(names)))
+            check("[%s] 无失败文件" % name, rep is not None and not [
+                r.source for r in rep.results if not r.ok and not r.skipped])
+            pdf_p = list(out.rglob("scan_脱敏.pdf")) if out.is_dir() else []
+            jpg_p = ([p for p in out.rglob("*") if p.is_file()
+                      and p.name.startswith("photo_脱敏")
+                      and p.suffix.lower() in (".jpg", ".jpeg", ".png")]
+                     if out.is_dir() else [])
+            products[name] = (
+                pdf_p[0].read_bytes() if pdf_p else b"",
+                jpg_p[0].read_bytes() if jpg_p else b"",
+            )
+        base = products["both_off"]
+        check("② 四种组合主产物齐全",
+              bool(base[0]) and bool(base[1])
+              and all(b[0] and b[1] for b in products.values()))
+        check("② 两个开关都不改变 PDF 脱敏稿",
+              bool(base[0]) and all(b[0] == base[0] for b in products.values()))
+        check("② 两个开关都不改变图片脱敏稿",
+              bool(base[1]) and all(b[1] == base[1] for b in products.values()))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -5388,6 +5558,7 @@ def main() -> int:
     test_r119_switch_matrix()
     test_r121_material_routing()
     test_r124_image_ocr_sidecar()
+    test_r125_split_ocr_sidecar()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

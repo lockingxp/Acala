@@ -96,13 +96,16 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         img.save(dst)
         return 0, notes
 
-    # r124：独立图片同样支持 OCR 文字版。与扫描型 PDF 共用一套实现——
-    # 逐词框的 spans 是涂黑已经算过的，这里只复用，不重复 engine.find。
-    from .ocr_sidecar import (SidecarEmptyError, SidecarLeakError,
-                              redacted_line, write_sidecar)
-
-    sidecar_on = bool(getattr(cfg, "ocr_sidecar", False))
+    # r125：独立图片的 OCR 文字版由**独立开关**控制（案卷图片多为证据材料，
+    # 默认不需要转文字）。默认关时连共享模块都不导入，热路径零开销；
+    # 扫描型 PDF 的 ocr_sidecar 开关在这里完全不生效。
+    sidecar_on = bool(getattr(cfg, "ocr_sidecar_images", False))
     sidecar_lines: List[str] | None = [] if sidecar_on else None
+    if sidecar_on:
+        # 与扫描型 PDF 共用 ocr_sidecar.py：逐词框的 spans 是涂黑已算过的，
+        # 这里只复用，不重复 engine.find / OCR。
+        from .ocr_sidecar import (SidecarEmptyError, SidecarLeakError,
+                                  redacted_line, write_sidecar)
     draw = ImageDraw.Draw(img)
     hits = 0
     for box, raw_text, _score in boxes:
@@ -149,8 +152,8 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     else:
         img.save(dst)
 
-    # r124：文字版是主产物之外的附赠件，写在主产物落盘之后。共享模块负责
-    # 写前残留闸门（fail-closed）与原子写；拒绝/失败只写备注，不阻断脱敏。
+    # r124/r125：文字版是主产物之外的附赠件，写在主产物落盘之后。共享模块
+    # 负责写前残留闸门（fail-closed）与原子写；拒绝/失败只写备注，不阻断脱敏。
     if sidecar_lines:
         try:
             sc_path, sc_check = write_sidecar(
