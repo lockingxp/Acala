@@ -258,7 +258,29 @@ PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="card">
-      <div class="sec-title">2b. 人工补录漏项（r104）</div>
+      <div class="sec-title">2a. 批量同代号与撤销（r131）</div>
+      <div class="hint">勾选多行后填写统一代号即可批量应用；撤销 / 重做只在本页内存生效，不落盘。</div>
+      <div class="row" style="margin-top:8px;">
+        <input id="rvBatchAlias" type="text" placeholder="统一代号，如「某某甲」" style="min-width:220px;">
+        <button id="rvBatchApply" type="button">批量设为同一代号</button>
+        <button id="rvUndo" type="button" disabled>撤销</button>
+        <button id="rvRedo" type="button" disabled>重做</button>
+      </div>
+      <div class="hint" id="rvBatchHint"></div>
+    </div>
+    <div class="card">
+      <div class="sec-title">2b. 复核进度保存 / 恢复（r131，默认关）</div>
+      <div class="hint">显式勾选后才可保存或恢复。进度文件<b>只记录决策</b>，不含任何原文或默认假名，并与当前映射表绑定；人工补录项含原文，不随进度保存，恢复后需重新录入。含敏感信息的复核记录 / 产物须本机保管、不得随脱敏稿外发。</div>
+      <div class="row" style="margin-top:8px;">
+        <label><input id="rvProgressEnabled" type="checkbox"> 允许保存 / 恢复复核进度</label>
+        <button id="rvProgressSave" type="button" disabled>保存进度</button>
+        <label>恢复文件 <input id="rvProgressFile" type="file" accept=".json,.review.json"></label>
+        <button id="rvProgressRestore" type="button" disabled>恢复进度</button>
+      </div>
+      <div class="hint" id="rvProgressHint"></div>
+    </div>
+    <div class="card">
+      <div class="sec-title">2c. 人工补录漏项（r104）</div>
       <div class="hint">识别器漏掉的实体可在此补录：填写类型与源文件中真实存在的文本，重跑时自动补缺；替换值留空=按类型自动生成假名。</div>
       <div class="row">
         <select id="rvMType" style="min-width:150px;"></select>
@@ -436,6 +458,48 @@ function htmlEscape(s){ return String(s).replace(/[&<>"']/g, c => (
 // ---------------- 复核台（r102）+ 人工补录（r104） ----------------
 let rvPairs = [];
 let rvManuals = [];
+// r131：撤销栈（纯内存，最多 64 步），批量同代号，复核进度显式开关。
+let rvHist = [], rvCursor = -1, rvGuard = false;
+function rvDecisions(){
+  return rvPairs.map((p,i)=>({
+    i: i,
+    decision: (document.querySelector('#rvTable select[data-i="'+i+'"]')||{}).value || 'keep',
+    custom: (document.querySelector('#rvTable input[data-ci="'+i+'"]')||{}).value || ''
+  }));
+}
+function rvApplyDecisions(decs, keepCustom){
+  rvGuard = true;
+  decs.forEach(d=>{
+    const sel = document.querySelector('#rvTable select[data-i="'+d.i+'"]');
+    const inp = document.querySelector('#rvTable input[data-ci="'+d.i+'"]');
+    if (sel) sel.value = d.decision;
+    if (inp && !keepCustom) inp.value = d.custom || '';
+  });
+  rvGuard = false;
+}
+function rvPush(){
+  if (rvGuard) return;
+  const snap = JSON.stringify(rvDecisions());
+  if (rvCursor >= 0 && rvHist[rvCursor] === snap) return;
+  rvHist = rvHist.slice(0, rvCursor + 1);
+  rvHist.push(snap);
+  if (rvHist.length > 64) rvHist.shift();
+  rvCursor = rvHist.length - 1;
+  rvSyncUndo();
+}
+function rvSyncUndo(){
+  const u = document.getElementById('rvUndo'), r = document.getElementById('rvRedo');
+  if (u) u.disabled = !(rvCursor > 0);
+  if (r) r.disabled = !(rvCursor < rvHist.length - 1);
+}
+function rvUndo(){
+  if (rvCursor <= 0) return;
+  rvCursor--; rvApplyDecisions(JSON.parse(rvHist[rvCursor])); rvSyncUndo();
+}
+function rvRedo(){
+  if (rvCursor >= rvHist.length - 1) return;
+  rvCursor++; rvApplyDecisions(JSON.parse(rvHist[rvCursor])); rvSyncUndo();
+}
 function rvInitManualTypes(){
   const sel = document.getElementById('rvMType');
   if (sel && !sel.options.length){
@@ -465,9 +529,10 @@ function rvRenderTable(){
   if(!rvPairs.length){ t.textContent='（无条目）'; return; }
   let h = '<table style="width:100%; border-collapse:collapse; font-size:13px;">'
        + '<tr style="text-align:left;color:#6b7280;">'
-       + '<th>类型</th><th>原文</th><th>默认假名</th><th>决策</th><th>自定义值</th></tr>';
+       + '<th>选</th><th>类型</th><th>原文</th><th>默认假名</th><th>决策</th><th>自定义值</th></tr>';
   rvPairs.forEach((p,i)=>{
     h += '<tr>'
+       + '<td><input type="checkbox" data-ri="'+i+'" style="min-width:auto;"></td>'
        + '<td>'+htmlEscape(p.type_label)+'</td>'
        + '<td>'+htmlEscape(p.original)+'</td>'
        + '<td>'+htmlEscape(p.pseudonym)+'</td>'
@@ -481,9 +546,76 @@ function rvRenderTable(){
   });
   h += '</table>';
   t.innerHTML = h;
+  t.querySelectorAll('#rvTable select, #rvTable input[data-ci]').forEach(el=>{
+    el.addEventListener('change', rvPush);
+  });
+  rvHist = []; rvCursor = -1; rvPush();
 }
 function rvAllKeep(){
   document.querySelectorAll('#rvTable select').forEach(s=>s.value='keep');
+  rvPush();
+}
+function rvBatchApply(){
+  const hint = document.getElementById('rvBatchHint');
+  const alias = (document.getElementById('rvBatchAlias').value||'').trim();
+  const rows = Array.from(document.querySelectorAll('#rvTable input[data-ri]:checked'))
+                    .map(el=>parseInt(el.getAttribute('data-ri'),10));
+  if (!alias || !rows.length){ hint.innerHTML='<span class="bad">请勾选条目并填写统一代号</span>'; return; }
+  const decs = rvDecisions();
+  rows.forEach(i=>{ if (decs[i]) { decs[i].decision='custom'; decs[i].custom=alias; } });
+  rvApplyDecisions(decs);
+  rvPush();
+  hint.innerHTML='<span class="ok">已把 '+rows.length+' 条设为同一代号「'+htmlEscape(alias)+'」</span>';
+}
+function rvProgressToggle(){
+  const on = document.getElementById('rvProgressEnabled').checked;
+  document.getElementById('rvProgressSave').disabled = !on;
+  document.getElementById('rvProgressRestore').disabled = !on;
+  document.getElementById('rvProgressFile').disabled = !on;
+}
+function rvProgressForm(extra){
+  const mapFile = document.getElementById('rvMap').files[0];
+  const fd = new FormData();
+  if (mapFile) fd.append('mapping', mapFile, mapFile.name);
+  fd.append('password', document.getElementById('rvPassword').value);
+  fd.append('enabled', document.getElementById('rvProgressEnabled').checked ? 'true' : 'false');
+  if (extra) extra(fd);
+  return fd;
+}
+function rvProgressSave(){
+  const hint = document.getElementById('rvProgressHint');
+  if (!rvPairs.length){ hint.innerHTML='<span class="bad">请先载入条目</span>'; return; }
+  const fd = rvProgressForm(fd0=>{
+    fd0.append('decisions', JSON.stringify(rvDecisions()));
+    fd0.append('manual_count', String(rvManuals.length));
+  });
+  hint.textContent='生成进度文件中…';
+  fetch('/api/review_progress_save', {method:'POST', body:fd})
+    .then(r=>r.json()).then(d=>{
+      if(!d.ok){ hint.innerHTML='<span class="bad">失败：'+htmlEscape(d.error||'')+'</span>'; return; }
+      const blob = new Blob([d.content], {type:'application/json;charset=utf-8'});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = d.filename || '复核进度.review.json';
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+      hint.innerHTML='<span class="ok">已下载进度文件（仅决策，不含原文）</span>';
+    }).catch(e=>{ hint.innerHTML='<span class="bad">请求出错：'+htmlEscape(String(e))+'</span>'; });
+}
+function rvProgressRestore(){
+  const hint = document.getElementById('rvProgressHint');
+  const f = document.getElementById('rvProgressFile').files[0];
+  if (!f){ hint.innerHTML='<span class="bad">请选择进度文件</span>'; return; }
+  if (!rvPairs.length){ hint.innerHTML='<span class="bad">请先载入条目</span>'; return; }
+  const fd = rvProgressForm(fd0=>{ fd0.append('progress', f, f.name); });
+  hint.textContent='恢复进度中…';
+  fetch('/api/review_progress_restore', {method:'POST', body:fd})
+    .then(r=>r.json()).then(d=>{
+      if(!d.ok){ hint.innerHTML='<span class="bad">失败：'+htmlEscape(d.error||'')+'</span>'; return; }
+      rvApplyDecisions(d.decisions); rvPush();
+      hint.innerHTML='<span class="ok">已恢复 '+d.decisions.length+' 条决策'
+                   + (d.unmatched ? '（'+d.unmatched+' 条未匹配保持默认）' : '')
+                   + '；补录项需重新录入。</span>';
+    }).catch(e=>{ hint.innerHTML='<span class="bad">请求出错：'+htmlEscape(String(e))+'</span>'; });
 }
 function rvRenderManuals(){
   const el = document.getElementById('rvMList');
@@ -521,6 +653,13 @@ document.getElementById('rvMAdd').addEventListener('click', ()=>{
 });
 document.getElementById('rvLoad').addEventListener('click', rvLoad);
 document.getElementById('rvAllKeep').addEventListener('click', rvAllKeep);
+document.getElementById('rvBatchApply').addEventListener('click', rvBatchApply);
+document.getElementById('rvUndo').addEventListener('click', rvUndo);
+document.getElementById('rvRedo').addEventListener('click', rvRedo);
+document.getElementById('rvProgressEnabled').addEventListener('change', rvProgressToggle);
+document.getElementById('rvProgressSave').addEventListener('click', rvProgressSave);
+document.getElementById('rvProgressRestore').addEventListener('click', rvProgressRestore);
+rvProgressToggle();
 document.getElementById('rvExport').addEventListener('click', ()=>{
   const mapFile = document.getElementById('rvMap').files[0];
   const pw = document.getElementById('rvPassword').value;
@@ -995,6 +1134,124 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
             "download": f"/api/download?job={job_id}"}
 
 
+def _review_progress_parts(parts: List[Tuple[Optional[str], Optional[str], bytes]]):
+    """r131：从 multipart 提取映射表字节、口令、决策、进度文件与显式开关。"""
+    from . import review as review_mod
+
+    map_bytes = b""
+    progress_bytes = b""
+    password = ""
+    decisions_raw = "[]"
+    manual_count = 0
+    enabled = False
+    for name, filename, body in parts:
+        if filename and (name == "mapping" or filename.lower().endswith(".map")):
+            map_bytes = body
+        elif filename and name == "progress":
+            progress_bytes = body
+        elif name == "password":
+            password = body.decode("utf-8", "ignore")
+        elif name == "decisions":
+            decisions_raw = body.decode("utf-8", "ignore") or "[]"
+        elif name == "manual_count":
+            try:
+                manual_count = int(body.decode("utf-8", "ignore") or "0")
+            except ValueError:
+                manual_count = 0
+        elif name == "enabled":
+            enabled = body.decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
+    if not map_bytes:
+        return None, {"ok": False, "error": "请上传映射表 .map"}
+    tmp = tempfile.mkdtemp(prefix="redact_web_reviewprog_")
+    map_path = os.path.join(tmp, "m.map")
+    with open(map_path, "wb") as fh:
+        fh.write(map_bytes)
+    try:
+        pairs = review_mod.load_review_pairs(map_path, password)
+    except Exception as exc:  # noqa: BLE001 - 映射表损坏/口令错误，统一返回可读提示
+        return None, {"ok": False, "error": f"映射表载入失败：{exc}"}
+    return (map_bytes, progress_bytes, pairs, decisions_raw, manual_count, enabled), None
+
+
+def _base_review_pair(p):
+    """把载入的 ReviewPair 转成 KEEP 基底（不改入参）。"""
+    from . import review as review_mod
+    return review_mod.ReviewPair(type=p.type, original=p.original,
+                                pseudonym=p.pseudonym)
+
+
+def _review_progress_save(parts: List[Tuple[Optional[str], Optional[str], bytes]]) -> dict:
+    """r131：生成零原文的复核进度文件字节，由浏览器下载（服务端不落盘）。"""
+    from . import review as review_mod
+    from . import review_enhance
+    from .review import ReviewDecision
+
+    got, err = _review_progress_parts(parts)
+    if err:
+        return err
+    map_bytes, _pb, pairs, decisions_raw, manual_count, enabled = got
+    if not enabled:
+        return {"ok": False, "error": "请先勾选「允许保存 / 恢复复核进度」"}
+    try:
+        decs = json.loads(decisions_raw) or []
+    except (ValueError, TypeError) as exc:
+        return {"ok": False, "error": f"决策数据解析失败：{exc}"}
+    assembled = [_base_review_pair(p) for p in pairs]
+    for d in decs:
+        if not isinstance(d, dict):
+            continue
+        try:
+            idx = int(d.get("i", -1))
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= idx < len(assembled)):
+            continue
+        base = assembled[idx]
+        decision = d.get("decision", ReviewDecision.KEEP)
+        custom = str(d.get("custom") or "").strip()
+        if decision not in (ReviewDecision.KEEP, ReviewDecision.RESTORE,
+                            ReviewDecision.CUSTOM):
+            continue
+        assembled[idx] = review_mod.ReviewPair(
+            type=base.type, original=base.original, pseudonym=base.pseudonym,
+            decision=decision,
+            custom_pseudonym=(custom if decision == ReviewDecision.CUSTOM else ""))
+    try:
+        data = review_enhance.build_progress_bytes(
+            map_bytes, assembled, manual_count, enabled=True)
+    except review_enhance.ReviewProgressError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "filename": "复核进度.review.json",
+            "content": data.decode("utf-8"),
+            "notice": "文件仅含决策，不含原文；请本机保管、不得随脱敏稿外发。"}
+
+
+def _review_progress_restore(parts: List[Tuple[Optional[str], Optional[str], bytes]]) -> dict:
+    """r131：解析进度文件，返回可套回表格的决策列表。"""
+    from . import review_enhance
+
+    got, err = _review_progress_parts(parts)
+    if err:
+        return err
+    map_bytes, progress_bytes, pairs, _decs, _mc, enabled = got
+    if not enabled:
+        return {"ok": False, "error": "请先勾选「允许保存 / 恢复复核进度」"}
+    if not progress_bytes:
+        return {"ok": False, "error": "请选择要恢复的复核进度文件"}
+    base = [_base_review_pair(p) for p in pairs]
+    try:
+        out, unmatched = review_enhance.parse_progress_bytes(
+            progress_bytes, map_bytes, base, enabled=True)
+    except review_enhance.ReviewProgressError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True,
+            "decisions": [
+                {"i": i, "decision": p.decision, "custom": p.custom_pseudonym}
+                for i, p in enumerate(out)],
+            "unmatched": unmatched,
+            "manual_notice": "人工补录项含原文，未随进度保存，需重新录入。"}
+
+
 # ---------------------------------------------------------------- HTTP 处理
 
 class _Handler(BaseHTTPRequestHandler):
@@ -1077,6 +1334,17 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
                 data = _process_review(parts, {})
+            elif parsed.path in ("/api/review_progress_save",
+                                 "/api/review_progress_restore"):
+                ctype = self.headers.get("Content-Type", "")
+                m = re.search(r"boundary=([^;]+)", ctype)
+                if not m:
+                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    return
+                parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
+                fn = (_review_progress_save if parsed.path.endswith("_save")
+                      else _review_progress_restore)
+                data = fn(parts)
             else:
                 self._send(404, b'{"ok":false,"error":"not found"}')
                 return

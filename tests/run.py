@@ -5498,6 +5498,254 @@ def test_r125_split_ocr_sidecar() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r131_review_enhance() -> None:
+    """第 54 节（r131）：复核台批量同代号 / 撤销栈 / 零原文复核进度。
+
+    硬口径：① 进度文件绝不含原文与默认假名，只存摘要+决策+自定义值；
+    ② 绑定 .map 指纹防跨案卷串味；③ 显式开关默认关，默认关时读写都拒绝；
+    ④ 不进 RedactConfig、不进 pipeline 热路径（默认链路零字节变化）；
+    ⑤ 桌面 GUI 与网页端双端接线齐备，且进度按钮默认禁用。
+    """
+    import json as _json
+    import tempfile as _tf
+    from pathlib import Path as _Path
+
+    from redact import review_enhance as re_mod
+    from redact import webgui
+    from redact.review import ReviewDecision, ReviewPair
+
+    print("\n=== 54. 复核台批量 / 撤销 / 零原文进度（r131）===")
+
+    p = [
+        ReviewPair("PERSON", "张伟", "张某"),
+        ReviewPair("PHONE", "13800138000", "139****0000"),
+        ReviewPair("CASE_NO", "（2026）川01行初12号", "（2026）川01行初**号"),
+    ]
+    originals = [x.original for x in p]
+    pseudonyms = [x.pseudonym for x in p]
+
+    # ---- 1) C 批量同代号 ----
+    out = re_mod.apply_batch_pseudonym(p, [2, 0, 0, 99, -1], "某某甲")
+    check("① 批量只改选中行且去重/越界忽略",
+          [x.decision for x in out] == [
+              ReviewDecision.CUSTOM, ReviewDecision.KEEP, ReviewDecision.CUSTOM])
+    check("① 批量值一致且入参未被改动",
+          out[0].custom_pseudonym == out[2].custom_pseudonym == "某某甲"
+          and p[0].decision == ReviewDecision.KEEP and p[2].decision == ReviewDecision.KEEP)
+    check("① 批量后条目仍合法", all(x.is_valid() for x in out))
+    for bad, label in (("", "空代号"), ("a\nb", "含换行")):
+        try:
+            re_mod.apply_batch_pseudonym(p, [0], bad)
+            check("① %s 被拒绝" % label, False)
+        except ValueError:
+            check("① %s 被拒绝" % label, True)
+    try:
+        re_mod.apply_batch_pseudonym(p, [], "某某甲")
+        check("① 空选中被拒绝", False)
+    except ValueError:
+        check("① 空选中被拒绝", True)
+
+    # ---- 2) 撤销栈 ----
+    h = re_mod.ReviewHistory(limit=3)
+    s0 = h.snapshot(p)
+    h.push(s0)
+    h.push(h.snapshot(out))
+    check("② undo 回到初始状态", h.undo() == s0)
+    check("② redo 回到批量后状态", h.redo() == h.snapshot(out))
+    check("② 栈尾不可 redo", h.redo() is None and not h.can_redo)
+    check("② undo 后再 push 截断 redo 分支",
+          (h.undo() is not None and h.push(s0) is None and not h.can_redo))
+    h2 = re_mod.ReviewHistory(limit=3)
+    for i in range(6):
+        h2.push((re_mod.DecisionSnapshot(str(i), ""),))
+    check("② 栈容量有上限（防无界增长）", len(h2._states) == 3)
+    check("② apply 长度不足时安全截断不崩",
+          len(h2.apply(p, (re_mod.DecisionSnapshot("custom", "某乙"),))) == len(p))
+
+    # ---- 3) 零原文进度文件 ----
+    map_bytes = b"FAKE-MAP-BYTES-FOR-FINGERPRINT"
+    custom_pairs = re_mod.apply_batch_pseudonym(p, [0, 2], "统一代号甲")
+    data = re_mod.build_progress_bytes(map_bytes, custom_pairs, 2, enabled=True)
+    text = data.decode("utf-8")
+    payload = _json.loads(text)
+    check("③ 进度文件不含任何原文", all(s not in text for s in originals))
+    check("③ 进度文件不含任何默认假名", all(s not in text for s in pseudonyms))
+    check("③ 进度文件不含补录明细，只存数量",
+          "manual_entries" not in payload and payload["manual_count"] == 2)
+    check("③ 条目只含摘要/决策/自定义值三个字段",
+          all(set(e) == {"h", "d", "v"} and len(e["h"]) == 64
+              for e in payload["entries"]))
+    check("③ 声明与版本齐备",
+          payload["format"] == re_mod.FORMAT
+          and payload["schema_version"] == re_mod.SCHEMA_VERSION
+          and "不含任何原文" in payload["notice"])
+    check("③ 默认关时构造被拒绝", _raises(
+        lambda: re_mod.build_progress_bytes(map_bytes, custom_pairs, enabled=False),
+        re_mod.ReviewProgressDisabled))
+    check("③ 默认关时解析被拒绝", _raises(
+        lambda: re_mod.parse_progress_bytes(data, map_bytes, p, enabled=False),
+        re_mod.ReviewProgressDisabled))
+
+    back, miss = re_mod.parse_progress_bytes(data, map_bytes, p, enabled=True)
+    check("③ 恢复往返一致（决策与自定义值）",
+          miss == 0 and [x.decision for x in back] ==
+          [x.decision for x in custom_pairs]
+          and [x.custom_pseudonym for x in back] ==
+          [x.custom_pseudonym for x in custom_pairs])
+    check("③ 恢复后原文/默认假名仍来自当前映射表",
+          [x.original for x in back] == originals
+          and [x.pseudonym for x in back] == pseudonyms)
+
+    # ---- 4) fail-closed 边界 ----
+    bad_cases = [
+        ("非 JSON", b"not json"),
+        ("顶层非对象", b"[1,2]"),
+        ("格式标识不符", _json.dumps({**payload, "format": "other"}).encode()),
+        ("版本不符", _json.dumps({**payload, "schema_version": 99}).encode()),
+        ("含原文禁止字段", _json.dumps({**payload, "original": "张伟"}).encode()),
+        ("条目含禁止字段", _json.dumps({**payload, "entries": [
+            {"h": "x" * 64, "d": "keep", "v": "", "original": "张伟"}]}).encode()),
+        ("摘要长度非法", _json.dumps({**payload, "entries": [
+            {"h": "abc", "d": "keep", "v": ""}] + payload["entries"][1:]}).encode()),
+        ("决策值非法", _json.dumps({**payload, "entries": [
+            {"h": payload["entries"][0]["h"], "d": "delete", "v": ""}]
+            + payload["entries"][1:]}).encode()),
+        ("CUSTOM 无值", _json.dumps({**payload, "entries": [
+            {"h": payload["entries"][0]["h"], "d": "custom", "v": ""}]
+            + payload["entries"][1:]}).encode()),
+        ("条目数不符", _json.dumps({**payload, "pair_count": 99}).encode()),
+    ]
+    for label, raw in bad_cases:
+        check("④ %s 拒绝恢复" % label, _raises(
+            lambda r=raw: re_mod.parse_progress_bytes(r, map_bytes, p, enabled=True),
+            re_mod.ReviewProgressError))
+    check("④ 换映射表指纹不符被拒绝", _raises(
+        lambda: re_mod.parse_progress_bytes(data, b"ANOTHER-MAP", p, enabled=True),
+        re_mod.ReviewProgressError))
+    tampered = _json.dumps({**payload, "entries": [
+        {"h": "0" * 64, "d": "keep", "v": ""}] + payload["entries"][1:]}).encode()
+    _back, unmatched = re_mod.parse_progress_bytes(
+        tampered, map_bytes, p, enabled=True)
+    check("④ 摘要未匹配条目保持默认并计数", unmatched == 1 and _back[0].decision == "keep")
+
+    # ---- 5) 桌面端原子写盘 ----
+    tmp = _tf.mkdtemp(prefix="redact_r131_")
+    path = os.path.join(tmp, "进度.review.json")
+    saved = re_mod.save_review_progress(path, map_bytes, custom_pairs, 1, enabled=True)
+    disk = _Path(saved).read_text(encoding="utf-8")
+    check("⑤ 写盘内容零原文且可往返",
+          all(s not in disk for s in originals + pseudonyms)
+          and re_mod.parse_progress_bytes(
+              _Path(saved).read_bytes(), map_bytes, p, enabled=True)[1] == 0)
+    check("⑤ 原子写后临时文件已清理",
+          not [x for x in _Path(tmp).iterdir() if x.name.startswith(".review_progress_")])
+    check("⑤ 默认关时不产生任何文件", _raises(
+        lambda: re_mod.save_review_progress(
+            os.path.join(tmp, "nope.json"), map_bytes, custom_pairs, enabled=False),
+        re_mod.ReviewProgressDisabled)
+        and not os.path.exists(os.path.join(tmp, "nope.json")))
+    restored, _m = re_mod.restore_review_progress(
+        saved, map_bytes, p, enabled=True)
+    check("⑤ 读盘恢复一致",
+          [x.custom_pseudonym for x in restored] ==
+          [x.custom_pseudonym for x in custom_pairs])
+    check("⑤ 默认路径与映射表同目录",
+          os.path.dirname(re_mod.progress_path_for("/tmp/x.map"))
+          == os.path.dirname(os.path.abspath("/tmp/x.map")))
+
+    # ---- 6) 网页端接口（不起服务，直接调纯函数） ----
+    id_card = _valid_id_18("510104198801011234")
+    src = os.path.join(tmp, "笔录.txt")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(f"当事人：张  伟，身份证号{id_card}，联系电话 13800138000。")
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.write_mapping = True
+    rep = pipeline.run([src], cfg, log=lambda m: None)
+    real_map = open(rep.mapping_files[0], "rb").read()
+    loaded = webgui._review_load_pairs([("mapping", "m.map", real_map),
+                                        ("password", None, b"")])
+    check("⑥ 网页端载入映射表成功", loaded.get("ok") is True, str(loaded)[:120])
+    n = len(loaded.get("pairs", []))
+    decs = [{"i": i, "decision": "custom", "custom": "网页统一代号"}
+            for i in range(n)]
+    save_parts = [
+        ("mapping", "m.map", real_map), ("password", None, b""),
+        ("enabled", None, b"true"), ("manual_count", None, b"1"),
+        ("decisions", None, _json.dumps(decs).encode("utf-8")),
+    ]
+    saved_web = webgui._review_progress_save(save_parts)
+    check("⑥ 网页端保存返回可下载进度文件",
+          saved_web.get("ok") is True and saved_web.get("content"), str(saved_web)[:120])
+    web_text = saved_web.get("content", "")
+    check("⑥ 网页端进度文件零原文",
+          all(s not in web_text for s in
+              [x["original"] for x in loaded.get("pairs", [])]))
+    restore_parts = [
+        ("mapping", "m.map", real_map), ("password", None, b""),
+        ("enabled", None, b"true"),
+        ("progress", "进度.review.json", web_text.encode("utf-8")),
+    ]
+    got_web = webgui._review_progress_restore(restore_parts)
+    check("⑥ 网页端恢复返回全量决策",
+          got_web.get("ok") is True and len(got_web.get("decisions", [])) == n
+          and got_web["decisions"][0]["custom"] == "网页统一代号",
+          str(got_web)[:160])
+    off_parts = [x if x[0] != "enabled" else ("enabled", None, b"false")
+                 for x in save_parts]
+    check("⑥ 未勾选时网页端保存被拒绝",
+          webgui._review_progress_save(off_parts).get("ok") is False)
+    check("⑥ 未勾选时网页端恢复被拒绝",
+          webgui._review_progress_restore([
+              x if x[0] != "enabled" else ("enabled", None, b"false")
+              for x in restore_parts]).get("ok") is False)
+    check("⑥ 网页端换映射表拒绝恢复",
+          webgui._review_progress_restore([
+              x if x[0] != "mapping" else ("mapping", "m.map", b"OTHER")
+              for x in restore_parts]).get("ok") is False)
+
+    # ---- 7) 默认链路零影响 + 双端接线静态守护 ----
+    cfg_fields = set(RedactConfig.__dataclass_fields__)
+    check("⑦ RedactConfig 未新增开关（矩阵零影响）",
+          not any("review" in k or "progress" in k for k in cfg_fields))
+    pipeline_src = _Path(ROOT, "redact", "pipeline.py").read_text(encoding="utf-8")
+    check("⑦ pipeline 未引用 review_enhance（不进热路径）",
+          "review_enhance" not in pipeline_src)
+    gui_src = _Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
+    web_src = _Path(ROOT, "redact", "webgui.py").read_text(encoding="utf-8")
+    check("⑦ 桌面端四处接线齐备",
+          all(k in gui_src for k in (
+              "QAbstractItemView.ExtendedSelection", "_review_batch_apply",
+              "_review_undo", "_review_redo", "_review_progress_save",
+              "_review_progress_restore", "cb_review_progress")))
+    check("⑦ 桌面端进度开关默认关且按钮默认禁用",
+          "self.cb_review_progress.setChecked(False)" in gui_src
+          and "self.btn_review_progress_save.setEnabled(False)" in gui_src)
+    check("⑦ 网页端两接口与前端开关齐备",
+          all(k in web_src for k in (
+              "/api/review_progress_save", "/api/review_progress_restore",
+              "rvBatchApply", "rvUndo", "rvRedo", "rvProgressEnabled",
+              "rvProgressSave", "rvProgressRestore")))
+    check("⑦ 网页端进度按钮默认禁用",
+          'id="rvProgressSave" type="button" disabled' in web_src
+          and 'id="rvProgressRestore" type="button" disabled' in web_src)
+    check("⑦ 核心模块零联网、零原文写盘调用",
+          not any(k in _Path(ROOT, "redact", "review_enhance.py").read_text(
+              encoding="utf-8") for k in (
+                  "urlopen", "requests.", "httpx", "socket.", "urllib.request")))
+
+
+def _raises(fn, exc_type) -> bool:
+    """测试辅助：调用 fn 是否抛出指定异常类型（只捕获目标类型，不吞异常）。"""
+    try:
+        fn()
+    except exc_type:
+        return True
+    except Exception:
+        return False
+    return False
+
+
 def test_r128_pdfium_status() -> None:
     """r128：随包 PDFium 安全基线运行时自检（只读、异常回退、关于页可见、零联网）。
 
@@ -5650,6 +5898,7 @@ def main() -> int:
     test_r124_image_ocr_sidecar()
     test_r125_split_ocr_sidecar()
     test_r128_pdfium_status()
+    test_r131_review_enhance()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

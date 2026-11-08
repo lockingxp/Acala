@@ -22,6 +22,7 @@ from typing import Callable, List, Optional
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -896,7 +897,9 @@ class MainWindow(QMainWindow):
             "这里才能载入条目复核。\n"
             "默认不生成映射表时此处无数据可载（与「默认不可还原」口径一致）。\n"
             "复核稿从【源文件】重跑生成，仅被改动的条目使用新值，其余与正常脱敏一致；"
-            "含敏感信息的复核记录/产物须本机保管、不得随脱敏稿外发。")
+            "含敏感信息的复核记录/产物须本机保管、不得随脱敏稿外发。\n"
+            "r131：可多选行批量设同一代号、撤销/重做决策；复核进度默认关，"
+            "勾选后保存的文件只记决策（不含任何原文或默认假名），补录项需重新录入。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
         v.addWidget(tip)
@@ -953,7 +956,53 @@ class MainWindow(QMainWindow):
         self.review_table.setColumnWidth(1, 200)
         self.review_table.setColumnWidth(2, 160)
         self.review_table.setColumnWidth(3, 120)
+        # r131：支持多行选中，供「批量同代号」使用（按行选，不含表头）。
+        self.review_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.review_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         v.addWidget(self.review_table, 1)
+
+        # r131：批量同代号 + 撤销栈（纯内存，不落盘）。
+        gb = QGroupBox("批量与撤销（r131）")
+        fb = QFormLayout(gb)
+        row_batch = QHBoxLayout()
+        self.ed_batch_alias = QLineEdit()
+        self.ed_batch_alias.setPlaceholderText("选中多行后填写统一代号，如「某某甲」")
+        self.btn_review_batch = QPushButton("批量设为同一代号")
+        self.btn_review_batch.clicked.connect(self._review_batch_apply)
+        row_batch.addWidget(self.ed_batch_alias, 1)
+        row_batch.addWidget(self.btn_review_batch)
+        fb.addRow("批量代号：", row_batch)
+        row_undo = QHBoxLayout()
+        self.btn_review_undo = QPushButton("撤销")
+        self.btn_review_redo = QPushButton("重做")
+        self.btn_review_undo.clicked.connect(self._review_undo)
+        self.btn_review_redo.clicked.connect(self._review_redo)
+        row_undo.addWidget(self.btn_review_undo)
+        row_undo.addWidget(self.btn_review_redo)
+        row_undo.addStretch(1)
+        fb.addRow("决策历史：", row_undo)
+        v.addWidget(gb)
+
+        # r131：复核进度显式开关。默认关时按钮禁用、不写盘、不读盘。
+        gp = QGroupBox("复核进度（r131）")
+        fp = QFormLayout(gp)
+        self.cb_review_progress = QCheckBox(
+            "允许保存 / 恢复复核进度（只记录决策，绝不含原文）")
+        self.cb_review_progress.setChecked(False)
+        self.cb_review_progress.toggled.connect(self._review_progress_toggled)
+        fp.addRow(self.cb_review_progress)
+        row_prog = QHBoxLayout()
+        self.btn_review_progress_save = QPushButton("保存进度")
+        self.btn_review_progress_restore = QPushButton("恢复进度")
+        self.btn_review_progress_save.clicked.connect(self._review_progress_save)
+        self.btn_review_progress_restore.clicked.connect(self._review_progress_restore)
+        self.btn_review_progress_save.setEnabled(False)
+        self.btn_review_progress_restore.setEnabled(False)
+        row_prog.addWidget(self.btn_review_progress_save)
+        row_prog.addWidget(self.btn_review_progress_restore)
+        row_prog.addStretch(1)
+        fp.addRow(row_prog)
+        v.addWidget(gp)
 
         # r104：人工补录漏项——复核人指出识别器漏掉的实体，
         # 重跑时引擎对漏检的出现位置主动补缺（填补缝隙，不碰已脱敏区间）。
@@ -997,6 +1046,8 @@ class MainWindow(QMainWindow):
         self.review_pairs: list = []      # 当前载入的原始 ReviewPair 列表
         self.review_rows: list = []       # 每行控件：(combo, custom_edit)
         self.review_manuals: list = []    # r104：人工补录条目 ManualEntry 列表
+        self.review_history = None        # r131：撤销栈，载入映射表时初始化
+        self._review_guard = False        # r131：程序化改控件时抑制信号重复入栈
         return w
 
     def _pick_review_map(self) -> None:
@@ -1036,9 +1087,13 @@ class MainWindow(QMainWindow):
         if not pairs:
             QMessageBox.information(self, "提示", "该映射表没有可复核条目。")
             return
+        from . import review_enhance
+
         self.review_pairs = pairs
         self.review_manuals = []
         self._review_manual_render()
+        self.review_history = review_enhance.ReviewHistory()
+        self._review_guard = True
         self.review_table.setRowCount(len(pairs))
         self.review_rows = []
         counts: dict = {}
@@ -1058,9 +1113,16 @@ class MainWindow(QMainWindow):
             combo.currentIndexChanged.connect(
                 lambda idx, c=custom, cb=combo: c.setEnabled(
                     cb.itemData(idx) == ReviewDecision.CUSTOM))
+            # r131：用户改动入撤销栈；程序化恢复时用 _review_guard 抑制。
+            # 用无参 lambda 包装，避免 currentIndexChanged(int) 的参数传到槽。
+            combo.currentIndexChanged.connect(lambda *_: self._review_on_edit())
+            custom.editingFinished.connect(lambda: self._review_on_edit())
             self.review_table.setCellWidget(i, 3, combo)
             self.review_table.setCellWidget(i, 4, custom)
             self.review_rows.append((combo, custom))
+        self._review_guard = False
+        self.review_history.push(self.review_history.snapshot(self._review_decisions()))
+        self._review_sync_history_buttons()
         self._review_log(
             "已载入 %d 条；类型分布：" % len(pairs)
             + "，".join("%s %d" % (ENTITY_LABELS.get(t, t), n) for t, n in counts.items()))
@@ -1068,6 +1130,143 @@ class MainWindow(QMainWindow):
     def _review_all_keep(self) -> None:
         for combo, _ in self.review_rows:
             combo.setCurrentIndex(0)
+
+    # ---------------- r131：批量同代号 / 撤销栈 / 复核进度 ----------------
+
+    def _review_apply_pairs(self, pairs) -> None:
+        """把决策列表写回表格控件；guard 抑制程序化改动重复入栈。"""
+        from .review import ReviewDecision
+
+        self._review_guard = True
+        try:
+            for p, (combo, custom) in zip(pairs, self.review_rows):
+                idx = combo.findData(p.decision)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                custom.setText(p.custom_pseudonym
+                               if p.decision == ReviewDecision.CUSTOM else "")
+                custom.setEnabled(p.decision == ReviewDecision.CUSTOM)
+        finally:
+            self._review_guard = False
+
+    def _review_sync_history_buttons(self) -> None:
+        h = self.review_history
+        self.btn_review_undo.setEnabled(bool(h and h.can_undo))
+        self.btn_review_redo.setEnabled(bool(h and h.can_redo))
+
+    def _review_on_edit(self) -> None:
+        """用户改动一个决策后压栈（程序化恢复期间跳过）。"""
+        if self._review_guard or self.review_history is None or not self.review_pairs:
+            return
+        self.review_history.push(self.review_history.snapshot(self._review_decisions()))
+        self._review_sync_history_buttons()
+
+    def _review_batch_apply(self) -> None:
+        from . import review_enhance
+        from .review import ReviewDecision
+
+        if not self.review_pairs:
+            QMessageBox.information(self, "提示", "请先载入映射表。")
+            return
+        rows = sorted({ix.row() for ix in self.review_table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "提示", "请先在表格中选中要设置的行（可按 Ctrl / Shift 多选）。")
+            return
+        alias = self.ed_batch_alias.text().strip()
+        try:
+            out = review_enhance.apply_batch_pseudonym(
+                self._review_decisions(), rows, alias)
+        except ValueError as exc:
+            QMessageBox.information(self, "提示", str(exc))
+            return
+        self._review_apply_pairs(out)
+        self.review_history.push(self.review_history.snapshot(out))
+        self._review_sync_history_buttons()
+        self._review_log(f"批量同代号：{len(rows)} 条设为「{alias}」"
+                         f"（{ReviewDecision.CUSTOM} 决策）。")
+
+    def _review_undo(self) -> None:
+        if self.review_history is None:
+            return
+        state = self.review_history.undo()
+        if state is None:
+            return
+        self._review_apply_pairs(self.review_history.apply(self._review_decisions(), state))
+        self._review_sync_history_buttons()
+        self._review_log("已撤销上一步决策改动。")
+
+    def _review_redo(self) -> None:
+        if self.review_history is None:
+            return
+        state = self.review_history.redo()
+        if state is None:
+            return
+        self._review_apply_pairs(self.review_history.apply(self._review_decisions(), state))
+        self._review_sync_history_buttons()
+        self._review_log("已重做决策改动。")
+
+    def _review_progress_toggled(self, on: bool) -> None:
+        self.btn_review_progress_save.setEnabled(on)
+        self.btn_review_progress_restore.setEnabled(on)
+
+    def _review_map_bytes(self) -> bytes:
+        """读取映射表原始字节，用于进度文件指纹（不解析、不解密、不落盘）。"""
+        path = self.ed_review_map.text().strip()
+        if not path or not os.path.isfile(path):
+            raise OSError("映射表路径无效")
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def _review_progress_save(self) -> None:
+        from . import review_enhance
+
+        if not self.cb_review_progress.isChecked() or not self.review_pairs:
+            return
+        default = review_enhance.progress_path_for(self.ed_review_map.text().strip())
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存复核进度", default, filter="复核进度 (*.review.json)")
+        if not path:
+            return
+        try:
+            review_enhance.save_review_progress(
+                path, self._review_map_bytes(), self._review_decisions(),
+                len(self.review_manuals), enabled=True)
+        except (review_enhance.ReviewProgressError, OSError) as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
+            return
+        self._review_log(f"复核进度已保存：{path}（仅决策，不含原文；补录项需重新录入）。")
+
+    def _review_progress_restore(self) -> None:
+        from . import review_enhance
+
+        if not self.cb_review_progress.isChecked() or not self.review_pairs:
+            return
+        default = review_enhance.progress_path_for(self.ed_review_map.text().strip())
+        path, _ = QFileDialog.getOpenFileName(
+            self, "恢复复核进度", os.path.dirname(default),
+            filter="复核进度 (*.review.json *.json);;所有文件 (*.*)")
+        if not path:
+            return
+        try:
+            out, unmatched = review_enhance.restore_review_progress(
+                path, self._review_map_bytes(), self._review_pairs_for_restore(),
+                enabled=True)
+        except (review_enhance.ReviewProgressError, OSError) as exc:
+            QMessageBox.critical(self, "恢复失败", str(exc))
+            return
+        self._review_apply_pairs(out)
+        self.review_history.push(self.review_history.snapshot(out))
+        self._review_sync_history_buttons()
+        self._review_log(f"已恢复复核进度：{len(out)} 条决策"
+                         + (f"，{unmatched} 条未匹配保持默认" if unmatched else "")
+                         + "；人工补录项不随进度保存，需重新录入。")
+
+    def _review_pairs_for_restore(self):
+        """恢复时用的基底：仅类型/原文/默认假名，不含当前决策。"""
+        from . import review as review_mod
+        return [review_mod.ReviewPair(type=p.type, original=p.original,
+                                     pseudonym=p.pseudonym)
+                for p in self.review_pairs]
 
     # ---------------- r104：人工补录 ----------------
 
