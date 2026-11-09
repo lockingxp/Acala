@@ -6400,6 +6400,102 @@ def test_r137_formula_hardening() -> None:
     check("④ 日期病态输入零异常", date_ok)
 
 
+def test_r138_no_scrollbars_and_readme() -> None:
+    """第 58 节（r138）：删掉 README 页眉页脚「不作脱敏」条目 + GUI 零滚动条。
+
+    GUI 侧不是把滚动条隐藏（那会在窄窗口裁掉右列），而是把配置区内容
+    压进视口：右留白归零、网格间距收紧、两个长下拉限制最小内容长度、
+    主布局左右留白 12→8、复选框列间距 14→10。滚动区保留作小窗口兜底。
+    """
+    import re
+    from pathlib import Path
+
+    print("\n=== 58. README 口径修正与 GUI 零滚动条布局（r138）===")
+
+    readme = Path(ROOT, "README.md").read_text(encoding="utf-8")
+    about = Path(ROOT, "redact", "about.py").read_text(encoding="utf-8")
+    gui = Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
+    old_phrase = "页眉页脚按确认口径不作脱敏要求"
+
+    # ---- 1) 文档口径：旧句及其同主题残留都不再出现 ----
+    check("① README 不再出现旧句", old_phrase not in readme)
+    check("① README 已知限制不再写页眉页脚不作脱敏",
+          "打印页眉页脚" not in readme and "不作脱敏" not in readme)
+    section = readme.split("## 十二、已知限制", 1)[1].split("## 十三", 1)[0]
+    nums = [int(n) for n in re.findall(r"^(\d+)\. ", section, re.M)]
+    check("① 已知限制重编号为 1..5 连续", nums == [1, 2, 3, 4, 5], str(nums))
+    check("① 关于页内嵌 README 同步删除",
+          old_phrase not in about and "打印页眉页脚" not in about)
+    check("① 覆盖面仍声明页眉页脚已覆盖", "文本框、页眉页脚" in readme)
+
+    # ---- 2) GUI 布局静态守护（防后人改回宽间距 / 简单隐藏滚动条）----
+    static = (
+        ("② 配置区右留白归零", "cfg_layout.setContentsMargins(0, 0, 0, 0)" in gui),
+        ("② 配置区网格间距压到 6", "cfg_layout.setSpacing(6)" in gui),
+        ("② 主布局左右留白 8", "root.setContentsMargins(8, 12, 8, 12)" in gui),
+        ("② NER 档位下拉限制最小内容长度",
+         "self.cb_ner.setMinimumContentsLength(18)" in gui),
+        ("② 肖像下拉限制最小内容长度",
+         "self.cb_face_mode.setMinimumContentsLength(16)" in gui),
+        ("② 复选框两列间距 10", "grid.setHorizontalSpacing(10)" in gui),
+        ("② 保留滚动区兜底",
+         "QScrollArea()" in gui and "setWidgetResizable(True)" in gui),
+        ("② 未用 AlwaysOff 硬隐藏滚动条", "ScrollBarAlwaysOff" not in gui),
+        ("② 实体类型默认仍折叠", "self.types_body.setVisible(False)" in gui),
+    )
+    for name, cond in static:
+        check(name, cond)
+
+    # ---- 3) 运行时：离屏实测两根滚动条都不出现，且内容不被裁切 ----
+    try:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        skip("③ 离屏 Qt 布局实测", f"PySide6 不可用：{exc}")
+        return
+
+    from redact.gui import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.show()
+    scroll = win._cfg_scroll
+
+    def _state() -> tuple[bool, bool, bool, bool]:
+        app.processEvents()
+        vp = scroll.viewport()
+        hint = scroll.widget().minimumSizeHint()
+        return (
+            scroll.horizontalScrollBar().isVisible(),
+            scroll.verticalScrollBar().isVisible(),
+            hint.width() <= vp.width(),
+            hint.height() <= vp.height(),
+        )
+
+    collapsed = _state()
+    check("③ 折叠态无水平滚动条", not collapsed[0])
+    check("③ 折叠态无垂直滚动条", not collapsed[1])
+    check("③ 折叠态内容宽高都放得下（无裁切）", collapsed[2] and collapsed[3])
+
+    win._toggle_types_body()
+    expanded = _state()
+    check("③ 展开态无水平滚动条", not expanded[0])
+    check("③ 展开态无垂直滚动条", not expanded[1])
+    check("③ 展开态内容宽高都放得下（无裁切）", expanded[2] and expanded[3])
+
+    # 兜底仍在：缩到允许的最小窗口时内容仍可达，不是靠隐藏条裁掉内容
+    win.resize(1000, 700)
+    app.processEvents()
+    check("③ 缩到最小窗口时垂直滚动兜底仍在",
+          scroll.verticalScrollBar().maximum() > 0
+          or scroll.widget().minimumSizeHint().height()
+          <= scroll.viewport().height())
+    check("③ 下拉最小内容长度已生效",
+          win.cb_ner.minimumContentsLength() == 18
+          and win.cb_face_mode.minimumContentsLength() == 16)
+    win.close()
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -6466,6 +6562,7 @@ def main() -> int:
     test_r133_atomic_and_progress_limits()
     test_r136_formula_transform()
     test_r137_formula_hardening()
+    test_r138_no_scrollbars_and_readme()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

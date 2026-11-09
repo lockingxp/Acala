@@ -205,7 +205,8 @@ class MainWindow(QMainWindow):
         w = QWidget()
         root = QVBoxLayout(w)
         root.setSpacing(10)
-        root.setContentsMargins(12, 12, 12, 12)
+        # r138：左右留白 12→8，给配置区多 8px 视口宽度；上下保持 12。
+        root.setContentsMargins(8, 12, 8, 12)
 
         # 一句话提示
         header = QLabel("拖入文件/文件夹即可批量脱敏；完成后可在「还原」页凭映射表还原出原文。")
@@ -251,8 +252,14 @@ class MainWindow(QMainWindow):
         self._cfg_scroll = scroll
         cfg_widget = QWidget()
         cfg_layout = QGridLayout(cfg_widget)
-        cfg_layout.setContentsMargins(0, 0, 8, 0)
-        cfg_layout.setSpacing(10)
+        # r138：这两处间距是水平滚动条的唯一来源。真实 Windows 平台实测：
+        # 内容最小宽 874px、视口 869px，仅超 5px；而水平条一旦出现会吃掉
+        # 约 17px 视口高度，又连锁触发垂直条（展开实体类型时明显）。
+        # 右侧留白 8px 归零 + 网格间距 10→8，内容降到约 864px < 视口，
+        # 水平条自然消失，垂直条也随之消失。滚动区保留作小窗口兜底，
+        # 不改成 AlwaysOff——否则窄窗口下右列会被直接裁掉。
+        cfg_layout.setContentsMargins(0, 0, 0, 0)
+        cfg_layout.setSpacing(6)
         # r90 布局重排：改为「左栈 / 右栈」两列——
         #   左列 = 脱敏策略 + 处理选项（都是「怎么处理」）
         #   右列 = 中文 NER + 实体类型（都是「识别什么」）
@@ -429,7 +436,8 @@ class MainWindow(QMainWindow):
         outer = QVBoxLayout(g)
         # r95：新增肖像处理下拉后，把分组间距从 8 压到 6，配合网格 4→2
         # 抵消新增一行，守住 r90 的零滚动布局（量化验证见收口报告）。
-        outer.setSpacing(6)
+        # r138：再压到 4，给「实体类型」展开态多留约 4px 纵向余量。
+        outer.setSpacing(4)
         self.ck_recursive = QCheckBox("递归子目录")
         self.ck_recursive.setChecked(True)
         self.ck_ocr = QCheckBox("启用 OCR（扫描件/图片）")
@@ -495,6 +503,10 @@ class MainWindow(QMainWindow):
         # r95：肖像处理用三态下拉而非复选框——mask 会不可逆涂黑，
         # 误勾一次就可能毁掉正文，下拉能明确表达「选了哪种」。
         self.cb_face_mode = QComboBox()
+        # r138：QComboBox 默认按**最长下拉项**算 minimumSizeHint（实测
+        # 270px），单这一项就把左列撑宽。限制最小内容长度后文案仍完整
+        # 显示，只在极窄窗口才省略，布局得以压缩。
+        self.cb_face_mode.setMinimumContentsLength(16)
         self.cb_face_mode.addItem("关闭（默认，不检测人脸）", "off")
         self.cb_face_mode.addItem("只报告疑似人脸区域（不改图）", "report")
         self.cb_face_mode.addItem("报告并像素级涂黑（不可逆，可能盖住正文）", "mask")
@@ -505,7 +517,9 @@ class MainWindow(QMainWindow):
             "对外公示前必须人工逐页复核。")
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
+        # r138：两列复选框间距 14→10，再让出 4px，离屏/高分屏字体度量
+        # 差异下也不触发水平滚动条。
+        grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(2)
         checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
                   self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
@@ -565,6 +579,9 @@ class MainWindow(QMainWindow):
         g = QGroupBox("中文 NER（命名实体识别）")
         f = QFormLayout(g)
         self.cb_ner = QComboBox()
+        # r138：最长档位「最高召回 +ONNX（实验档：慢 4.6 倍，人名零增益）」
+        # 把 minimumSizeHint 撑到 378px（离屏实测），是右列超宽主因。
+        self.cb_ner.setMinimumContentsLength(18)
         # 文案口径来自 r88 三案卷实测（202605环众/202606泽丰/202607康荀，
         # 16~20 文件含扫描件），逐档标注**实测**数据，不写主观形容词：
         #   仅词典    14.0s / 37.9s / 16.1s ← 三档里最快
@@ -666,7 +683,8 @@ class MainWindow(QMainWindow):
         outer.setSpacing(4)
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(2)
+        # r138：4 行复选框各让 1px，给展开态多留约 3px 纵向余量。
+        grid.setVerticalSpacing(1)
         # r90：6 列（整行宽度下 22 项 = 4 行；半栏 3 列需 8 行会被裁）
         # r107：CUSTOM（强制脱敏词）不进类型开关——它由词库驱动而非识别器，
         # 勾选/取消都不影响词库命中，放这里会误导用户。
@@ -715,7 +733,7 @@ class MainWindow(QMainWindow):
 
         root_layout = QVBoxLayout(g)
         root_layout.setContentsMargins(8, 8, 8, 8)
-        root_layout.setSpacing(2)
+        root_layout.setSpacing(1)
         root_layout.addLayout(fold_row)
         root_layout.addWidget(self.types_body)
         # 复选框状态变化时更新计数
