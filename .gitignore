@@ -23,6 +23,10 @@ dist/_dml_test/
 dist/_r90_build/
 dist/_r90_build_log.txt
 dist/_build*/
+# 冻结构建产物目录（PyInstaller 输出，约 1.8G，不入库；r145 修正此前漏忽略导致 244 文件被误跟踪）
+dist/执法案卷脱敏工具/
+# 本地清理暂存（可逆，不入库）
+dist/_DELETED_*/
 # 各类一次性探针脚本目录
 dist/_r8*/
 dist/_r9*/

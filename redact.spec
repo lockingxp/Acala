@@ -71,12 +71,6 @@ hiddenimports += [
     "onnxruntime.capi._pybind_state",
     "onnxruntime.capi.onnxruntime_inference_collection",
     "onnxruntime.capi.onnxruntime_pybind11_state",
-    "onnxruntime.capi._pybind_state",
-    "onnxruntime.capi._customop",
-    "onnxruntime.capi.onnxruntime_pybind11_mlvalue",
-    "onnxruntime.capi.onnxruntime_pybind11_state",
-    "onnxruntime.exceptions",
-    "onnxruntime.capi.onnxruntime_providers_shared",
 ]
 
 # rapidocr 在 ch_ppocr_v3_det 内部才懒加载这些 C 扩展，
