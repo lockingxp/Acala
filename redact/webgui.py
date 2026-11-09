@@ -259,6 +259,17 @@ PAGE = r"""<!DOCTYPE html>
       <div class="row" style="margin-top:10px;">
         <button id="rvAllKeep" type="button">全部设为保留</button>
       </div>
+      <div class="hint" style="margin-top:12px; border-left:3px solid #cbd5e1; padding-left:8px;">
+        <b>AI 辅助复核（路线 C，本地模型，离线）</b>：勾选「启用 AI 辅助建议」后点击「生成 AI 建议」，仅做标记/推荐
+        （审判人员姓名建议回填、案号建议保留、短名/编号混杂告警），<b>绝不自动套用</b>；是否采纳由你点击「采纳选中行建议」决定。
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label><input id="rvAiEnabled" type="checkbox"> 启用 AI 辅助建议</label>
+        <label><input id="rvAiThulac" type="checkbox"> 分词精检(thulac)</label>
+        <button id="rvAiGen" type="button">生成 AI 建议</button>
+        <button id="rvAiApply" type="button">采纳选中行建议</button>
+      </div>
+      <div class="hint" id="rvAiHint"></div>
     </div>
     <div class="card">
       <div class="sec-title">2a. 批量同代号与撤销（r131）</div>
@@ -533,7 +544,7 @@ function rvRenderTable(){
   if(!rvPairs.length){ t.textContent='（无条目）'; return; }
   let h = '<table style="width:100%; border-collapse:collapse; font-size:13px;">'
        + '<tr style="text-align:left;color:#6b7280;">'
-       + '<th>选</th><th>类型</th><th>原文</th><th>默认假名</th><th>决策</th><th>自定义值</th></tr>';
+       + '<th>选</th><th>类型</th><th>原文</th><th>默认假名</th><th>决策</th><th>自定义值</th><th>AI 建议</th></tr>';
   rvPairs.forEach((p,i)=>{
     h += '<tr>'
        + '<td><input type="checkbox" data-ri="'+i+'" style="min-width:auto;"></td>'
@@ -546,6 +557,9 @@ function rvRenderTable(){
        +   '<option value="custom">修改假名</option>'
        + '</select></td>'
        + '<td><input data-ci="'+i+'" type="text" style="min-width:160px;" placeholder="选修改假名后填写"></td>'
+       + '<td style="vertical-align:top; max-width:300px; white-space:pre-wrap; color:#475569; font-size:12px;">'
+       +   (p.ai ? htmlEscape(p.ai).replace(/\n/g,'<br>') : '<span style="color:#cbd5e1;">—</span>')
+       + '</td>'
        + '</tr>';
   });
   h += '</table>';
@@ -570,6 +584,47 @@ function rvBatchApply(){
   rvApplyDecisions(decs);
   rvPush();
   hint.innerHTML='<span class="ok">已把 '+rows.length+' 条设为同一代号「'+htmlEscape(alias)+'」</span>';
+}
+function rvAiGen(){
+  const mapFile = document.getElementById('rvMap').files[0];
+  const hint = document.getElementById('rvAiHint');
+  if(!mapFile){ hint.innerHTML='<span class="bad">请先选择映射表 .map</span>'; return; }
+  if(!document.getElementById('rvAiEnabled').checked){
+    hint.innerHTML='<span class="bad">请先勾选「启用 AI 辅助建议」</span>'; return;
+  }
+  hint.textContent='生成 AI 建议中…';
+  const fd = new FormData();
+  fd.append('mapping', mapFile, mapFile.name);
+  fd.append('password', document.getElementById('rvPassword').value);
+  fd.append('ai_gen', 'true');
+  fd.append('ai_thulac', document.getElementById('rvAiThulac').checked ? 'true' : 'false');
+  fetch('/api/review_map', {method:'POST', body: fd})
+    .then(r=>r.json()).then(d=>{
+      if(!d.ok){ hint.innerHTML='<span class="bad">失败：'+htmlEscape(d.error||'')+'</span>'; return; }
+      let n=0;
+      d.pairs.forEach(p=>{
+        const t = rvPairs[p.i];
+        if(t){ t.ai = p.ai; t.ai_recommend = p.ai_recommend; if(p.ai) n++; }
+      });
+      rvRenderTable();
+      hint.innerHTML='<span class="ok">已生成 '+n+' 条 AI 建议（仅供参照，不自动套用）</span>';
+    }).catch(e=>{ hint.innerHTML='<span class="bad">请求出错：'+htmlEscape(String(e))+'</span>'; });
+}
+function rvAiApply(){
+  const hint = document.getElementById('rvAiHint');
+  const rows = Array.from(document.querySelectorAll('#rvTable input[data-ri]:checked'))
+                    .map(el=>parseInt(el.getAttribute('data-ri'),10));
+  if(!rows.length){ hint.innerHTML='<span class="bad">请勾选要采纳建议的条目</span>'; return; }
+  let applied=0;
+  rows.forEach(i=>{
+    const p = rvPairs[i];
+    if(p && p.ai_recommend){
+      const sel = document.querySelector('#rvTable select[data-i="'+i+'"]');
+      if(sel){ sel.value = p.ai_recommend; applied++; }
+    }
+  });
+  if(applied){ rvPush(); hint.innerHTML='<span class="ok">已采纳 '+applied+' 条建议到决策列（可撤销）</span>'; }
+  else { hint.innerHTML='<span class="bad">勾选行均无可采纳的明确建议（如仅告警类）</span>'; }
 }
 function rvProgressToggle(){
   const on = document.getElementById('rvProgressEnabled').checked;
@@ -663,6 +718,8 @@ document.getElementById('rvRedo').addEventListener('click', rvRedo);
 document.getElementById('rvProgressEnabled').addEventListener('change', rvProgressToggle);
 document.getElementById('rvProgressSave').addEventListener('click', rvProgressSave);
 document.getElementById('rvProgressRestore').addEventListener('click', rvProgressRestore);
+document.getElementById('rvAiGen').addEventListener('click', rvAiGen);
+document.getElementById('rvAiApply').addEventListener('click', rvAiApply);
 rvProgressToggle();
 document.getElementById('rvExport').addEventListener('click', ()=>{
   const mapFile = document.getElementById('rvMap').files[0];
@@ -1054,12 +1111,20 @@ def _process_restore(parts: List[Tuple[Optional[str], Optional[str], bytes]], op
 
 
 def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) -> dict:
-    """复核台：载入 .map，返回可复核条目列表（r102）。"""
+    """复核台：载入 .map，返回可复核条目列表（r102）。
+
+    路线 C（AI 辅助复核）：当表单含 ``ai_gen=true`` 时，对每条目离线生成
+    AI 建议（纯本地规则 + 可选 thulac），**绝不自动套用决策**。每个 pair
+    始终带 ``ai``(渲染文本) 与 ``ai_recommend``(决策值或 None) 字段，未生成
+    时为 None，前端按列展示。
+    """
     from . import review as review_mod
 
     tmp = tempfile.mkdtemp(prefix="redact_web_reviewmap_")
     map_path = os.path.join(tmp, "m.map")
     password = ""
+    ai_gen = False
+    ai_thulac = False
     for name, filename, body in parts:
         if filename and (name == "mapping" or filename.lower().endswith(".map")):
             with open(map_path, "wb") as fh:
@@ -1069,16 +1134,35 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) 
                 password = body.decode("utf-8", "ignore")
             except Exception:
                 password = ""
+        elif name == "ai_gen":
+            ai_gen = (body or b"").decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
+        elif name == "ai_thulac":
+            ai_thulac = (body or b"").decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
     if not os.path.isfile(map_path):
         return {"ok": False, "error": "请上传映射表 .map"}
     try:
         pairs = review_mod.load_review_pairs(map_path, password)
     except Exception as exc:
         return {"ok": False, "error": f"映射表载入失败：{exc}"}
-    return {"ok": True, "pairs": [
-        {"i": i, "type": p.type, "type_label": ENTITY_LABELS.get(p.type, p.type),
-         "original": p.original, "pseudonym": p.pseudonym}
-        for i, p in enumerate(pairs)]}
+    # 路线 C：生成 AI 建议（默认关，需显式 ai_gen 触发；离线、fail-soft）。
+    ai_map: dict = {}
+    if ai_gen:
+        try:
+            from . import review_ai
+            ai_map = review_ai.suggest_all(pairs, use_thulac=ai_thulac)
+        except Exception:
+            ai_map = {}  # fail-soft：建议失败不影响复核主链路
+    out = []
+    for i, p in enumerate(pairs):
+        s = ai_map.get(i)
+        out.append({
+            "i": i, "type": p.type,
+            "type_label": ENTITY_LABELS.get(p.type, p.type),
+            "original": p.original, "pseudonym": p.pseudonym,
+            "ai": (s.render() if s else None),
+            "ai_recommend": (s.recommended if s else None),
+        })
+    return {"ok": True, "pairs": out}
 
 
 def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict) -> dict:

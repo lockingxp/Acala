@@ -12,12 +12,27 @@ r143 双 CVE 基线 + r144 更正（实测随包 version.json = 156/8076/pdfium-
   （PDFium 157.0.8100.0，修复提交 58e11305；据 PyPA #401 与上游 #487 维护者确认）。
   r143 误将基线从正确值 8100 改为 8059，导致对 8076（<8100）**误报「已含修复」**
   （false negative，静默隐藏真实漏洞）；r144 修正回 8100，如实暴露缺口。
-* ``CVE-2026-118345``（PDFium 堆溢出 / UAF，CVSS 8.8）修复首现 chromium/**8078**；
-  随包 8076 早于 8078，**真实受影响**，r143 起已检测并如实暴露。
+* ``CVE-2026-118345``（PDFium Use-after-free，CWE-416，CVSS 8.8）修复首现
+  chromium/**8078.73**（非 prior 误记的 OpenJPEG / 8125；NVD、GHSA-j9vf-mqj6-cvh8、
+  INCIBE 多源一致）；随包 8076 早于 8078.73，**真实受影响**，r143 起已检测并如实暴露。
 * r144 补正披露：pypdfium2 **5.15.0(2026-11-06)/5.15.1(2026-11-07) 已发布，5.15.1 实测
-  内嵌 PDFium build 8149（≥8100 且 ≥8078），两个 CVE 均已修复**（此前误记捆绑号 8138，
+  内嵌 PDFium build 8149（≥8100 且 ≥8078.73），两个 CVE 均已修复**（此前误记捆绑号 8138，
   以随包 version.json 的 build 字段 8149 为准）；r143 称「PyPI 最新即 5.14.0 无修复」已过时。
   冻结 dist 仍停留 5.14.0/8076，需重建（对 5.15.1 重打）才能关闭。
+
+* ``CVE-2026-113022``（PDFium 内存损坏，CWE-119/CWE-863，CVSS 8.8
+  ``AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H``）修复首现 chromium/**8078.47**
+  （Chrome 156.0.8078.47）；**已在 r148 后卫生轮经 NVD 直连核实**
+  （``nvd.nist.gov/vuln/detail/CVE-2026-113022``，GHSA-hjj4-c52h-9746，
+  发布 2026-10-20），现**已纳入下方运行时 ``CVE_BASELINES``**（基线 8078.47）。
+  运行副本 8149 > 8078.47，已含修复；此前因仅二手来源（Aelira）引用而暂挂，核实后补入。
+
+* r148 后卫生轮复查 PyPA advisory-database **#401**（提案 issue，非合并 GHSA）：
+  提交者自述「无法开 PR，故以 issue 形式提交」，仅覆盖 CVE-2026-110155 单条，
+  仍为开放提案状态；pip-audit/OSV 至今不会报 pypdfium2。本项目运行副本已 5.15.1(8149)，
+  纵使该提案合并也无影响。复查中另发现**新发 CVE-2026-121113**（GHSA-fgw3-2p4p-p68m，
+  PDFium 堆溢出 CWE-122，CVSS 8.8，2026-11-03 发布，修复首现 chromium/**8103.38**），
+  已纳入下方运行时基线（基线 8103.38）；运行副本 8149 > 8103.38，已含修复。
 
 硬口径
 ------
@@ -41,7 +56,9 @@ class CveBaseline:
     """单个 CVE 的修复基线与处置提示（纯本地措辞，不联网）。"""
 
     cve_id: str
-    fix_first_build: int
+    # 基线可为小数（如 8078.47 表示 Chrome 156.0.8078.47 的 PDFium 修复点），
+    # 故用 float 以容纳精确修复版本；build（int）与 float 比较在 Python 中天然成立。
+    fix_first_build: float
     hint: str
 
 
@@ -53,17 +70,29 @@ CVE_BASELINES = (
         "升级 pypdfium2 ≥5.15.1(实测内嵌 8149) 或离线升级包可关闭",
     ),
     CveBaseline(
-        "CVE-2026-118345", 8078,
-        "随包 8076 早于 8078 未含修复（CVSS 8.8）；升级 pypdfium2 ≥5.15.1"
-        "(实测内嵌 8149) 或离线升级包可关闭；本工具沙箱内渲染、不加载远程内容，"
-        "处理外部交换来的 PDF 前保持警惕",
+        "CVE-2026-118345", 8078.73,
+        "随包 8076 早于 8078.73 未含修复（PDFium UAF，CWE-416，CVSS 8.8）；"
+        "升级 pypdfium2 ≥5.15.1(实测内嵌 8149) 或离线升级包可关闭；"
+        "本工具沙箱内渲染、不加载远程内容，处理外部交换来的 PDF 前保持警惕",
+    ),
+    CveBaseline(
+        "CVE-2026-113022", 8078.47,
+        "随包 8076 早于 8078.47 未含修复（PDFium 内存损坏，CVSS 8.8，"
+        "CWE-119/CWE-863）；NVD 已核实（GHSA-hjj4-c52h-9746，Chrome 156.0.8078.47 修复）；"
+        "升级 pypdfium2 ≥5.15.1(实测内嵌 8149) 或离线升级包可关闭",
+    ),
+    CveBaseline(
+        "CVE-2026-121113", 8103.38,
+        "随包 ≤8103.37 未含修复（PDFium 堆溢出 CWE-122，CVSS 8.8，"
+        "GHSA-fgw3-2p4p-p68m，Chrome 157.0.8103.38 修复）；"
+        "升级 pypdfium2 ≥5.15.1(实测内嵌 8149) 或离线升级包可关闭",
     ),
 )
 
 # 向后兼容别名（旧外部引用 / 测试可能用到，指向首个 CVE 的基线）。
 CVE_ID = CVE_BASELINES[0].cve_id
 CVE_FIX_FIRST_BUILD = CVE_BASELINES[0].fix_first_build
-OFFLINE_UPGRADE_HINT = "pypdfium2 ≥5.15.1（实测内嵌 8149，含 110155+118345 修复）离线升级包"
+OFFLINE_UPGRADE_HINT = "pypdfium2 ≥5.15.1（实测内嵌 8149，含 110155+118345+113022+121113 修复）离线升级包"
 
 
 @dataclass(frozen=True)
@@ -86,7 +115,7 @@ class PdfiumStatus:
     @property
     def has_cve_fix(self) -> bool:
         # 向后兼容旧语义：随包 build 是否不低于「全部」已知 CVE 基线。
-        # 8076 早于 110155(8100) 且早于 118345(8078) → 两者均受影响，
+        # 8076 早于 110155(8100) 且早于 118345(8078.73) → 两者均受影响，
         # 本属性为 False（如实暴露缺口，r144 消除 r143 的误报「已含」）。
         return self.has_all_cve_fixes
 

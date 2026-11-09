@@ -1001,14 +1001,42 @@ class MainWindow(QMainWindow):
         hb.addWidget(self.btn_review_export)
         v.addLayout(hb)
 
-        self.review_table = QTableWidget(0, 5)
+        # r149 路线 C：AI 辅助复核（本地模型，离线）。默认关、绝不自动套用决策。
+        ga = QGroupBox("AI 辅助复核（路线 C，本地模型，离线）")
+        fa = QFormLayout(ga)
+        row_ai = QHBoxLayout()
+        self.cb_review_ai = QCheckBox("启用 AI 辅助建议")
+        self.cb_review_ai.setToolTip(
+            "勾选后点击「生成 AI 建议」：基于本地规则 + 可选 thulac 分词，\n"
+            "对每条复核项给出提示/建议（如审判人员姓名通常应保留）。\n"
+            "AI 仅标记，绝不自动套用决策；是否采纳由你在表格里点「采纳选中行建议」。")
+        self.cb_review_ai_thulac = QCheckBox("分词精检(thulac)")
+        self.cb_review_ai_thulac.setToolTip(
+            "启用 thulac 分词做二次提示（如人名里混入地名/机构片段）。\n"
+            "首次会加载本地模型，稍慢；不勾则仅用纯规则。")
+        self.btn_review_ai_gen = QPushButton("生成 AI 建议")
+        self.btn_review_ai_gen.clicked.connect(self._review_ai_gen)
+        self.btn_review_ai_apply = QPushButton("采纳选中行建议")
+        self.btn_review_ai_apply.clicked.connect(self._review_ai_apply)
+        self.btn_review_ai_apply.setEnabled(False)
+        row_ai.addWidget(self.cb_review_ai)
+        row_ai.addWidget(self.cb_review_ai_thulac)
+        row_ai.addWidget(self.btn_review_ai_gen)
+        row_ai.addWidget(self.btn_review_ai_apply)
+        row_ai.addStretch(1)
+        fa.addRow(row_ai)
+        v.addWidget(ga)
+
+        # r149 路线 C：第 6 列「AI 建议」（默认关，绝不自动套用决策）。
+        self.review_table = QTableWidget(0, 6)
         self.review_table.setHorizontalHeaderLabels(
-            ["类型", "原文（归一化）", "默认假名", "决策", "自定义值"])
+            ["类型", "原文（归一化）", "默认假名", "决策", "自定义值", "AI 建议"])
         self.review_table.horizontalHeader().setStretchLastSection(True)
         self.review_table.setColumnWidth(0, 90)
         self.review_table.setColumnWidth(1, 200)
         self.review_table.setColumnWidth(2, 160)
         self.review_table.setColumnWidth(3, 120)
+        self.review_table.setColumnWidth(4, 160)
         # r131：支持多行选中，供「批量同代号」使用（按行选，不含表头）。
         self.review_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.review_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -1144,6 +1172,9 @@ class MainWindow(QMainWindow):
 
         self.review_pairs = pairs
         self.review_manuals = []
+        # r149：每次载入新映射表，清空上轮 AI 建议（AI 仅辅助，不跨案卷残留）。
+        self.review_ai_suggestions = {}
+        self.btn_review_ai_apply.setEnabled(False)
         self._review_manual_render()
         self.review_history = review_enhance.ReviewHistory()
         self._review_guard = True
@@ -1183,6 +1214,76 @@ class MainWindow(QMainWindow):
     def _review_all_keep(self) -> None:
         for combo, _ in self.review_rows:
             combo.setCurrentIndex(0)
+
+    # ---------------- r149 路线 C：AI 辅助复核（本地模型，绝不自动套用） ----------------
+
+    def _review_ai_gen(self) -> None:
+        """生成 AI 辅助建议（路线 C）：纯本地规则 + 可选 thulac，绝不自动套用决策。"""
+        from . import review_ai
+        from .review_ai import LEVEL_WARN, ReviewSuggestion
+
+        if not self.review_pairs:
+            QMessageBox.information(self, "提示", "请先载入映射表。")
+            return
+        if not self.cb_review_ai.isChecked():
+            QMessageBox.information(self, "提示", "请先勾选「启用 AI 辅助建议」。")
+            return
+        use_thulac = self.cb_review_ai_thulac.isChecked()
+        suggestions: dict = {}
+        for i, p in enumerate(self.review_pairs):
+            try:
+                s = review_ai.suggest(p, enabled=True, use_thulac=use_thulac)
+            except Exception as exc:
+                s = ReviewSuggestion(LEVEL_WARN, "建议生成失败", str(exc)[:120], None)
+            if s is None:
+                item = QTableWidgetItem("—")
+            else:
+                item = QTableWidgetItem(s.render())
+                item.setToolTip(s.detail)
+                if s.level == LEVEL_WARN:
+                    item.setForeground(Qt.red)
+                suggestions[i] = s
+            self.review_table.setItem(i, 5, item)
+        self.review_ai_suggestions = suggestions
+        self.btn_review_ai_apply.setEnabled(bool(suggestions))
+        self._review_log("AI 建议已生成：%d / %d 条有提示（仅辅助，未套用任何决策）。"
+                         % (len(suggestions), len(self.review_pairs)))
+
+    def _review_ai_apply(self) -> None:
+        """采纳选中行的 AI 建议：仅当用户显式点击才套用 recommended 决策。"""
+        from .review import ReviewDecision
+
+        sug = getattr(self, "review_ai_suggestions", {}) or {}
+        if not sug:
+            QMessageBox.information(self, "提示", "请先「生成 AI 建议」。")
+            return
+        rows = sorted({ix.row() for ix in self.review_table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(
+                self, "提示",
+                "请先在表格中选中要采纳建议的行（可按 Ctrl / Shift 多选）。")
+            return
+        applied = 0
+        self._review_guard = True
+        try:
+            for i in rows:
+                s = sug.get(i)
+                if not s or not s.recommended:
+                    continue
+                if i >= len(self.review_rows):
+                    continue
+                combo, _custom = self.review_rows[i]
+                idx = combo.findData(s.recommended)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                applied += 1
+        finally:
+            self._review_guard = False
+        if applied:
+            self.review_history.push(
+                self.review_history.snapshot(self._review_decisions()))
+            self._review_sync_history_buttons()
+            self._review_log("已采纳 %d 行 AI 建议（决策已套用，请人工复核确认）。" % applied)
 
     # ---------------- r131：批量同代号 / 撤销栈 / 复核进度 ----------------
 
