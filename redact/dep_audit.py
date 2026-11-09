@@ -1,12 +1,19 @@
-"""r128：随包 PDFium 安全基线运行时自检（纯只读、零联网、零新依赖）。
+"""r128/r143：随包 PDFium 安全基线运行时自检（纯只读、零联网、零新依赖）。
 
 背景
 ----
-r123 发现随包 ``pypdfium2 5.14.0`` 捆绑的 PDFium 命中 CVE-2026-110155
-（AGG 光栅化器堆缓冲区溢出），而 pip-audit / OSV 因公告未与 PyPI 包绑定
-至今仍报 clean；r126 确认上游修复版 5.15.1 已发布且升级不会改变产物字节。
-本模块把「当前这台机器到底跑的是哪个 PDFium build」变成用户可见的事实，
-避免后续轮次再靠人工翻上游议题判断。
+r123 发现随包 ``pypdfium2 5.14.0`` 捆绑的 PDFium（内嵌 chromium/8076）命中
+若干已公开 CVE，而 pip-audit / OSV 因公告未与 PyPI 包绑定至今仍报 clean。
+本模块把「当前这台机器到底跑的是哪个 PDFium build、对每个已知 CVE 是否已含
+修复」变成用户可见的事实，避免后续轮次再靠人工翻上游议题判断。
+
+r143 双 CVE 基线修正（实测随包 version.json = 156/8076/pdfium-binaries）：
+* ``CVE-2026-110155``（AGG 光栅化器堆溢出）修复首现 chromium/**8059**；
+  此前误写成 8100，导致对 8076（≥8059）**误报**「未含修复」——实际已含，
+  本轮消除误报。
+* ``CVE-2026-118345``（OpenJPEG 解析堆溢出 / UAF，CVSS 8.8）修复首现
+  chromium/**8078**；随包 8076 早于 8078，**真实受影响**，此前完全漏检——
+  本轮新增检测并如实暴露缺口。
 
 硬口径
 ------
@@ -15,10 +22,6 @@ r123 发现随包 ``pypdfium2 5.14.0`` 捆绑的 PDFium 命中 CVE-2026-110155
   绝不抛出、绝不阻断主链路；
 * 只报告版本号与 build 号，绝不携带任何案卷原文；
 * 不进 ``pipeline._dispatch`` 热路径，只在关于页展示时调用一次。
-
-判定基线：AGG 修复首现于 pdfium-binaries chromium/8100（PDFium 157.0.8100.0，
-2026-10-12），故 build >= 8100 视为已含该修复。这是针对 CVE-2026-110155
-的单一基线，不代表对其它漏洞或恶意输入的免疫。
 """
 from __future__ import annotations
 
@@ -27,9 +30,34 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-CVE_ID = "CVE-2026-110155"
-CVE_FIX_FIRST_BUILD = 8100
-OFFLINE_UPGRADE_HINT = "pypdfium2 5.15.1 离线升级包"
+# 已知 CVE 的修复首现 build 号。build >= fix_first_build 视为已含该修复。
+# 这是针对各自 CVE 的单一基线，不代表对其它漏洞或恶意输入的免疫。
+@dataclass(frozen=True)
+class CveBaseline:
+    """单个 CVE 的修复基线与处置提示（纯本地措辞，不联网）。"""
+
+    cve_id: str
+    fix_first_build: int
+    hint: str
+
+
+# 顺序无关；遍历求和判断「是否全部已含」。
+CVE_BASELINES = (
+    CveBaseline(
+        "CVE-2026-110155", 8059,
+        "已含该修复（AGG 光栅化器堆溢出），无需处置",
+    ),
+    CveBaseline(
+        "CVE-2026-118345", 8078,
+        "待上游含 8078+ 的 wheel 发布后离线升级；本工具沙箱内渲染、不加载"
+        "远程内容，处理外部交换来的 PDF 前保持警惕",
+    ),
+)
+
+# 向后兼容别名（旧外部引用 / 测试可能用到，指向首个 CVE 的基线）。
+CVE_ID = CVE_BASELINES[0].cve_id
+CVE_FIX_FIRST_BUILD = CVE_BASELINES[0].fix_first_build
+OFFLINE_UPGRADE_HINT = "pypdfium2 含 8078+ 的离线升级包"
 
 
 @dataclass(frozen=True)
@@ -40,10 +68,42 @@ class PdfiumStatus:
     build: Optional[int]
     version: str
     note: str
+    # 逐 CVE 状态：(cve_id, fixed: bool, fix_first_build: int)，便于关于页分条展示。
+    cve_status: tuple = ()
+
+    @property
+    def has_all_cve_fixes(self) -> bool:
+        return self.build is not None and all(
+            self.build >= b.fix_first_build for b in CVE_BASELINES
+        )
 
     @property
     def has_cve_fix(self) -> bool:
-        return self.build is not None and self.build >= CVE_FIX_FIRST_BUILD
+        # 向后兼容旧语义：随包 build 是否不低于「全部」已知 CVE 基线。
+        # 8076 已含 110155 但早于 118345 → 本属性为 False（如实暴露缺口）。
+        return self.has_all_cve_fixes
+
+
+def _build_cve_status(build: int) -> tuple:
+    return tuple(
+        (b.cve_id, build >= b.fix_first_build, b.fix_first_build)
+        for b in CVE_BASELINES
+    )
+
+
+def _note_for(build: int, version: str, origin: str) -> str:
+    head = f"随包 PDFium {version}（{origin}）"
+    parts: list[str] = []
+    vulnerable: list[CveBaseline] = []
+    for b in CVE_BASELINES:
+        if build >= b.fix_first_build:
+            parts.append(f"已含 {b.cve_id} 修复（≥{b.fix_first_build}）")
+        else:
+            vulnerable.append(b)
+            parts.append(f"⚠ 早于 {b.fix_first_build}，未含 {b.cve_id} 修复")
+    body = "；".join(parts)
+    tail = ("；" + "；".join(b.hint for b in vulnerable)) if vulnerable else ""
+    return f"{head}：{body}{tail}"
 
 
 def status_from_version_json(path: Path) -> PdfiumStatus:
@@ -65,16 +125,14 @@ def status_from_version_json(path: Path) -> PdfiumStatus:
         return PdfiumStatus(
             False, None, "",
             f"随包 PDFium 版本不可读（{type(exc).__name__}），无法判断安全基线",
+            (),
         )
 
-    if build >= CVE_FIX_FIRST_BUILD:
-        note = (f"随包 PDFium {version}（{origin}）已含 {CVE_ID} 修复"
-                f"（基线 build ≥ {CVE_FIX_FIRST_BUILD}）")
-    else:
-        note = (f"⚠ 随包 PDFium {version} 早于 {CVE_FIX_FIRST_BUILD}，"
-                f"未含 {CVE_ID} 修复；处理外部交换来的 PDF 前建议应用"
-                f"{OFFLINE_UPGRADE_HINT}")
-    return PdfiumStatus(True, build, version, note)
+    return PdfiumStatus(
+        True, build, version,
+        _note_for(build, version, origin),
+        _build_cve_status(build),
+    )
 
 
 def read_pdfium_status(version_json: Optional[Path] = None) -> PdfiumStatus:
@@ -90,6 +148,7 @@ def read_pdfium_status(version_json: Optional[Path] = None) -> PdfiumStatus:
         return PdfiumStatus(
             False, None, "",
             f"pypdfium2 未安装（{type(exc).__name__}），无法判断安全基线",
+            (),
         )
     raw = (Path(pypdfium2.__file__).resolve().parent.parent
            / "pypdfium2_raw" / "version.json")
