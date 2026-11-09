@@ -5758,8 +5758,9 @@ def _raises(fn, exc_type) -> bool:
 def test_r128_pdfium_status() -> None:
     """r128：随包 PDFium 安全基线运行时自检（只读、异常回退、关于页可见、零联网）。
 
-    覆盖四条硬口径（r143 双 CVE 基线）：① CVE-2026-110155 首现 8059、
-    CVE-2026-118345 首现 8078，build 不低于各自基线即判已含修复；② 非法
+    覆盖四条硬口径（r143 双 CVE 基线 + r144 更正）：① CVE-2026-110155 首现
+    8100（r143 误写 8059 致对 8076 误报「已含」，r144 修正）、CVE-2026-118345
+    首现 8078，build 不低于各自基线即判已含修复；② 非法
     JSON / 非对象 / 缺文件 / 字段类型错误一律回退 unknown 而不抛异常；
     ③ 关于页展示状态行且不含任何案卷原文；④ dep_audit 模块本身无联网、
     无写文件调用。
@@ -5774,7 +5775,7 @@ def test_r128_pdfium_status() -> None:
 
     check("① 双 CVE 基线常量正确",
           dep_audit.CVE_BASELINES[0].cve_id == "CVE-2026-110155"
-          and dep_audit.CVE_BASELINES[0].fix_first_build == 8059
+          and dep_audit.CVE_BASELINES[0].fix_first_build == 8100
           and dep_audit.CVE_BASELINES[1].cve_id == "CVE-2026-118345"
           and dep_audit.CVE_BASELINES[1].fix_first_build == 8078)
     tmp = Path(tempfile.mkdtemp(prefix="r128_dep_"))
@@ -5784,39 +5785,50 @@ def test_r128_pdfium_status() -> None:
             p.write_text(text, encoding="utf-8")
             return p
 
-        fixed = _write("v8149.json", json.dumps({
-            "major": 159, "minor": 0, "build": 8149, "patch": 0,
-            "origin": "sourcebuild-toolchained"}))
+        fixed = _write("v8138.json", json.dumps({
+            "major": 157, "minor": 0, "build": 8138, "patch": 0,
+            "origin": "pdfium-binaries"}))
         s = dep_audit.status_from_version_json(fixed)
-        check("① build 8149 双 CVE 均已修复",
-              s.available and s.has_cve_fix and s.build == 8149
+        check("① build 8138(5.15.0/5.15.1) 双 CVE 均已修复",
+              s.available and s.has_cve_fix and s.build == 8138
               and all(f for _, f, _ in s.cve_status)
               and "已含" in s.note)
-        check("① 版本号含 8149 且说明构建来源",
-              "8149" in s.version and "sourcebuild" in s.note)
+        check("① 版本号含 8138 且说明构建来源",
+              "8138" in s.version and "pdfium-binaries" in s.note)
 
         bundled = _write("v8076.json", json.dumps({
             "major": 156, "minor": 0, "build": 8076, "patch": 0,
             "origin": "pdfium-binaries"}))
         s2 = dep_audit.status_from_version_json(bundled)
-        # 随包真实状态：110155 已含（≥8059），118345 未含（<8078）
-        check("① build 8076 已含 110155 但未含 118345",
+        # 随包真实状态（r144 更正）：8076 早于 110155(8100) 且早于 118345(8078)
+        # → 两个 CVE 均未含修复（r143 曾误报 110155 已含，已修正）。
+        check("① build 8076 两 CVE 均未含修复（如实暴露缺口）",
               s2.available and not s2.has_cve_fix
-              and "已含" in s2.note and "CVE-2026-110155" in s2.note
-              and "⚠" in s2.note and "CVE-2026-118345" in s2.note
-              and "8078" in s2.note)
+              and "⚠" in s2.note
+              and "CVE-2026-110155" in s2.note and "CVE-2026-118345" in s2.note
+              and "8100" in s2.note and "8078" in s2.note
+              and "已含" not in s2.note)
         check("① 逐 CVE 状态元组正确",
-              s2.cve_status[0] == ("CVE-2026-110155", True, 8059)
+              s2.cve_status[0] == ("CVE-2026-110155", False, 8100)
               and s2.cve_status[1] == ("CVE-2026-118345", False, 8078))
 
         edge_8059 = _write("v8059.json", json.dumps({"build": 8059}))
-        check("① 边界 build 8059 含 110155 但不含 118345",
+        check("① 边界 build 8059 仍早于两修复（两者均未含）",
               dep_audit.status_from_version_json(edge_8059).cve_status
-              == (("CVE-2026-110155", True, 8059),
+              == (("CVE-2026-110155", False, 8100),
                   ("CVE-2026-118345", False, 8078)))
         edge_8078 = _write("v8078.json", json.dumps({"build": 8078}))
-        check("① 边界 build 8078 双 CVE 均已修复",
-              dep_audit.status_from_version_json(edge_8078).has_cve_fix)
+        check("① 边界 build 8078：118345 已修复但 110155 未修复",
+              dep_audit.status_from_version_json(edge_8078).cve_status
+              == (("CVE-2026-110155", False, 8100),
+                  ("CVE-2026-118345", True, 8078))
+              and not dep_audit.status_from_version_json(edge_8078).has_cve_fix)
+        edge_8100 = _write("v8100.json", json.dumps({"build": 8100}))
+        check("① 边界 build 8100 双 CVE 均已修复",
+              dep_audit.status_from_version_json(edge_8100).has_cve_fix
+              and dep_audit.status_from_version_json(edge_8100).cve_status
+              == (("CVE-2026-110155", True, 8100),
+                  ("CVE-2026-118345", True, 8078)))
 
         cases = [
             ("非法 JSON", _write("bad.json", "{not json"), "JSONDecodeError"),
