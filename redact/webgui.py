@@ -156,7 +156,9 @@ PAGE = r"""<!DOCTYPE html>
         <div><label>附加工件</label><br>
           <label style="font-weight:normal"><input id="ocrSidecar" type="checkbox"> 扫描型 PDF 附带 OCR 文字版（<code>_脱敏_OCR.txt</code>，文本已脱敏、写前查残留）</label><br>
           <label style="font-weight:normal"><input id="ocrSidecarImages" type="checkbox"> 独立图片附带 OCR 文字版（证据材料图片一般无需开启，默认关）</label><br>
-          <label style="font-weight:normal"><input id="materialRouting" type="checkbox"> 按材料类型自动调整识别策略（只增不减）</label><br>
+          <label style="font-weight:normal">材料模板（关闭 / 自动判定 / 手动指定）：
+            <select id="materialProfile">__MATERIAL_PROFILE_OPTIONS__</select></label>
+          <div class="hint" style="margin:2px 0 6px;">选「自动判定」或具体模板会自动启用材料路由；具体模板整批强制套用。模板只增不减，报告备注写明行业与人工复核项。</div>
           <label style="font-weight:normal"><input id="formulaTransform" type="checkbox"> 金额/日期公式变形（同案卷同公式保比例，默认关）</label></div>
         <div><label>中文 NER</label><br>
           <select id="ner">
@@ -364,7 +366,7 @@ function opts(){
     write_mapping: document.getElementById('writeMapping').checked,
     ocr_sidecar: document.getElementById('ocrSidecar').checked,
     ocr_sidecar_images: document.getElementById('ocrSidecarImages').checked,
-    material_routing: document.getElementById('materialRouting').checked,
+    material_profile: document.getElementById('materialProfile').value,
     formula_transform: document.getElementById('formulaTransform').checked,
     officers: document.getElementById('officers').value,
     blacklist: document.getElementById('blacklist').value,
@@ -741,6 +743,37 @@ _RV_TYPES_JSON = json.dumps(list(ENTITY_LABELS.items()), ensure_ascii=False)
 PAGE = PAGE.replace("__RV_TYPES__", _RV_TYPES_JSON)
 
 
+def _material_profile_options() -> str:
+    """r140：网页端材料模板下拉选项（纯本地数据，不联网）。
+
+    与 GUI 的三态下拉同口径：关闭 / 自动判定 / 27 类跨行业模板，
+    按行业用 optgroup 分组，每项 title 给出人工复核项与规范依据。
+    """
+    from . import material as _m
+
+    parts = [
+        '<option value="">关闭材料路由（默认）</option>',
+        '<option value="__AUTO__">自动判定（按文件名）</option>',
+    ]
+    for sector in _m.sectors():
+        parts.append('<optgroup label="%s">' % html.escape(sector, quote=True))
+        for p in _m.list_profiles():
+            if p.sector != sector:
+                continue
+            tip = "行业：%s｜建议人工复核：%s｜依据：%s" % (
+                sector, "、".join(p.focus[:3]), p.basis)
+            parts.append(
+                '<option value="%s" title="%s">%s</option>' % (
+                    html.escape(p.key, quote=True),
+                    html.escape(tip, quote=True),
+                    html.escape(p.label)))
+        parts.append("</optgroup>")
+    return "".join(parts)
+
+
+PAGE = PAGE.replace("__MATERIAL_PROFILE_OPTIONS__", _material_profile_options())
+
+
 # ---------------------------------------------------------------- 工具函数
 
 def _as_bool(value) -> bool:
@@ -771,8 +804,22 @@ def _build_cfg(opts: dict) -> RedactConfig:
     # r119/r125：扫描型 PDF 与独立图片各自独立开关，互不联动、默认关
     cfg.ocr_sidecar = _as_bool(opts.get("ocr_sidecar", False))
     cfg.ocr_sidecar_images = _as_bool(opts.get("ocr_sidecar_images", False))
-    # r121：材料类型自动路由（默认关，只增不减）
-    cfg.material_routing = _as_bool(opts.get("material_routing", False))
+    # r140：GUI / 网页端统一用「材料模板」三态下拉。
+    # 关闭(空串)->沿用显式 material_routing；自动(__AUTO__)->开启路由但不指定
+    # 模板；具体 key->开启路由并强制套用。非法 key 回退自动判定，绝不把未
+    # 校验的字符串传进 pipeline（CLI 侧 argparse choices 另有强校验）。
+    from . import material as _material
+
+    _mp = str(opts.get("material_profile", "") or "")
+    if _mp == "__AUTO__":
+        cfg.material_routing = True
+        cfg.material_profile = ""
+    elif _mp:
+        cfg.material_routing = True
+        cfg.material_profile = _mp if _mp in _material.PROFILES else ""
+    else:
+        cfg.material_routing = _as_bool(opts.get("material_routing", False))
+        cfg.material_profile = ""
     # r136：金额/日期公式变形（默认关，用户显式勾选才生效）
     cfg.formula_transform = _as_bool(opts.get("formula_transform", False))
     cfg.use_ner = opts.get("ner", "auto")
@@ -943,7 +990,8 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
     for k in ("strategy", "ner", "pdf_mode", "officers", "blacklist", "whitelist",
               "password", "ocr",
               "detect_seals", "write_mapping", "face_mode", "ocr_sidecar",
-              "ocr_sidecar_images", "material_routing", "formula_transform"):
+              "ocr_sidecar_images", "material_routing", "material_profile",
+              "formula_transform"):
         if k in form and form[k] != "":
             merged[k] = form[k]
     merged["recursive"] = True
