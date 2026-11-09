@@ -232,10 +232,11 @@ class RedactConfig:
     # 只增不减（绝不抑制默认启用类型，避免漏脱）；默认关 → 产物逐字节不变。
     # 实现在 redact/material.py，用 contextvars 保证文件级并行隔离。
     material_routing: bool = False
-    # r139：可选手动指定材料模板（仅 CLI 提供 --material-profile）。为空则
-    # 按文件名自动判定；非空且为合法 key 时覆盖自动判定，方便文件名不含
-    # 关键词的跨行业材料套用对应策略。仍须 material_routing=True 才生效，
-    # 默认空 + 默认关，产物逐字节不变。GUI / 网页始终走自动判定。
+    # r139 建立、r140 补齐三端：可选手动指定材料模板（CLI --material-profile；
+    # GUI / 网页端的「材料模板」三态下拉）。为空则按文件名自动判定；非空且
+    # 为合法 key 时覆盖自动判定，方便文件名不含关键词的跨行业材料套用对应
+    # 策略。仍须 material_routing=True 才生效，默认空 + 默认关，产物逐字节
+    # 不变。GUI / 网页端选自动或具体模板会隐含把 material_routing 置 True。
     material_profile: str = ""
     # r136：金额 / 日期公式变形脱敏（用户拍板「全文同公式保比例」）。
     # 同一案卷内所有金额共用同一系数、所有普通日期共用同一整年平移量，
@@ -339,6 +340,7 @@ def save_config_template(path: str) -> None:
         "ocr_sidecar": False,          # 扫描型 PDF 专用
         "ocr_sidecar_images": False,   # 独立图片专用（r125）
         "material_routing": False,
+        "material_profile": "",         # r140 GUI/网页端材料模板手动选择（默认空=自动或关闭）
         "formula_transform": False,     # r136 金额/日期公式变形（默认关）
         "pdf_mode": "clean",
         "pdf_dpi": 180,

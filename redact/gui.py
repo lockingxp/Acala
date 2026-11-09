@@ -484,14 +484,40 @@ class MainWindow(QMainWindow):
             "案卷里的图片多为证据材料，一般不需要转成可检索文字；文字版是"
             "纯文本，多一份副本就多一份暴露面，故默认关闭。仅在确需检索"
             "图片上的文字时勾选。与「扫描型 PDF」开关互相独立。")
-        # r121：材料类型自动路由（默认关）。
-        self.ck_material_routing = QCheckBox("按材料类型自动调整识别策略")
-        self.ck_material_routing.setChecked(False)
-        self.ck_material_routing.setToolTip(
-            "按文件名判断文书类型（询问笔录、处罚决定书、调查报告、合同、"
-            "检测报告、裁判文书等），额外启用该类高频的可选实体。"
-            "只增不减：绝不会关掉任何默认脱敏类型。默认关闭；"
-            "开启后产物会比默认链路更严格，报告里会写明每个文件的判定结果。")
+        # r140：GUI 的材料路由由「复选框」改为单下拉，同时表达三种状态
+        # （关闭 / 自动判定 / 手动指定 27 类跨行业模板）。r138 修好零滚动条后
+        # 展开态垂直余量只有 24px、offscreen 水平余量只有 8px，新增一行下拉
+        # 必然把两根滚动条撑回来；替换同格复选框既不增加行数，也不增加控件数。
+        self.cb_material_profile = QComboBox()
+        # 与 r138 两个长下拉同口径：按最小内容长度算 minimumSizeHint，
+        # 否则 27 个模板里最长的标签会把整列撑宽、触发水平滚动条。
+        self.cb_material_profile.setMinimumContentsLength(16)
+        self.cb_material_profile.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_material_profile.addItem("关闭材料路由（默认）", "")
+        self.cb_material_profile.addItem("自动判定（按文件名）", "__AUTO__")
+        from . import material as _material
+
+        for _sector in _material.sectors():
+            self.cb_material_profile.insertSeparator(
+                self.cb_material_profile.count())
+            for _p in _material.list_profiles():
+                if _p.sector != _sector:
+                    continue
+                _idx = self.cb_material_profile.count()
+                self.cb_material_profile.addItem(
+                    f"{_sector}｜{_p.label}", _p.key)
+                self.cb_material_profile.setItemData(
+                    _idx,
+                    f"行业：{_sector}\n建议人工复核：{'、'.join(_p.focus[:3])}\n"
+                    f"依据：{_p.basis}",
+                    Qt.ToolTipRole,
+                )
+        self.cb_material_profile.setToolTip(
+            "关闭=不启用材料路由（默认，产物与既有链路逐字节一致）；"
+            "自动判定=按文件名套用 27 类跨行业模板；选具体模板=整批强制套用该类策略。\n"
+            "模板只额外启用可选实体，绝不关闭任何默认脱敏类型（只增不减）。\n"
+            "报告备注写明行业、建议人工复核字段与依据；复核项不保证自动覆盖。")
         # r136：金额 / 日期公式变形（用户拍板「全文同公式保比例」）。
         self.ck_formula_transform = QCheckBox("金额/日期公式变形（同公式保比例）")
         self.ck_formula_transform.setChecked(False)
@@ -524,7 +550,7 @@ class MainWindow(QMainWindow):
         checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
                   self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
                   self.ck_detect_seals, self.ck_ocr_sidecar,
-                  self.ck_ocr_sidecar_images, self.ck_material_routing,
+                  self.ck_ocr_sidecar_images, self.cb_material_profile,
                   self.ck_formula_transform)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
@@ -1660,7 +1686,16 @@ class MainWindow(QMainWindow):
         cfg.detect_seals = self.ck_detect_seals.isChecked()
         cfg.ocr_sidecar = self.ck_ocr_sidecar.isChecked()          # 扫描型 PDF
         cfg.ocr_sidecar_images = self.ck_ocr_sidecar_images.isChecked()  # 独立图片
-        cfg.material_routing = self.ck_material_routing.isChecked()
+        # r140：单下拉三态 → material_routing / material_profile 两个字段。
+        # 选「自动判定」或具体模板都会隐含开启路由，关闭则两者归零。
+        _mprofile = str(self.cb_material_profile.currentData() or "")
+        if _mprofile not in ("", "__AUTO__"):
+            from . import material as _material
+
+            if _mprofile not in _material.PROFILES:
+                _mprofile = ""  # 非法 key 回退关闭，绝不传到 pipeline
+        cfg.material_routing = _mprofile != ""
+        cfg.material_profile = "" if _mprofile == "__AUTO__" else _mprofile
         cfg.formula_transform = self.ck_formula_transform.isChecked()
         cfg.face_mode = self.cb_face_mode.currentData() or "off"
         cfg.write_mapping = self.ck_write_mapping.isChecked()

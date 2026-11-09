@@ -6671,6 +6671,147 @@ def test_r139_cross_industry_materials() -> None:
           and "建议人工复核" in notes_forced[0])
 
 
+def test_r140_material_profile_ui() -> None:
+    """第 60 节（r140）：GUI / 网页端材料模板手动选择 + 零滚动条不回退。"""
+    import os
+    import re
+    from pathlib import Path
+
+    from redact import material, webgui
+
+    print("\n=== 60. GUI / 网页端材料模板手动选择（r140）===")
+
+    gui_src = Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
+    web_src = Path(ROOT, "redact", "webgui.py").read_text(encoding="utf-8")
+    cfg_src = Path(ROOT, "redact", "config.py").read_text(encoding="utf-8")
+    readme = Path(ROOT, "README.md").read_text(encoding="utf-8")
+
+    # ---- 1) 静态接线守护 ----
+    check("① GUI 用三态下拉替换复选框（不新增行、不新增控件数）",
+          "self.cb_material_profile = QComboBox()" in gui_src
+          and "ck_material_routing" not in gui_src
+          and "self.cb_material_profile," in gui_src)
+    check("② GUI 下拉限制最小内容长度防撑宽",
+          "self.cb_material_profile.setMinimumContentsLength(16)" in gui_src
+          and "QComboBox.AdjustToMinimumContentsLengthWithIcon" in gui_src)
+    check("③ GUI 三态映射到两个 cfg 字段",
+          'cfg.material_routing = _mprofile != ""' in gui_src
+          and 'cfg.material_profile = "" if _mprofile == "__AUTO__" else _mprofile'
+          in gui_src)
+    check("④ 网页端表单 / JS / 白名单 / _build_cfg 四处接线",
+          'id="materialProfile"' in web_src
+          and "material_profile: document.getElementById('materialProfile')" in web_src
+          and '"material_profile",' in web_src
+          and 'opts.get("material_profile", "")' in web_src)
+    check("⑤ 网页端移除旧复选框、占位符已替换",
+          'id="materialRouting"' not in web_src
+          and "__MATERIAL_PROFILE_OPTIONS__" not in webgui.PAGE)
+    check("⑥ 配置模板同步 material_profile 字段",
+          '"material_profile": ""' in cfg_src)
+    check("⑦ README 已同步 r140 段（用户长期要求）",
+          "r140：GUI / 网页端新增" in readme)
+    joined = "\n".join(line for line in gui_src.splitlines()
+                       if "material_profile" in line or "_material" in line)
+    net = re.findall(r"requests|urllib|httpx|socket|aiohttp|urlopen|https?://",
+                     joined)
+    check("⑧ 新增接线零联网", not net, f"got={net[:5]}")
+
+    # ---- 2) 网页端选项与 cfg 映射 ----
+    opts_html = webgui._material_profile_options()
+    check("⑨ 网页下拉 29 个 option / 14 个行业分组",
+          opts_html.count("<option ") == 29
+          and opts_html.count("<optgroup ") == 14)
+    check("⑩ 网页下拉覆盖全部 27 个模板 key",
+          all('value="%s"' % key in opts_html for key in material.PROFILES))
+    for mp, want_r, want_p in (
+        ("", False, ""),
+        ("__AUTO__", True, ""),
+        ("finance_account", True, "finance_account"),
+        ("bad_key", True, ""),
+    ):
+        cfg = webgui._build_cfg({"material_profile": mp})
+        check(f"⑪ 网页 _build_cfg mp={mp!r} 映射正确",
+              cfg.material_routing == want_r
+              and cfg.material_profile == want_p,
+              f"got={cfg.material_routing}/{cfg.material_profile!r}")
+    check("⑫ 网页旧 opts 仍兼容显式 material_routing",
+          webgui._build_cfg({"material_routing": True}).material_routing is True)
+
+    # ---- 3) GUI 运行时：三态下拉 + cfg 映射 + 零滚动条 ----
+    try:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtGui import QStandardItemModel
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        skip("⑬~㉓ GUI 运行时实测", f"PySide6 不可用：{exc}")
+        return
+
+    from redact.gui import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+    cb = win.cb_material_profile
+    keys = [cb.itemData(i) for i in range(cb.count())]
+    real = [k for k in keys if k and k != "__AUTO__"]
+    check("⑬ GUI 下拉 27 模板 + 14 分隔符 + 2 固定项",
+          cb.count() == 43 and len(real) == 27
+          and sum(1 for k in keys if k is None) == 14)
+    check("⑭ GUI 模板 key 全集与 PROFILES 一致",
+          set(real) == set(material.PROFILES))
+    check("⑮ GUI 前两项为关闭与自动判定",
+          (cb.itemText(0), cb.itemData(0)) == ("关闭材料路由（默认）", "")
+          and (cb.itemText(1), cb.itemData(1))
+          == ("自动判定（按文件名）", "__AUTO__"))
+    model = cb.model()
+    sep_item = model.item(2) if isinstance(model, QStandardItemModel) else None
+    check("⑯ 行业分隔符项不可选", sep_item is not None
+          and not sep_item.isEnabled())
+    check("⑰ 下拉最小内容长度生效", cb.minimumContentsLength() == 16)
+
+    cb.setCurrentIndex(0)
+    c0 = win._config_from_ui()
+    check("⑱ GUI 默认态：路由关、模板空（默认链路零变化）",
+          c0.material_routing is False and c0.material_profile == "")
+    cb.setCurrentIndex(1)
+    c1 = win._config_from_ui()
+    check("⑲ GUI 自动判定：路由开、模板空",
+          c1.material_routing is True and c1.material_profile == "")
+    idx = next(i for i in range(cb.count()) if cb.itemData(i) == "medical")
+    cb.setCurrentIndex(idx)
+    c2 = win._config_from_ui()
+    check("⑳ GUI 指定医疗模板：路由开、模板 medical",
+          c2.material_routing is True and c2.material_profile == "medical")
+
+    scroll = win._cfg_scroll
+
+    def _state() -> tuple[bool, bool, bool, bool]:
+        app.processEvents()
+        vp = scroll.viewport()
+        hint = scroll.widget().minimumSizeHint()
+        return (scroll.horizontalScrollBar().isVisible(),
+                scroll.verticalScrollBar().isVisible(),
+                hint.width() <= vp.width(), hint.height() <= vp.height())
+
+    collapsed = _state()
+    check("㉑ 折叠态零滚动条且内容不裁切",
+          not collapsed[0] and not collapsed[1]
+          and collapsed[2] and collapsed[3])
+    win._toggle_types_body()
+    expanded = _state()
+    check("㉒ 展开态零滚动条且内容不裁切",
+          not expanded[0] and not expanded[1]
+          and expanded[2] and expanded[3])
+    win.resize(1000, 700)
+    app.processEvents()
+    check("㉓ 小窗口仍保留滚动兜底（不是靠隐藏条裁内容）",
+          scroll.verticalScrollBar().maximum() > 0
+          or scroll.widget().minimumSizeHint().height()
+          <= scroll.viewport().height())
+    win.close()
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -6739,6 +6880,7 @@ def main() -> int:
     test_r137_formula_hardening()
     test_r138_no_scrollbars_and_readme()
     test_r139_cross_industry_materials()
+    test_r140_material_profile_ui()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
