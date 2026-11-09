@@ -232,6 +232,14 @@ class RedactConfig:
     # 只增不减（绝不抑制默认启用类型，避免漏脱）；默认关 → 产物逐字节不变。
     # 实现在 redact/material.py，用 contextvars 保证文件级并行隔离。
     material_routing: bool = False
+    # r136：金额 / 日期公式变形脱敏（用户拍板「全文同公式保比例」）。
+    # 同一案卷内所有金额共用同一系数、所有普通日期共用同一整年平移量，
+    # 保留比例与间隔关系，便于脱敏后继续核对案情逻辑。
+    # 开启时自动把可选的 AMOUNT / DATE 加入本次运行的识别集合（不改
+    # DEFAULT_ENABLED）；替换串严格等长，系数只存内存、不落盘。
+    # 默认关：连 formula 模块都不导入，默认产物逐字节不变。
+    # 边界：与身份证联动的出生日期仍走 r119 生日链，不参与统一平移。
+    formula_transform: bool = False
 
     # r107：强制脱敏词库（黑名单）。用户事前指定「必须脱敏」的词：
     #   * 识别器漏掉的出现在 find() 末尾按填缝隙语义强制遮罩；
@@ -326,6 +334,7 @@ def save_config_template(path: str) -> None:
         "ocr_sidecar": False,          # 扫描型 PDF 专用
         "ocr_sidecar_images": False,   # 独立图片专用（r125）
         "material_routing": False,
+        "formula_transform": False,     # r136 金额/日期公式变形（默认关）
         "pdf_mode": "clean",
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,

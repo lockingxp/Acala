@@ -156,7 +156,8 @@ PAGE = r"""<!DOCTYPE html>
         <div><label>附加工件</label><br>
           <label style="font-weight:normal"><input id="ocrSidecar" type="checkbox"> 扫描型 PDF 附带 OCR 文字版（<code>_脱敏_OCR.txt</code>，文本已脱敏、写前查残留）</label><br>
           <label style="font-weight:normal"><input id="ocrSidecarImages" type="checkbox"> 独立图片附带 OCR 文字版（证据材料图片一般无需开启，默认关）</label><br>
-          <label style="font-weight:normal"><input id="materialRouting" type="checkbox"> 按材料类型自动调整识别策略（只增不减）</label></div>
+          <label style="font-weight:normal"><input id="materialRouting" type="checkbox"> 按材料类型自动调整识别策略（只增不减）</label><br>
+          <label style="font-weight:normal"><input id="formulaTransform" type="checkbox"> 金额/日期公式变形（同案卷同公式保比例，默认关）</label></div>
         <div><label>中文 NER</label><br>
           <select id="ner">
             <option value="auto">自动（词典优先）</option>
@@ -364,6 +365,7 @@ function opts(){
     ocr_sidecar: document.getElementById('ocrSidecar').checked,
     ocr_sidecar_images: document.getElementById('ocrSidecarImages').checked,
     material_routing: document.getElementById('materialRouting').checked,
+    formula_transform: document.getElementById('formulaTransform').checked,
     officers: document.getElementById('officers').value,
     blacklist: document.getElementById('blacklist').value,
     whitelist: document.getElementById('whitelist').value,
@@ -771,6 +773,8 @@ def _build_cfg(opts: dict) -> RedactConfig:
     cfg.ocr_sidecar_images = _as_bool(opts.get("ocr_sidecar_images", False))
     # r121：材料类型自动路由（默认关，只增不减）
     cfg.material_routing = _as_bool(opts.get("material_routing", False))
+    # r136：金额/日期公式变形（默认关，用户显式勾选才生效）
+    cfg.formula_transform = _as_bool(opts.get("formula_transform", False))
     cfg.use_ner = opts.get("ner", "auto")
     cfg.pdf_mode = opts.get("pdf_mode", "clean")
     cfg.use_ocr = _as_bool(opts.get("ocr", True))
@@ -939,7 +943,7 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
     for k in ("strategy", "ner", "pdf_mode", "officers", "blacklist", "whitelist",
               "password", "ocr",
               "detect_seals", "write_mapping", "face_mode", "ocr_sidecar",
-              "ocr_sidecar_images", "material_routing"):
+              "ocr_sidecar_images", "material_routing", "formula_transform"):
         if k in form and form[k] != "":
             merged[k] = form[k]
     merged["recursive"] = True

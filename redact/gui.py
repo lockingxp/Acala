@@ -484,6 +484,14 @@ class MainWindow(QMainWindow):
             "检测报告、裁判文书等），额外启用该类高频的可选实体。"
             "只增不减：绝不会关掉任何默认脱敏类型。默认关闭；"
             "开启后产物会比默认链路更严格，报告里会写明每个文件的判定结果。")
+        # r136：金额 / 日期公式变形（用户拍板「全文同公式保比例」）。
+        self.ck_formula_transform = QCheckBox("金额/日期公式变形（同公式保比例）")
+        self.ck_formula_transform.setChecked(False)
+        self.ck_formula_transform.setToolTip(
+            "同一案卷内所有金额共用同一系数、所有普通日期共用同一整年平移量，"
+            "保留金额比例与时间线间隔，便于脱敏后核对案情。开启后自动识别"
+            "金额与日期；替换串严格等长，按原文精度四舍五入。"
+            "与身份证联动的出生日期仍按既有规则保持身份一致。默认关闭。")
         # r95：肖像处理用三态下拉而非复选框——mask 会不可逆涂黑，
         # 误勾一次就可能毁掉正文，下拉能明确表达「选了哪种」。
         self.cb_face_mode = QComboBox()
@@ -502,7 +510,8 @@ class MainWindow(QMainWindow):
         checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
                   self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
                   self.ck_detect_seals, self.ck_ocr_sidecar,
-                  self.ck_ocr_sidecar_images, self.ck_material_routing)
+                  self.ck_ocr_sidecar_images, self.ck_material_routing,
+                  self.ck_formula_transform)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
         # r125：肖像行放到复选框之后的下一行，行号按控件数推导。此前硬编码
@@ -1634,6 +1643,7 @@ class MainWindow(QMainWindow):
         cfg.ocr_sidecar = self.ck_ocr_sidecar.isChecked()          # 扫描型 PDF
         cfg.ocr_sidecar_images = self.ck_ocr_sidecar_images.isChecked()  # 独立图片
         cfg.material_routing = self.ck_material_routing.isChecked()
+        cfg.formula_transform = self.ck_formula_transform.isChecked()
         cfg.face_mode = self.cb_face_mode.currentData() or "off"
         cfg.write_mapping = self.ck_write_mapping.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"

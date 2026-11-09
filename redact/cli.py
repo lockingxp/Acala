@@ -98,6 +98,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--material-routing", action="store_true",
                    help="按文件名识别材料类型并额外启用该类高频可选实体"
                         "（笔录/决定书/报告/合同/检测/裁判文书；只增不减，默认关）")
+    r.add_argument("--formula-transform", action="store_true",
+                   help="金额/日期公式变形脱敏：同一案卷内所有金额共用同一系数、"
+                        "所有普通日期共用同一整年平移量，保留比例与间隔关系；"
+                        "自动启用金额与日期识别，替换串严格等长，默认关")
     r.add_argument("--write-mapping", action="store_true",
                    help="生成脱敏映射表，并在报告中写入「原文 -> 替换值」节选"
                         "（默认关闭：产物不可还原，也不另存一份原文清单）")
@@ -221,6 +225,7 @@ def _run_redact(args) -> int:
     cfg.ocr_sidecar = args.ocr_sidecar                  # 只管扫描型 PDF
     cfg.ocr_sidecar_images = args.ocr_sidecar_images    # 只管独立图片（r125）
     cfg.material_routing = args.material_routing
+    cfg.formula_transform = args.formula_transform
     cfg.officer_names = [x.strip() for x in args.officers.split(",") if x.strip()]
     cfg.whitelist = [x.strip() for x in args.whitelist.split(",") if x.strip()]
     # r107：强制脱敏词库——文件优先，再并入逗号分隔的 --blacklist。

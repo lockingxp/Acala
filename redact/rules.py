@@ -1554,9 +1554,20 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if any(k in ctx for k in ("出生", "生日", "诞")):
                 add("DATE", m, 0.95)
     if has_digit and "AMOUNT" in enabled:
+        # r136：公式变形模式下，两位数字的短金额（如「40 元」「0.5 元」）
+        # 也需要参与同一公式，否则同案卷只剩长金额、比例无从核对。
+        # 仅在显式开启该模式时放宽，且必须带小数点或货币/单位标记，
+        # 避免把裸页码「12」、序号「3」误判成金额；默认链路行为不变
+        #（AMOUNT 默认关闭，本分支默认根本不执行）。
+        formula_mode = bool(getattr(cfg, "formula_transform", False))
         for m in RE_AMOUNT.finditer(folded):
             txt = m.group(0).strip()
-            if len(re.sub(r"\D", "", txt)) >= 3:
+            digits = re.sub(r"\D", "", txt)
+            if len(digits) >= 3:
+                add("AMOUNT", m, 0.50)
+            elif formula_mode and len(digits) >= 2 and (
+                    "." in txt
+                    or any(k in txt for k in ("元", "圆", "块", "¥", "￥"))):
                 add("AMOUNT", m, 0.50)
     if has_digit and "ACCOUNT" in enabled:
         for m in re.finditer(r"(?<!\d)\d{16,25}(?!\d)", folded):

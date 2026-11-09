@@ -6057,6 +6057,223 @@ def test_r133_atomic_and_progress_limits() -> None:
         _shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r136_formula_transform() -> None:
+    """第 56 节（r136）：金额/日期公式变形（全文同公式保比例）。
+
+    硬口径：① 同一案卷共享同一系数与整年平移量，同种子可复现；
+    ② 替换串严格等长（redact_blocks 三层硬断言），金额按原文精度
+       四舍五入、日期只平移年份；③ 无法等长表达时显式回退既有假名；
+    ④ 与身份证联动的出生日期仍走 r119 生日链，不被公式覆盖；
+    ⑤ 默认关时连 formula 模块都不导入、默认链路候选集合零变化；
+    ⑥ 完全离线、配置字段默认 False、双端与 CLI 接线齐备。
+    """
+    import json as _json
+    import re as _re
+    import tempfile as _tf
+    from fractions import Fraction as _Fraction
+    from pathlib import Path as _Path
+
+    from redact import formula
+    from redact import engine as _engine_mod
+    from redact import rules as _rules_mod
+    from redact.config import RedactConfig, save_config_template
+    from redact.engine import RedactionEngine, apply_spans_to_chars
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    print("\n=== 56. 金额/日期公式变形 · 全文同公式保比例（r136）===")
+
+    # ---- 1) 计划派生：确定性、种子敏感、参数范围 ----
+    p1 = formula.derive_plan("案卷A|笔录.txt|决定书.txt")
+    p2 = formula.derive_plan("案卷A|笔录.txt|决定书.txt")
+    p3 = formula.derive_plan("案卷B|笔录.txt|决定书.txt")
+    check("① 同种子派生完全相同的公式", p1 == p2)
+    check("① 不同案卷公式不同", p1 != p3)
+    check("① 系数落在 1.2~1.8",
+          _Fraction(12, 10) <= p1.ratio <= _Fraction(18, 10))
+    check("① 平移落在 1~5 整年", 1 <= p1.year_shift <= 5)
+    check("① 种子摘要不含原文", len(p1.seed_digest) == 16
+          and "笔录" not in p1.seed_digest)
+    check("① 系数用有理数精确表达",
+          isinstance(p1.ratio, _Fraction))
+
+    # ---- 2) 金额：同公式、等长、精度内保比例、格式保留 ----
+    plan = formula.FormulaPlan(_Fraction(3, 2), 3, "testplan")
+    cases = ("100", "40", "0.5", "12,345.67", "¥1,200.00元", "8.50万元")
+    for src in cases:
+        out = formula.transform_amount(src, plan)
+        check(f"② 金额等长 {src}", out is None or len(out) == len(src))
+        check(f"② 金额不等于原文 {src}", out is None or out != src)
+    check("② 千分位与货币/单位按原格式写回",
+          formula.transform_amount("¥1,200.00元", plan) == "¥1,800.00元")
+    check("② 显式回退：整数位数溢出",
+          formula.transform_amount("9999", plan) is None)
+    check("② 显式回退：零值无法脱敏",
+          formula.transform_amount("0", plan) is None)
+    check("② 显式回退：非金额串",
+          formula.transform_amount("abc", plan) is None)
+    check("② 显式回退：纯数字无小数但缩放溢出",
+          formula.transform_amount("9999", plan) is None)
+
+    def _num(text):
+        m = _re.search(r"\d[\d,]*(?:\.\d+)?", text)
+        return _Fraction(m.group(0).replace(",", "")) if m else None
+
+    for src, quantum in (("100", _Fraction(1)), ("40", _Fraction(1)),
+                         ("0.5", _Fraction(1, 10)),
+                         ("12,345.67", _Fraction(1, 100))):
+        out = formula.transform_amount(src, plan)
+        x, y = _num(src), _num(out)
+        check(f"② 同系数且误差不超原文最小单位 {src}",
+              x is not None and y is not None
+              and abs(y - x * plan.ratio) <= quantum)
+
+    # ---- 3) 日期：整年平移、月日原样保位数、非法日历回退 ----
+    d_out = formula.transform_date("2026年5月12日", plan)
+    check("③ 日期整体平移且严格等长",
+          d_out == "2023年5月12日" and len(d_out) == len("2026年5月12日"))
+    d2 = formula.transform_date("2026年6月12日", plan)
+    dp_src = _engine_mod._parse_date_parts("2026年6月12日")
+    dp_out = _engine_mod._parse_date_parts(d2 or "")
+    check("③ 两个日期平移量相同（间隔保持）",
+          dp_out is not None and dp_src is not None
+          and dp_out.y == dp_src.y - plan.year_shift
+          and dp_out.mo == dp_src.mo and dp_out.d == dp_src.d)
+    check("③ 1 位月/日原位数不变",
+          formula.transform_date("1999年1月1日", plan) == "1996年1月1日")
+    check("③ 闰日落到平年显式回退",
+          formula.transform_date("2024-02-29", plan) is None)
+    check("③ 出生年月（无日）显式回退",
+          formula.transform_date("2026年1月", plan) is None)
+    check("③ 非日期串显式回退",
+          formula.transform_date("not-a-date", plan) is None)
+    check("③ 连字符写法等长",
+          formula.transform_date("2025-11-01", plan) == "2022-11-01")
+
+    # ---- 4) 默认关：零加载、零候选变化 ----
+    cfg_off = RedactConfig()
+    check("④ 新开关默认 False", cfg_off.formula_transform is False)
+    eng_off = RedactionEngine(cfg_off)
+    check("④ 默认关不加载公式模块与计划",
+          eng_off._formula_mod is None and eng_off._formula_plan is None)
+    eng_src = _Path(ROOT, "redact", "engine.py").read_text(encoding="utf-8")
+    check("④ formula 为开关内局部导入",
+          'if getattr(cfg, "formula_transform", False):' in eng_src
+          and "from . import formula as _formula_mod" in eng_src)
+    short_text = "货值 40 元，单价 0.5 元。"
+    cfg_amt = RedactConfig()
+    cfg_amt.enabled = list(cfg_amt.enabled) + ["AMOUNT"]
+    hits_off = _rules_mod.match_rules(FoldedText(short_text).folded, cfg_amt)
+    check("④ 默认关不产生短金额候选（既有门控不变）",
+          not any(h.type == "AMOUNT" for h in hits_off))
+    cfg_amt.formula_transform = True
+    hits_on = _rules_mod.match_rules(FoldedText(short_text).folded, cfg_amt)
+    check("④ 开启后短金额参与识别",
+          sum(1 for h in hits_on if h.type == "AMOUNT") >= 2)
+    bare = _rules_mod.match_rules(FoldedText("第 12 页").folded, cfg_amt)
+    check("④ 裸短数字仍不被误判为金额",
+          not any(h.type == "AMOUNT" for h in bare))
+
+    # ---- 5) 开启态端到端：同原文同假名、全案卷同公式、等长 ----
+    cfg_on = RedactConfig()
+    cfg_on.formula_transform = True
+    cfg_on.enabled = list(cfg_on.enabled) + ["AMOUNT", "DATE"]
+    eng_on = RedactionEngine(cfg_on, formula_seed="case-136|a.txt")
+    active = eng_on._formula_plan
+    check("⑤ 开启后计划已建立", active is not None)
+    mapping = MappingStore()
+    text = ("罚款 100 元，货值 40 元，单价 0.5 元，合计 12,345.67 元；"
+            "大额 9999 元。立案 2026年5月12日，结案 2026年6月12日。")
+    folded = FoldedText(text)
+    spans = eng_on.find(folded, mapping)
+    chars = list(text)
+    apply_spans_to_chars(folded, spans, chars)
+    produced = "".join(chars)
+    check("⑤ 端到端产物严格等长", len(produced) == len(text))
+    check("⑤ 端到端确实替换了金额与日期",
+          any(s.type == "AMOUNT" for s in spans)
+          and any(s.type == "DATE" for s in spans))
+    amounts = [(k[1], v) for k, v in mapping.entries.items()
+               if k[0] == "AMOUNT"]
+    dates = [(k[1], v) for k, v in mapping.entries.items()
+             if k[0] == "DATE"]
+    check("⑤ 多个金额进入同一映射表", len(amounts) >= 4)
+    check("⑤ 多个日期进入同一映射表", len(dates) >= 2)
+    ok_ratio = True
+    for original, fake in amounts:
+        x, y = _num(original), _num(fake)
+        if x is None or y is None:
+            ok_ratio = False
+            break
+        # 只从数字主体取小数位数，不能把「元/万元」等单位算进去
+        num_text = _re.search(r"\d[\d,]*(?:\.\d+)?", original)
+        frac_len = (len(num_text.group(0).split(".")[-1])
+                    if num_text and "." in num_text.group(0) else 0)
+        quantum = _Fraction(1, 10 ** frac_len) if frac_len else _Fraction(1)
+        if abs(y - x * active.ratio) > quantum and y != x:
+            # 允许一条「无法等长表达」的显式回退，其余必须同公式
+            if formula.transform_amount(original, active) is not None:
+                ok_ratio = False
+                break
+    check("⑤ 所有金额共用同一系数（回退项除外）", ok_ratio)
+    shifts = set()
+    for original, fake in dates:
+        if len(original) >= 4 and len(fake) >= 4:
+            shifts.add(int(original[:4]) - int(fake[:4]))
+    check("⑤ 所有日期共用同一整年平移量",
+          len(shifts) == 1 and shifts.pop() == active.year_shift)
+    check("⑤ 同原文同假名（映射幂等）",
+          mapping.get("AMOUNT", amounts[0][0]) == amounts[0][1])
+    # 9999 无法等长表达 → 回退逐位假名，但仍是合法等长数字
+    legacy = dict(amounts).get("9999元")
+    check("⑤ 溢出金额回退后仍等长且不等于原文",
+          legacy is not None and len(legacy) == len("9999元")
+          and legacy != "9999元")
+
+    # ---- 6) 生日链优先（r119 不回退） ----
+    eng_birth = RedactionEngine(cfg_on, formula_seed="case-136|birth.txt")
+    eng_birth._birth_link["19900101"] = "19850203"
+    birth_fake = eng_birth._birth_aware_generate(
+        "DATE", "1990年1月1日", 1)
+    check("⑥ 出生日期仍用身份证假生日（身份等同优先）",
+          birth_fake == "1985年2月3日")
+    check("⑥ 出生日期未被统一平移覆盖",
+          formula.transform_date("1990年1月1日",
+                                eng_birth._formula_plan) != birth_fake)
+
+    # ---- 7) 静态守护：离线、接线、配置模板 ----
+    formula_src = _Path(ROOT, "redact", "formula.py").read_text(
+        encoding="utf-8")
+    check("⑦ 公式模块零联网关键词",
+          not any(k in formula_src for k in (
+              "requests", "urllib", "httpx", "socket",
+              "http://", "https://", "urlopen", "aiohttp")))
+    check("⑦ 系数与平移量不落盘",
+          "open(" not in formula_src and "write" not in formula_src)
+    cfg_tpl = _Path(_tf.mkdtemp(prefix="redact_r136_")) / "config.json"
+    save_config_template(str(cfg_tpl))
+    check("⑦ 配置模板含新开关且默认关",
+          _json.loads(cfg_tpl.read_text(encoding="utf-8")).get(
+              "formula_transform") is False)
+    cli_src = _Path(ROOT, "redact", "cli.py").read_text(encoding="utf-8")
+    gui_src = _Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
+    web_src = _Path(ROOT, "redact", "webgui.py").read_text(encoding="utf-8")
+    check("⑦ CLI 参数与赋值齐备",
+          "--formula-transform" in cli_src
+          and "cfg.formula_transform = args.formula_transform" in cli_src)
+    check("⑦ 桌面端复选框与取值齐备",
+          "ck_formula_transform" in gui_src
+          and "cfg.formula_transform = self.ck_formula_transform.isChecked()"
+          in gui_src)
+    check("⑦ 网页端表单/JS/构建/白名单四处齐备",
+          all(k in web_src for k in (
+              'id="formulaTransform"', "formula_transform:",
+              'cfg.formula_transform = _as_bool', '"formula_transform"')))
+    check("⑦ pipeline 只在开关内派生 cfg 视图与种子",
+          'if getattr(cfg, "formula_transform", False):' in _Path(
+              ROOT, "redact", "pipeline.py").read_text(encoding="utf-8"))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -6121,6 +6338,7 @@ def main() -> int:
     test_r128_pdfium_status()
     test_r131_review_enhance()
     test_r133_atomic_and_progress_limits()
+    test_r136_formula_transform()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
