@@ -37,7 +37,7 @@ from .config import (
 from .engine import RedactionEngine
 from .formats import CancelledByUser, FileResult, classify
 from .mapping import MappingStore, restore_text
-from .material import MATERIAL_CTX, detect_material, note_for
+from .material import MATERIAL_CTX, detect_material, note_for, resolve_material
 
 
 # 疑似类型的显示名（不注册进 ENTITY_LABELS：它不是可脱敏类型，
@@ -1018,7 +1018,11 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             _mtoken = None
             _mkey = None
             if getattr(cfg, "material_routing", False):
-                _mkey = detect_material(os.path.basename(src))
+                # r139：文件名自动判定 + 可选手动指定模板（默认空，零行为变化）。
+                _mkey = resolve_material(
+                    os.path.basename(src),
+                    override=getattr(cfg, "material_profile", ""),
+                )
                 _mtoken = MATERIAL_CTX.set(_mkey)
             try:
                 res = _dispatch(src, dst, eng, mapping, cfg, log,
