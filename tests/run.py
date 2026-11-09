@@ -5760,7 +5760,7 @@ def test_r128_pdfium_status() -> None:
 
     覆盖四条硬口径（r143 双 CVE 基线 + r144 更正）：① CVE-2026-110155 首现
     8100（r143 误写 8059 致对 8076 误报「已含」，r144 修正）、CVE-2026-118345
-    首现 8078，build 不低于各自基线即判已含修复；② 非法
+    首现 8078.73（r146 校正：PDFium UAF/CWE-416，非 OpenJPEG/8125），build 不低于各自基线即判已含修复；② 非法
     JSON / 非对象 / 缺文件 / 字段类型错误一律回退 unknown 而不抛异常；
     ③ 关于页展示状态行且不含任何案卷原文；④ dep_audit 模块本身无联网、
     无写文件调用。
@@ -5777,7 +5777,7 @@ def test_r128_pdfium_status() -> None:
           dep_audit.CVE_BASELINES[0].cve_id == "CVE-2026-110155"
           and dep_audit.CVE_BASELINES[0].fix_first_build == 8100
           and dep_audit.CVE_BASELINES[1].cve_id == "CVE-2026-118345"
-          and dep_audit.CVE_BASELINES[1].fix_first_build == 8078)
+          and dep_audit.CVE_BASELINES[1].fix_first_build == 8078.73)
     tmp = Path(tempfile.mkdtemp(prefix="r128_dep_"))
     try:
         def _write(name: str, text: str) -> Path:
@@ -5800,35 +5800,44 @@ def test_r128_pdfium_status() -> None:
             "major": 156, "minor": 0, "build": 8076, "patch": 0,
             "origin": "pdfium-binaries"}))
         s2 = dep_audit.status_from_version_json(bundled)
-        # 随包真实状态（r144 更正）：8076 早于 110155(8100) 且早于 118345(8078)
+        # 随包真实状态（r144 更正）：8076 早于 110155(8100) 且早于 118345(8078.73)
         # → 两个 CVE 均未含修复（r143 曾误报 110155 已含，已修正）。
         check("① build 8076 两 CVE 均未含修复（如实暴露缺口）",
               s2.available and not s2.has_cve_fix
               and "⚠" in s2.note
               and "CVE-2026-110155" in s2.note and "CVE-2026-118345" in s2.note
-              and "8100" in s2.note and "8078" in s2.note
+              and "8100" in s2.note and "8078.73" in s2.note
               and "已含" not in s2.note)
-        check("① 逐 CVE 状态元组正确",
-              s2.cve_status[0] == ("CVE-2026-110155", False, 8100)
-              and s2.cve_status[1] == ("CVE-2026-118345", False, 8078))
+        check("① 逐 CVE 状态元组正确（四基线全列）",
+              s2.cve_status == (
+                  ("CVE-2026-110155", False, 8100),
+                  ("CVE-2026-118345", False, 8078.73),
+                  ("CVE-2026-113022", False, 8078.47),
+                  ("CVE-2026-121113", False, 8103.38)))
 
         edge_8059 = _write("v8059.json", json.dumps({"build": 8059}))
-        check("① 边界 build 8059 仍早于两修复（两者均未含）",
+        check("① 边界 build 8059 早于全部修复（四 CVE 均未含；113022/121113 亦未含）",
               dep_audit.status_from_version_json(edge_8059).cve_status
               == (("CVE-2026-110155", False, 8100),
-                  ("CVE-2026-118345", False, 8078)))
-        edge_8078 = _write("v8078.json", json.dumps({"build": 8078}))
-        check("① 边界 build 8078：118345 已修复但 110155 未修复",
-              dep_audit.status_from_version_json(edge_8078).cve_status
+                  ("CVE-2026-118345", False, 8078.73),
+                  ("CVE-2026-113022", False, 8078.47),
+                  ("CVE-2026-121113", False, 8103.38)))
+        edge_8079 = _write("v8079.json", json.dumps({"build": 8079}))
+        check("① 边界 build 8079：118345/113022 已修复但 110155/121113 未修复",
+              dep_audit.status_from_version_json(edge_8079).cve_status
               == (("CVE-2026-110155", False, 8100),
-                  ("CVE-2026-118345", True, 8078))
-              and not dep_audit.status_from_version_json(edge_8078).has_cve_fix)
+                  ("CVE-2026-118345", True, 8078.73),
+                  ("CVE-2026-113022", True, 8078.47),
+                  ("CVE-2026-121113", False, 8103.38))
+              and not dep_audit.status_from_version_json(edge_8079).has_cve_fix)
         edge_8100 = _write("v8100.json", json.dumps({"build": 8100}))
-        check("① 边界 build 8100 双 CVE 均已修复",
-              dep_audit.status_from_version_json(edge_8100).has_cve_fix
+        check("① 边界 build 8100：110155/118345/113022 已修复，121113 未修复",
+              (not dep_audit.status_from_version_json(edge_8100).has_cve_fix)
               and dep_audit.status_from_version_json(edge_8100).cve_status
               == (("CVE-2026-110155", True, 8100),
-                  ("CVE-2026-118345", True, 8078)))
+                  ("CVE-2026-118345", True, 8078.73),
+                  ("CVE-2026-113022", True, 8078.47),
+                  ("CVE-2026-121113", False, 8103.38)))
 
         cases = [
             ("非法 JSON", _write("bad.json", "{not json"), "JSONDecodeError"),

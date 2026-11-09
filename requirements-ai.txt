@@ -5,14 +5,18 @@
 # ⚠️ 版本必须锁定：rapidocr-onnxruntime 与 numpy>=2 / opencv>=5 不兼容，
 # 会出现 `module 'ch_ppocr_v3_det' has no attribute 'TextDetector'` 等导入错误。
 #
-# r92 口径修正：下方是**历史锁定组合**，不是当前验证通过的环境。
-# 当前工程实际验证通过的是 numpy 2.5.4 / onnxruntime 1.20.1 /
-# rapidocr-onnxruntime 1.2.3 / opencv 5.0.0.93（模型为 PP-OCRv3），
-# 明细见 dist/_env_lock/env/mismatch-report.md 与 dist/_env_lock/README.md。
-# 直接照本文件安装会得到**未经回归测试**的组合；离线交付以
-# dist/_env_lock 的环境锁和随包模型为准，不要用本文件覆盖交付物。
-# 是否升级到 RapidOCR 3.9.2 / PP-OCRv5 列为 P2 测评项（r91 报告第四节），
-# 结论未出之前不改版本号。
+# ============================================================================
+# ⚠️ 本文件是「历史锁定组合」—— NOT 当前交付/验证通过的环境，请勿用来覆盖交付物
+#    当前工程实测验证通过的是：
+#      numpy 2.5.4 / onnxruntime 1.20.1 / rapidocr-onnxruntime 1.2.3 /
+#      opencv 5.0.0.93（模型 PP-OCRv3）
+#    明细见 dist/_env_lock/env/mismatch-report.md 与 dist/_env_lock/README.md。
+#    ⚠️ 直接照本文件 pip install 会得到【未经回归测试】的组合——
+#       曾在 r147 因此把交付树的 onnx 版本（1.23.2，已修复 CVE）误判为风险。
+#       离线交付一律以 dist/_env_lock 环境锁 + 随包模型为准。
+#    是否升级到 RapidOCR 3.9.2 / PP-OCRv5 仍为 P2 测评项（r91 报告第四节），
+#    结论未出之前不改下方版本号。
+# ============================================================================
 
 onnxruntime==1.19.2
 opencv-python-headless==4.10.0.84
