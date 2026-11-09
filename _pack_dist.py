@@ -14,8 +14,20 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
 APP_DIR = os.path.join(DIST, "执法案卷脱敏工具")
 EXE = os.path.join(APP_DIR, "执法案卷脱敏工具.exe")
-DATE = datetime.date.today().strftime("%Y%m%d")
-ZIP_PATH = os.path.join(DIST, f"执法案卷脱敏工具_目录版_{DATE}.zip")
+
+
+def _dist_version_short() -> str:
+    """读取当前发布版本短号（与 _patch_meta.json 一致，去掉 -日期 后缀）。
+
+    r145 起目录版命名约定：``执法案卷脱敏工具_<版本号>``（去掉「目录版」+ 日期）。
+    """
+    import json
+    meta = json.load(open(os.path.join(ROOT, "_patch_meta.json"), encoding="utf-8"))
+    return str(meta["version"]).split("-")[0]
+
+
+DATE = datetime.date.today().strftime("%Y%m%d")  # 保留备用（日志/备注）
+ZIP_PATH = os.path.join(DIST, f"执法案卷脱敏工具_{_dist_version_short()}.zip")
 
 INTO_APP = [
     ("脱敏工具_GUI.bat", "脱敏工具_GUI.bat"),

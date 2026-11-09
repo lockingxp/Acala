@@ -57,6 +57,6 @@ echo    双击 脱敏工具_CLI.bat     -> 命令行（也可把文件夹拖到�
 echo.
 echo  想做成可分发的压缩包，再运行一次：
 echo    python _pack_dist.py
-echo  -> 生成 dist\执法案卷脱敏工具_目录版_YYYYMMDD.zip
+echo  -> 生成 dist\执法案卷脱敏工具_<版本号>.zip（按当前发布版本命名，非日期）
 echo ============================================================
 pause
