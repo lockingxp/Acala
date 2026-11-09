@@ -30,7 +30,6 @@ import calendar
 import hashlib
 import re
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
 from typing import Optional
 
@@ -61,6 +60,11 @@ _DATE_RE = re.compile(
 _RATIO_MIN_TENTHS = 12
 _RATIO_SPAN = 7
 _SHIFT_MAX = 5
+
+# r137：金额数字总位数上限。超过它的只能是长编号 / 流水号 / OCR 噪声，
+# 不可能是金额；且在等长硬约束下乘以 k>1 必然进位，本来就表达不了。
+# 设守卫既挡住病态超长输入构造巨大整数，也让回退语义显式化。
+_MAX_AMOUNT_DIGITS = 18
 
 
 @dataclass(frozen=True)
@@ -93,18 +97,33 @@ def derive_plan(seed_material: str) -> FormulaPlan:
     )
 
 
-def _quantize(value: Fraction, frac_len: int) -> Decimal:
-    """把精确有理数按原文小数位数四舍五入。"""
-    dec = Decimal(value.numerator) / Decimal(value.denominator)
-    quantum = Decimal(1).scaleb(-frac_len)
-    return dec.quantize(quantum, rounding=ROUND_HALF_UP)
+def _scaled_units(value: Fraction, frac_len: int) -> int:
+    """把非负精确有理数按原文小数位数做 ROUND_HALF_UP，返回最小单位整数。
+
+    r137：原实现是 ``Decimal(n) / Decimal(d)`` 后再 ``quantize``，受
+    decimal 默认上下文精度 28 位限制——整数部分超过 28 位时 quantize 抛
+    ``InvalidOperation``，异常一路冒泡到 ``RedactionEngine.find()``，让
+    「无法表达就回退假名」的设计口径变成整批脱敏失败。改为纯整数运算
+    ``floor(value * 10**frac_len + 1/2)``：任意位数都不抛异常，也不会像
+    Decimal 除法那样在量化之前先悄悄丢一次精度。
+    """
+    scale = 10 ** frac_len
+    numerator = value.numerator * scale
+    denominator = value.denominator
+    return (2 * numerator + denominator) // (2 * denominator)
 
 
 def _format_int_with_commas(int_text: str, had_commas: bool) -> str:
-    """按原千分位模式重新插入逗号；整数位数不变时逗号数量必然相同。"""
+    """按原千分位模式重新插入逗号；整数位数不变时逗号数量必然相同。
+
+    r137：改为纯字符串分组，不再走 ``int()`` 转换——既避开 CPython 对
+    超长整数字符串的位数限制，也不会因前导零改变位数。
+    """
     if not had_commas:
         return int_text
-    return f"{int(int_text):,}"
+    groups = [int_text[max(i - 3, 0):i]
+              for i in range(len(int_text), 0, -3)]
+    return ",".join(reversed(groups))
 
 
 def transform_amount(plain: str, plan: FormulaPlan) -> Optional[str]:
@@ -127,6 +146,10 @@ def transform_amount(plain: str, plan: FormulaPlan) -> Optional[str]:
     int_len = len(int_digits)
     frac_len = len(frac_raw) - 1 if frac_raw else 0
 
+    # r137：病态超长数字串直接回退，既不参与公式也不构造巨大整数。
+    if int_len + frac_len > _MAX_AMOUNT_DIGITS:
+        return None
+
     # 原数值（Fraction 支持十进制字符串，全程精确，无浮点误差）
     try:
         original = Fraction(int_digits + frac_raw)
@@ -136,16 +159,16 @@ def transform_amount(plain: str, plan: FormulaPlan) -> Optional[str]:
         # 0 乘任何系数还是 0，无法产生有效脱敏值，回退。
         return None
 
-    scaled = _quantize(original * plan.ratio, frac_len)
-    if scaled <= 0:
+    units = _scaled_units(original * plan.ratio, frac_len)
+    if units <= 0:
         return None
 
     if frac_len:
-        text = f"{scaled:.{frac_len}f}"
-        int_text, frac_text = text.split(".", 1)
-        rebuilt_frac = "." + frac_text
+        scale = 10 ** frac_len
+        int_text = str(units // scale)
+        rebuilt_frac = "." + str(units % scale).zfill(frac_len)
     else:
-        int_text = str(int(scaled))
+        int_text = str(units)
         rebuilt_frac = ""
 
     # 等长硬约束：整数位数必须与原文一致（前导零不补、溢出不截断）

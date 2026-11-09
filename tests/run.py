@@ -6274,6 +6274,132 @@ def test_r136_formula_transform() -> None:
               ROOT, "redact", "pipeline.py").read_text(encoding="utf-8"))
 
 
+def test_r137_formula_hardening() -> None:
+    """第 57 节（r137 速度轮「先修 bug」）：公式模块病态输入回退加固。
+
+    r136 的 ``transform_amount`` 用 Decimal 除法 + ``quantize``，受 decimal
+    默认上下文精度 28 位限制：开启公式开关时超长数字串会让 quantize 抛
+    ``InvalidOperation``，异常冒泡到 ``find()`` 使整批脱敏失败，而设计口径
+    本该是「无法表达就回退既有逐位假名」。r137 改为纯整数 ROUND_HALF_UP
+    + 位数守卫 + 字符串千分位分组，任意输入都走显式回退，绝不崩链路。
+    """
+    from decimal import Decimal as _Decimal
+    from decimal import ROUND_HALF_UP as _HALF_UP
+    from fractions import Fraction as _Fraction
+    from pathlib import Path as _Path
+
+    from redact import formula as _formula
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine, apply_spans_to_chars
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    print("\n=== 57. 公式模块病态输入回退加固（r137 速度轮缺陷修复）===")
+
+    plan = _formula.FormulaPlan(_Fraction(3, 2), 3, "r137plan")
+
+    # ---- 1) 病态输入零异常、超长串显式回退 ----
+    long_amounts = [
+        "1234567890123456789012345678901234567890",
+        "9" * 40 + "." + "9" * 40,
+        "0" * 34 + "." + "0" * 34,
+        "1234567890123456789",
+    ]
+    no_raise = True
+    all_none = True
+    for src in long_amounts:
+        try:
+            out = _formula.transform_amount(src, plan)
+        except Exception:
+            no_raise = False
+            break
+        all_none = all_none and out is None
+    check("① 超长金额零异常（不再抛 InvalidOperation）", no_raise)
+    check("① 超长金额全部显式回退 None", all_none)
+
+    odd = ["", "abc", "-100", "+100", "1e5", "1.2.3", "0", "00",
+           "000.00", "1,2,3"]
+    odd_ok = True
+    for src in odd:
+        try:
+            _formula.transform_amount(src, plan)
+        except Exception:
+            odd_ok = False
+    check("① 非法/零值形态零异常", odd_ok)
+
+    # ---- 2) 纯整数 ROUND_HALF_UP 与原 Decimal 实现逐例等价 ----
+    vals = [_Fraction(1, 2), _Fraction(3, 4), _Fraction(5, 2),
+            _Fraction(1, 20), _Fraction("12.345"),
+            _Fraction("999.995"), _Fraction("0.05")]
+    equiv = True
+    for val in vals:
+        for fl in (0, 1, 2, 3):
+            old = (_Decimal(val.numerator)
+                   / _Decimal(val.denominator)).quantize(
+                       _Decimal(1).scaleb(-fl), rounding=_HALF_UP)
+            if int(old.scaleb(fl)) != _formula._scaled_units(val, fl):
+                equiv = False
+    check("② 整数 ROUND_HALF_UP 与旧 Decimal 逐例一致（28 组）", equiv)
+
+    check("② 位数守卫常量为 18", _formula._MAX_AMOUNT_DIGITS == 18)
+    check("② 19 位以上一律回退",
+          all(_formula.transform_amount("1" + "0" * (n - 1), plan) is None
+              for n in (19, 24, 40)))
+    check("② 18 位以内仍按公式缩放",
+          _formula.transform_amount("100000000000000000", plan)
+          == "150000000000000000")
+    check("② 千分位纯字符串分组保位数",
+          _formula._format_int_with_commas("1800000", True) == "1,800,000"
+          and _formula._format_int_with_commas("001800", True) == "001,800")
+    check("② 正常金额格式与结果零回归",
+          _formula.transform_amount("¥1,200.00元", plan) == "¥1,800.00元"
+          and _formula.transform_amount("0.5", plan) == "0.8")
+
+    # ---- 3) 开启态真实链路：超长数字不再让整批崩溃 ----
+    cfg_on = RedactConfig()
+    cfg_on.formula_transform = True
+    cfg_on.enabled = list(cfg_on.enabled) + ["AMOUNT", "DATE"]
+    eng = RedactionEngine(cfg_on, formula_seed="case-137|long.txt")
+    text = "赔偿金额 1234567890123456789012345678901234567890 元整。"
+    folded = FoldedText(text)
+    chars = list(text)
+    link_ok = False
+    try:
+        spans = eng.find(folded, MappingStore())
+        apply_spans_to_chars(folded, spans, chars)
+        produced = "".join(chars)
+        link_ok = (len(produced) == len(text) and produced != text
+                   and not any(s.type == "AMOUNT" and s.replacement is None
+                               for s in spans))
+    except Exception:
+        link_ok = False
+    check("③ 开启态超长数字整批不崩且严格等长替换", link_ok)
+
+    # ---- 4) 默认关零加载与静态守护（防回退） ----
+    eng_off = RedactionEngine(RedactConfig())
+    check("④ 默认关不加载公式模块与计划",
+          eng_off._formula_mod is None and eng_off._formula_plan is None)
+    src = _Path(ROOT, "redact", "formula.py").read_text(encoding="utf-8")
+    check("④ 不再依赖 decimal 上下文精度",
+          "from decimal import" not in src and "import decimal" not in src)
+    check("④ 修复口径与位数守卫留在源码里",
+          "_scaled_units" in src and "_MAX_AMOUNT_DIGITS" in src)
+    check("④ 公式模块零联网关键词",
+          not any(k in src for k in (
+              "requests", "urllib", "httpx", "socket",
+              "http://", "https://", "urlopen", "aiohttp")))
+    check("④ 系数与平移量不落盘",
+          "open(" not in src and "write" not in src)
+    date_ok = True
+    for value in ("2024-02-29", "0000-01-01", "9999-12-31",
+                  "2024-13-01", "abcd-ef-gh"):
+        try:
+            _formula.transform_date(value, plan)
+        except Exception:
+            date_ok = False
+    check("④ 日期病态输入零异常", date_ok)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -6339,6 +6465,7 @@ def main() -> int:
     test_r131_review_enhance()
     test_r133_atomic_and_progress_limits()
     test_r136_formula_transform()
+    test_r137_formula_hardening()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
