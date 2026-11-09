@@ -18,6 +18,9 @@ from . import pipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # r139：模板表是纯本地数据，供 --material-profile 的 choices 校验使用。
+    from . import material
+
     p = argparse.ArgumentParser(
         prog="执法案卷脱敏工具",
         description="执法案卷批量脱敏：doc/docx/wps/PDF/xlsx/扫描件/图片，本地离线运行",
@@ -25,6 +28,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd")
 
     sub.add_parser("gui", help="启动图形界面（PySide6）")
+
+    sub.add_parser("materials",
+                   help="列出跨行业材料模板与人工复核建议（纯本地查询，不处理文件）")
 
     w = sub.add_parser("web", help="启动网页界面（浏览器拖放，零额外依赖）")
     w.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
@@ -97,7 +103,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "仅在确需检索图片文字时开启")
     r.add_argument("--material-routing", action="store_true",
                    help="按文件名识别材料类型并额外启用该类高频可选实体"
-                        "（笔录/决定书/报告/合同/检测/裁判文书；只增不减，默认关）")
+                        "（r139 起覆盖司法/政务/医疗/金融/教育/人事/不动产/物流/科研等"
+                        "14 个行业共 27 类模板；只增不减，默认关）")
+    r.add_argument("--material-profile", default="",
+                   choices=sorted(material.PROFILES),
+                   help="手动指定材料模板 key（需同时开启 --material-routing）；"
+                        "用于文件名不含关键词的跨行业材料，可选值见 materials 子命令")
     r.add_argument("--formula-transform", action="store_true",
                    help="金额/日期公式变形脱敏：同一案卷内所有金额共用同一系数、"
                         "所有普通日期共用同一整年平移量，保留比例与间隔关系；"
@@ -162,6 +173,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         return launch()
 
+    if args.cmd == "materials":
+        # r139：纯本地查询，不读取任何文件、不联网、不启动处理。
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        from . import material
+
+        print("跨行业材料模板：行业 | key | 材料类型 | 识别策略 | 建议人工复核")
+        lines = material.profile_lines()
+        for sector in material.sectors():
+            print(f"\n[{sector}]")
+            for line in lines:
+                if line.split(" | ", 1)[0] == sector:
+                    print("  " + line)
+        print(f"\n共 {len(material.PROFILES)} 类模板 / {len(material.sectors())} 个行业。")
+        print("自动判定：--material-routing；手动指定：--material-profile <key>。")
+        print("提示：模板只额外启用可选实体，人工复核项不保证自动覆盖。")
+        return 0
+
     if args.cmd == "types":
         from .config import DEFAULT_ENABLED as _DEF
 
@@ -225,6 +256,7 @@ def _run_redact(args) -> int:
     cfg.ocr_sidecar = args.ocr_sidecar                  # 只管扫描型 PDF
     cfg.ocr_sidecar_images = args.ocr_sidecar_images    # 只管独立图片（r125）
     cfg.material_routing = args.material_routing
+    cfg.material_profile = getattr(args, "material_profile", "")
     cfg.formula_transform = args.formula_transform
     cfg.officer_names = [x.strip() for x in args.officers.split(",") if x.strip()]
     cfg.whitelist = [x.strip() for x in args.whitelist.split(",") if x.strip()]

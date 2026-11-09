@@ -232,6 +232,11 @@ class RedactConfig:
     # 只增不减（绝不抑制默认启用类型，避免漏脱）；默认关 → 产物逐字节不变。
     # 实现在 redact/material.py，用 contextvars 保证文件级并行隔离。
     material_routing: bool = False
+    # r139：可选手动指定材料模板（仅 CLI 提供 --material-profile）。为空则
+    # 按文件名自动判定；非空且为合法 key 时覆盖自动判定，方便文件名不含
+    # 关键词的跨行业材料套用对应策略。仍须 material_routing=True 才生效，
+    # 默认空 + 默认关，产物逐字节不变。GUI / 网页始终走自动判定。
+    material_profile: str = ""
     # r136：金额 / 日期公式变形脱敏（用户拍板「全文同公式保比例」）。
     # 同一案卷内所有金额共用同一系数、所有普通日期共用同一整年平移量，
     # 保留比例与间隔关系，便于脱敏后继续核对案情逻辑。

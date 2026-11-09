@@ -2957,9 +2957,14 @@ def test_r99_sync_desktop() -> None:
           and "ZIP_DEFLATED" not in src and "BACKUP" not in src)
     check("同步脚本含逐字节回读校验", "read_bytes() != data" in src)
     guards = sorted((root / "dist").glob("_r*_sync_desktop.py"))
-    check("历史同步脚本均已加废弃护栏",
-          bool(guards) and all("[DEPRECATED]" in p.read_text(encoding="utf-8")
-                              for p in guards))
+    # r139：r138 按用户确认的范围 B 把历史同步脚本移入 TEMP 备份区，
+    # 「必须存在历史脚本」不再是合理前提。守护目标改为：唯一入口
+    # sync_desktop.py 必须存在；任何仍遗留 / 日后恢复的历史脚本必须带
+    # DEPRECATED 护栏，否则禁止使用。清理后 guards 为空属正常状态。
+    check("目录版同步统一入口存在，遗留历史脚本均有废弃护栏",
+          (root / "dist" / "sync_desktop.py").is_file()
+          and all("[DEPRECATED]" in p.read_text(encoding="utf-8")
+                  for p in guards))
     check("dist 下不存在任何目录版备份 zip",
           not list((root / "dist").glob("*_desktop_backup.zip")))
 
@@ -5010,9 +5015,13 @@ def test_r121_material_routing() -> None:
                for e in p.extra_enabled if e not in optional or e in base]
     check("策略表只额外启用可选实体（绝不抑制默认类型）", not illegal,
           f"got={illegal}")
-    check("策略表无重复 key / label 非空",
-          len(material.PROFILES) == 7
-          and all(p.label and p.reason for p in material.PROFILES.values()))
+    # r139：策略表由 7 类扩到 27 类；此处只验通用不变量，
+    # 既有 7 类的逐项基线由第 59 节硬编码守护。
+    check("策略表无重复 key / label 与行业说明非空",
+          len(material.PROFILES) >= 7
+          and len(material.list_profiles()) == len(material.PROFILES)
+          and all(p.label and p.reason and p.sector and p.focus and p.basis
+                  for p in material.PROFILES.values()))
     check("effective_enabled 只增不减且保持原顺序",
           material.effective_enabled(base, "contract")[:len(base)] == base
           and all(e in material.effective_enabled(base, "contract") for e in base))
@@ -5045,7 +5054,7 @@ def test_r121_material_routing() -> None:
     cfg_on = RedactConfig(use_ner="off")
     cfg_on.material_routing = True
     eng_on = RedactionEngine(cfg_on, logger=lambda m: None)
-    check("开启后预建全部 7 类 cfg 视图",
+    check("开启后预建全部模板的 cfg 视图",
           set(eng_on._material_cfgs) == set(material.PROFILES))
     text = "询问时间2026年3月15日，罚款12345.67元。"
     folded = FoldedText(text)
@@ -6496,6 +6505,172 @@ def test_r138_no_scrollbars_and_readme() -> None:
     win.close()
 
 
+def test_r139_cross_industry_materials() -> None:
+    """r139：跨行业材料模板（27 类 / 14 行业），既有 7 类零漂移、零联网。"""
+    import re
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from redact import cli, material
+    from redact.config import OPTIONAL_ENTITIES, RedactConfig
+    from redact.pipeline import run
+
+    print("\n=== 59. 跨行业材料模板（r139）===")
+
+    # ① 既有 7 类行为基线：key / label / extra_enabled 逐项硬编码，
+    #    防止扩展时手滑改写 r121 的识别策略。
+    legacy = {
+        "general": ("通用材料", ()),
+        "record": ("询问/调查笔录", ("DATE",)),
+        "decision": ("处罚决定书", ("DATE", "AMOUNT")),
+        "report": ("调查/结案报告", ("DATE", "AMOUNT")),
+        "contract": ("合同/协议", ("AMOUNT", "ACCOUNT", "PROPERTY_CERT")),
+        "lab": ("检验/检测/鉴定报告", ("DATE", "COORD")),
+        "judgment": ("裁判文书", ("DATE", "AMOUNT")),
+    }
+    drift = [
+        (k, material.PROFILES[k].label,
+         tuple(material.PROFILES[k].extra_enabled), want)
+        for k, want in legacy.items()
+        if (k not in material.PROFILES
+            or (material.PROFILES[k].label,
+                tuple(material.PROFILES[k].extra_enabled)) != want)
+    ]
+    check("① r121 既有 7 类 key/label/策略零漂移", not drift, f"got={drift}")
+    check("② 模板总数 27 / 行业分组 14",
+          len(material.PROFILES) == 27 and len(material.sectors()) == 14,
+          f"got={len(material.PROFILES)}/{len(material.sectors())}")
+
+    by_sector: dict = {}
+    for p in material.PROFILES.values():
+        by_sector.setdefault(p.sector, []).append(p.key)
+    check("③ 14 个行业每组至少 1 类模板",
+          len(by_sector) == 14 and all(v for v in by_sector.values()))
+    optional = frozenset(OPTIONAL_ENTITIES)
+    check("④ 全部模板只额外启用可选实体（绝不抑制默认类型）",
+          all(e in optional for p in material.PROFILES.values()
+              for e in p.extra_enabled))
+    check("⑤ 全部模板 key 与 dataclass.key 一致、说明字段齐备",
+          all(k == p.key and p.reason and p.basis and p.focus
+              for k, p in material.PROFILES.items()))
+
+    # ⑥ 22 个跨行业代表文件名判定（文件名不含执法关键词，验证新增覆盖面）
+    new_cases = {
+        "门诊病历2026.pdf": "medical",
+        "住院病案首页.docx": "medical",
+        "血常规检验报告单.pdf": "medical",
+        "医保结算单.pdf": "medical_billing",
+        "银行流水_2026.xlsx": "finance_account",
+        "个人征信报告.pdf": "credit_report",
+        "保险理赔申请书.docx": "insurance",
+        "交割单2026.xlsx": "securities",
+        "学生学籍档案.docx": "education",
+        "硕士学位论文盲审版.pdf": "thesis",
+        "个人简历_张三.pdf": "hr",
+        "劳动合同2026.docx": "hr",
+        "不动产权证书.pdf": "property",
+        "快递电子运单.pdf": "logistics",
+        "交通事故认定书.docx": "traffic",
+        "增值税发票.pdf": "tax_invoice",
+        "病例报告表CRF.pdf": "research",
+        "客服工单_export.csv": "customer_service",
+        "采访记录.docx": "media",
+        "民事起诉书.docx": "judicial_case",
+        "仲裁申请书.pdf": "arbitration",
+        "信访答复意见.docx": "government",
+        "招标文件_2026.docx": "procurement",
+    }
+    bad = {name: (want, material.detect_material(name))
+           for name, want in new_cases.items()
+           if material.detect_material(name) != want}
+    check("⑥ 23 个跨行业文件名判定全部正确", not bad, f"got={bad}")
+
+    # ⑦ 具体行业词必须排在执法泛词之前；既有泛词判定不回归
+    check("⑦ 具体行业词优先于执法泛词且泛词仍可命中",
+          material.detect_material("血常规检验报告单.pdf") == "medical"
+          and material.detect_material("检验报告.docx") == "lab"
+          and material.detect_material("个人简历.docx") == "hr"
+          and material.detect_material("采购合同2026.pdf") == "contract"
+          and material.detect_material("询问笔录.docx") == "record"
+          and material.detect_material("随便一个文件.txt") == "general")
+    check("⑧ 文件名整体优先于正文、正文标题兜底仍生效",
+          material.detect_material("询问笔录.docx", "采购合同金额若干") == "record"
+          and material.detect_material("扫描件001.pdf",
+                                       "行政处罚决定书\n当事人张三丰") == "decision")
+
+    # ⑨ 手动指定模板（--material-profile）
+    check("⑨ resolve_material 合法覆盖 / 非法回退通用 / 空值走自动判定",
+          material.resolve_material("采购合同2026.pdf", override="medical") == "medical"
+          and material.resolve_material("随便.txt", override="no_such") == "general"
+          and material.resolve_material("随便.txt") == "general")
+    check("⑩ RedactConfig.material_profile 默认空、material_routing 默认关",
+          RedactConfig().material_profile == ""
+          and RedactConfig().material_routing is False)
+    args = cli.build_parser().parse_args(
+        ["redact", "-i", "x", "--material-routing",
+         "--material-profile", "finance_account"])
+    check("⑪ CLI 解析 --material-profile 且两个开关可共存",
+          args.material_profile == "finance_account"
+          and args.material_routing is True)
+    check("⑫ materials 子命令可解析",
+          cli.build_parser().parse_args(["materials"]).cmd == "materials")
+
+    note = material.note_for("medical")
+    check("⑬ 报告备注含行业、人工复核与依据，且不含网络地址",
+          "医疗健康" in note and "建议人工复核" in note and "依据" in note
+          and "http" not in note)
+    check("⑭ profile_lines 行数与模板数一致且确定性",
+          len(material.profile_lines()) == len(material.PROFILES)
+          and material.profile_lines() == material.profile_lines())
+    check("⑮ sectors 去重且顺序稳定",
+          len(set(material.sectors())) == len(material.sectors())
+          and material.sectors() == material.sectors())
+    base = tuple(RedactConfig().enabled)
+    check("⑯ 27 类模板全部满足只增不减（前缀恒为全局开关）",
+          all(material.effective_enabled(base, k)[:len(base)] == base
+              for k in material.PROFILES))
+    src = Path(ROOT, "redact", "material.py").read_text(encoding="utf-8")
+    net = re.findall(r"requests|urllib|httpx|socket|aiohttp|urlopen|https?://", src)
+    check("⑰ material.py 零联网（纯本地数据 + 纯函数）", not net,
+          f"got={net[:5]}")
+
+    # ⑱~⑳ 端到端：自动判定落 general；手动指定金融模板后策略生效，
+    #    且备注写明具体行业与人工复核项。
+    text = "合同金额12345.67元，收款账号6222020200001234567。\n"
+
+    def _once(profile: str):
+        td = Path(tempfile.mkdtemp(prefix="r139_test_"))
+        try:
+            case = td / "案"
+            case.mkdir()
+            (case / "普通文件.txt").write_text(text, encoding="utf-8")
+            cfg = RedactConfig(use_ner="off")
+            cfg.material_routing = True
+            cfg.material_profile = profile
+            out = td / "out"
+            report = run([str(case)], cfg, log=lambda m: None,
+                         out_root_override=str(out), max_workers=1)
+            produced = (out / "普通文件_脱敏.txt").read_text(encoding="utf-8")
+            notes = [n for r in report.results for n in r.notes
+                     if "材料类型路由" in n]
+            return produced, notes
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    auto, notes_auto = _once("")
+    forced, notes_forced = _once("finance_account")
+    check("⑱ 自动判定未命中行业词时沿用全局（金额/账号不脱）",
+          "12345.67" in auto and "6222020200001234567" in auto)
+    check("⑲ 手动指定金融模板后金额/账号被额外脱敏",
+          "12345.67" not in forced
+          and "6222020200001234567" not in forced)
+    check("⑳ 真实报告备注写明手动指定的行业模板与人工复核",
+          bool(notes_auto) and "通用" in notes_auto[0]
+          and bool(notes_forced) and "金融 / 银行流水/账户明细" in notes_forced[0]
+          and "建议人工复核" in notes_forced[0])
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -6563,6 +6738,7 @@ def main() -> int:
     test_r136_formula_transform()
     test_r137_formula_hardening()
     test_r138_no_scrollbars_and_readme()
+    test_r139_cross_industry_materials()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
