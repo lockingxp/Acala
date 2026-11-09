@@ -895,6 +895,15 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         _append_log_file(msg)
 
     report = BatchReport(started=time.time())
+    # r136：公式变形需要识别金额与日期（两者默认都是可选实体）。
+    # 只在开关开启时派生一份局部 cfg 视图，不改 DEFAULT_ENABLED，也不
+    # 影响调用方持有的 cfg 对象；默认关时完全不进入此分支。
+    if getattr(cfg, "formula_transform", False):
+        from dataclasses import replace as _dc_replace
+
+        extra = [t for t in ("AMOUNT", "DATE") if t not in cfg.enabled]
+        if extra:
+            cfg = _dc_replace(cfg, enabled=list(cfg.enabled) + extra)
     # r107：强制脱敏词库生效词数（清洗后口径，与引擎构造时的口径一致；
     # 默认 0 → 报告不显示该节，默认链路报告改动为零）。
     from . import wordlist as _wordlist_mod
@@ -965,7 +974,17 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             except Exception as exc:
                 _log(f"NER 初始化失败，仅用规则识别：{exc}")
 
-        engine = RedactionEngine(cfg, ner=ner, logger=_log)
+        # r136：按「输出根 + 本批次输入相对路径清单」确定性派生公式种子，
+        # 同输入可复现、不同案卷系数不同；不含任何原文。默认关时不计算。
+        formula_seed = ""
+        if getattr(cfg, "formula_transform", False):
+            base = os.path.abspath(root or "")
+            rels = sorted(
+                os.path.relpath(src, root) if root else os.path.basename(src)
+                for src, _ in items)
+            formula_seed = base + "|" + "|".join(rels)
+        engine = RedactionEngine(cfg, ner=ner, logger=_log,
+                                 formula_seed=formula_seed)
         grp = BatchReport(started=report.started)
         grp.groups = [root]
 

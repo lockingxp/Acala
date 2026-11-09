@@ -763,7 +763,8 @@ def _mask_structure_plain(plain: str) -> str:
 class RedactionEngine:
     """统筹规则与 NER，产出最终脱敏区间。"""
 
-    def __init__(self, cfg: RedactConfig, ner=None, logger=None):
+    def __init__(self, cfg: RedactConfig, ner=None, logger=None,
+                 formula_seed: str = ""):
         self.cfg = cfg
         self.ner = ner
         self.logger = logger
@@ -795,6 +796,17 @@ class RedactionEngine:
         # 只在 find 串行区内读写（见模块注释）。
         self._birth_link: Dict[str, str] = {}
         self._birth_link_seeded = False
+        # r136：金额/日期公式变形。默认关时连模块都不导入（完全离线、
+        # 默认链路产物逐字节不变）；开启时每个案卷批次共享一份 plan，
+        # 系数只存内存、不落盘。seed 由 pipeline 按输入清单确定性生成。
+        self._formula_mod = None
+        self._formula_plan = None
+        if getattr(cfg, "formula_transform", False):
+            from . import formula as _formula_mod
+
+            self._formula_mod = _formula_mod
+            self._formula_plan = _formula_mod.derive_plan(
+                formula_seed or "default-case")
         # r121：材料路由——开关开时预建每类材料的 cfg 视图（只改 enabled），
         # 之后 find 只做一次 dict 查表；默认关时字典为空、零额外开销。
         # 用 replace 复制而非共享 mutable list，避免任何跨文件串味。
@@ -1153,7 +1165,25 @@ class RedactionEngine:
             self._seed_birth_link_once(mapping)
             return mapping.get_or_create(
                 entity_type, plain, self._birth_aware_generate)
+        # r136：金额公式变换。mask / surname 已在上面提前返回，此处只影响
+        # pseudonym 与 per_type 策略；默认关时该分支恒为假、零开销。
+        if entity_type == "AMOUNT" and self._formula_plan is not None:
+            return mapping.get_or_create(
+                entity_type, plain, self._formula_amount_generate)
         return mapping.get_or_create(entity_type, plain, self.pseudo.generate)
+
+    def _formula_amount_generate(self, entity_type: str, plain: str,
+                                 seq: int) -> str:
+        """r136 金额映射表工厂：统一系数缩放；失败回退既有逐位假名。
+
+        签名与 ``pseudo.generate`` 一致，可直接交给 ``get_or_create``。
+        回退不是静默吞异常——它只是「这一条金额无法在等长约束下表达」，
+        依然会产出合法的既有假名，不破坏版式与报告。
+        """
+        out = self._formula_mod.transform_amount(plain, self._formula_plan)
+        if out is not None:
+            return out
+        return self.pseudo.generate(entity_type, plain, seq)
 
     # ------------------------------------------------------------ r119 生日链
 
@@ -1238,6 +1268,15 @@ class RedactionEngine:
                 if out is not None:
                     return out
             value = self.pseudo.generate(entity_type, plain, seq)
+            if self._formula_plan is not None:
+                # r136：未命中生日链的**普通**日期统一整年平移。
+                # 身份等同优先——命中的出生日期已在上面 return，不受影响。
+                # 失败（非法日历 / 位数溢出）回退，下面的回填照常执行，
+                # 保证身份证假生日与实际展示的假日期始终一致。
+                shifted = self._formula_mod.transform_date(
+                    plain, self._formula_plan)
+                if shifted is not None:
+                    value = shifted
             # 回填：只登记实际展示值能解析为合法日历的情形
             vparts = _parse_date_parts(value)
             if vparts is not None:
