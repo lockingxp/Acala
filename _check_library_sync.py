@@ -128,15 +128,33 @@ def remote_nodes() -> list[dict[str, Any]]:
 
 
 def remote_log_text() -> str:
-    """读取云端迭代日志 doc 的最新正文（组件 read-back 文本）。"""
+    """读取云端迭代日志 doc 的最新正文（组件 read-back 文本）。
+
+    r153：迭代日志 doc 正文已超过内联代理载荷上限（E_PAYLOAD_TOO_LARGE），
+    主路径失败时改走 export/export_node.py 的导出兜底（签名 URL 下载全量
+    Markdown），导出的纯文本同样满足下游的轮次/版本号核对。
+    """
     proc = subprocess.run(
         [sys.executable, str(DOC_READ), "--page-id", LOG_NODE],
         capture_output=True, text=True, encoding="utf-8", timeout=90,
     )
     out = proc.stdout or ""
-    if proc.returncode != 0 or "KS_DOC_REVIEWS" not in out:
-        raise RemoteError("迭代日志 doc 读取失败")
-    return out
+    if proc.returncode == 0 and "KS_DOC_REVIEWS" in out:
+        return out
+    # 主路径失败（含大载荷）→ export 兜底；两者皆败才报错
+    export = SKILL_DIR / "export" / "export_node.py"
+    tmp = ROOT / "dist" / "_aligned_log_export.md"
+    proc2 = subprocess.run(
+        [sys.executable, str(export), "--node-id", LOG_NODE,
+         "--out", str(tmp)],
+        capture_output=True, text=True, encoding="utf-8", timeout=180,
+    )
+    if proc2.returncode != 0 or not tmp.is_file():
+        raise RemoteError("迭代日志 doc 读取失败（内联与大载荷导出均失败）")
+    try:
+        return tmp.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise RemoteError(f"迭代日志导出文件读取失败：{exc}")
 
 
 def local_version() -> str:
