@@ -93,3 +93,12 @@ _tmp_*
 
 # r99：测量/回归日志产物（不入库）
 dist/_r9*.log
+
+# ===== 内部/开发脚本：耦合私有环境（本地绝对路径 / 私有资料库 API），不进公开仓 =====
+# 这些非产品代码；保留本地可用，但公开发布前必须排除，避免泄露本地目录结构。
+_check_library_sync.py
+_align_verify.py
+dist/sync_desktop.py
+dist/_dbg_pdfclass.py
+dist/_dbg_pdflock.py
+_patch_baseline/snapshot/
