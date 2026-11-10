@@ -140,6 +140,22 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--title", default="执法案卷脱敏审计报告",
                    help="报告标题")
 
+    g = sub.add_parser(
+        "integrity",
+        help="生成/校验脱敏产物离线完整性清单与结构化审计档案（r151，纯标准库、零联网）")
+    g.add_argument("-i", "--input", required=True,
+                   help="脱敏输出根目录（其下所有普通文件纳入清单）")
+    g.add_argument("--verify", action="store_true",
+                   help="校验模式：复算并比对已有清单（默认生成模式）")
+    g.add_argument("--actor", default="",
+                   help="审计主体代号（可选，默认「未署名」，不采集系统/用户信息）")
+    g.add_argument("--out", default="",
+                   help="清单输出路径（默认 <输出根>/脱敏完整性清单.json）")
+    g.add_argument("--manifest", default="",
+                   help="校验模式下指定清单路径（默认 <输出根>/脱敏完整性清单.json）")
+    g.add_argument("--json-out", default="",
+                   help="把校验结论另存为 JSON（可选）")
+
     from .config import DEFAULT_ENABLED
 
     sub.add_parser("types", help="列出所有实体类型")
@@ -228,6 +244,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .audit import main as _audit_main
 
         return _audit_main(argv[1:])
+
+    if args.cmd == "integrity":
+        # r151：独立工具，与 audit 同构——把子命令之后的参数整体转发。
+        # 不从 pipeline.run 调用，默认脱敏链路逐字节不变。
+        from .integrity import main as _integrity_main
+
+        return _integrity_main(argv[1:])
 
     parser.print_help()
     return 1

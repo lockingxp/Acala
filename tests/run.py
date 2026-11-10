@@ -6847,6 +6847,173 @@ def test_r140_material_profile_ui() -> None:
     win.close()
 
 
+def test_r151_offline_integrity() -> None:
+    """第 61 节（r151）：离线完整性证明 + 结构化审计档案（独立 CLI 工具）。
+
+    硬口径：① 纯标准库零联网、零原文落盘（清单只写哈希/路径/计数）；
+    ② 不进 pipeline 默认链路、不新增 config 字段、不碰 GUI/web 布局；
+    ③ 哈希链确定性 + 顺序/内容/改名敏感，可离线复算；
+    ④ create→verify 一致，篡改/新增/删除/改名全部可检出；
+    ⑤ 复用 atomic 原子写、无临时文件残留；异常分支不静默。
+    """
+    import shutil as _shutil
+    from pathlib import Path as _Path
+
+    from redact import integrity as ig
+
+    print("\n=== 61. 离线完整性清单与结构化审计档案（r151）===")
+
+    # ---- 1) 静态守护：零联网 / 零原文 / 不进默认链路 / 复用原子写 ----
+    ig_src = _Path(ROOT, "redact", "integrity.py").read_text(encoding="utf-8")
+    pipeline_src = _Path(ROOT, "redact", "pipeline.py").read_text(encoding="utf-8")
+    cli_src = _Path(ROOT, "redact", "cli.py").read_text(encoding="utf-8")
+    cfg_src = _Path(ROOT, "redact", "config.py").read_text(encoding="utf-8")
+    net = [k for k in ("requests", "urllib", "httpx", "socket", "aiohttp",
+                       "urlopen", "http://", "https://") if k in ig_src]
+    check("① integrity 零联网关键词", not net, f"got={net}")
+    check("① integrity 复用唯一原子写信源",
+          "from .atomic import atomic_write" in ig_src
+          and "atomic_write(target" in ig_src)
+    check("① 不进 pipeline 默认链路（pipeline 不引用 integrity）",
+          "integrity" not in pipeline_src)
+    check("① 不新增 config 字段（RedactConfig 无 integrity 开关）",
+          "integrity" not in cfg_src)
+    check("① CLI 注册 integrity 子命令且仅转发",
+          'sub.add_parser(\n        "integrity"' in cli_src
+          and 'if args.cmd == "integrity":' in cli_src
+          and "_integrity_main(argv[1:])" in cli_src)
+    from dataclasses import fields as _fields
+    from redact.config import RedactConfig as _Cfg
+    check("① RedactConfig 字段数不变（未加 r151 开关）",
+          not any(f.name.startswith("integrity")
+                  for f in _fields(_Cfg)))
+
+    # ---- 2) 生成：结构完整 / 零原文 / 哈希链确定性 ----
+    tmp = _Path(tempfile.mkdtemp(prefix="redact_r151_"))
+    try:
+        (tmp / "询问笔录_脱敏.txt").write_text(
+            "当事人张三丰，身份证号110101199001011237，电话13800138000。",
+            encoding="utf-8")
+        (tmp / "扫描件_脱敏.pdf").write_bytes(b"%PDF-1.4 fake")
+        (tmp / "附件").mkdir()
+        (tmp / "附件" / "照片_脱敏.png").write_bytes(b"\x89PNG\r\n")
+
+        target, m = ig.create_manifest(str(tmp), actor="审计员甲")
+        disk = _Path(target).read_text(encoding="utf-8")
+        check("② 清单落在输出根且文件名固定",
+              _Path(target).name == ig.MANIFEST_FILENAME
+              and _Path(target).parent == tmp)
+        check("② 纳入 3 个产物（中文名 + 子目录）",
+              m["summary"]["file_count"] == 3)
+        check("② 结构化审计档案字段齐备（actor/action/time/count/checksum）",
+              all(k in m["audit"] for k in (
+                  "actor", "action", "timestamp", "field_counts",
+                  "batch_checksum"))
+              and m["audit"]["actor"] == "审计员甲")
+        check("② 批次聚合哈希与审计档案 checksum 一致",
+              m["summary"]["batch_digest"] == m["audit"]["batch_checksum"])
+        check("② 零原文落盘（身份证/电话/姓名本体不进清单）",
+              all(s not in disk for s in (
+                  "110101199001011237", "13800138000", "张三丰")))
+        check("② 边界声明齐备（非签章/非时间戳/外部锚定）",
+              "不是数字签名" in ig.DISCLAIMER
+              and "RFC3161" in ig.DISCLAIMER
+              and "独立保管" in ig.DISCLAIMER
+              and "未做可信时间锚定" in ig.DISCLAIMER)
+        check("② policy 明确 offline / 零联网 / 零原文",
+              m["policy"]["offline"] is True
+              and m["policy"]["network_calls"] == 0
+              and m["policy"]["original_text_written"] is False)
+
+        # 手动按 sha256_file 复算单文件 + 哈希链，确认可独立复算
+        one = (tmp / "询问笔录_脱敏.txt")
+        rec = {str(f["path"]): f for f in m["files"]}
+        check("② 单文件 SHA256 可用标准库独立复算",
+              rec["询问笔录_脱敏.txt"]["sha256"]
+              == ig.sha256_file(str(one)))
+        import hashlib as _hl
+        h = _hl.sha256()
+        for f in sorted(m["files"], key=lambda d: d["path"]):
+            h.update(str(f["path"]).encode("utf-8"))
+            h.update(b"\x00")
+            h.update(str(f["sha256"]).encode("ascii"))
+            h.update(b"\n")
+        check("② 批次聚合哈希可纯标准库独立复算",
+              h.hexdigest() == m["summary"]["batch_digest"])
+
+        # 顺序敏感：交换两个文件的 path 会改变聚合哈希
+        swapped = [
+            {"path": "zzz_脱敏.txt", "sha256": m["files"][0]["sha256"]},
+            {"path": "aaa_脱敏.txt", "sha256": m["files"][1]["sha256"]},
+        ]
+        check("② 哈希链顺序敏感",
+              ig.compute_batch_digest(swapped)
+              != ig.compute_batch_digest(list(reversed(swapped))))
+        check("② 哈希链内容敏感（改一个 digest 即变）",
+              ig.compute_batch_digest(swapped)
+              != ig.compute_batch_digest(
+                  [dict(swapped[0], sha256="0" * 64), swapped[1]]))
+
+        # ---- 3) 校验：一致 / 篡改 / 新增 / 删除 / 改名 ----
+        rep = ig.verify_manifest(str(tmp))
+        check("③ 初始 verify 一致且哈希链匹配",
+              rep.passed and rep.chain_match and not rep.changed)
+        check("③ 报告含边界声明、不含任何原文",
+              "边界声明" in rep.render()
+              and "110101199001011237" not in rep.render())
+
+        (tmp / "询问笔录_脱敏.txt").write_text("改成了别的内容", encoding="utf-8")
+        rep2 = ig.verify_manifest(str(tmp))
+        check("③ 篡改被检出（changed + 不通过）",
+              not rep2.passed and "询问笔录_脱敏.txt" in rep2.changed)
+
+        (tmp / "新证据_脱敏.txt").write_text("新增", encoding="utf-8")
+        rep3 = ig.verify_manifest(str(tmp))
+        check("③ 新增文件被检出（added）",
+              "新证据_脱敏.txt" in rep3.added)
+        (tmp / "新证据_脱敏.txt").unlink()
+
+        (tmp / "扫描件_脱敏.pdf").unlink()
+        rep4 = ig.verify_manifest(str(tmp))
+        check("③ 删除文件被检出（missing）",
+              "扫描件_脱敏.pdf" in rep4.missing)
+
+        # 改名 = missing + added 同时出现
+        (tmp / "附件" / "照片_脱敏.png").rename(
+            tmp / "附件" / "照片改名_脱敏.png")
+        rep5 = ig.verify_manifest(str(tmp))
+        check("③ 改名被检出（原路径 missing + 新路径 added）",
+              "附件/照片_脱敏.png" in rep5.missing
+              and "附件/照片改名_脱敏.png" in rep5.added)
+
+        # ---- 4) 原子写无残留 + 异常分支 ----
+        check("④ 原子写后无临时文件残留",
+              not list(tmp.glob(".integrity_tmp_*.tmp")))
+        bad = tmp / "子目录不存在"
+        try:
+            ig.create_manifest(str(bad))
+            threw = False
+        except ValueError:
+            threw = True
+        check("④ 非目录 root 抛 ValueError（不静默）", threw)
+
+        (tmp / "坏清单.json").write_text("not json", encoding="utf-8")
+        try:
+            ig.verify_manifest(str(tmp), str(tmp / "坏清单.json"))
+            threw2 = False
+        except Exception as exc:
+            threw2 = isinstance(exc, (ValueError, OSError))
+        check("④ 损坏清单抛可读异常（不吞）", threw2)
+
+        # ---- 5) CLI 内嵌 parser：子命令参数齐全 ----
+        ap = ig.build_parser()
+        ns = ap.parse_args(["-i", str(tmp), "--verify", "--actor", "甲"])
+        check("⑤ integrity parser 参数正确",
+              ns.verify is True and ns.actor == "甲" and ns.input == str(tmp))
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -6916,6 +7083,7 @@ def main() -> int:
     test_r138_no_scrollbars_and_readme()
     test_r139_cross_industry_materials()
     test_r140_material_profile_ui()
+    test_r151_offline_integrity()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
