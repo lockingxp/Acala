@@ -219,6 +219,7 @@ def _attach_output_audit(grp: "BatchReport", mapping,
     """
     from .formats.output_audit import (AuditResult, audit_output,
                                        build_audit_context)
+    from .formats.residual_scan import scan_pdf_residual
 
     buckets = {
         "pass": "audit_pass",
@@ -247,6 +248,25 @@ def _attach_output_audit(grp: "BatchReport", mapping,
         if outcome.status in ("residual", "error"):
             # 醒目告警进备注；note 只有固定文案与计数，绝不含原文。
             res.notes.append(f"⚠ 产物自检：{outcome.note}")
+
+        # r156：PDF 取证级结构残留自检（只读，与文本层自检互补）。
+        if classify(res.source) == "pdf":
+            try:
+                sres = scan_pdf_residual(res.output, cfg)
+            except (OSError, ValueError, RuntimeError) as exc:
+                sres = None
+                res.audit_structural = f"结构残留自检：error（{type(exc).__name__}）"
+                grp.audit_structural_err += 1
+            if sres is not None:
+                res.audit_structural = sres.summary()
+                if sres.status == "error":
+                    grp.audit_structural_err += 1
+                elif sres.has_residual:
+                    grp.audit_structural_warn += 1
+                if sres.status in ("warn", "error") or sres.has_residual:
+                    # 结构残留进备注，使其在「需人工复核项」可见；
+                    # summary 只含计数与固定标识，绝不含原文。
+                    res.notes.append(f"⚠ {sres.summary()}")
 
 
 @dataclass
@@ -285,6 +305,9 @@ class BatchReport:
     audit_skipped: int = 0
     audit_errors: int = 0
     audit_no_text: int = 0
+    # r156：PDF 取证级结构残留自检汇总（只计数，不存任何原文片段）。
+    audit_structural_warn: int = 0
+    audit_structural_err: int = 0
     # r107：强制脱敏词库（黑名单）生效词数。默认 0 → 报告不显示该节。
     blacklist_words: int = 0
     started: float = 0.0
@@ -435,6 +458,21 @@ class BatchReport:
             lines.append(f"  本次从扫描件/图片的 OCR 输入中剔除 {self.watermark_dropped} 个"
                          "斜向重复文本型水印框，")
             lines.append("  水印文字不再混入正文参与识别（防假实体）。")
+            lines.append("")
+        if self.audit_structural_warn or self.audit_structural_err:
+            lines.append("--- ⚠ PDF 取证级结构残留自检（r156）---")
+            lines.append("  以下 PDF 检出结构级残留（元数据/ XMP / 隐藏注释层 / 嵌入文件")
+            lines.append("  / 增量更新），视觉黑块之外仍可能留存原文或可恢复对象，对外提供前")
+            lines.append("  请人工复核；本栏仅含计数与固定标识，不含任何原文片段。")
+            for r in self.results:
+                if getattr(r, "audit_structural", ""):
+                    lines.append(f"  {r.source}")
+                    lines.append(f"    {r.audit_structural}")
+            lines.append("")
+        else:
+            lines.append("--- PDF 取证级结构残留自检（r156）---")
+            lines.append("  全部 PDF 未检出结构级残留（无异常元数据 / XMP / 隐藏注释层 /")
+            lines.append("  嵌入文件 / 增量更新），取证层面结构清洁。")
             lines.append("")
         lines.append("--- 产物性质（去标识化 / 匿名化口径）---")
         if self.strategy == "surname":
