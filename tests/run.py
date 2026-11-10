@@ -7194,6 +7194,113 @@ def test_r152_integrity_ui_and_dep_review() -> None:
               encoding="utf-8"))
 
 
+# ---------------------------------------------------------------- 测试 63：PDF 取证级结构残留自检（r156）
+
+def test_structural_residual():
+    """r156：PDF 结构级残留只读扫描 + pipeline 接线。
+
+    覆盖：clean / dirty（元数据+注释+嵌入文件）/ 增量更新 / 关闭开关 /
+    overlay / 坏文件 / 零原文泄漏 / pipeline 接线（BatchReport 汇总）。
+    """
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.annotations import FreeText
+    from pathlib import Path
+    from redact.formats.residual_scan import scan_pdf_residual
+    from redact.formats import FileResult
+    from redact.pipeline import BatchReport, _attach_output_audit
+
+    tmp = Path(tempfile.mkdtemp(prefix="r156_"))
+    SAMPLE_ORIGINAL = ("张三案卷", "李四", "隐藏批注", "secret.txt")  # 绝不许进摘要
+
+    def _build(path: str, *, meta=False, annot=False, attach=False,
+               incremental=False) -> None:
+        w = PdfWriter()
+        w.add_blank_page(width=595, height=842)
+        if meta:
+            w.add_metadata({"/Title": "张三案卷", "/Author": "李四",
+                            "/Subject": "行政处罚", "/Keywords": "机密"})
+        if attach:
+            w.add_attachment("secret.txt", b"original-name-content")
+        if annot:
+            w.add_annotation(0, FreeText(text="隐藏批注", rect=(1, 1, 2, 2)))
+        with open(path, "wb") as f:
+            w.write(f)
+        if incremental:
+            r0 = PdfReader(path)
+            w2 = PdfWriter()
+            w2.append_pages_from_reader(r0)
+            w2.add_blank_page(width=595, height=842)
+            with open(path, "ab") as f:
+                w2.write(f)
+
+    # 1) clean
+    p_clean = str(tmp / "clean.pdf")
+    _build(p_clean)
+    rc = scan_pdf_residual(p_clean, RedactConfig(use_ner="off"))
+    check("r156 clean：状态 clean 且无残留",
+          rc.status == "clean" and not rc.has_residual)
+    check("r156 clean：摘要不含任何原文",
+          not any(s in rc.summary() for s in SAMPLE_ORIGINAL))
+
+    # 2) dirty（元数据 + 注释 + 嵌入文件）
+    p_dirty = str(tmp / "dirty.pdf")
+    _build(p_dirty, meta=True, annot=True, attach=True)
+    rd = scan_pdf_residual(p_dirty, RedactConfig(use_ner="off"))
+    check("r156 dirty：状态 warn", rd.status == "warn")
+    check("r156 dirty：检出 Title/Author 元数据字段",
+          "Title" in rd.info_fields and "Author" in rd.info_fields)
+    check("r156 dirty：检出隐藏注释 1 处", rd.annotation_count >= 1)
+    check("r156 dirty：检出嵌入文件", rd.embedded_file_count >= 1)
+    check("r156 dirty：摘要不含任何原文片段",
+          not any(s in rd.summary() for s in SAMPLE_ORIGINAL))
+    check("r156 dirty：摘要只含计数与固定标识",
+          "元数据:Title,Author" in rd.summary()
+          and "注释" in rd.summary() and "嵌入文件" in rd.summary())
+
+    # 3) 增量更新
+    p_inc = str(tmp / "inc.pdf")
+    _build(p_inc, incremental=True)
+    ri = scan_pdf_residual(p_inc, RedactConfig(use_ner="off"))
+    check("r156 增量更新：%%EOF 段数 >= 2", ri.incremental_sections >= 2)
+    check("r156 增量更新：判定为 warn", ri.status == "warn")
+
+    # 4) 关闭开关 / 5) overlay
+    check("r156 关闭 verify_output 直接 skipped",
+          scan_pdf_residual(p_dirty,
+                            RedactConfig(use_ner="off", verify_output=False)
+                            ).status == "skipped")
+    check("r156 overlay 模式 skipped",
+          scan_pdf_residual(p_dirty,
+                            RedactConfig(use_ner="off", pdf_mode="overlay")
+                            ).status == "skipped")
+
+    # 6) 坏文件
+    p_bad = str(tmp / "bad.pdf")
+    p_bad_f = open(p_bad, "wb")
+    p_bad_f.write(b"%PDF-1.4\nTrAcKeR_garbage\n%%EOF")
+    p_bad_f.close()
+    rb = scan_pdf_residual(p_bad, RedactConfig(use_ner="off"))
+    check("r156 坏文件：明确 error（不假装通过）", rb.status == "error")
+    check("r156 坏文件：error 摘要不含原文",
+          not any(s in rb.summary() for s in SAMPLE_ORIGINAL))
+
+    # 7) pipeline 接线：BatchReport 汇总 + res.audit_structural 回填
+    grp = BatchReport()
+    f_dirty = FileResult(source="d.pdf", output=p_dirty, ok=True)
+    f_clean = FileResult(source="c.pdf", output=p_clean, ok=True)
+    grp.results = [f_dirty, f_clean]
+    _attach_output_audit(grp, MappingStore(), RedactConfig(use_ner="off"))
+    check("r156 接线：dirty 文件回填 structural warn 摘要",
+          "warn" in (f_dirty.audit_structural or ""))
+    check("r156 接线：clean 文件回填 structural clean 摘要",
+          "clean" in (f_clean.audit_structural or ""))
+    check("r156 接线：BatchReport 计数 dirty warn=1 / clean=0",
+          grp.audit_structural_warn == 1)
+    check("r156 接线：dirty 进「需人工复核」备注（不含原文）",
+          any("warn" in (n or "") for n in f_dirty.notes)
+          and not any(s in " ".join(f_dirty.notes) for s in SAMPLE_ORIGINAL))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -7265,6 +7372,7 @@ def main() -> int:
     test_r140_material_profile_ui()
     test_r151_offline_integrity()
     test_r152_integrity_ui_and_dep_review()
+    test_structural_residual()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

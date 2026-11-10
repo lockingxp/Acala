@@ -32,6 +32,8 @@ class FileResult:
     audit_status: str = ""
     audit_hits: int = 0
     audit_note: str = ""
+    # r156：PDF 取证级结构残留自检摘要（不含原文），只计数与固定标识。
+    audit_structural: str = ""
 
 
 class CancelledByUser(Exception):
