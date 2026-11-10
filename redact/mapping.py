@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .rules import build_loose_pattern
@@ -24,6 +25,19 @@ from .textnorm import normalize_for_key, rebuild_with_blank_pattern
 
 MAGIC = "REDACT-MAP-1"
 SALT = b"redaction-tool-mapping-v1"
+
+
+@lru_cache(maxsize=4096)
+def _loose_pattern_cached(value: str) -> "re.Pattern[str]":
+    """``build_loose_pattern`` 的纯函数缓存（r153 速度轮）。
+
+    ``build_loose_pattern`` 是确定性纯函数（逐字 ``re.escape`` 再拼接），
+    同一假名串编译出的模式恒相同，故按值缓存安全。还原路径（尤其
+    ``_restore_docx`` 按文本块逐块调用 ``restore_text``）此前每块都把
+    全部映射条目重编译一遍；缓存后仅首次编译。缓存的对象仅用于匹配
+    （``.sub``），无任何可变状态，线程安全。
+    """
+    return build_loose_pattern(value)
 
 # r94：密钥派生算法必须显式、可追溯。旧版 _derive_key 在 scrypt 抛异常时
 # 静默切到 PBKDF2，两个算法派生出的密钥完全不同 —— 加密方降级、解密方
@@ -45,7 +59,7 @@ def restore_text(text: str, mapping: "MappingStore") -> str:
     for (_etype, key), value in pairs:
         if not value:
             continue
-        pattern = build_loose_pattern(value)
+        pattern = _loose_pattern_cached(value)
         text = pattern.sub(lambda m: rebuild_with_blank_pattern(m.group(0), key), text)
     return text
 
