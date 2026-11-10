@@ -198,6 +198,27 @@ PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div id="result"></div>
+
+    <!-- r152：离线完整性清单入口。<details> 默认收起，不新增标签页、不改 tab()
+         的 ['p1','p2','p3']，不挤占脱敏页控件（守 r140 双平台零滚动条口径）。
+         独立 /api/integrity JSON 路由，不进 _build_cfg 与 merged opts 白名单，
+         与脱敏默认链路完全解耦；显式点击才执行、零联网、零原文落盘。 -->
+    <details class="card" id="integrityBox">
+      <summary style="cursor:pointer; font-weight:600;">离线完整性清单（r151 独立工具）</summary>
+      <div class="hint" style="margin-top:8px;">
+        对脱敏输出根生成 SHA256 哈希链清单 / 复算校验产物是否被改动。清单与报告可独立复算、零原文；
+        <b>不是</b>电子签章或可信时间戳，建议把批次聚合哈希抄录到与产物分开保管的介质作外部信任锚点。
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <input id="igPath" type="text" style="flex:1; min-width:220px;"
+               placeholder="脱敏输出根目录（本机绝对路径，例如 D:\案卷\张三案_脱敏）">
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button id="igCreate" type="button">生成完整性清单</button>
+        <button id="igVerify" type="button">校验完整性清单</button>
+      </div>
+      <pre id="igResult" class="hint" style="margin-top:10px; white-space:pre-wrap; display:none;"></pre>
+    </details>
   </div>
 
   <!-- ===================== 还原 ===================== -->
@@ -752,6 +773,24 @@ document.getElementById('rvExport').addEventListener('click', ()=>{
     }).catch(e=>{ bar.style.width='100%'; st.innerHTML='<span class="bad">请求出错：'+htmlEscape(String(e))+'</span>'; btn.disabled=false; })
     .finally(()=>{ btn.disabled=false; });
 });
+
+// r152：离线完整性清单入口。独立 /api/integrity JSON 路由，不进脱敏配置链；
+// <details> 默认收起，显式点击才执行、零联网、零原文落盘。
+async function igCall(action){
+  const out = document.getElementById('igResult');
+  const p = document.getElementById('igPath').value.trim();
+  if(!p){ out.style.display=''; out.textContent='请填写脱敏输出根目录（本机绝对路径）'; return; }
+  out.style.display=''; out.textContent='处理中…';
+  try{
+    const r = await fetch('/api/integrity', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({action: action, path: p})});
+    const d = await r.json();
+    out.textContent = d.text || ('（无输出）' + (d.error ? '错误：'+d.error : ''));
+  }catch(e){ out.textContent='请求出错：'+String(e); }
+}
+document.getElementById('igCreate').addEventListener('click', ()=>igCall('create'));
+document.getElementById('igVerify').addEventListener('click', ()=>igCall('verify'));
 </script>
 </body>
 </html>"""
@@ -848,6 +887,50 @@ def _as_bool(value) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in ("", "0", "false", "off", "no")
     return bool(value)
+
+
+def _integrity_action(opts: dict) -> dict:
+    """r152：离线完整性清单的网页端纯函数入口（可单测，无需起服务）。
+
+    与脱敏配置链完全解耦：不读 _build_cfg、不进 merged opts 白名单、不调用
+    pipeline.run。仅接受 ``action`` = create / verify 与本机 ``path``，
+    输出纯文本结论（零原文、零联网）。返回 ``{"ok", "text", "error"}``。
+    """
+    from . import integrity
+
+    action = str(opts.get("action", "") or "")
+    path = str(opts.get("path", "") or "").strip()
+    if action not in ("create", "verify"):
+        return {"ok": False, "text": "", "error": "action 仅支持 create / verify"}
+    if not path:
+        return {"ok": False, "text": "", "error": "路径为空"}
+
+    lines: List[str] = []
+    if action == "create":
+        try:
+            target, manifest = integrity.create_manifest(path)
+        except (OSError, ValueError, TypeError) as exc:
+            return {"ok": False, "text": "",
+                    "error": f"生成失败：{type(exc).__name__}: {exc}"}
+        s = manifest["summary"]  # type: ignore[index]
+        lines.append("[integrity] 完整性清单已生成")
+        lines.append(f"  路径：{target}")
+        lines.append(f"  纳入文件数：{s['file_count']}")      # type: ignore[index]
+        lines.append(f"  总字节数：{s['total_bytes']}")       # type: ignore[index]
+        lines.append(f"  批次聚合哈希：{s['batch_digest']}")    # type: ignore[index]
+        lines.append("  建议：把批次聚合哈希抄录到与产物分开保管的介质作外部信任锚点。")
+        lines.append("  边界：" + integrity.DISCLAIMER)
+        return {"ok": True, "text": "\n".join(lines), "error": ""}
+
+    try:
+        report = integrity.verify_manifest(path)
+    except FileNotFoundError:
+        return {"ok": False, "text": "", "error": "清单文件不存在，请先生成"}
+    except (OSError, ValueError, KeyError, TypeError,
+            json.JSONDecodeError) as exc:
+        return {"ok": False, "text": "",
+                "error": f"校验失败：{type(exc).__name__}: {exc}"}
+    return {"ok": report.passed, "text": report.render(), "error": ""}
 
 
 def _build_cfg(opts: dict) -> RedactConfig:
@@ -1454,6 +1537,10 @@ class _Handler(BaseHTTPRequestHandler):
                     self._send(400, json.dumps({"ok": False, "error": "路径不存在"}).encode("utf-8"))
                     return
                 data = _process_local(path, opts)
+            elif parsed.path == "/api/integrity":
+                # r152：独立 JSON 路由，不进脱敏配置链、不调 pipeline.run。
+                opts = json.loads(raw.decode("utf-8", "ignore") or "{}")
+                data = _integrity_action(opts)
             elif parsed.path == "/api/review_map":
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)

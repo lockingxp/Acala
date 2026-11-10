@@ -859,17 +859,29 @@ class MainWindow(QMainWindow):
         tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
         v.addWidget(tip)
 
-        g = QGroupBox("审计设置")
-        f = QFormLayout(g)
+        # r152 修复（真实功能 bug，r77 遗留）：g / f 原为局部父容器，构造
+        # 函数返回后 Python wrapper 被 GC，shiboken 级联销毁 QFormLayout
+        # 管理的全部 widget —— 实测 ed_audit_inputs / password / whitelist
+        # 的 C++ 对象均 isValid()==False，审计页输入框与「浏览…」按钮在
+        # 真实 GUI 里不可用。提升为实例属性保住引用即可，布局结构不变。
+        self._audit_group = QGroupBox("审计设置")
+        self._audit_form = QFormLayout(self._audit_group)
+        g = self._audit_group
+        f = self._audit_form
 
+        # r152 修复：row_aud 原为局部 QHBoxLayout，函数返回后 Python 引用消失
+        # 被 GC，Qt 级联销毁其管理的 ed_audit_inputs（C++ 对象失效），导致
+        # 「浏览…」与审计输入框在离屏/真实运行中都不可用。把 layout 与按钮
+        # 提升为实例属性保住引用，这是「父 QFormLayout 未正确接管所有权」的
+        # 最小修复，不改布局结构（审计页不属于 r138 的 _cfg_scroll）。
         self.ed_audit_inputs = QLineEdit()
         self.ed_audit_inputs.setPlaceholderText("脱敏输出所在的根目录（含 *_脱敏 文件 + 脱敏映射表.map）")
-        b_aud = QPushButton("浏览…")
-        b_aud.clicked.connect(self._pick_audit_dir)
-        row_aud = QHBoxLayout()
-        row_aud.addWidget(self.ed_audit_inputs, 1)
-        row_aud.addWidget(b_aud)
-        f.addRow("输出目录：", row_aud)
+        self._btn_audit_pick = QPushButton("浏览…")
+        self._btn_audit_pick.clicked.connect(self._pick_audit_dir)
+        self._audit_row = QHBoxLayout()
+        self._audit_row.addWidget(self.ed_audit_inputs, 1)
+        self._audit_row.addWidget(self._btn_audit_pick)
+        f.addRow("输出目录：", self._audit_row)
 
         self.ed_audit_password = QLineEdit()
         self.ed_audit_password.setEchoMode(QLineEdit.Password)
@@ -883,6 +895,29 @@ class MainWindow(QMainWindow):
         self.btn_audit.setMinimumWidth(120)
         self.btn_audit.clicked.connect(self._audit)
         v.addWidget(self.btn_audit)
+
+        # r152：离线完整性清单入口。放在「审计」标签页内部（该页不属于
+        # r138 测量的 _cfg_scroll 配置区，也不新增标签页），复用上面的
+        # 输出目录输入框与下面的日志区，仅新增 2 个按钮 + 1 个 GroupBox，
+        # 不触碰零滚动条布局。默认不点击即零行为、零联网、零原文落盘。
+        self._integrity_group = QGroupBox(
+            "离线完整性清单（r151 · 独立工具，不影响脱敏链路）")
+        self._integrity_layout = QVBoxLayout(self._integrity_group)
+        self._integrity_layout.setSpacing(6)
+        self._integrity_tip = QLabel(
+            "对上方「输出目录」生成 SHA256 哈希链清单 / 复算校验产物是否被改动。"
+            "清单与报告可复算、零原文；不是电子签章或可信时间戳。")
+        self._integrity_layout.addWidget(self._integrity_tip)
+        self._integrity_row = QHBoxLayout()
+        self.btn_integrity_create = QPushButton("生成完整性清单")
+        self.btn_integrity_create.clicked.connect(self._integrity_create)
+        self.btn_integrity_verify = QPushButton("校验完整性清单")
+        self.btn_integrity_verify.clicked.connect(self._integrity_verify)
+        self._integrity_row.addWidget(self.btn_integrity_create)
+        self._integrity_row.addWidget(self.btn_integrity_verify)
+        self._integrity_row.addStretch(1)
+        self._integrity_layout.addLayout(self._integrity_row)
+        v.addWidget(self._integrity_group)
 
         self.audit_log = QTextEdit()
         self.audit_log.setReadOnly(True)
@@ -930,6 +965,70 @@ class MainWindow(QMainWindow):
                                 f"通过={report.passed}，真泄漏={report.total_true}，"
                                 f"重扫描遗漏={report.re_scan_hits}")
         self.btn_audit.setEnabled(True)
+
+    # -------------------------------------------------- 离线完整性清单（r152）
+
+    def _integrity_dir(self) -> str:
+        """取审计页的输出目录并校验；无效时提示并返回空串。"""
+        d = self.ed_audit_inputs.text().strip()
+        if not d or not os.path.isdir(d):
+            QMessageBox.information(self, "提示", "请先在上方填写脱敏输出的根目录")
+            return ""
+        return d
+
+    def _integrity_create(self) -> None:
+        """生成离线完整性清单（显式点击才执行，默认零行为）。"""
+        from . import integrity
+
+        d = self._integrity_dir()
+        if not d:
+            return
+        try:
+            target, manifest = integrity.create_manifest(d)
+        except (OSError, ValueError, TypeError) as exc:
+            self.audit_log.append(f"[integrity] 生成失败：{type(exc).__name__}: {exc}")
+            QMessageBox.critical(self, "生成失败", str(exc))
+            return
+        s = manifest["summary"]  # type: ignore[index]
+        self.audit_log.append("")
+        self.audit_log.append("[integrity] 完整性清单已生成")
+        self.audit_log.append(f"  路径：{target}")
+        self.audit_log.append(f"  纳入文件数：{s['file_count']}")    # type: ignore[index]
+        self.audit_log.append(f"  总字节数：{s['total_bytes']}")     # type: ignore[index]
+        self.audit_log.append(f"  批次聚合哈希：{s['batch_digest']}")  # type: ignore[index]
+        self.audit_log.append("  建议：把批次聚合哈希抄录到与产物分开保管的介质作外部信任锚点。")
+        self.audit_log.append("  边界：" + integrity.DISCLAIMER)
+        QMessageBox.information(
+            self, "生成完成",
+            f"已生成 {integrity.MANIFEST_FILENAME}\n"
+            f"纳入 {s['file_count']} 个文件"  # type: ignore[index]
+        )
+
+    def _integrity_verify(self) -> None:
+        """复算校验完整性清单（显式点击才执行）。"""
+        from . import integrity
+
+        d = self._integrity_dir()
+        if not d:
+            return
+        try:
+            report = integrity.verify_manifest(d)
+        except FileNotFoundError:
+            self.audit_log.append("[integrity] 清单文件不存在，请先点「生成完整性清单」。")
+            QMessageBox.information(self, "提示", "清单文件不存在，请先生成。")
+            return
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.audit_log.append(f"[integrity] 校验失败：{type(exc).__name__}: {exc}")
+            QMessageBox.critical(self, "校验失败", str(exc))
+            return
+        self.audit_log.append("")
+        self.audit_log.append(report.render())
+        QMessageBox.information(
+            self, "校验完成",
+            "一致（产物未被改动）" if report.passed else
+            f"发现差异：改动 {len(report.changed)} / 新增 {len(report.added)}"
+            f" / 缺失 {len(report.missing)}"
+        )
 
     # ------------------------------------------------------------ 复核页（r102）
 

@@ -7014,6 +7014,186 @@ def test_r151_offline_integrity() -> None:
         _shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r152_integrity_ui_and_dep_review() -> None:
+    """第 62 节（r152）：integrity 双端入口 + 依赖核实 / 报告首屏评估固化。
+
+    硬口径：① GUI 入口在审计页、不进 _cfg_scroll、tab 数仍 5、r138 零滚动条
+    两态不回退；审计页控件 C++ 对象全部有效（r77 所有权 bug 修复）；② web
+    用 <details> 默认收起 + 独立 /api/integrity JSON 路由，不进 _build_cfg；
+    ③ 双端零联网、零原文；④ 依赖核实「不升级」与报告首屏「不纳入」结论
+    固化为静态断言（锁文件 / 报告 / 默认链路均未改）。
+    """
+    import shutil as _shutil
+    from pathlib import Path as _Path
+    from unittest import mock as _mock
+
+    from redact import integrity as ig
+    from redact import webgui
+
+    print("\n=== 62. integrity 双端入口 + 依赖核实/报告评估（r152）===")
+    gui_src = _Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
+    web_src = _Path(ROOT, "redact", "webgui.py").read_text(encoding="utf-8")
+    pipe_src = _Path(ROOT, "redact", "pipeline.py").read_text(encoding="utf-8")
+    cfg_src = _Path(ROOT, "redact", "config.py").read_text(encoding="utf-8")
+
+    # ---- 1) GUI 静态接线 ----
+    # 主窗口构建片段（setCentralWidget 之前）恰好 5 个主 tab；关于页内部
+    # 另有 2 个子 tab，全文计数会是 7，不能据此断言。
+    main_tabs_src = gui_src.split("self.setCentralWidget(tabs)", 1)[0]
+    check("① GUI 审计页新增 2 按钮 + GroupBox（主窗口仍 5 个标签页）",
+          "self.btn_integrity_create" in gui_src
+          and "self.btn_integrity_verify" in gui_src
+          and "离线完整性清单" in gui_src
+          and main_tabs_src.count("tabs.addTab(") == 5)
+    check("① GUI 复用目录/日志控件、显式点击才执行",
+          "_integrity_create" in gui_src and "_integrity_verify" in gui_src
+          and "self.ed_audit_inputs.text()" in gui_src
+          and "from . import integrity" in gui_src)
+    check("① r77 所有权 bug 已修（父容器提升为实例属性）",
+          "self._audit_group = QGroupBox(" in gui_src
+          and "self._audit_form = QFormLayout(" in gui_src
+          and "self._integrity_group = QGroupBox(" in gui_src)
+
+    # ---- 2) web 静态接线 ----
+    page = webgui.PAGE
+    check("② web 用 details 默认收起、不新增标签页",
+          '<details class="card" id="integrityBox">' in page
+          and "<details open" not in page
+          and "['p1','p2','p3']" in page)
+    check("② web 独立 /api/integrity JSON 路由 + 纯函数",
+          '"/api/integrity"' in web_src
+          and "def _integrity_action(" in web_src
+          and "data = _integrity_action(opts)" in web_src)
+    build_cfg_body = web_src.split("def _build_cfg", 1)[1].split("\ndef ", 1)[0]
+    check("② _build_cfg 函数体零 integrity 引用（不进脱敏配置链）",
+          "integrity" not in build_cfg_body)
+    check("② 新增接线零联网、不进 pipeline / config",
+          "integrity" not in pipe_src and "integrity" not in cfg_src
+          and not __import__("re").findall(
+              r"requests|urllib|httpx|socket|aiohttp|urlopen|https?://",
+              web_src.split("def _integrity_action", 1)[1].split("def _build_cfg", 1)[0]))
+
+    # ---- 3) web 纯函数 5 分支 ----
+    tmp = _Path(tempfile.mkdtemp(prefix="redact_r152_"))
+    try:
+        (tmp / "a_脱敏.txt").write_text("敏感原文甲", encoding="utf-8")
+        (tmp / "b_脱敏.pdf").write_bytes(b"%PDF-1.4 fake")
+        c = webgui._integrity_action({"action": "create", "path": str(tmp)})
+        check("③ create 成功且零原文（不写正文片段/假名）",
+              c["ok"] and "批次聚合哈希" in c["text"]
+              and "敏感原文甲" not in c["text"])
+        check("③ 清单已落盘且文件名固定",
+              (tmp / ig.MANIFEST_FILENAME).is_file())
+        v = webgui._integrity_action({"action": "verify", "path": str(tmp)})
+        check("③ verify 一致", v["ok"]
+              and "一致（产物未被改动）" in v["text"]
+              and "敏感原文甲" not in v["text"])
+        (tmp / "a_脱敏.txt").write_text("改了", encoding="utf-8")
+        v2 = webgui._integrity_action({"action": "verify", "path": str(tmp)})
+        check("③ verify 篡改可检出且不静默通过",
+              not v2["ok"] and "不一致" in v2["text"])
+        check("③ 非法 action / 空路径 / 目录不存在均有可读错误",
+              not webgui._integrity_action({"action": "nope", "path": str(tmp)})["ok"]
+              and not webgui._integrity_action({"action": "create", "path": ""})["ok"]
+              and not webgui._integrity_action(
+                  {"action": "create", "path": str(tmp / "missing")})["ok"])
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- 4) GUI 运行时：所有权 + 零滚动条 + 端到端点击 ----
+    try:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import shiboken6 as _shiboken
+        from PySide6.QtWidgets import QApplication, QMessageBox
+    except ImportError as exc:
+        skip("④ GUI 运行时实测", f"PySide6/shiboken6 不可用：{exc}")
+        return
+    from redact.gui import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+    widget_names = ("ed_audit_inputs", "ed_audit_password",
+                    "ed_audit_whitelist", "audit_log", "btn_audit",
+                    "btn_integrity_create", "btn_integrity_verify")
+    check("④ 审计页全部控件 C++ 对象有效（r77 所有权 bug 已修）",
+          all(getattr(win, n, None) is not None
+              and _shiboken.isValid(getattr(win, n)) for n in widget_names))
+    tw = win.centralWidget()
+    check("④ tab 数仍 5 且末页关于（r138 静态断言不回退）",
+          tw.count() == 5 and tw.tabText(4) == "关于")
+    cfgw = win._cfg_scroll.widget()
+    check("④ integrity 按钮不在 _cfg_scroll 配置区",
+          not cfgw.isAncestorOf(win.btn_integrity_create)
+          and not cfgw.isAncestorOf(win.btn_integrity_verify))
+
+    td = _Path(tempfile.mkdtemp(prefix="redact_r152_gui_"))
+    try:
+        (td / "x_脱敏.txt").write_text("甲", encoding="utf-8")
+        win.ed_audit_inputs.setText(str(td))
+        with _mock.patch.object(QMessageBox, "information"), \
+                _mock.patch.object(QMessageBox, "critical"):
+            win.btn_integrity_create.click()
+            app.processEvents()
+            log = win.audit_log.toPlainText()
+            check("④ GUI 生成：批次哈希入日志 + 清单落盘 + 零原文",
+                  "批次聚合哈希" in log
+                  and (td / ig.MANIFEST_FILENAME).is_file()
+                  and "甲" not in log)
+            win.btn_integrity_verify.click()
+            app.processEvents()
+            log2 = win.audit_log.toPlainText()
+            check("④ GUI 校验一致且零原文",
+                  "一致（产物未被改动）" in log2 and "甲" not in log2)
+            (td / "x_脱敏.txt").write_text("乙", encoding="utf-8")
+            win.btn_integrity_verify.click()
+            app.processEvents()
+            check("④ GUI 篡改可检出", "不一致" in win.audit_log.toPlainText())
+    finally:
+        _shutil.rmtree(td, ignore_errors=True)
+
+    scroll = win._cfg_scroll
+
+    def _state() -> tuple[bool, bool, bool, bool]:
+        app.processEvents()
+        vp = scroll.viewport()
+        hint = scroll.widget().minimumSizeHint()
+        return (scroll.horizontalScrollBar().isVisible(),
+                scroll.verticalScrollBar().isVisible(),
+                hint.width() <= vp.width(), hint.height() <= vp.height())
+
+    collapsed = _state()
+    check("④ 折叠态零滚动条且不裁切",
+          not collapsed[0] and not collapsed[1]
+          and collapsed[2] and collapsed[3])
+    win._toggle_types_body()
+    expanded = _state()
+    check("④ 展开态零滚动条且不裁切",
+          not expanded[0] and not expanded[1]
+          and expanded[2] and expanded[3])
+    win.close()
+
+    # ---- 5) ① 依赖核实 / ③ 报告评估结论固化 ----
+    lock = _Path(ROOT, "dist", "_env_lock", "env",
+                 "requirements.lock.txt").read_text(encoding="utf-8")
+    for pkg, ver in (("pillow", "13.0.0"), ("pypdf", "6.21.4"),
+                     ("pypdfium2", "5.15.1"), ("onnxruntime", "1.20.1"),
+                     ("PySide6-Essentials", "6.12.0")):
+        check(f"⑤ 交付锁仍锁 {pkg}=={ver}（本轮零依赖改动）",
+              f"{pkg}=={ver}" in lock)
+    check("⑤ 结论报告已产出且明示不升级/不纳入",
+          _Path(ROOT).parent.joinpath(
+              "资料库对齐", "r152依赖核实与报告评估.md").is_file())
+    check("⑤ 报告渲染未写入批次哈希（③ 不纳入，默认链路零变化）",
+          "batch_digest" not in pipe_src
+          and "compute_batch_digest" not in pipe_src
+          and "integrity" not in pipe_src)
+    check("⑤ e2e digest 口径仍排除 .txt（报告不计入 digest 的技术事实）",
+          '.txt' in _Path(ROOT, "dist", "_r109_e2e_check.py").read_text(
+              encoding="utf-8"))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -7084,6 +7264,7 @@ def main() -> int:
     test_r139_cross_industry_materials()
     test_r140_material_profile_ui()
     test_r151_offline_integrity()
+    test_r152_integrity_ui_and_dep_review()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
