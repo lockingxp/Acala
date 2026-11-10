@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -101,45 +104,148 @@ def run_json(script: Path, *args: str) -> dict[str, Any]:
     return payload
 
 
-def remote_nodes() -> list[dict[str, Any]]:
-    """读取空间全部节点（递归展开文件夹，适配 r85 文件夹收纳后的结构）。
+# 节点列表本地缓存：同一轮多次收口（5/6→修→6/6）时复用，避免重复远程读取。
+# TTL 默认 120s（ALIGN_CACHE_TTL 覆盖）；ALIGN_NO_CACHE=1 关闭；--fresh 强制刷新。
+# 安全性：节点在工作流中只增不删，缓存过期只会更保守地 FAIL，不会假对齐。
+NODES_CACHE = ROOT / "dist" / "_nodes_cache.json"
+LOG_CACHE = ROOT / "dist" / "_log_cache.json"
+NODES_TTL = float(os.environ.get("ALIGN_CACHE_TTL", "120"))
 
-    list-nodes 只返回顶层；文件夹节点的 nodes 字段是子节点 id 字符串
-    列表，需对每个子节点再调 node-info 取元信息（title/kind/ext）。
+
+def _load_nodes_cache() -> list[dict[str, Any]] | None:
+    """读取未过期的节点缓存；不存在/损坏/过期/禁用时返回 None（需重新拉取）。"""
+    if os.environ.get("ALIGN_NO_CACHE") == "1" or not NODES_CACHE.is_file():
+        return None
+    try:
+        blob = json.loads(NODES_CACHE.read_text(encoding="utf-8"))
+        if time.time() - float(blob.get("fetched_at", 0)) > NODES_TTL:
+            return None
+        return blob.get("nodes", [])
+    except (ValueError, OSError, TypeError):
+        return None
+
+
+def _save_nodes_cache(nodes: list[dict[str, Any]]) -> None:
+    """写入节点缓存（失败静默忽略，不影响主流程）。"""
+    try:
+        NODES_CACHE.write_text(
+            json.dumps({"fetched_at": time.time(), "nodes": nodes}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _load_log_cache() -> str | None:
+    """读取未过期的日志缓存；禁用/缺失/过期/损坏时返回 None（需重新拉取）。"""
+    if os.environ.get("ALIGN_NO_CACHE") == "1" or not LOG_CACHE.is_file():
+        return None
+    try:
+        blob = json.loads(LOG_CACHE.read_text(encoding="utf-8"))
+        if time.time() - float(blob.get("fetched_at", 0)) > NODES_TTL:
+            return None
+        return blob.get("text", "")
+    except (ValueError, OSError, TypeError):
+        return None
+
+
+def _save_log_cache(text: str) -> None:
+    """写入日志缓存（失败静默忽略，不影响主流程）。"""
+    try:
+        LOG_CACHE.write_text(
+            json.dumps({"fetched_at": time.time(), "text": text}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _list_children(parent_id: str | None, limit: int = 100) -> list[dict[str, Any]]:
+    """列出 parent_id 下的全部子节点（自动分页），返回带 title/kind 的完整节点。
+
+    parent_id=None 表示空间根。list-nodes 一次返回一整层的完整信息，
+    因此用本函数按「文件夹」批量取子节点，取代逐节点 node-info（N 次串行 HTTP）。
     """
-    data = run_json(SPACE_API, "space.workspace.list-nodes",
-                    "--space-id", SPACE_ID, "--limit", "100")["data"]
-    if data.get("hasMore"):
-        raise RemoteError("空间节点超过单页上限，检查器需分页后再判定")
     out: list[dict[str, Any]] = []
-    for n in data.get("nodes", []):
-        out.append(n)
-        for child in n.get("nodes") or []:
-            if isinstance(child, dict):
-                out.append(child)
-                continue
-            # id 字符串：逐个查 node-info
-            info = run_json(SPACE_API, "space.workspace.node-info",
-                            "--node-id", str(child))["data"]
-            node = info.get("node") or {}
-            if node:
-                out.append(node)
+    offset = 0
+    for _ in range(200):  # 安全阀：避免极端分页死循环
+        args = ["space.workspace.list-nodes", "--space-id", SPACE_ID,
+                "--limit", str(limit), "--offset", str(offset)]
+        if parent_id:
+            args += ["--parent-node-id", parent_id]
+        data = run_json(SPACE_API, *args)["data"]
+        out.extend(data.get("nodes", []))
+        if not data.get("hasMore"):
+            break
+        offset += limit
     return out
 
 
-def remote_log_text() -> str:
+def remote_nodes(force_fresh: bool = False) -> list[dict[str, Any]]:
+    """读取空间全部节点（按文件夹批量展开，取代逐节点 node-info）。
+
+    r157 性能修复 v2：原实现对每个嵌套子节点串行调 node-info（~N 次 HTTP，
+    100+ 节点累计 1~3 分钟）。改用 list-nodes(parentNodeId) 一次取回整文件夹
+    子节点完整信息，HTTP 往返从 ~N 降到「文件夹数」量级，并叠加本地 TTL 缓存。
+    BFS 展开：根层与每层文件夹的子节点均带 title/kind，故可覆盖任意嵌套层级。
+    """
+    if not force_fresh:
+        cached = _load_nodes_cache()
+        if cached is not None:
+            return cached
+
+    collected: list[dict[str, Any]] = []
+    pending: list[str | None] = [None]  # None = 空间根
+    failures: list[Exception] = []
+    while pending and not failures:
+        batch = pending[:8]  # 每批最多 8 个父节点并发，控制限频
+        pending = pending[8:]
+
+        def list_one(pid: str | None) -> tuple[list[dict[str, Any]], Exception | None]:
+            try:
+                return (_list_children(pid), None)
+            except RemoteError as exc:
+                return ([], exc)
+
+        with ThreadPoolExecutor(max_workers=len(batch)) as ex:
+            results = list(ex.map(list_one, batch))
+        for kids, err in results:
+            if err is not None:
+                failures.append(err)
+                continue
+            for k in kids:
+                collected.append(k)
+                if k.get("nodes"):  # 仍是文件夹 → 继续展开
+                    pid = k.get("id")
+                    if pid:
+                        pending.append(pid)
+
+    if failures:
+        raise RemoteError(f"{len(failures)} 个父节点列举失败：{failures[0]}")
+    _save_nodes_cache(collected)
+    return collected
+
+
+def remote_log_text(force_fresh: bool = False) -> str:
     """读取云端迭代日志 doc 的最新正文（组件 read-back 文本）。
 
     r153：迭代日志 doc 正文已超过内联代理载荷上限（E_PAYLOAD_TOO_LARGE），
     主路径失败时改走 export/export_node.py 的导出兜底（签名 URL 下载全量
     Markdown），导出的纯文本同样满足下游的轮次/版本号核对。
+    r157：叠加本地 TTL 缓存（与节点缓存同源），避免同一轮多次收口重复拉取大文档。
     """
+    if not force_fresh:
+        cached = _load_log_cache()
+        if cached is not None:
+            return cached
+
     proc = subprocess.run(
         [sys.executable, str(DOC_READ), "--page-id", LOG_NODE],
         capture_output=True, text=True, encoding="utf-8", timeout=90,
     )
     out = proc.stdout or ""
     if proc.returncode == 0 and "KS_DOC_REVIEWS" in out:
+        _save_log_cache(out)
         return out
     # 主路径失败（含大载荷）→ export 兜底；两者皆败才报错
     export = SKILL_DIR / "export" / "export_node.py"
@@ -152,9 +258,11 @@ def remote_log_text() -> str:
     if proc2.returncode != 0 or not tmp.is_file():
         raise RemoteError("迭代日志 doc 读取失败（内联与大载荷导出均失败）")
     try:
-        return tmp.read_text(encoding="utf-8", errors="replace")
+        text = tmp.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise RemoteError(f"迭代日志导出文件读取失败：{exc}")
+    _save_log_cache(text)
+    return text
 
 
 def local_version() -> str:
@@ -348,10 +456,14 @@ CHECKS: list[tuple[str, Callable[[list[dict[str, Any]], str], tuple[bool, str]]]
 
 
 def main() -> int:
-    """跑六项核对并给出 ALIGNED / NOT ALIGNED / 远程异常结论。"""
+    """跑六项核对并给出 ALIGNED / NOT ALIGNED / 远程异常结论。
+
+    --fresh：强制跳过节点缓存重新拉取（默认 120s TTL 内复用）。
+    """
+    force_fresh = "--fresh" in sys.argv[1:]
     try:
-        nodes = remote_nodes()
-        log = remote_log_text()
+        nodes = remote_nodes(force_fresh=force_fresh)
+        log = remote_log_text(force_fresh=force_fresh)
     except (RemoteError, subprocess.TimeoutExpired, OSError) as exc:
         print(f"[REMOTE ERROR] 无法读取资料库：{exc}")
         print("结论: UNKNOWN（网络/授权异常，不得当作已对齐）")
