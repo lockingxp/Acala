@@ -292,9 +292,10 @@ PAGE = r"""<!DOCTYPE html>
       <div class="row">
         <label>映射表(.map) <input id="rvMap" type="file" accept=".map"></label>
         <label>口令 <input id="rvPassword" type="password" style="min-width:160px;"></label>
+        <label>源文件/目录(可选，上下文预览) <input id="rvLoadSource" type="file" multiple></label>
         <button id="rvLoad" type="button">载入条目</button>
       </div>
-      <div class="hint" id="rvLoadHint"></div>
+      <div class="hint" id="rvLoadHint">选「源文件/目录」后载入，会在每条命中下方显示其在原文中的上下文预览（仅本机内存计算，不写盘、不随映射表外发）。</div>
     </div>
     <div class="card">
       <div class="sec-title">2. 人工决策（保留 / 授权回填恢复原文 / 修改假名）</div>
@@ -636,43 +637,73 @@ function rvLoad(){
   const mapFile = document.getElementById('rvMap').files[0];
   const pw = document.getElementById('rvPassword').value;
   const hint = document.getElementById('rvLoadHint');
+  const srcFiles = document.getElementById('rvLoadSource').files;
   if(!mapFile){ hint.innerHTML='<span class="bad">请上传映射表 .map</span>'; return; }
   hint.textContent='载入中…';
   const fd = new FormData();
   fd.append('mapping', mapFile, mapFile.name);
   fd.append('password', pw);
+  if (srcFiles && srcFiles.length){
+    for (let k=0; k<srcFiles.length; k++){ fd.append('source', srcFiles[k], srcFiles[k].name); }
+  }
   fetch('/api/review_map', {method:'POST', body: fd})
     .then(r=>r.json()).then(d=>{
       if(!d.ok){ hint.innerHTML='<span class="bad">失败：'+htmlEscape(d.error||'')+'</span>'; return; }
       rvPairs = d.pairs;
-      hint.innerHTML='<span class="ok">已载入 '+d.pairs.length+' 条</span>';
+      let ok = '已载入 '+d.pairs.length+' 条';
+      if (srcFiles && srcFiles.length){
+        const ctxN = d.pairs.filter(p=>p.context).length;
+        ok += '（上下文预览 '+ctxN+' 条）';
+      }
+      hint.innerHTML='<span class="ok">'+ok+'</span>';
       rvRenderTable();
     }).catch(e=>{ hint.innerHTML='<span class="bad">请求出错：'+htmlEscape(String(e))+'</span>'; });
 }
 function rvRenderTable(){
   const t = document.getElementById('rvTable');
   if(!rvPairs.length){ t.textContent='（无条目）'; return; }
-  let h = '<table style="width:100%; border-collapse:collapse; font-size:13px;">'
+  // 按类型分组（沿用 ENTITY_LABELS 顺序），组头显示类型标签 + 计数。
+  const groups = {};
+  rvPairs.forEach((p,i)=>{ (groups[p.type] = groups[p.type] || []).push(i); });
+  const typeOrder = (__RV_TYPES__ || []).map(t=>t[0]);
+  const ordered = Object.keys(groups).sort((a,b)=>{
+    const ia = typeOrder.indexOf(a), ib = typeOrder.indexOf(b);
+    return ((ia<0?999:ia)-(ib<0?999:ib)) || a.localeCompare(b);
+  });
+  let h = '';
+  ordered.forEach(ty=>{
+    const label = rvPairs[groups[ty][0]].type_label || ty;
+    const idxs = groups[ty];
+    h += '<details class="card" open style="margin-bottom:10px;">'
+       + '<summary style="cursor:pointer;font-weight:600;">'+htmlEscape(label)
+       + ' <span style="color:#9ca3af;font-weight:400;">('+idxs.length+')</span></summary>';
+    h += '<table style="width:100%; border-collapse:collapse; font-size:13px; margin-top:8px;">'
        + '<tr style="text-align:left;color:#6b7280;">'
        + '<th>选</th><th>类型</th><th>原文</th><th>默认假名</th><th>决策</th><th>自定义值</th><th>AI 建议</th></tr>';
-  rvPairs.forEach((p,i)=>{
-    h += '<tr>'
-       + '<td><input type="checkbox" data-ri="'+i+'" style="min-width:auto;"></td>'
-       + '<td>'+htmlEscape(p.type_label)+'</td>'
-       + '<td>'+htmlEscape(p.original)+'</td>'
-       + '<td>'+htmlEscape(p.pseudonym)+'</td>'
-       + '<td><select data-i="'+i+'">'
-       +   '<option value="keep">保留</option>'
-       +   '<option value="restore">授权回填（恢复原文）</option>'
-       +   '<option value="custom">修改假名</option>'
-       + '</select></td>'
-       + '<td><input data-ci="'+i+'" type="text" style="min-width:160px;" placeholder="选修改假名后填写"></td>'
-       + '<td style="vertical-align:top; max-width:300px; white-space:pre-wrap; color:#475569; font-size:12px;">'
-       +   (p.ai ? htmlEscape(p.ai).replace(/\n/g,'<br>') : '<span style="color:#cbd5e1;">—</span>')
-       + '</td>'
-       + '</tr>';
+    idxs.forEach(i=>{
+      const p = rvPairs[i];
+      h += '<tr>'
+         + '<td><input type="checkbox" data-ri="'+i+'" style="min-width:auto;"></td>'
+         + '<td>'+htmlEscape(p.type_label)+'</td>'
+         + '<td>'+htmlEscape(p.original)+'</td>'
+         + '<td>'+htmlEscape(p.pseudonym)+'</td>'
+         + '<td><select data-i="'+i+'">'
+         +   '<option value="keep">保留</option>'
+         +   '<option value="restore">授权回填（恢复原文）</option>'
+         +   '<option value="custom">修改假名</option>'
+         + '</select></td>'
+         + '<td><input data-ci="'+i+'" type="text" style="min-width:160px;" placeholder="选修改假名后填写"></td>'
+         + '<td style="vertical-align:top; max-width:300px; white-space:pre-wrap; color:#475569; font-size:12px;">'
+         +   (p.ai ? htmlEscape(p.ai).replace(/\n/g,'<br>') : '<span style="color:#cbd5e1;">—</span>')
+         + '</td>'
+         + '</tr>';
+      if (p.context){
+        h += '<tr><td></td><td colspan="6" style="padding:2px 6px 12px;">'
+           + '<div class="hint" style="margin:0;color:#64748b;">上下文预览： …'+htmlEscape(p.context)+'… </div></td></tr>';
+      }
+    });
+    h += '</table></details>';
   });
-  h += '</table>';
   t.innerHTML = h;
   t.querySelectorAll('#rvTable select, #rvTable input[data-ci]').forEach(el=>{
     el.addEventListener('change', rvPush);
@@ -1326,6 +1357,7 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) 
     password = ""
     ai_gen = False
     ai_thulac = False
+    source_paths = []
     for name, filename, body in parts:
         if filename and (name == "mapping" or filename.lower().endswith(".map")):
             with open(map_path, "wb") as fh:
@@ -1339,12 +1371,45 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) 
             ai_gen = (body or b"").decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
         elif name == "ai_thulac":
             ai_thulac = (body or b"").decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
+        elif name == "source":
+            # 复核台上下文预览：临时落盘源文件，载入后扫描提取命中上下文（fail-soft）。
+            try:
+                ext = os.path.splitext(filename or "src")[1] or ".bin"
+                sp = os.path.join(tmp, "rvsrc_%d%s" % (len(source_paths), ext))
+                with open(sp, "wb") as fh:
+                    fh.write(body)
+                source_paths.append(sp)
+            except Exception:
+                pass
     if not os.path.isfile(map_path):
         return {"ok": False, "error": "请上传映射表 .map"}
     try:
         pairs = review_mod.load_review_pairs(map_path, password)
     except Exception as exc:
         return {"ok": False, "error": f"映射表载入失败：{exc}"}
+    # 上下文预览（可选）：仅在用户提供源文件时提取，fail-soft，不写盘、不随映射表外发。
+    contexts: dict = {}
+    if source_paths:
+        from . import audit as _audit
+        _ctx_cache: dict = {}
+        def _ctx_for(needle_norm: str) -> str:
+            for sp in source_paths:
+                if sp not in _ctx_cache:
+                    try:
+                        _ctx_cache[sp] = _audit.norm_text(_audit.extract_text(sp))
+                    except Exception:
+                        _ctx_cache[sp] = None
+                t = _ctx_cache[sp]
+                if t:
+                    j = t.find(needle_norm)
+                    if j >= 0:
+                        return t[max(0, j - _audit._CONTEXT_SPAN):min(len(t), j + len(needle_norm) + _audit._CONTEXT_SPAN)]
+            return ""
+        for i, p in enumerate(pairs):
+            try:
+                contexts[i] = _ctx_for(_audit.norm_text(p.original))
+            except Exception:
+                contexts[i] = ""
     # 路线 C：生成 AI 建议（默认关，需显式 ai_gen 触发；离线、fail-soft）。
     ai_map: dict = {}
     if ai_gen:
@@ -1360,6 +1425,7 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) 
             "i": i, "type": p.type,
             "type_label": ENTITY_LABELS.get(p.type, p.type),
             "original": p.original, "pseudonym": p.pseudonym,
+            "context": contexts.get(i, ""),
             "ai": (s.render() if s else None),
             "ai_recommend": (s.recommended if s else None),
         })

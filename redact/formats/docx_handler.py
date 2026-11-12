@@ -9,12 +9,15 @@ docx / wps(OOXML) 脱敏。
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import zipfile
 from typing import Callable, List
 
+from PIL import Image
 from ..config import RedactConfig
+from . import image_handler
 from .ooxml_text import process_xml
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -46,6 +49,36 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()
+
+                # r170：内嵌图片脱敏。docx 的图片全在 word/media/*，是独立的
+                # 位图/照片，正好复用独立图片的 OCR 涂黑核心。等长约束不适用
+                # （图片是独立二进制），但 docx 包结构不变（仅替换媒体部件字节），
+                # 版式与文档其余部分不受影响。skip_images 时整类跳过。
+                if (low.startswith("word/media/")
+                        and not low.endswith(".xml")
+                        and not getattr(cfg, "skip_images", False)):
+                    try:
+                        im = Image.open(io.BytesIO(data))
+                        orig_fmt = (im.format or "PNG").upper()
+                        obj, hits, im_notes, _ = image_handler._redact_image_obj(
+                            im, engine, mapping, cfg, log, embedded=True)
+                        if obj is not None:
+                            buf = io.BytesIO()
+                            if orig_fmt in ("JPEG", "JPG"):
+                                obj.save(buf, format=orig_fmt, quality=95)
+                            else:
+                                obj.save(buf, format=orig_fmt)
+                            data = buf.getvalue()
+                            total += hits
+                            if hits and log:
+                                log(f"图片脱敏：{name} 命中 {hits} 处已像素级涂黑")
+                        elif im_notes and log:
+                            log(f"图片脱敏：{name} {im_notes[0]}")
+                    except Exception as exc:
+                        if log:
+                            log(f"图片脱敏跳过 {name}：{type(exc).__name__}: {exc}")
+                    zout.writestr(info, data)
+                    continue
 
                 if low.endswith(".xml") and _looks_like_wordprocessingml(data):
                     new_data, count = process_xml(data, TEXT_TAGS, BLOCK_TAGS, engine, mapping)

@@ -1,4 +1,4 @@
-"""r128/r143/r144：随包 PDFium 安全基线运行时自检（纯只读、零联网、零新依赖）。
+"""r128/r143/r144：随包 PDFium 安全基线运行时自检；r167 增补 pypdf 版本下限自检（纯只读、零联网、零新依赖）。
 
 背景
 ----
@@ -18,7 +18,7 @@ r143 双 CVE 基线 + r144 更正（实测随包 version.json = 156/8076/pdfium-
 * r144 补正披露：pypdfium2 **5.15.0(2026-11-06)/5.15.1(2026-11-07) 已发布，5.15.1 实测
   内嵌 PDFium build 8149（≥8100 且 ≥8078.73），两个 CVE 均已修复**（此前误记捆绑号 8138，
   以随包 version.json 的 build 字段 8149 为准）；r143 称「PyPI 最新即 5.14.0 无修复」已过时。
-  冻结 dist 仍停留 5.14.0/8076，需重建（对 5.15.1 重打）才能关闭。
+  冻结 dist 仍停留 5.14.0/8076，需重建（升级到 5.15.2，5.15.1 已上游撤回）才能关闭。
 
 * ``CVE-2026-113022``（PDFium 内存损坏，CWE-119/CWE-863，CVSS 8.8
   ``AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H``）修复首现 chromium/**8078.47**
@@ -29,7 +29,7 @@ r143 双 CVE 基线 + r144 更正（实测随包 version.json = 156/8076/pdfium-
 
 * r148 后卫生轮复查 PyPA advisory-database **#401**（提案 issue，非合并 GHSA）：
   提交者自述「无法开 PR，故以 issue 形式提交」，仅覆盖 CVE-2026-110155 单条，
-  仍为开放提案状态；pip-audit/OSV 至今不会报 pypdfium2。本项目运行副本已 5.15.1(8149)，
+  仍为开放提案状态；pip-audit/OSV 至今不会报 pypdfium2。本项目运行副本已 5.15.2(8149)，
   纵使该提案合并也无影响。复查中另发现**新发 CVE-2026-121113**（GHSA-fgw3-2p4p-p68m，
   PDFium 堆溢出 CWE-122，CVSS 8.8，2026-11-03 发布，修复首现 chromium/**8103.38**），
   已纳入下方运行时基线（基线 8103.38）；运行副本 8149 > 8103.38，已含修复。
@@ -67,32 +67,110 @@ CVE_BASELINES = (
     CveBaseline(
         "CVE-2026-110155", 8100,
         "随包 8076 早于 8100 未含修复（AGG 光栅化器堆溢出，CVSS 8.8）；"
-        "升级 pypdfium2 ≥5.15.1(实测内嵌 8149) 或离线升级包可关闭",
+        "升级 pypdfium2 ≥5.15.2(实测内嵌 8149，5.15.1 已上游撤回) 或离线升级包可关闭",
     ),
     CveBaseline(
         "CVE-2026-118345", 8078.73,
         "随包 8076 早于 8078.73 未含修复（PDFium UAF，CWE-416，CVSS 8.8）；"
-        "升级 pypdfium2 ≥5.15.1(实测内嵌 8149) 或离线升级包可关闭；"
+        "升级 pypdfium2 ≥5.15.2(实测内嵌 8149，5.15.1 已上游撤回) 或离线升级包可关闭；"
         "本工具沙箱内渲染、不加载远程内容，处理外部交换来的 PDF 前保持警惕",
     ),
     CveBaseline(
         "CVE-2026-113022", 8078.47,
         "随包 8076 早于 8078.47 未含修复（PDFium 内存损坏，CVSS 8.8，"
         "CWE-119/CWE-863）；NVD 已核实（GHSA-hjj4-c52h-9746，Chrome 156.0.8078.47 修复）；"
-        "升级 pypdfium2 ≥5.15.1(实测内嵌 8149) 或离线升级包可关闭",
+        "升级 pypdfium2 ≥5.15.2(实测内嵌 8149，5.15.1 已上游撤回) 或离线升级包可关闭",
     ),
     CveBaseline(
         "CVE-2026-121113", 8103.38,
         "随包 ≤8103.37 未含修复（PDFium 堆溢出 CWE-122，CVSS 8.8，"
         "GHSA-fgw3-2p4p-p68m，Chrome 157.0.8103.38 修复）；"
-        "升级 pypdfium2 ≥5.15.1(实测内嵌 8149) 或离线升级包可关闭",
+        "升级 pypdfium2 ≥5.15.2(实测内嵌 8149，5.15.1 已上游撤回) 或离线升级包可关闭",
     ),
 )
 
 # 向后兼容别名（旧外部引用 / 测试可能用到，指向首个 CVE 的基线）。
 CVE_ID = CVE_BASELINES[0].cve_id
 CVE_FIX_FIRST_BUILD = CVE_BASELINES[0].fix_first_build
-OFFLINE_UPGRADE_HINT = "pypdfium2 ≥5.15.1（实测内嵌 8149，含 110155+118345+113022+121113 修复）离线升级包"
+OFFLINE_UPGRADE_HINT = "pypdfium2 ≥5.15.2（实测内嵌 8149，含 110155+118345+113022+121113 修复；5.15.1 已上游撤回）离线升级包"
+
+
+# ============================================================================
+# pypdf 版本下限自检（r167 新增；r168 修正 CVE 口径）
+# ----------------------------------------------------------------------------
+# pypdf 与 pypdfium2 不同：它不走 PDFium build 号，而是用 PyPI 版本号。
+# 安全下限取 6.21.0：本工具解析外部交换来的不可信 PDF，pypdf 历史 DoS 类 CVE
+# 集中在 6.14.0~6.21.0 之间修复，截至 2026-11-12 核实到的集群（编号均取自
+# 红帽 / NVD / GHSA 官方公告，非内部追踪号）：
+#   CVE-2026-59937  (恶意交叉引用流，过度处理时间 DoS，修于 6.14.0)
+#   CVE-2026-71870  (超大 /ToUnicode CMap 内存耗尽 DoS，修于 6.15.0)
+#   CVE-2026-102997 (FlateDecode 慢解压长时间 DoS，修于 6.18.1)
+#   CVE-2026-103000 (恶意 page labels 内存耗尽 DoS，修于 6.19.0)
+#   CVE-2026-113793 (循环 outline 树无限循环 DoS，CWE-835，修于 6.20.1)
+#   CVE-2026-113791 (内容流大内存 DoS，修于 6.21.0)
+# 6.21.4 为 6.x 系列最新，已含上述全部修复；下限取 6.21.0 即覆盖全部已知 SEC 项。
+# 不纳入 7.0.0：移除短过滤器名（/A85 等）为破坏性变更，会在不可信 PDF 上抛
+# DeprecationError 并丢弃文件，且破坏「默认产物逐字节不变」红线，故冻结在 6.x。
+# 硬口径同 PDFium：只读 importlib.metadata，不联网、不写文件、异常回退 unknown。
+# ============================================================================
+PYPDF_MIN_VERSION = (6, 21, 0)
+PYPDF_MIN_VERSION_STR = "6.21.0"
+
+
+@dataclass(frozen=True)
+class PypdfStatus:
+    """已安装 pypdf 的版本下限自检；``note`` 可直接展示给用户。"""
+
+    available: bool
+    version: str
+    meets_floor: bool
+    note: str
+
+    @staticmethod
+    def _parse(v: str) -> tuple:
+        parts: list = []
+        for seg in v.split("."):
+            num = ""
+            for ch in seg:
+                if ch.isdigit():
+                    num += ch
+                else:
+                    break
+            parts.append(int(num) if num else 0)
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts[:3])
+
+    @property
+    def has_safe_floor(self) -> bool:
+        return self.meets_floor
+
+
+def read_pypdf_status() -> PypdfStatus:
+    """从已安装的 pypdf 推导版本并比对安全下限。异常一律回退 unknown。"""
+    try:
+        import importlib.metadata as _m
+        ver = _m.version("pypdf")
+    except Exception as exc:
+        return PypdfStatus(
+            False, "",
+            False,
+            f"pypdf 未安装或版本不可读（{type(exc).__name__}），无法判断安全下限",
+        )
+    vt = PypdfStatus._parse(ver)
+    ok = vt >= PYPDF_MIN_VERSION
+    if ok:
+        note = (f"pypdf {ver}，已达安全下限 ≥{PYPDF_MIN_VERSION_STR}"
+                "（已含 6.14.0~6.21.0 间全部已知 SEC 修复）")
+    else:
+        note = (f"pypdf {ver} 低于安全下限 ≥{PYPDF_MIN_VERSION_STR}，"
+                "存在已知 DoS 类 CVE，须升级")
+    return PypdfStatus(True, ver, ok, note)
+
+
+def read_dependency_status() -> dict:
+    """聚合所有依赖安全自检，供关于页 / CLI 单次调用。"""
+    return {"pdfium": read_pdfium_status(), "pypdf": read_pypdf_status()}
 
 
 @dataclass(frozen=True)

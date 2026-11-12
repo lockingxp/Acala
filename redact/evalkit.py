@@ -371,6 +371,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="用现网 RedactionEngine 跑真实评测（如实输出，不宣称达标）")
     p.add_argument("--json-out", default="",
                    help="把可复算结论另存为 JSON（只含计数与指标）")
+    p.add_argument("--real", metavar="DIR",
+                   help="真实案卷黄金集评测：递归扫描 DIR 下 docx/文字层 PDF，"
+                        "高精度自动标注（ID/PHONE/BANK_CARD/DATE），跑现网引擎出真实召回。")
+    p.add_argument("--real-manifest", metavar="JSONL",
+                   help="从隐私清单(JSONL)还原真实黄金集并评测（不持久明文）。")
+    p.add_argument("--real-json-out", default="",
+                   help="真实召回结论另存为 JSON（只含计数与指标，零样例原文）")
     return p
 
 
@@ -396,11 +403,42 @@ def _engine_detector():
     return _detect
 
 
+def _print_real(result: dict) -> None:
+    """打印真实黄金集评测结论（核心 KPI：默认启用类型召回 / 漏检率）。"""
+    print(f"真实黄金集：扫描 {result['scanned_docs']} 篇 / 跳过 {result['skipped_docs']} 篇"
+          f" / 标注实体 {result['total_cases']} 个")
+    print(f"【核心召回（默认启用类型 {','.join(result.get('core_types', []))}）】"
+          f"recall={result['core_recall']:.4f}")
+    print(f"【含可选类型总召回】recall={result['recall']:.4f} / 漏检率={result['miss_rate']:.4f}"
+          f" / 边界严格率={result['boundary_strict_rate']:.4f}")
+    print("按类型（召回 / 边界严格率 / 标注数 / 引擎检测数）：")
+    for et, d in sorted(result["per_type"].items()):
+        tag = "默认" if et in result.get("core_types", []) else "可选"
+        print(f"  [{tag}] {et:10s} recall={d['recall']:.4f}  strict={d['boundary_strict_rate']:.4f}"
+              f"  标注={d['total']}  引擎检测={d['engine_detections']}"
+              f"  检测召回={d['detection_recall']}")
+    print("口径：真实案卷高精度自动标注（ID/PHONE/BANK_CARD 默认启用；DATE 可选默认关）；")
+    print("      核心召回为核心 KPI；precision 为已标注类型内受限精度，非全量精度。")
+    print("      不作合规认定或召回承诺。")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     payload: dict = {"tool": "不动脱敏 可信评测包 r162",
                      "per_type": args.per_type,
                      "refs": list(STANDARD_REFS)}
+    if args.real:
+        from . import golden_real as gr
+        rgs = gr.build_real_golden_set(args.real)
+        result = gr.evaluate_real(rgs, json_out=args.real_json_out)
+        _print_real(result)
+        return 0
+    if args.real_manifest:
+        from . import golden_real as gr
+        rgs = gr.rebuild_from_manifest(args.real_manifest)
+        result = gr.evaluate_real(rgs, json_out=args.real_json_out)
+        _print_real(result)
+        return 0
     if args.engine:
         cases = build_golden_set(args.per_type)
         rep = evaluate(_engine_detector(), cases)
