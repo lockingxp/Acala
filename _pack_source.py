@@ -4,7 +4,7 @@
     python _pack_source.py
 
 产出：
-    dist/执法案卷脱敏工具_源码_YYYYMMDD.zip
+    dist/不动脱敏_源码_YYYYMMDD.zip
 
 包含：源码、spec、构建脚本、测试、文档、批处理。
 不含：build/、dist/、模型大文件、虚拟环境。
@@ -19,7 +19,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
 DATE = datetime.date.today().strftime("%Y%m%d")
-ZIP_PATH = os.path.join(DIST, f"执法案卷脱敏工具_源码_{DATE}.zip")
+ZIP_PATH = os.path.join(DIST, f"不动脱敏_源码_{DATE}.zip")
 
 # 明确排除的目录/文件
 EXCLUDE_DIRS = {

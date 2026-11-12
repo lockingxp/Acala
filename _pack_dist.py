@@ -1,8 +1,8 @@
-"""把目录打包结果 dist/执法案卷脱敏工具/ 组装成可分发 zip。
+"""把目录打包结果 dist/不动脱敏/ 组装成可分发 zip。
 
 目录模式（onedir）：dist 下是一个文件夹，里面有 exe 和全部依赖。
 本脚本把两个启动器 bat、README 一并塞进该文件夹，再整体打成 zip，
-使用者解压后双击「脱敏工具_GUI.bat」即可。
+使用者解压后双击「不动脱敏_GUI.bat」即可。
 """
 import os
 import zipfile
@@ -12,14 +12,14 @@ import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
-APP_DIR = os.path.join(DIST, "执法案卷脱敏工具")
-EXE = os.path.join(APP_DIR, "执法案卷脱敏工具.exe")
+APP_DIR = os.path.join(DIST, "不动脱敏")
+EXE = os.path.join(APP_DIR, "不动脱敏.exe")
 
 
 def _dist_version_short() -> str:
     """读取当前发布版本短号（与 _patch_meta.json 一致，去掉 -日期 后缀）。
 
-    r145 起目录版命名约定：``执法案卷脱敏工具_<版本号>``（去掉「目录版」+ 日期）。
+    r145 起目录版命名约定：``不动脱敏_<版本号>``（去掉「目录版」+ 日期）。
     """
     import json
     meta = json.load(open(os.path.join(ROOT, "_patch_meta.json"), encoding="utf-8"))
@@ -27,22 +27,22 @@ def _dist_version_short() -> str:
 
 
 DATE = datetime.date.today().strftime("%Y%m%d")  # 保留备用（日志/备注）
-ZIP_PATH = os.path.join(DIST, f"执法案卷脱敏工具_{_dist_version_short()}.zip")
+ZIP_PATH = os.path.join(DIST, f"不动脱敏_{_dist_version_short()}.zip")
 
 INTO_APP = [
-    ("脱敏工具_GUI.bat", "脱敏工具_GUI.bat"),
-    ("脱敏工具_CLI.bat", "脱敏工具_CLI.bat"),
+    ("不动脱敏_GUI.bat", "不动脱敏_GUI.bat"),
+    ("不动脱敏_CLI.bat", "不动脱敏_CLI.bat"),
     ("README.md", "README.md"),
 ]
 
 QUICK = (
-    "执法案卷脱敏工具 · 目录版 快速使用\r\n"
+    "不动脱敏 · 目录版 快速使用\r\n"
     "================================\r\n\r\n"
     "1. 解压本压缩包到任意文件夹（路径不要含中文/空格最佳）。\r\n"
-    "2. 进入解压出的「执法案卷脱敏工具」文件夹，双击「脱敏工具_GUI.bat」\r\n"
-    "   打开图形界面；或直接双击里面的「执法案卷脱敏工具.exe」。\r\n"
+    "2. 进入解压出的「不动脱敏」文件夹，双击「不动脱敏_GUI.bat」\r\n"
+    "   打开图形界面；或直接双击里面的「不动脱敏.exe」。\r\n"
     "3. 在界面里把要脱敏的文件/文件夹拖入，选择脱敏策略，点开始。\r\n"
-    "   命令行模式：双击「脱敏工具_CLI.bat」（也可把文件拖到它上面）。\r\n\r\n"
+    "   命令行模式：双击「不动脱敏_CLI.bat」（也可把文件拖到它上面）。\r\n\r\n"
     "说明：\r\n"
     "- 文本型 PDF/Word/Excel/TXT 会真正清洗原文并重绘脱敏文本（底层无原文）。\r\n"
     "- 扫描件/图片会自动 OCR 识别后涂黑。\r\n"

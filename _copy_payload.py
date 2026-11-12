@@ -8,9 +8,9 @@ ONNX NER 模型 397MB、thulac 模型 510MB，若作为 datas 交给 PyInstaller
 
 复制目标
 --------
-    dist/执法案卷脱敏工具/app/redact/          业务源码（补丁覆盖这里）
-    dist/执法案卷脱敏工具/models/cluener_onnx/    ONNX 模型（exe 同级）
-    dist/执法案卷脱敏工具/_internal/thulac/models/ thulac 模型（相对 __file__）
+    dist/不动脱敏/app/redact/          业务源码（补丁覆盖这里）
+    dist/不动脱敏/models/cluener_onnx/    ONNX 模型（exe 同级）
+    dist/不动脱敏/_internal/thulac/models/ thulac 模型（相对 __file__）
 
 用法
 ----
@@ -25,7 +25,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
-APP_DIR = os.path.join(DIST, "执法案卷脱敏工具")
+APP_DIR = os.path.join(DIST, "不动脱敏")
 
 
 def _copy_tree(src: str, dst: str, label: str) -> int:

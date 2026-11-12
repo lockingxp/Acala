@@ -22,8 +22,8 @@ def build_parser() -> argparse.ArgumentParser:
     from . import material
 
     p = argparse.ArgumentParser(
-        prog="执法案卷脱敏工具",
-        description="执法案卷批量脱敏：doc/docx/wps/PDF/xlsx/扫描件/图片，本地离线运行",
+        prog="不动脱敏",
+        description="不动脱敏：doc/docx/wps/PDF/xlsx/扫描件/图片，本地离线运行",
     )
     sub = p.add_subparsers(dest="cmd")
 
@@ -118,6 +118,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "（默认关闭：产物不可还原，也不另存一份原文清单）")
     r.add_argument("-p", "--password", default="",
                    help="映射表加密密码，可留空（仅 --write-mapping 时有效）")
+    r.add_argument("--json-report", default="",
+                   help="r163：额外写出机器可读 JSON 报告到指定路径（默认关，"
+                        "只含计数/状态/文件哈希，零原文零假名，不改动默认产物）")
+    from .presets import PRESETS as _PRESETS
+    r.add_argument("--preset", default="", choices=tuple(_PRESETS),
+                   help="r164：场景化隐名预设（默认不启用；casefile=案卷流转 / "
+                        "public_doc=上网文书公开，两者用途不同，不作合规认定）")
 
     s = sub.add_parser("restore", help="按映射表还原（仅供内部核对）")
     s.add_argument("-i", "--input", action="append", required=True)
@@ -137,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="文本报告输出路径")
     a.add_argument("--json-out", default="",
                    help="JSON 报告输出路径")
-    a.add_argument("--title", default="执法案卷脱敏审计报告",
+    a.add_argument("--title", default="不动脱敏审计报告",
                    help="报告标题")
 
     g = sub.add_parser(
@@ -155,6 +162,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="校验模式下指定清单路径（默认 <输出根>/脱敏完整性清单.json）")
     g.add_argument("--json-out", default="",
                    help="把校验结论另存为 JSON（可选）")
+
+    e = sub.add_parser(
+        "eval",
+        help="r162 可信评测包：分层黄金集 / 漏检率 KPI / 对抗性旁路断言（独立工具）")
+    e.add_argument("--per-type", type=int, default=100,
+                   help="每类实体合成样本数（建议 >=500；默认 100 快验）")
+    e.add_argument("--self-test", action="store_true",
+                   help="框架负向自证（默认模式）")
+    e.add_argument("--engine", action="store_true",
+                   help="用现网引擎跑真实评测（如实输出，不宣称达标）")
+    e.add_argument("--json-out", default="",
+                   help="把可复算结论另存为 JSON（只含计数与指标）")
+
+    sub.add_parser("presets",
+                   help="r164：列出场景化隐名预设（案卷流转 / 上网文书公开）及口径")
 
     from .config import DEFAULT_ENABLED
 
@@ -252,6 +274,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         return _integrity_main(argv[1:])
 
+    if args.cmd == "eval":
+        # r162：独立评测工具，与 integrity 同构——不进 pipeline.run、
+        # 不新增配置字段、不碰默认链路，产物逐字节不变。
+        from .evalkit import main as _eval_main
+
+        return _eval_main(argv[1:])
+
+    if args.cmd == "presets":
+        from .presets import main as _presets_main
+
+        return _presets_main(argv[1:])
+
     parser.print_help()
     return 1
 
@@ -294,6 +328,9 @@ def _run_redact(args) -> int:
         bl = bl + [x.strip() for x in args.blacklist.split(",") if x.strip()]
     cfg.blacklist = bl
     cfg.password = args.password
+    # r164：场景化隐名预设（默认不传时完全不碰 cfg，产物逐字节不变）。
+    from . import presets
+    presets.apply_preset(cfg, getattr(args, "preset", ""))
 
     # 执法证号：无论怎么配，尾部一律不保留
     if cfg.mask_keep_tail is not None:
@@ -312,8 +349,21 @@ def _run_redact(args) -> int:
 
     report = pipeline.run(args.input, cfg, log=log, progress=progress,
                           page_progress_callback=page_progress)
+    # r164：仅 public_doc 预设附带口径说明；默认 casefile 为空串，报告不变。
+    report.compliance_note = presets.compliance_note(
+        getattr(args, "preset", ""))
     print()
     print(report.render())
+    # r163：纯附加输出（默认关），不进 pipeline.run、不改默认产物字节。
+    if getattr(args, "json_report", ""):
+        from . import __version__
+        from .report_json import write_machine_report
+        try:
+            write_machine_report(args.json_report, report, __version__)
+            print(f"机器可读报告：{args.json_report}")
+        except (OSError, ValueError) as exc:
+            print(f"机器可读报告写出失败：{type(exc).__name__}")
+            return 1
     return 0 if report.ok_count > 0 or not report.results else 1
 
 

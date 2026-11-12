@@ -1,9 +1,9 @@
-﻿@echo off
+@echo off
 chcp 65001 >nul
 setlocal
 REM ============================================================
-REM  执法案卷脱敏工具 —— 补丁应用脚本
-REM  用法：把本补丁包解压到安装目录（含 执法案卷脱敏工具.exe 的目录），
+REM  不动脱敏 —— 补丁应用脚本
+REM  用法：把本补丁包解压到安装目录（含 不动脱敏.exe 的目录），
 REM        然后双击本文件。或直接把本补丁包拖到该目录下再运行本文件。
 REM ============================================================
 
@@ -11,24 +11,24 @@ set "PATCH_DIR=%~dp0"
 
 REM 自动定位安装目录（exe 所在目录）
 set "TARGET="
-if exist "%PATCH_DIR%执法案卷脱敏工具.exe" (
+if exist "%PATCH_DIR%不动脱敏.exe" (
     set "TARGET=%PATCH_DIR%"
 ) else (
     REM 往上找两级
-    if exist "%PATCH_DIR%..\执法案卷脱敏工具.exe" (
+    if exist "%PATCH_DIR%..\不动脱敏.exe" (
         set "TARGET=%PATCH_DIR%..\"
     ) else (
-        if exist "%PATCH_DIR%..\..\执法案卷脱敏工具.exe" (
+        if exist "%PATCH_DIR%..\..\不动脱敏.exe" (
             set "TARGET=%PATCH_DIR%..\..\"
         )
     )
 )
 
 if "%TARGET%"=="" (
-    echo [错误] 附近找不到「执法案卷脱敏工具.exe」。
+    echo [错误] 附近找不到「不动脱敏.exe」。
     echo.
     echo 请把补丁包里的 app 文件夹和本文件一起复制到安装目录，
-    echo 即：包含「执法案卷脱敏工具.exe」的那个文件夹，然后再运行本文件。
+    echo 即：包含「不动脱敏.exe」的那个文件夹，然后再运行本文件。
     echo.
     pause
     exit /b 1
@@ -46,6 +46,6 @@ if exist "%PATCH_DIR%app" (
 )
 
 echo.
-echo [完成] 补丁已应用，直接运行「执法案卷脱敏工具.exe」即可。
+echo [完成] 补丁已应用，直接运行「不动脱敏.exe」即可。
 echo.
 pause

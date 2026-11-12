@@ -36,9 +36,9 @@ ARCH = os.path.join(ROOT, "dist", "archive")
 BASE_PKG = os.path.join(ARCH, "脱敏工程_云端同步包.zip")
 SKIP_NAMES = {"_patch_meta.json", "SYNC_MANIFEST.json", "_deleted.json"}
 
-# 1104 23:3x 起补丁前缀统一为「脱敏工具_」；恢复工具保留旧前缀兼容，
+# 1104→1110 补丁前缀历经「不动脱敏_」→「不动脱敏_」→「不动脱敏_」（恢复工具保留全部旧前缀兼容），
 # 便于用尚未改名的历史归档副本做自检，不影响正常发布口径。
-PATCH_PREFIXES = ("脱敏工具_补丁_v1.0.", "执法案卷脱敏工具_补丁_v1.0.")
+PATCH_PREFIXES = ("脱敏工具_补丁_v1.0.", "执法案卷脱敏工具_补丁_v1.0.", "不动脱敏_补丁_v1.0.")
 
 
 def sha_bytes(data: bytes) -> str:

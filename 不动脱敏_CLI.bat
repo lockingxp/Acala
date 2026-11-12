@@ -20,19 +20,19 @@ if "!TARGET!"=="" (
 echo 正在脱敏：!TARGET!
 echo ------------------------------------------------------------
 
-rem r85：优先用 CLI 版 exe（执法案卷脱敏工具_CLI.exe）。
+rem r85：优先用 CLI 版 exe（不动脱敏_CLI.exe）。
 rem 主 exe 是无黑窗的 GUI 版（console=False），命令行输出会被静默丢弃，
 rem 这里必须优先找 CLI 版，否则用户看不到任何进度与结果提示。
-if exist "执法案卷脱敏工具_CLI.exe" (
-    "执法案卷脱敏工具_CLI.exe" redact -i "!TARGET!"
-) else if exist "dist\执法案卷脱敏工具\执法案卷脱敏工具_CLI.exe" (
-    "dist\执法案卷脱敏工具\执法案卷脱敏工具_CLI.exe" redact -i "!TARGET!"
-) else if exist "dist\执法案卷脱敏工具\执法案卷脱敏工具.exe" (
-    "dist\执法案卷脱敏工具\执法案卷脱敏工具.exe" redact -i "!TARGET!"
-) else if exist "dist\执法案卷脱敏工具.exe" (
-    "dist\执法案卷脱敏工具.exe" redact -i "!TARGET!"
-) else if exist "执法案卷脱敏工具.exe" (
-    "执法案卷脱敏工具.exe" redact -i "!TARGET!"
+if exist "不动脱敏_CLI.exe" (
+    "不动脱敏_CLI.exe" redact -i "!TARGET!"
+) else if exist "dist\不动脱敏\不动脱敏_CLI.exe" (
+    "dist\不动脱敏\不动脱敏_CLI.exe" redact -i "!TARGET!"
+) else if exist "dist\不动脱敏\不动脱敏.exe" (
+    "dist\不动脱敏\不动脱敏.exe" redact -i "!TARGET!"
+) else if exist "dist\不动脱敏.exe" (
+    "dist\不动脱敏.exe" redact -i "!TARGET!"
+) else if exist "不动脱敏.exe" (
+    "不动脱敏.exe" redact -i "!TARGET!"
 ) else (
     echo 未找到打包好的 exe，改用源码方式运行（需要本机装了 Python）
     python main.py redact -i "!TARGET!"

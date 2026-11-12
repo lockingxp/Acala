@@ -21,7 +21,7 @@
 
 补丁包结构
 ----------
-    脱敏工具_补丁_v1.0.<修订号>-YYYYMMDD.zip
+    不动脱敏_补丁_v1.0.<修订号>-YYYYMMDD.zip
         应用补丁.bat              ← 双击即用（自动找同级安装目录并覆盖）
         更新说明.txt
         app\\redact\\*.py          ← 变更的源码文件
@@ -46,9 +46,9 @@ BASELINE_META = os.path.join(BASELINE_DIR, "_baseline.json")
 DIST = os.path.join(ROOT, "dist")
 DATE = datetime.date.today().strftime("%Y%m%d")
 
-# 用户 1104 23:3x 命名规则：补丁文件名前缀由「执法案卷脱敏工具_」改为「脱敏工具_」。
+# 用户 1104→1110 命名规则：补丁文件名前缀历经「不动脱敏_」→「不动脱敏_」→「不动脱敏_」。
 # 只改补丁包名，主程序 exe / 源码包 / 目录版包名保持原产品名不变。
-PATCH_STEM = "脱敏工具_补丁_v"
+PATCH_STEM = "不动脱敏_补丁_v"
 
 
 # ---------------------------------------------------------------- 工具
@@ -156,8 +156,8 @@ APPLY_BAT = """@echo off
 chcp 65001 >nul
 setlocal
 REM ============================================================
-REM  执法案卷脱敏工具 —— 补丁应用脚本
-REM  用法：把本补丁包解压到安装目录（含 执法案卷脱敏工具.exe 的目录），
+REM  不动脱敏 —— 补丁应用脚本
+REM  用法：把本补丁包解压到安装目录（含 不动脱敏.exe 的目录），
 REM        然后双击本文件。或直接把本补丁包拖到该目录下再运行本文件。
 REM ============================================================
 
@@ -165,24 +165,24 @@ set "PATCH_DIR=%~dp0"
 
 REM 自动定位安装目录（exe 所在目录）
 set "TARGET="
-if exist "%PATCH_DIR%执法案卷脱敏工具.exe" (
+if exist "%PATCH_DIR%不动脱敏.exe" (
     set "TARGET=%PATCH_DIR%"
 ) else (
     REM 往上找两级
-    if exist "%PATCH_DIR%..\\执法案卷脱敏工具.exe" (
+    if exist "%PATCH_DIR%..\\不动脱敏.exe" (
         set "TARGET=%PATCH_DIR%..\\"
     ) else (
-        if exist "%PATCH_DIR%..\\..\\执法案卷脱敏工具.exe" (
+        if exist "%PATCH_DIR%..\\..\\不动脱敏.exe" (
             set "TARGET=%PATCH_DIR%..\\..\\"
         )
     )
 )
 
 if "%TARGET%"=="" (
-    echo [错误] 附近找不到「执法案卷脱敏工具.exe」。
+    echo [错误] 附近找不到「不动脱敏.exe」。
     echo.
     echo 请把补丁包里的 app 文件夹和本文件一起复制到安装目录，
-    echo 即：包含「执法案卷脱敏工具.exe」的那个文件夹，然后再运行本文件。
+    echo 即：包含「不动脱敏.exe」的那个文件夹，然后再运行本文件。
     echo.
     pause
     exit /b 1
@@ -200,22 +200,22 @@ if exist "%PATCH_DIR%app" (
 )
 
 echo.
-echo [完成] 补丁已应用，直接运行「执法案卷脱敏工具.exe」即可。
+echo [完成] 补丁已应用，直接运行「不动脱敏.exe」即可。
 echo.
 pause
 """
 
-README_TXT = """执法案卷脱敏工具 —— 更新补丁
+README_TXT = """不动脱敏 —— 更新补丁
 ================================
 
 使用方法
 --------
 1. 把本补丁包解压，得到一个文件夹。
 2. 把里面的 app 文件夹 + 「应用补丁.bat」复制到你的安装目录
-   （即包含「执法案卷脱敏工具.exe」的那个文件夹）。
+   （即包含「不动脱敏.exe」的那个文件夹）。
    —— 也可以直接把整个补丁包解压到安装目录里。
 3. 双击「应用补丁.bat」，提示「补丁已应用」即完成。
-4. 重新运行「执法案卷脱敏工具.exe」。
+4. 重新运行「不动脱敏.exe」。
 
 说明
 ----
@@ -369,7 +369,7 @@ def make_patch() -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="生成/维护执法案卷脱敏工具的更新补丁")
+    ap = argparse.ArgumentParser(description="生成/维护不动脱敏的更新补丁")
     ap.add_argument("--baseline", action="store_true",
                     help="把当前源码设为补丁基线（发布全量包后执行）")
     ap.add_argument("--refresh-about", action="store_true",

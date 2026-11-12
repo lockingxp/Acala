@@ -1,9 +1,9 @@
-# 执法案卷脱敏工具
+# 不动脱敏
 
-农业 / 行政执法案卷（立案审批表、询问笔录、现场检查笔录、处罚决定书、合同、合作社资料等）的**批量脱敏工具**。
+农业 / 行政执法案卷（立案审批表、询问笔录、现场检查笔录、处罚决定书、合同、合作社资料等）的**批量不动脱敏**。
 支持 **CLI / 桌面 GUI / 浏览器网页** 三种入口，默认**完全离线可用**，不依赖 LibreOffice、Word、WPS 等外部软件。
 
-> 自研内核（PDF 真清洗、纯二进制 `.doc/.wps` 处理、加密映射表、双策略、执法证号尾位锁死），并吸收多款开源脱敏工具被反复验证的有效做法（校验位合法假名、三层识别、跨文件一致、加密映射、人工复核），含 thulac / ONNX BERT 双模型 NER（可选增强）与浏览器拖放网页界面。
+> 自研内核（PDF 真清洗、纯二进制 `.doc/.wps` 处理、加密映射表、双策略、执法证号尾位锁死），并吸收多款开源不动脱敏被反复验证的有效做法（校验位合法假名、三层识别、跨文件一致、加密映射、人工复核），含 thulac / ONNX BERT 双模型 NER（可选增强）与浏览器拖放网页界面。
 > 详见文末「吸收的开源方案」与 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ---
@@ -76,17 +76,17 @@
 
 ### 方案 A：免 Python / 免 pip（推荐给最终使用人）
 
-在一台**已装 Python** 的机器上跑一次 `build.bat`，产出目录版 `dist\执法案卷脱敏工具\`
+在一台**已装 Python** 的机器上跑一次 `build.bat`，产出目录版 `dist\不动脱敏\`
 （内含 exe、全部依赖、三个 NER 模型）。把**整个文件夹**拷到目标机器即可，
 目标机**不需要任何环境、不需要联网下载任何模型**。
 
 ```
-dist\执法案卷脱敏工具\
-├─ 执法案卷脱敏工具.exe      薄启动器
+dist\不动脱敏\
+├─ 不动脱敏.exe      薄启动器
 ├─ app\redact\*.py          业务源码（更新补丁覆盖这里）
 ├─ models\cluener_onnx\     ONNX BERT NER 模型（397MB）
 ├─ _internal\               第三方依赖 + thulac 模型（486MB）+ VC++ 运行库
-└─ 脱敏工具_GUI.bat / 脱敏工具_CLI.bat
+└─ 不动脱敏_GUI.bat / 不动脱敏_CLI.bat
 ```
 
 > **为什么是目录而不是单个 exe**：单文件模式会把几百 MB 的模型全部压进一个 exe，
@@ -116,19 +116,19 @@ python selftest.py         # 原有 63 项自检（PDF 真清洗、doc 二进制
 
 | 入口 | 启动方式 | 适用场景 |
 |---|---|---|
-| 桌面 GUI | 双击 `脱敏工具_GUI.bat` 或 `python main.py gui` | 日常批量、可视化、拖放 |
-| 命令行 | `脱敏工具_CLI.bat redact -i ...` 或 `python main.py redact -i ...` | 脚本化、定时任务、服务器 |
+| 桌面 GUI | 双击 `不动脱敏_GUI.bat` 或 `python main.py gui` | 日常批量、可视化、拖放 |
+| 命令行 | `不动脱敏_CLI.bat redact -i ...` 或 `python main.py redact -i ...` | 脚本化、定时任务、服务器 |
 | 网页 | `python main.py web`（浏览器访问 `http://127.0.0.1:8723/`） | 临时拖放、无界面服务器、内网共享 |
 
 ### 3.1 桌面 GUI
 
-双击 `脱敏工具_GUI.bat`，或直接把**文件/文件夹拖到 bat 上**。
+双击 `不动脱敏_GUI.bat`，或直接把**文件/文件夹拖到 bat 上**。
 支持拖放添加、策略选择、实体类型勾选（全类型复选框）、OCR/NER 开关、跳过图片/PDF 开关、进度与逐页 PDF 进度、按映射表还原，以及**审计标签页**（脱敏后自查，见「七、脱敏后审计」）。
 
 ### 3.2 命令行
 
 ```bash
-脱敏工具_CLI.bat redact -i "D:\案卷\2026张三案"
+不动脱敏_CLI.bat redact -i "D:\案卷\2026张三案"
 # 或
 python main.py redact -i "D:\案卷\2026张三案" --strategy pseudonym --pdf-mode clean
 ```
@@ -382,7 +382,7 @@ desensitizer/
 ├── tests/                 断言式测试（核心引擎 / docx / PDF 还原 / 低置信度复核 / 网页 / thulac 回退）
 ├── selftest.py            原有 63 项自检
 ├── build.bat / redact.spec     PyInstaller 单文件 exe
-├── 脱敏工具_GUI.bat / 脱敏工具_CLI.bat
+├── 不动脱敏_GUI.bat / 不动脱敏_CLI.bat
 └── pack_src.py            生成不含依赖的最小源码包
 ```
 

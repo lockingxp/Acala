@@ -1,6 +1,6 @@
 """
-执法案卷脱敏审计 —— "脱敏是否干净" 的自动化核验（r77：把 tests/leak_check.py
-升格为 `redact/audit.py`，成为脱敏工具的“一等公民”）。
+不动脱敏审计 —— "脱敏是否干净" 的自动化核验（r77：把 tests/leak_check.py
+升格为 `redact/audit.py`，成为不动脱敏的“一等公民”）。
 
 审计两重门：
   1）原文残留扫描：载入脱敏映射表（*.map）里记录的全部「原文敏感串」，
@@ -88,7 +88,7 @@ class AuditHit:
 class AuditReport:
     """一次审计的结论。"""
 
-    def __init__(self, title: str = "执法案卷脱敏审计报告",
+    def __init__(self, title: str = "不动脱敏审计报告",
                  created: str = ""):
         self.title = title
         self.created = created
@@ -128,7 +128,7 @@ class AuditReport:
 
         lines: List[str] = []
         lines.append("=" * 60)
-        lines.append(self.title or "执法案卷脱敏审计报告")
+        lines.append(self.title or "不动脱敏审计报告")
         lines.append("=" * 60)
         verdict = "通过（无 true leak）" if self.passed else "未通过（发现 true leak）"
         lines.append(f"审计结论：{verdict}")
@@ -342,7 +342,7 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
     :param log: 回调日志
     """
     created = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(_time.time()))
-    report = AuditReport(title="执法案卷脱敏审计报告", created=created)
+    report = AuditReport(title="不动脱敏审计报告", created=created)
     report._start = _time.time()
     report.roots.append(output_root)
     if log:
@@ -473,7 +473,7 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="audit",
-        description="执法案卷脱敏审计：核验原文敏感串是否残留于脱敏输出中",
+        description="不动脱敏审计：核验原文敏感串是否残留于脱敏输出中",
     )
     p.add_argument("-i", "--input", required=True,
                    help="脱敏输出所在的根目录（含 *_脱敏 文件 + 脱敏映射表.map）")
@@ -487,7 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="文本报告输出路径")
     p.add_argument("--json-out", default="",
                    help="JSON 报告输出路径")
-    p.add_argument("--title", default="执法案卷脱敏审计报告",
+    p.add_argument("--title", default="不动脱敏审计报告",
                    help="报告标题")
     return p
 

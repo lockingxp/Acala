@@ -48,7 +48,17 @@ _TEXT_ANNOT_SUBTYPES = frozenset({"/FreeText", "/Text", "/Stamp", "/Comment"})
 
 @dataclass(frozen=True)
 class ResidualScanResult:
-    """一次 PDF 结构残留扫描的结论（只读，零原文内容）。"""
+    """一次 PDF 结构残留扫描的结论（只读，零原文内容）。
+
+    r161 新增 7 个深层取证计数。判定口径刻意分两层：
+      * **风险项**（升级 warn）：AcroForm 带值字段 / JavaScript 动作 / OCG 图层
+        ——这三类是 Adobe Sanitize、WPS 隐写排查明确要清掉的隐藏载体；
+      * **背景项**（只记数、不判残留）：嵌套 Form XObject / ToUnicode /
+        子集字体 / MissingWidth——它们是正常排版产物（几乎每份中文 PDF 都有），
+        若一律判残留会制造全线误报；但记录下来才能证明「深层结构确已遍历」，
+        并给人工复核提供字体频次泄漏面的线索。
+    所有计数都只统计「存在与否 / 个数」，绝不读取或返回任何原始内容。
+    """
 
     status: str = "clean"            # clean | warn | error | skipped
     info_fields: tuple = ()          # 非空的可能泄漏 Info 字段名（去斜杠）
@@ -57,13 +67,36 @@ class ResidualScanResult:
     embedded_file_count: int = 0
     incremental_sections: int = 0    # %%EOF 段数（>=2 表示增量更新）
     note: str = ""
+    # ---- r161 深层取证券计数（零原文）----
+    acroform_fields: int = 0         # AcroForm 中带 /V 或 /DV 的字段数（风险项）
+    javascript_actions: int = 0      # /JavaScript 与 /OpenAction / 页面 /AA（风险项）
+    ocg_layers: int = 0              # /OCProperties /OCGs 可选内容图层（风险项）
+    nested_form_xobjects: int = 0    # 嵌套 Form XObject 数（背景项）
+    tounicode_fonts: int = 0         # 带 /ToUnicode 的字体数（背景项）
+    subset_fonts: int = 0            # 子集字体（BaseFont 含 + 前缀）数（背景项）
+    missing_width_fonts: int = 0     # 带 /MissingWidth 的字体数（背景项）
 
     @property
     def has_residual(self) -> bool:
-        """是否检出任何结构级残留（error 也视为需关注）。"""
+        """是否检出任何结构级残留（error 也视为需关注）。
+
+        注意：字体子集 / ToUnicode / Form XObject 属正常排版产物，不在此判定，
+        只进 deep_summary() 供人工复核参考。
+        """
         return bool(self.info_fields) or self.xmp_present \
             or self.annotation_count > 0 or self.embedded_file_count > 0 \
-            or self.incremental_sections >= 2 or self.status == "error"
+            or self.incremental_sections >= 2 \
+            or self.acroform_fields > 0 or self.javascript_actions > 0 \
+            or self.ocg_layers > 0 or self.status == "error"
+
+    def deep_summary(self) -> str:
+        """r161 深层取证覆盖度（只计数与固定标识，零原文）。"""
+        return (
+            f"深层取证：AcroForm字段{self.acroform_fields} / 动作{self.javascript_actions}"
+            f" / OCG图层{self.ocg_layers} / FormXObject{self.nested_form_xobjects}"
+            f" / ToUnicode字体{self.tounicode_fonts} / 子集字体{self.subset_fonts}"
+            f" / MissingWidth字体{self.missing_width_fonts}"
+        )
 
     def summary(self) -> str:
         """不含任何原文的人读摘要，用于报告 / 备注。"""
@@ -71,8 +104,9 @@ class ResidualScanResult:
             return f"结构残留自检：skipped（{self.note or '关闭'}）"
         if self.status == "error":
             return f"结构残留自检：error（{self.note or '解析失败'}）"
+        tail = "；" + self.deep_summary()
         if not self.has_residual:
-            return "结构残留自检：clean（无元数据/注释/嵌入文件/增量更新）"
+            return "结构残留自检：clean（无元数据/注释/嵌入文件/增量更新/表单值/脚本/图层）" + tail
         parts: list[str] = []
         if self.info_fields:
             parts.append("元数据:" + ",".join(self.info_fields))
@@ -84,7 +118,13 @@ class ResidualScanResult:
             parts.append(f"嵌入文件{self.embedded_file_count}")
         if self.incremental_sections >= 2:
             parts.append(f"增量更新{self.incremental_sections}段")
-        return "结构残留自检：warn（" + "；".join(parts) + "）"
+        if self.acroform_fields:
+            parts.append(f"表单值{self.acroform_fields}项")
+        if self.javascript_actions:
+            parts.append(f"脚本动作{self.javascript_actions}项")
+        if self.ocg_layers:
+            parts.append(f"OCG图层{self.ocg_layers}")
+        return "结构残留自检：warn（" + "；".join(parts) + "）" + tail
 
 
 def _leak_prone_info_fields(metadata) -> tuple:
@@ -151,6 +191,122 @@ def _count_incremental_updates(raw: bytes) -> int:
     return raw.count(b"%%EOF")
 
 
+def _deref(obj):
+    """pypdf 间接对象安全解引用；任何异常一律返回 None（fail-soft）。"""
+    try:
+        return obj.get_object()
+    except Exception:
+        return None
+
+
+def _scan_deep_structures(reader, raw: bytes) -> dict:
+    """r161：深层结构只读遍历，只返回计数（零原文、零新增依赖）。
+
+    遍历 AcroForm 带值字段 / JavaScript 与动作 / OCG 图层 / 嵌套 Form XObject /
+    ToUnicode / 子集字体 / MissingWidth。每个子检测独立 fail-soft，任何一处
+    pypdf API 差异都不会影响 r156 既有五类结论；解析不到时用原始字节令牌兜底。
+    """
+    out = {
+        "acroform_fields": 0, "javascript_actions": 0, "ocg_layers": 0,
+        "nested_form_xobjects": 0, "tounicode_fonts": 0,
+        "subset_fonts": 0, "missing_width_fonts": 0,
+    }
+    try:
+        root = _deref(reader.trailer.get("/Root"))
+    except Exception:
+        root = None
+
+    # 1) AcroForm：只数「带值」的字段，绝不读 /V /DV 的内容。
+    try:
+        acro = _deref(root.get("/AcroForm")) if root is not None else None
+        fields = _deref(acro.get("/Fields")) if acro is not None else None
+        if fields:
+            for item in fields:
+                fo = _deref(item)
+                if fo is None:
+                    continue
+                if fo.get("/V") is not None or fo.get("/DV") is not None:
+                    out["acroform_fields"] += 1
+    except Exception:
+        pass
+
+    # 2) JavaScript / 动作：/Names /JavaScript、/OpenAction、页面 /AA。
+    try:
+        names = _deref(root.get("/Names")) if root is not None else None
+        js = _deref(names.get("/JavaScript")) if names is not None else None
+        if js is not None:
+            arr = _deref(js.get("/Names")) if hasattr(js, "get") else None
+            out["javascript_actions"] += max(1, len(arr) // 2) \
+                if arr is not None and hasattr(arr, "__len__") else 1
+        oa = _deref(root.get("/OpenAction")) if root is not None else None
+        if oa is not None and hasattr(oa, "get") and oa.get("/JS") is not None:
+            out["javascript_actions"] += 1
+        for page in reader.pages:
+            if _deref(page.get("/AA")):
+                out["javascript_actions"] += 1
+    except Exception:
+        pass
+    # 原始字节令牌兜底（比 /JS 更具体，避免正文误报）。
+    if out["javascript_actions"] == 0 and b"/JavaScript" in raw:
+        out["javascript_actions"] = 1
+
+    # 3) OCG 可选内容图层。
+    try:
+        ocp = _deref(root.get("/OCProperties")) if root is not None else None
+        ocgs = _deref(ocp.get("/OCGs")) if ocp is not None else None
+        if ocgs is not None and hasattr(ocgs, "__len__"):
+            out["ocg_layers"] = len(ocgs)
+    except Exception:
+        pass
+
+    # 4) 嵌套 Form XObject + 5) 字体线索：按页递归，深度受限且去重防环。
+    seen_fonts: set = set()
+    seen_xobjs: set = set()
+
+    def walk(res, depth: int) -> None:
+        if res is None or depth > 3:
+            return
+        res = _deref(res)
+        if res is None or not hasattr(res, "get"):
+            return
+        xobjs = _deref(res.get("/XObject"))
+        if xobjs is not None and hasattr(xobjs, "items"):
+            for _key, val in xobjs.items():
+                obj = _deref(val)
+                if obj is None or str(obj.get("/Subtype")) != "/Form":
+                    continue
+                ident = id(obj)
+                if ident in seen_xobjs:
+                    continue
+                seen_xobjs.add(ident)
+                out["nested_form_xobjects"] += 1
+                walk(obj.get("/Resources"), depth + 1)
+        fonts = _deref(res.get("/Font"))
+        if fonts is not None and hasattr(fonts, "items"):
+            for _key, val in fonts.items():
+                obj = _deref(val)
+                if obj is None:
+                    continue
+                ident = id(obj)
+                if ident in seen_fonts:
+                    continue
+                seen_fonts.add(ident)
+                if obj.get("/ToUnicode") is not None:
+                    out["tounicode_fonts"] += 1
+                base = obj.get("/BaseFont")
+                if base is not None and "+" in str(base):
+                    out["subset_fonts"] += 1
+                if obj.get("/MissingWidth") is not None:
+                    out["missing_width_fonts"] += 1
+
+    try:
+        for page in reader.pages:
+            walk(page.get("/Resources"), 0)
+    except Exception:
+        pass
+    return out
+
+
 def scan_pdf_residual(path: str, cfg=None) -> ResidualScanResult:
     """对写盘后的 PDF 产物做结构级残留只读扫描。
 
@@ -175,11 +331,17 @@ def scan_pdf_residual(path: str, cfg=None) -> ResidualScanResult:
     xmp_present = _raw_has_xmp(raw)
     incremental = _count_incremental_updates(raw)
 
+    # r161 深层计数默认值：PDF 解析失败走 error 短路，不填深层计数。
+    deep = {k: 0 for k in (
+        "acroform_fields", "javascript_actions", "ocg_layers",
+        "nested_form_xobjects", "tounicode_fonts", "subset_fonts",
+        "missing_width_fonts")}
     try:
         with PdfReader(path) as reader:
             info_fields = _leak_prone_info_fields(reader.metadata)
             annotation_count = _count_text_annotations(reader)
             embedded_file_count = _count_embedded_files(reader, raw)
+            deep = _scan_deep_structures(reader, raw)
     except Exception as exc:
         # 解析失败的 PDF 不假装干净：明确标 error，交给上游写进报告。
         return ResidualScanResult(
@@ -187,23 +349,17 @@ def scan_pdf_residual(path: str, cfg=None) -> ResidualScanResult:
             incremental_sections=incremental,
             note=f"PDF 结构解析失败：{type(exc).__name__}")
 
-    result = ResidualScanResult(
-        status="clean",
+    common = dict(
         info_fields=info_fields,
         xmp_present=xmp_present,
         annotation_count=annotation_count,
         embedded_file_count=embedded_file_count,
         incremental_sections=incremental,
+        **deep,
     )
+    result = ResidualScanResult(status="clean", **common)
     # 检出任一结构残留即升级为 warn（error 已在上方短路）；不改动文件，
     # 仅是「取证层面存在可进一步核查的结构」的提示，不阻断交付。
     if result.has_residual:
-        result = ResidualScanResult(
-            status="warn",
-            info_fields=info_fields,
-            xmp_present=xmp_present,
-            annotation_count=annotation_count,
-            embedded_file_count=embedded_file_count,
-            incremental_sections=incremental,
-        )
+        result = ResidualScanResult(status="warn", **common)
     return result

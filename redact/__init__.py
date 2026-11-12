@@ -1,11 +1,11 @@
-"""执法案卷脱敏工具包。"""
+"""不动脱敏包。"""
 
 from __future__ import annotations
 
 import importlib.util
 import sys
 
-__version__ = "1.0.87-20261110"
+__version__ = "1.0.93-20261111"
 
 
 def _preload_qt_before_onnxruntime() -> None:

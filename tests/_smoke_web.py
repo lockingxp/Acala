@@ -30,7 +30,7 @@ def main():
     # 1) 页面
     with urllib.request.urlopen(URL + "/", timeout=10) as r:
         page = r.read().decode("utf-8")
-    assert "执法案卷脱敏工具" in page, "页面标题缺失"
+    assert "不动脱敏" in page, "页面标题缺失"
     assert r.status == 200
     print("[OK] GET / 返回页面")
 

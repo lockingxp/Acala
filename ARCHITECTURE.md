@@ -47,7 +47,7 @@ desensitizer/
 │   └── run.py             断言式测试（核心引擎 / docx 端到端 / 网页纯函数 / thulac 回退）
 ├── selftest.py            原有 63 项自检
 ├── build.bat / redact.spec     PyInstaller 单文件 exe
-├── 脱敏工具_GUI.bat / 脱敏工具_CLI.bat
+├── 不动脱敏_GUI.bat / 不动脱敏_CLI.bat
 └── pack_src.py            生成不含依赖的最小源码包
 ```
 

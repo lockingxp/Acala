@@ -511,7 +511,7 @@ def main() -> int:
     os.makedirs(WORK, exist_ok=True)
 
     print("=" * 60)
-    print("执法案卷脱敏工具 —— 自检")
+    print("不动脱敏 —— 自检")
     print("=" * 60)
 
     for fn in (

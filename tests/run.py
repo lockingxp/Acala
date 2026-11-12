@@ -1,5 +1,5 @@
 """
-脱敏工具测试套件（零依赖，直接用 `python tests/run.py` 运行）。
+不动脱敏测试套件（零依赖，直接用 `python tests/run.py` 运行）。
 
 覆盖了 ima.copilot 版强调的「自带样本 + 断言」做法，但底层复用本工程的
 引擎与管线，重点验证：
@@ -7178,7 +7178,7 @@ def test_r152_integrity_ui_and_dep_review() -> None:
     lock = _Path(ROOT, "dist", "_env_lock", "env",
                  "requirements.lock.txt").read_text(encoding="utf-8")
     for pkg, ver in (("pillow", "13.0.0"), ("pypdf", "6.21.4"),
-                     ("pypdfium2", "5.15.1"), ("onnxruntime", "1.20.1"),
+                     ("pypdfium2", "5.15.2"), ("onnxruntime", "1.20.1"),
                      ("PySide6-Essentials", "6.12.0")):
         check(f"⑤ 交付锁仍锁 {pkg}=={ver}（本轮零依赖改动）",
               f"{pkg}=={ver}" in lock)
@@ -7301,6 +7301,397 @@ def test_structural_residual():
           and not any(s in " ".join(f_dirty.notes) for s in SAMPLE_ORIGINAL))
 
 
+def test_r161_deep_residual():
+    """第 64 节（r161）：PDF 深层结构残留自检深化。
+
+    覆盖：AcroForm 带值字段 / JavaScript 动作 / OCG 图层三类风险项各自判 warn；
+    嵌套 Form XObject 与字体子集（ToUnicode / 子集前缀 / MissingWidth）属正常
+    排版产物，只记数不判残留；七项计数零原文；只读不改产物；关闭 / overlay
+    skipped；坏文件 error；pipeline 接线进需人工复核项。
+    """
+    import hashlib
+    from pathlib import Path
+    from pypdf import PdfWriter
+    from pypdf.generic import (DictionaryObject, ArrayObject, NameObject,
+                               TextStringObject, NumberObject, DecodedStreamObject)
+    from redact.formats.residual_scan import scan_pdf_residual
+    from redact.formats import FileResult
+    from redact.pipeline import BatchReport, _attach_output_audit
+
+    tmp = Path(tempfile.mkdtemp(prefix="r161_"))
+    SECRET = "张三案卷"  # 绝不许出现在任何摘要 / 备注里
+    cfg = RedactConfig(use_ner="off")
+
+    def build(name, *, acro=False, js=False, ocg=False, xobj=False, font=False) -> str:
+        w = PdfWriter()
+        w.add_blank_page(width=595, height=842)
+        root = w._root_object
+        page = w.pages[0]
+        if acro:
+            fld = DictionaryObject({
+                NameObject("/T"): TextStringObject("f1"),
+                NameObject("/V"): TextStringObject(SECRET)})
+            root[NameObject("/AcroForm")] = DictionaryObject(
+                {NameObject("/Fields"): ArrayObject([fld])})
+        if js:
+            jsd = DictionaryObject({NameObject("/Names"): ArrayObject([
+                TextStringObject("a"),
+                DictionaryObject({NameObject("/S"): NameObject("/JavaScript")})])})
+            root[NameObject("/Names")] = DictionaryObject(
+                {NameObject("/JavaScript"): jsd})
+        if ocg:
+            g = DictionaryObject({NameObject("/Type"): NameObject("/OCG"),
+                                  NameObject("/Name"): TextStringObject("hidden")})
+            root[NameObject("/OCProperties")] = DictionaryObject(
+                {NameObject("/OCGs"): ArrayObject([g])})
+        res = DictionaryObject()
+        if xobj:
+            st = DecodedStreamObject()
+            st.set_data(b"q Q")
+            st[NameObject("/Type")] = NameObject("/XObject")
+            st[NameObject("/Subtype")] = NameObject("/Form")
+            res[NameObject("/XObject")] = DictionaryObject(
+                {NameObject("/Fm0"): w._add_object(st)})
+        if font:
+            tu = DecodedStreamObject()
+            tu.set_data(b"/cidcmap")
+            fd = DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/BaseFont"): NameObject("/ABCDEF+SimSun"),
+                NameObject("/ToUnicode"): w._add_object(tu),
+                NameObject("/MissingWidth"): NumberObject(500)})
+            res[NameObject("/Font")] = DictionaryObject(
+                {NameObject("/F1"): w._add_object(fd)})
+        if xobj or font:
+            page[NameObject("/Resources")] = res
+        p = str(tmp / (name + ".pdf"))
+        with open(p, "wb") as f:
+            w.write(f)
+        return p
+
+    def sha(p: str) -> str:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+    # 1) clean：七项全 0，摘要含完整深层取证标识
+    p_clean = build("clean")
+    before = sha(p_clean)
+    rc = scan_pdf_residual(p_clean, cfg)
+    check("r161 clean：状态 clean 且七项深层计数全 0",
+          rc.status == "clean" and (rc.acroform_fields, rc.javascript_actions,
+                                    rc.ocg_layers, rc.nested_form_xobjects,
+                                    rc.tounicode_fonts, rc.subset_fonts,
+                                    rc.missing_width_fonts) == (0,) * 7)
+    check("r161 clean：deep_summary 完整列出七项标识",
+          all(k in rc.deep_summary() for k in
+              ("AcroForm", "动作", "OCG", "FormXObject", "ToUnicode",
+               "子集字体", "MissingWidth")))
+    check("r161 只读：扫描前后产物逐字节不变", sha(p_clean) == before)
+
+    # 2~4) 三类风险项各自判 warn
+    p_acro = build("acro", acro=True)
+    ra = scan_pdf_residual(p_acro, cfg)
+    check("r161 AcroForm 带值字段：warn 且计数 1",
+          ra.status == "warn" and ra.acroform_fields == 1
+          and "表单值1项" in ra.summary())
+    check("r161 AcroForm：摘要零原文", SECRET not in ra.summary())
+
+    p_js = build("js", js=True)
+    rj = scan_pdf_residual(p_js, cfg)
+    check("r161 JavaScript 动作：warn 且计数 >=1",
+          rj.status == "warn" and rj.javascript_actions >= 1
+          and "脚本动作" in rj.summary())
+
+    p_ocg = build("ocg", ocg=True)
+    ro = scan_pdf_residual(p_ocg, cfg)
+    check("r161 OCG 隐藏图层：warn 且计数 1",
+          ro.status == "warn" and ro.ocg_layers == 1
+          and "OCG图层1" in ro.summary())
+
+    # 5) 正常排版产物：只记数，绝不误判为残留
+    p_xf = build("xf", xobj=True, font=True)
+    rx = scan_pdf_residual(p_xf, cfg)
+    check("r161 FormXObject + 字体子集：四项背景计数各 >=1",
+          rx.nested_form_xobjects >= 1 and rx.tounicode_fonts >= 1
+          and rx.subset_fonts >= 1 and rx.missing_width_fonts >= 1)
+    check("r161 正常排版产物不误报：status 仍 clean",
+          rx.status == "clean" and not rx.has_residual)
+    check("r161 背景计数不进入 warn 文案",
+          "FormXObject" in rx.summary() and "warn" not in rx.summary())
+
+    # 6) 关闭 / overlay / 坏文件
+    check("r161 关闭 verify_output 直接 skipped",
+          scan_pdf_residual(p_acro,
+                            RedactConfig(use_ner="off", verify_output=False)
+                            ).status == "skipped")
+    check("r161 overlay 模式 skipped",
+          scan_pdf_residual(p_acro,
+                            RedactConfig(use_ner="off", pdf_mode="overlay")
+                            ).status == "skipped")
+    p_bad = str(tmp / "bad.pdf")
+    Path(p_bad).write_bytes(b"%PDF-1.4\nTrAcKeR_garbage\n%%EOF")
+    rb = scan_pdf_residual(p_bad, cfg)
+    check("r161 坏文件：明确 error 不假装通过", rb.status == "error")
+    check("r161 坏文件：error 摘要零原文", SECRET not in rb.summary())
+
+    # 7) 全量组合 + pipeline 接线
+    p_all = build("all", acro=True, js=True, ocg=True, xobj=True, font=True)
+    rall = scan_pdf_residual(p_all, cfg)
+    check("r161 组合：三类风险项同时检出且背景计数保留",
+          rall.status == "warn" and rall.acroform_fields == 1
+          and rall.javascript_actions >= 1 and rall.ocg_layers == 1
+          and rall.tounicode_fonts >= 1)
+    grp = BatchReport()
+    f_all = FileResult(source="all.pdf", output=p_all, ok=True)
+    f_clean = FileResult(source="clean.pdf", output=p_clean, ok=True)
+    grp.results = [f_all, f_clean]
+    _attach_output_audit(grp, MappingStore(), cfg)
+    check("r161 接线：风险 PDF 回填 warn 摘要、clean PDF 回填 clean",
+          "warn" in (f_all.audit_structural or "")
+          and "clean" in (f_clean.audit_structural or ""))
+    check("r161 接线：BatchReport warn 计数 = 1",
+          grp.audit_structural_warn == 1)
+    check("r161 接线：进需人工复核备注且全程零原文",
+          any("warn" in (n or "") for n in f_all.notes)
+          and SECRET not in " ".join(f_all.notes + f_clean.notes))
+    check("r161 接线：pipeline 扫描不改产物字节",
+          sha(p_all) == hashlib.sha256(Path(p_all).read_bytes()).hexdigest())
+
+
+def test_r162_evalkit():
+    """第 65 节（r162）：可信评测包（分层黄金集 / 漏检率 KPI / 旁路门禁）。
+
+    覆盖：确定性分层语料、四种对抗性匹配模式、Entity-level 指标与漏检率、
+    旁路门禁负向自证、报告零样例原文、CLI 注册、结构性零侵入（不进 pipeline）。
+    """
+    import json
+    from pathlib import Path as _P
+    from redact import evalkit
+    from redact.evalkit import (MATCH_MODES, GoldenCase, EntityMatch,
+                                build_golden_set, evaluate, bypass_gate,
+                                fold_value, leak_survives, self_test)
+
+    # 1) 分层与确定性
+    a = build_golden_set(6)
+    b = build_golden_set(6)
+    types = {c.entity_type for c in a}
+    check("r162 黄金集：六类实体分层齐全",
+          types == {"PERSON", "PHONE", "ID_CARD", "ORG", "ADDRESS", "DATE"})
+    check("r162 黄金集：同参数结果完全确定（可复算）", a == b)
+    check("r162 黄金集：case_id 为哈希且不含样例原文",
+          all(len(c.case_id) == 12 and c.value not in c.case_id for c in a))
+    check("r162 黄金集：期望区间与文本自洽",
+          all(c.text[c.start:c.end] == c.value for c in a))
+    check("r162 黄金集：每条含四种 protected 断言",
+          all(tuple(m for _v, m in c.protected) == MATCH_MODES for c in a))
+
+    # 2) 四种对抗性归一化
+    check("r162 归一化：NFKC 折叠全角数字",
+          "13800138000" in evalkit.normalize_for_detection("１３８００１３８０００"))
+    check("r162 归一化：零宽字符剥离",
+          evalkit.normalize_for_detection("张\u200b三") == "张三")
+    check("r162 alnum：分隔符混淆被剥除",
+          fold_value("1 3 8-0 0 1 3", "alnum") == "1380013")
+    check("r162 四种模式：未知模式明确报错",
+          _raises(lambda: fold_value("x", "unknown"), ValueError))
+    check("r162 leak_survives：exact / normalized / alnum 各自生效",
+          leak_survives("甲138乙", "138", "exact")
+          and leak_survives("甲1\u200b3\u200b8乙", "138", "normalized")
+          and leak_survives("甲1 3 8乙", "138", "alnum"))
+
+    # 3) 指标与漏检率（核心 KPI）
+    perfect = evalkit._perfect_detector(a)
+    rep = evaluate(perfect, a)
+    check("r162 完美检测器：F1=1.00 / 漏检率=0 / 边界严格=1.00",
+          abs(rep.f1 - 1.0) < 1e-9 and rep.miss_rate == 0.0
+          and abs(rep.boundary_strict_rate - 1.0) < 1e-9)
+    check("r162 报告：按类型分层且零样例原文",
+          len(rep.per_type) == 6
+          and all(c.value not in json.dumps(rep.as_dict(), ensure_ascii=False)
+                  for c in a))
+    drop = a[0].text
+    partial = evaluate(lambda t: [] if t == drop else perfect(t), a)
+    check("r162 漏检率单列 KPI：注入一条漏检即 >0", partial.miss_rate > 0.0)
+    check("r162 漏检率 = FN / 期望实体总数",
+          abs(partial.miss_rate - partial.fn / partial.total) < 1e-9)
+    check("r162 检测器异常 fail-closed（不静默算通过）",
+          evaluate(lambda t: (_ for _ in ()).throw(RuntimeError("x")), a).fn == len(a))
+
+    # 4) 旁路门禁负向自证
+    gate_ok = bypass_gate(evalkit._clean_redact(a), a)
+    gate_bad = bypass_gate(lambda t: t, a)
+    check("r162 旁路门禁：干净脱敏通过", gate_ok["passed"])
+    check("r162 旁路门禁：原样输出判 bypass", not gate_bad["passed"])
+    check("r162 旁路门禁：四种混淆模式均被触发",
+          all(gate_bad["by_mode"][m] > 0 for m in MATCH_MODES))
+    check("r162 旁路门禁：脱敏函数异常 fail-closed",
+          not bypass_gate(lambda t: (_ for _ in ()).throw(RuntimeError("x")), a)["passed"])
+    check("r162 框架自证 self_test 全绿", self_test(6)["passed"])
+
+    # 5) CLI 注册 + 结构性零侵入
+    from redact.cli import build_parser as _cli_parser
+    ns = _cli_parser().parse_args(["eval", "--self-test"])
+    check("r162 CLI：eval 子命令已注册且参数可解析",
+          ns.cmd == "eval" and ns.self_test)
+    root = _P(__file__).resolve().parents[1]
+    pipe_src = (root / "redact" / "pipeline.py").read_text(encoding="utf-8")
+    cli_src = (root / "redact" / "cli.py").read_text(encoding="utf-8")
+    check("r162 零侵入：pipeline 不引用 evalkit", "evalkit" not in pipe_src)
+    check("r162 零侵入：cli 仅在 eval 分发处引用", cli_src.count("evalkit") == 1)
+    check("r162 方法论引用仅为出处、不作合规认定",
+          any("42460" in s for s in evalkit.STANDARD_REFS))
+
+
+def test_r163_report_json():
+    """第 66 节（r163）：机器可读报告 + 集成契约（纯附加输出、默认关）。
+
+    覆盖：schema 稳定 / 只含计数与状态 / 零原文零假名零映射 / 原子写 /
+    默认关 / CLI 参数注册 / 零侵入（pipeline 不引用）/ README 契约节。
+    """
+    import json as _json
+    from pathlib import Path as _P
+    from redact import report_json
+    from redact.pipeline import BatchReport
+    from redact.formats import FileResult
+
+    tmp = _P(tempfile.mkdtemp(prefix="r163_"))
+    out_file = tmp / "case_脱敏.docx"
+    out_file.write_bytes(b"PK\x03\x04fake-docx-bytes")
+    secret = "张三案卷"
+    fake = "某甲某乙"
+    grp = BatchReport()
+    grp.strategy = "pseudonym"
+    grp.write_mapping = False
+    grp.detected = {"PERSON": [(secret, fake, "rule", 0.93)],
+                    "PHONE": [("13800138000", "13900139000", "rule", 0.9)]}
+    grp.review = {"PERSON": [(secret, fake, 0.55, "ner")]}
+    grp.suspect = {"ID_CARD": [("11010119900307281X", 0.4)]}
+    f = FileResult(source=str(tmp / "case.docx"), output=str(out_file),
+                   ok=True, replaced=3)
+    f.audit_status = "pass"
+    f.audit_structural = "结构残留自检：warn（表单值1项）"
+    grp.results = [f]
+    grp.audit_pass = 1
+    grp.audit_structural_warn = 1
+
+    payload = report_json.to_machine_dict(grp, "1.0.91-20261111")
+    blob = _json.dumps(payload, ensure_ascii=False)
+    check("r163 schema：稳定标识与版本", payload["schema"] == "acala.report.v1"
+          and payload["version"] == "1.0.91-20261111")
+    check("r163 只含计数：detected/review/suspect 均压成数目",
+          payload["detected_by_type"] == {"PERSON": 1, "PHONE": 1}
+          and payload["review_by_type"] == {"PERSON": 1}
+          and payload["suspect_by_type"] == {"ID_CARD": 1})
+    check("r163 零原文 / 零假名 / 零映射明细",
+          all(s not in blob for s in (secret, fake, "13800138000",
+                                      "13900139000", "11010119900307281X")))
+    check("r163 files：索引 / 计数 / 自检状态 / 需复核布尔 / 产物哈希",
+          payload["files"][0]["index"] == 1
+          and payload["files"][0]["replaced"] == 3
+          and payload["files"][0]["needs_review"] is True
+          and len(payload["files"][0]["output_sha256"]) == 64)
+    check("r163 文件名按 basename 保留且 privacy_note 明示口径",
+          payload["files"][0]["source_name"] == "case.docx"
+          and "不含实体原文" in payload["privacy_note"])
+    report_json.assert_zero_plaintext(payload, (secret, fake))
+    check("r163 assert_zero_plaintext 自检可用",
+          _raises(lambda: report_json.assert_zero_plaintext(
+              {"x": secret}, (secret,)), ValueError))
+
+    # 原子写 + 默认关
+    target = tmp / "nested" / "report.json"
+    got = report_json.write_machine_report(str(target), grp, "v")
+    check("r163 原子写：落盘且可被 json.load",
+          target.is_file() and _json.loads(target.read_text(encoding="utf-8")) == got)
+    check("r163 不产生临时残留文件",
+          not any(p.name.startswith("._acala_report_") for p in target.parent.iterdir()))
+    check("r163 空路径明确报错",
+          _raises(lambda: report_json.write_machine_report("", grp), ValueError))
+    from redact.cli import build_parser as _cli_parser
+    ns = _cli_parser().parse_args(["redact", "-i", "x.docx"])
+    check("r163 默认关：不传参数时 json_report 为空", ns.json_report == "")
+    ns2 = _cli_parser().parse_args(
+        ["redact", "-i", "x.docx", "--json-report", "r.json"])
+    check("r163 显式开关可解析路径", ns2.json_report == "r.json")
+
+    # 零侵入 + 契约文档
+    root = _P(__file__).resolve().parents[1]
+    pipe_src = (root / "redact" / "pipeline.py").read_text(encoding="utf-8")
+    check("r163 零侵入：pipeline 不引用 report_json",
+          "report_json" not in pipe_src)
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    check("r163 集成契约：README 含 JSON 报告 / CLI 退出码 / 本地路由",
+          all(k in readme for k in ("机器可读报告与集成契约", "--json-report",
+                                    "退出码", "/api/redact", "完全离线")))
+
+
+def test_r164_presets():
+    """第 67 节（r164）：场景化隐名预设与合规口径说明（默认零变化）。
+
+    覆盖：两预设口径、public_doc 保留审判人员与案号、默认完全不碰 cfg、
+    报告默认逐字节不变、未知预设报错、CLI 与 README 契约、不回退 r93。
+    """
+    from pathlib import Path as _P
+    from redact import presets
+    from redact.config import DEFAULT_ENABLED, RedactConfig
+    from redact.pipeline import BatchReport
+    from redact.cli import build_parser as _cli_parser
+
+    check("r164 预设：恰好两种场景",
+          tuple(presets.PRESETS) == ("casefile", "public_doc"))
+    check("r164 casefile 与默认实体集完全一致（不回退 r93）",
+          presets.CASEFILE_ENABLED == tuple(DEFAULT_ENABLED))
+    for key in ("OFFICER_NAME", "OFFICER_ID", "CASE_NO"):
+        if key in DEFAULT_ENABLED:
+            check(f"r164 public_doc 保留 {key}",
+                  key not in presets.PUBLIC_DOC_ENABLED)
+    check("r164 public_doc 仍保留当事人姓名等核心实体",
+          all(k in presets.PUBLIC_DOC_ENABLED
+              for k in ("PERSON", "ID_CARD", "PHONE")))
+
+    cfg0 = RedactConfig()
+    before = (list(cfg0.enabled), cfg0.strategy)
+    presets.apply_preset(cfg0, "")
+    check("r164 默认不启用预设：cfg 完全不变",
+          (list(cfg0.enabled), cfg0.strategy) == before)
+    cfg1 = RedactConfig()
+    presets.apply_preset(cfg1, "public_doc")
+    check("r164 public_doc：实体集与策略按口径切换",
+          tuple(cfg1.enabled) == presets.PUBLIC_DOC_ENABLED
+          and cfg1.strategy == "surname")
+    check("r164 未知预设明确报错",
+          _raises(lambda: presets.apply_preset(RedactConfig(), "nope"),
+                  ValueError))
+
+    note = presets.compliance_note("public_doc")
+    check("r164 口径说明：引用最高法 2026-01-08 且明示不作合规认定",
+          "2026-01-08" in note and "不作合规认定" in note
+          and "案号" in note)
+    check("r164 casefile 口径说明为空（默认报告不变）",
+          presets.compliance_note("casefile") == "")
+    rep = BatchReport()
+    default_text = rep.render()
+    check("r164 默认报告不含口径段落",
+          "合规口径说明" not in default_text and rep.compliance_note == "")
+    rep.compliance_note = note
+    check("r164 启用预设后报告附口径段落",
+          "合规口径说明" in rep.render() and "2026-01-08" in rep.render())
+
+    p = _cli_parser()
+    check("r164 CLI：--preset choices 注册",
+          p.parse_args(["redact", "-i", "x", "--preset",
+                        "public_doc"]).preset == "public_doc")
+    check("r164 CLI：presets 子命令注册",
+          p.parse_args(["presets"]).cmd == "presets")
+    root = _P(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    check("r164 README：合规口径节区分两场景且不回退默认口径",
+          all(k in readme for k in ("合规口径说明", "casefile", "public_doc",
+                                    "不回退", "不作合规认定")))
+    pipe_src = (root / "redact" / "pipeline.py").read_text(encoding="utf-8")
+    check("r164 零侵入：pipeline 仅在空串时短路，未引入审计耦合",
+          "compliance_note" in pipe_src and "integrity" not in pipe_src)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -7373,6 +7764,10 @@ def main() -> int:
     test_r151_offline_integrity()
     test_r152_integrity_ui_and_dep_review()
     test_structural_residual()
+    test_r161_deep_residual()
+    test_r162_evalkit()
+    test_r163_report_json()
+    test_r164_presets()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

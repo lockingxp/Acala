@@ -5,7 +5,7 @@
 用法：
     python pack_src.py
 产物：
-    dist/执法案卷脱敏工具_源码_YYYYMMDD.zip
+    dist/不动脱敏_源码_YYYYMMDD.zip
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ INCLUDE_FILES = [
     "requirements-ai.txt",
     "redact.spec",
     "README.md",
-    "脱敏工具_GUI.bat",
-    "脱敏工具_CLI.bat",
+    "不动脱敏_GUI.bat",
+    "不动脱敏_CLI.bat",
 ]
 
 INCLUDE_PKGS = ["redact", os.path.join("redact", "formats")]
@@ -45,7 +45,7 @@ def main() -> int:
     stamp = time.strftime("%Y%m%d")
     dist = os.path.join(HERE, "dist")
     os.makedirs(dist, exist_ok=True)
-    out = os.path.join(dist, f"执法案卷脱敏工具_源码_{stamp}.zip")
+    out = os.path.join(dist, f"不动脱敏_源码_{stamp}.zip")
 
     files: list[str] = []
     for rel in INCLUDE_FILES:

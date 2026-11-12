@@ -19,7 +19,7 @@ import time
 import traceback
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -183,7 +183,7 @@ class Worker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"执法案卷脱敏工具  v{_PKG_VERSION}")
+        self.setWindowTitle(f"不动脱敏  v{_PKG_VERSION}")
         # r90：1040x720 在 1080p 屏上纵向只剩约 1/3 给配置区，
         # 改为 1180x800（1366x768 笔记本仍可用，滚动兜底）。
         self.resize(1180, 800)
@@ -243,12 +243,36 @@ class MainWindow(QMainWindow):
         grid.addWidget(b_clear, 1, 1)
         gv.addLayout(grid)
         lv.addWidget(g_files, 1)
+
+        # —— 左栏第二项：剪贴板纯文本脱敏（与「待处理文件」平级并列） ——
+        # 粘贴 / 读剪贴板文字 → 脱敏 → 弹窗展示 + 自动回写剪贴板，保版式；
+        # 不落盘、不生成映射表（不可还原，与「默认不生成映射表」口径一致）。
+        g_clip = QGroupBox("剪贴板脱敏（纯文本 · 不落盘 · 不可还原）")
+        cv = QVBoxLayout(g_clip)
+        clip_hint = QLabel(
+            "把剪贴板里的纯文本直接脱敏，结果弹窗展示并自动写回剪贴板；保留原换行/缩进/空格。\n"
+            "不生成映射表，因此脱敏稿不可还原——请先确认再粘贴敏感内容。\n"
+            "限制：无硬性字数上限（受内存限制）；启用「中文 NER」时超长文本会变慢，单次建议 ≤ 200 KB。")
+        clip_hint.setWordWrap(True)
+        clip_hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        cv.addWidget(clip_hint)
+        b_clip = QPushButton("打开剪贴板脱敏")
+        b_clip.clicked.connect(self._open_clipboard_dialog)
+        self.btn_clipboard = b_clip
+        cv.addWidget(b_clip)
+        lv.addWidget(g_clip, 0)  # 固定高度，不挤压文件列表
+
         split.addWidget(left)
 
         # —— 右栏：配置（两栏平铺，可滚动） ——
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        # r166：给配置区一个稳妥最小宽（> 内容最小宽，留约 40px 余量）。
+        # 否则分栏器按左栏文件列表的 sizeHint 分配，本机 offscreen 下左栏吃掉
+        # 464px、配置区只剩 692px，而内容最小宽 868 → 水平滚动条必现。
+        # 该下限与字体/DPI 无关（内容最小宽在多机实测均 ~865/692），保证零水平条。
+        scroll.setMinimumWidth(730)
         self._cfg_scroll = scroll
         cfg_widget = QWidget()
         cfg_layout = QGridLayout(cfg_widget)
@@ -268,7 +292,11 @@ class MainWindow(QMainWindow):
         # 实体类型横跨两列把左栏拉宽。现按语义分栈 + 内部网格化。
         cfg_layout.addWidget(self._build_strategy_box(), 0, 0)
         cfg_layout.addWidget(self._build_ner_box(), 0, 1)
-        cfg_layout.addWidget(self._build_options_box(), 1, 0)
+        # r166：选项框横跨两列（原只占左列，与右列 NER 并排时两列宽度相加
+        # 直接撑爆水平视口 —— 本机 offscreen 实测内容最小宽 868 > 视口 692，
+        # 触发水平滚动条）。改为整行铺满后，并排行只剩「策略|NER」(582)，
+        # 选项/类型各自占满整行，内容最小宽降到约 692（展开态），彻底无水平条。
+        cfg_layout.addWidget(self._build_options_box(), 1, 0, 1, 2)
         # 实体类型（22 项）横跨两列放最后一行：半栏宽度下 3 列需 8 行
         # 会被裁掉底部（截图证实），整行 6 列只需 4 行且标签不换行。
         cfg_layout.addWidget(self._build_types_box(), 2, 0, 1, 2)
@@ -1861,6 +1889,177 @@ class MainWindow(QMainWindow):
             except OSError as exc:
                 QMessageBox.warning(self, "词库保存失败",
                                     f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
+
+    # ------------------------------------------------------------ 剪贴板脱敏
+    # r158+：纯文本「剪贴板 → 脱敏 → 弹窗展示 + 自动回写剪贴板」闭环。
+    # 与文件脱敏的区别（必须明确告知用户）：零落盘、不生成映射表 → 不可还原；
+    # 纯文本路径天然保版式（仅替换命中实体，换行/缩进/空格原样保留）。
+
+    def _redact_clipboard_text(self, raw: str, engine=None, mapping=None) -> "tuple[str, int]":
+        """内存内纯文本脱敏（零落盘、保版式），与 txt_handler.redact_text 同构。
+        复用 GUI 当前配置（_config_from_ui），保证与文件脱敏口径一致。
+        返回 (脱敏后文本, 替换处数)。engine/mapping 可外部传入以复用资源。
+        """
+        from .formats.txt_handler import redact_text_in_memory
+        from .mapping import MappingStore
+        from . import ner as _ner
+        from .engine import RedactionEngine
+
+        if engine is None or mapping is None:
+            cfg = self._config_from_ui()
+            # 强制脱敏词库（与文件脱敏一致）
+            try:
+                from . import wordlist
+                cfg.blacklist = wordlist.load(wordlist.default_path())
+            except OSError:
+                cfg.blacklist = []
+            mapping = MappingStore(cfg.password)
+            ner_inst = _ner.get_ner(cfg.use_ner, logger=self._log)
+            engine = RedactionEngine(cfg, ner=ner_inst, logger=self._log, formula_seed="")
+        return redact_text_in_memory(raw, engine, mapping)
+
+    def _open_clipboard_dialog(self) -> None:
+        """剪贴板脱敏对话框：读取剪贴板（HTML/RTF/纯文本）→ 脱敏 → 展示 + 自动回写。
+
+        保版式：剪贴板若携带 HTML/RTF 富格式（Word/PDF 复制常带），则只脱敏文本节点 /
+        文本跑并原样写回富格式，表格、加粗等版式保留；仅含纯文本时走纯文本通道。
+        不可还原：零落盘、不生成映射表。
+        """
+        from .formats.rich_text import redact_rich_html, redact_rich_rtf, _tokenize_rtf
+        from . import ner as _ner
+        from .mapping import MappingStore
+        from .engine import RedactionEngine
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("剪贴板脱敏（富格式保版式 · 不落盘 · 不可还原）")
+        dlg.resize(680, 560)
+        v = QVBoxLayout(dlg)
+
+        hint = QLabel(
+            "读取剪贴板后点「脱敏」：结果展示于下方并自动写回剪贴板。\n"
+            "· 保版式：若剪贴板含 Word/PDF 复制来的 HTML/RTF 富格式（表格、加粗等），"
+            "将只脱敏文字、原样保留版式回写；仅含纯文本时按纯文本处理。\n"
+            "· 不落盘、不生成映射表 —— 脱敏稿不可还原，请确认无误再粘贴敏感内容。\n"
+            "· 限制：无硬性字数上限（受内存限制）；启用「中文 NER」时超长文本会变慢，单次建议 ≤ 200 KB。\n"
+            "· 富格式来源以剪贴板原始内容为准；如需手改文字，请先清空后粘贴为纯文本。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(hint)
+
+        src_lbl = QLabel("来源：纯文本")
+        v.addWidget(src_lbl)
+        v.addWidget(QLabel("输入（可从剪贴板粘贴，或点「读取剪贴板」；富格式来源只读展示）"))
+        te_in = QPlainTextEdit()
+        te_in.setMinimumHeight(150)
+        te_in.setPlainText(QApplication.clipboard().text() or "")
+        v.addWidget(te_in, 1)
+
+        hb = QHBoxLayout()
+        b_read = QPushButton("读取剪贴板")
+        b_redact = QPushButton("脱敏")
+        hb.addStretch(1)
+        hb.addWidget(b_read)
+        hb.addWidget(b_redact)
+        v.addLayout(hb)
+
+        v.addWidget(QLabel("脱敏结果（已自动复制到剪贴板；不可还原，请自行留存）"))
+        te_out = QPlainTextEdit()
+        te_out.setMinimumHeight(150)
+        te_out.setReadOnly(True)
+        v.addWidget(te_out, 1)
+
+        status = QLabel("")
+        status.setStyleSheet("color:#2e7d32;font-size:11px;")
+        v.addWidget(status)
+
+        # 当前剪贴板富格式来源（读取时设置；None 表示走纯文本）
+        clip_state = {"html": None, "rtf": None}
+        # 复用一次引擎资源（与文件脱敏口径一致）
+        cfg = self._config_from_ui()
+        try:
+            from . import wordlist
+            cfg.blacklist = wordlist.load(wordlist.default_path())
+        except OSError:
+            cfg.blacklist = []
+        mapping = MappingStore(cfg.password)
+        ner_inst = _ner.get_ner(cfg.use_ner, logger=self._log)
+        engine = RedactionEngine(cfg, ner=ner_inst, logger=self._log, formula_seed="")
+
+        def read_clipboard() -> None:
+            clip_state["html"] = None
+            clip_state["rtf"] = None
+            md = QApplication.clipboard().mimeData()
+            if md is None:
+                te_in.setPlainText(QApplication.clipboard().text() or "")
+                src_lbl.setText("来源：纯文本")
+                return
+            if md.hasHtml():
+                clip_state["html"] = md.html()
+                te_in.setPlainText(self._html_to_text(clip_state["html"]))
+                src_lbl.setText("来源：HTML 富文本（脱敏后按原版式回写）")
+            elif md.hasFormat("application/rtf") or md.hasFormat("text/rtf"):
+                raw_rtf = bytes(md.data("application/rtf") or md.data("text/rtf") or b"")
+                clip_state["rtf"] = raw_rtf
+                segs, _ = _tokenize_rtf(raw_rtf.decode("utf-8", "ignore"))
+                te_in.setPlainText("".join(c for t, c in segs if t))
+                src_lbl.setText("来源：RTF 富文本（脱敏后按原版式回写）")
+            else:
+                te_in.setPlainText(md.text() or "")
+                src_lbl.setText("来源：纯文本")
+
+        def do_redact() -> None:
+            try:
+                if clip_state["html"] is not None:
+                    out_html, out_plain, count = redact_rich_html(
+                        clip_state["html"], engine, mapping)
+                    md = QMimeData()
+                    md.setHtml(out_html)
+                    md.setText(out_plain)
+                    QApplication.clipboard().setMimeData(md)
+                    te_out.setPlainText(out_plain)
+                    result, kind = out_plain, "HTML"
+                elif clip_state["rtf"] is not None:
+                    out_rtf, out_plain, count = redact_rich_rtf(
+                        clip_state["rtf"].decode("utf-8", "ignore"), engine, mapping)
+                    md = QMimeData()
+                    md.setData("application/rtf", out_rtf.encode("utf-8", "ignore"))
+                    md.setText(out_plain)
+                    QApplication.clipboard().setMimeData(md)
+                    te_out.setPlainText(out_plain)
+                    result, kind = out_plain, "RTF"
+                else:
+                    raw = te_in.toPlainText()
+                    if not raw.strip():
+                        status.setText("输入为空，无需脱敏。")
+                        status.setStyleSheet("color:#b26a00;font-size:11px;")
+                        return
+                    result, count = self._redact_clipboard_text(raw, engine, mapping)
+                    QApplication.clipboard().setText(result)
+                    te_out.setPlainText(result)
+                    kind = "纯文本"
+            except (RuntimeError, ValueError, MemoryError) as exc:
+                status.setText(f"脱敏失败：{exc}")
+                status.setStyleSheet("color:#c62828;font-size:11px;")
+                self._log(f"剪贴板脱敏失败：{exc!r}")
+                return
+            size_kb = len(result.encode("utf-8", "ignore")) / 1024.0
+            status.setText(
+                f"已脱敏并复制到剪贴板（{kind}）：替换 {count} 处，结果约 {size_kb:.1f} KB。"
+                f"注意：本次未生成映射表，脱敏稿不可还原。")
+            status.setStyleSheet("color:#2e7d32;font-size:11px;")
+
+        b_read.clicked.connect(read_clipboard)
+        b_redact.clicked.connect(do_redact)
+        dlg.exec_()
+
+    @staticmethod
+    def _html_to_text(html_src: str) -> str:
+        """粗略提取 HTML 可见文本（仅用于输入框展示，非脱敏依据）。"""
+        import re
+        import html as _h
+        txt = re.sub(r"<!--.*?-->", "", html_src, flags=re.S)
+        txt = re.sub(r"<[^>]+>", "", txt)
+        return _h.unescape(txt).strip()
 
     def _log(self, msg: str) -> None:
         self.log.append(msg)

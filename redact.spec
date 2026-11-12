@@ -1,8 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller 打包配置（目录模式 / onedir）。
 
-产出 dist\\执法案卷脱敏工具\\ 文件夹，里面有：
-    执法案卷脱敏工具.exe      薄启动器
+产出 dist\\不动脱敏\\ 文件夹，里面有：
+    不动脱敏.exe      薄启动器
     app\\redact\\*.py          业务源码（补丁更新时直接覆盖这里）
     models\\cluener_onnx\\     ONNX NER 模型（397MB）
     _internal\\                第三方依赖（含 thulac 模型约 510MB）
@@ -209,7 +209,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="执法案卷脱敏工具",
+    name="不动脱敏",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -229,7 +229,7 @@ cli_exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="执法案卷脱敏工具_CLI",
+    name="不动脱敏_CLI",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -250,7 +250,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     [],
-    name="执法案卷脱敏工具",
+    name="不动脱敏",
     strip=False,
     upx=False,
     upx_exclude=[],
