@@ -3,6 +3,13 @@
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.96-20261113（r171）
+
+- EXE 批量卡死可观测性（根因诊断复盘落地的零默认行为变化改进）：新增 `redact/diagnostics.py`，经统一入口 `redact/cli.main()` 随补丁送达已发行 exe（三条入口 GUI/CLI/web 均经此入口）；faulthandler 全线程栈定时转储（默认 300s）到 `log/卡死堆栈.log`、windowed 下 stderr 从 devnull 重定向到 `log/诊断错误.log`，卡死时栈与报错不再被静默吞掉；`log/运行心跳.txt` 零原文记录 `done/total/phase` 进度点（文件名/原文均不落盘），外部看门狗可据此区分「卡住」与「跑完」；`RCS_DIAG=0` 完全关闭、`RCS_DIAG_DUMP_SEC` 调间隔，`atexit` 幂等清理。
+- 推理期并发死锁防御（默认关显式开关，不擅改默认链路）：`redact/formats/ocr.py` 新增独立于 `_ENGINE_LOCK` 的 `_INFER_LOCK`，`RCS_SERIAL_OCR=1` 时把 `session.Run()` 串行化以防 3 路并发 OCR 触发 native barrier 死锁；实测开启后并发度 4→1、吞吐代价约 2.1× 耗时，故默认保持关闭、零产物变化。
+- 检测门禁：新增 `tests/soak_memory.py` 内存水位曲线断言（合成 N 文件采样进程 commit，后半段中位数不得高出前半段阈值，专抓累积型退化，负向自证可捕获注入式 6MB/采样泄漏），`tests/run.py` 第 68 节静态守护诊断契约/开关默认关/心跳零原文/锁默认不启用。
+- 审查与文档：新增 `资料库对齐/可靠性审查清单.md`（长时程/大规模/native 资源生命周期/无异常阻塞/跨模块锁覆盖类别）；README 新增「大批量运行与可靠性」节（分批/CLI/`RCS_ORT_INTRA`/关浏览器/页文件运维建议与新诊断开关用法），并顺带修复 r170 遗留的图片 OCR 文字版 `SidecarLeakError` NameError（导入被误移进内层函数致外层不可见，19 个图片用例全 FAIL，全量回归现 1660/0/0）。
+
 ## v1.0.95-20261112（r170）
 
 - Office 文档内嵌图片脱敏（H2）：docx 的 `word/media/*` 现接入图片 OCR 涂黑核心，照片/扫描图里的姓名、身份证号等被像素级脱敏；`.doc` 二进制图片经 `--use-com` 转换路径（.doc→docx→脱敏图片→转回 .doc）一并覆盖，不再「图片跳过」。
