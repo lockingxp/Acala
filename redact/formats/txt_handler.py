@@ -12,6 +12,21 @@ from ..engine import apply_spans_to_chars
 from ..textnorm import FoldedText
 
 
+def redact_text_in_memory(raw: str, engine, mapping) -> "tuple[str, int]":
+    """纯内存纯文本脱敏（零落盘、保版式）。
+
+    供文件脱敏与剪贴板 / 网页端复用。返回 ``(脱敏后文本, 替换处数)``；命中实体
+    按原空白模式替换，换行 / 缩进 / 空格原样保留，其余内容不动。
+    """
+    folded = FoldedText(raw)
+    spans = engine.find(folded, mapping)
+    if not spans:
+        return raw, 0
+    chars = list(raw)
+    count = apply_spans_to_chars(folded, spans, chars)
+    return "".join(chars), count
+
+
 def redact_text(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 log: Callable[[str], None] | None = None) -> tuple:
     """返回 (替换数, 备注列表)。"""
@@ -19,15 +34,8 @@ def redact_text(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
 
     raw = _read(src)
-    folded = FoldedText(raw)
-    spans = engine.find(folded, mapping)
-    if not spans:
-        _write(dst, raw)
-        return 0, notes
-
-    chars = list(raw)
-    count = apply_spans_to_chars(folded, spans, chars)
-    _write(dst, "".join(chars))
+    result, count = redact_text_in_memory(raw, engine, mapping)
+    _write(dst, result)
     return count, notes
 
 

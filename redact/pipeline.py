@@ -77,7 +77,7 @@ def _watermark_dropped_frames() -> int:
 
 # ---------------------------------------------------------------- 脱敏日志落盘
 #
-# r85（用户指令）：脱敏日志要保存在「脱敏工具目录下的 log 文件夹」。
+# r85（用户指令）：脱敏日志要保存在「不动脱敏目录下的 log 文件夹」。
 # GUI 与 CLI 共用 pipeline.run，在此统一 tee：每条日志既走原 log 回调
 # （GUI 显示 / CLI 控制台），也追加到 log/脱敏日志_YYYYMMDD_HHMMSS.txt。
 # 一次运行一个文件；多 worker 线程用锁保证字节完整。
@@ -310,6 +310,8 @@ class BatchReport:
     audit_structural_err: int = 0
     # r107：强制脱敏词库（黑名单）生效词数。默认 0 → 报告不显示该节。
     blacklist_words: int = 0
+    # r164：场景化隐名预设的合规口径说明（默认空串 → 默认报告逐字节不变）。
+    compliance_note: str = ""
     started: float = 0.0
     elapsed: float = 0.0
 
@@ -332,7 +334,7 @@ class BatchReport:
 
         lines: List[str] = []
         lines.append("=" * 60)
-        lines.append("执法案卷脱敏报告")
+        lines.append("不动脱敏报告")
         lines.append("=" * 60)
         lines.append(f"处理文件数：{len(self.results)}（成功 {self.ok_count}"
                      + (f"，取消 {self.skipped_count}（未产出）" if self.skipped_count else "")
@@ -460,19 +462,26 @@ class BatchReport:
             lines.append("  水印文字不再混入正文参与识别（防假实体）。")
             lines.append("")
         if self.audit_structural_warn or self.audit_structural_err:
-            lines.append("--- ⚠ PDF 取证级结构残留自检（r156）---")
-            lines.append("  以下 PDF 检出结构级残留（元数据/ XMP / 隐藏注释层 / 嵌入文件")
-            lines.append("  / 增量更新），视觉黑块之外仍可能留存原文或可恢复对象，对外提供前")
-            lines.append("  请人工复核；本栏仅含计数与固定标识，不含任何原文片段。")
+            lines.append("--- ⚠ PDF 取证级结构残留自检（r156 / r161 深化）---")
+            lines.append("  以下 PDF 检出结构级残留（元数据 / XMP / 隐藏注释层 / 嵌入文件")
+            lines.append("  / 增量更新 / AcroForm 表单值 / JavaScript 动作 / OCG 隐藏图层），")
+            lines.append("  视觉黑块之外仍可能留存原文或可恢复对象，对外提供前请人工复核；")
+            lines.append("  本栏仅含计数与固定标识，不含任何原文片段。")
             for r in self.results:
                 if getattr(r, "audit_structural", ""):
                     lines.append(f"  {r.source}")
                     lines.append(f"    {r.audit_structural}")
             lines.append("")
         else:
-            lines.append("--- PDF 取证级结构残留自检（r156）---")
+            lines.append("--- PDF 取证级结构残留自检（r156 / r161 深化）---")
             lines.append("  全部 PDF 未检出结构级残留（无异常元数据 / XMP / 隐藏注释层 /")
-            lines.append("  嵌入文件 / 增量更新），取证层面结构清洁。")
+            lines.append("  嵌入文件 / 增量更新 / 表单值 / 脚本动作 / OCG 图层），取证层面结构清洁。")
+            lines.append("  嵌套 Form XObject 与字体子集（ToUnicode / MissingWidth）属正常排版产物，")
+            lines.append("  已逐页遍历并只记录计数，不判为残留；计数见各文件「深层取证」行。")
+            lines.append("")
+        # r164：仅启用 public_doc 预设时追加口径说明；默认空串不改变报告字节。
+        if self.compliance_note:
+            lines.append(self.compliance_note.rstrip("\n"))
             lines.append("")
         lines.append("--- 产物性质（去标识化 / 匿名化口径）---")
         if self.strategy == "surname":

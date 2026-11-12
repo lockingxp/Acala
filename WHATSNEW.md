@@ -1,7 +1,32 @@
-# 执法案卷脱敏工具 —— 更新记录（What's New）
+# 不动脱敏 —— 更新记录（What's New）
 
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
+
+## v1.0.93-20261111（r166）
+
+- GUI 配置区水平滚动条修复：选项框改横跨两列（并排行只剩策略|NER=582）+ 配置滚动区 setMinimumWidth(730) 安全下限，封闭此前 8 个 GUI 断言 FAIL；纯 redact/gui.py 布局改动，exe 无需重 build。
+
+## v1.0.92-20261111（r164）
+
+- 新增场景化隐名预设（r164 功能轮，源自 r160 调研 D4）：redact/presets.py 提供 casefile（默认案卷流转口径）与 public_doc（上网文书公开，依最高法 2026-01-08 保留审判人员姓名与案号、当事人改公示隐名）；--preset 与 presets 子命令，实体集动态过滤 DEFAULT_ENABLED 不硬编码，默认不启用时 cfg 与产物逐字节不变，明确不回退 r93。
+
+## v1.0.91-20261111（r163）
+
+- 新增机器可读报告与集成契约（r163 功能轮，源自 r160 调研 D3）：redact/report_json.py 稳定 schema acala.report.v1 机器可读报告（仅计数/状态/固定标识/sha256，零原文零假名零映射），--json-report 默认关；README 新增集成契约节（CLI 约定 + 本地 HTTP 路由表，静态描述不生成 OpenAPI spec）。
+
+## v1.0.90-20261111（r162）
+
+- 新增可信评测包（r162 功能轮，源自 r160 调研 D2）：redact/evalkit.py 六类确定性合成黄金集 + Entity-level P/R/F1 + 漏检率单列 KPI + expected_protected 对抗性旁路门禁（exact/casefold/normalized/alnum 四模式），纯标准库、零原文落盘、CLI 独立子命令结构性零侵入。
+
+## v1.0.89-20261111（r161）
+
+- 深化 PDF 结构残留自检（r161 功能轮，源自 r160 调研 D1 / r158 轴⑪⑬）：redact/formats/residual_scan.py 在 r156 五类之外新增七项深层计数（AcroForm/JavaScript/OCG/嵌套 Form XObject/ToUnicode/字体子集），风险项升级 warn、背景项只记数不误报；纯 pypdf+标准库、零原文落盘、默认链路产物逐字节不变。
+
+## v1.0.88-20261110（r159）
+
+- 产品正式更名为「不动脱敏」（Acala）：全量统一显示名、补丁/产物前缀、桌面目录与文档；内部基建分发包「脱敏引擎_*」保持工程代号不变。
+- 剪贴板富格式粘贴：新增 `redact/formats/rich_text.py`，GUI 与网页端支持从 Word/Excel/网页复制的富文本（保留加粗/表格/段落版式）直接粘贴为待脱敏文本；双开关各自默认关、互不联动、写盘前 `check_leak` 零原文泄漏。
 
 ## v1.0.87-20261110（r156）
 

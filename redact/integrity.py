@@ -132,7 +132,7 @@ def build_manifest(root: str, actor: str = "") -> Dict[str, object]:
     total_bytes = sum(int(f["size"]) for f in files)
     return {
         "schema": SCHEMA,
-        "tool": "执法案卷脱敏工具",
+        "tool": "不动脱敏",
         "tool_version": TOOL_VERSION,
         "created": _now(),
         "action": "create",
@@ -205,7 +205,7 @@ class VerifyReport:
     def render(self) -> str:
         lines: List[str] = []
         lines.append("=" * 60)
-        lines.append("执法案卷脱敏产物 · 离线完整性校验报告")
+        lines.append("不动脱敏产物 · 离线完整性校验报告")
         lines.append("=" * 60)
         verdict = "一致（产物未被改动）" if self.passed else "不一致（发现差异，须人工复核）"
         lines.append(f"校验结论：{verdict}")
@@ -353,7 +353,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     s = manifest["summary"]  # type: ignore[index]
     print("=" * 60)
-    print("执法案卷脱敏产物 · 离线完整性清单已生成")
+    print("不动脱敏产物 · 离线完整性清单已生成")
     print("=" * 60)
     print(f"清单路径：{target}")
     print(f"纳入文件数：{s['file_count']}")       # type: ignore[index]

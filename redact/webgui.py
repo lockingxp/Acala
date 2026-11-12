@@ -44,7 +44,7 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>执法案卷脱敏工具 · 网页版</title>
+<title>不动脱敏 · 网页版</title>
 <style>
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
@@ -98,7 +98,7 @@ PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>执法案卷脱敏工具 · 网页版</h1>
+  <h1>不动脱敏 · 网页版</h1>
   <div class="sub">本机离线运行，文件不上传任何外部服务器。两个标签页：脱敏 / 还原。</div>
 
   <div class="tabs">
@@ -122,6 +122,28 @@ PAGE = r"""<!DOCTYPE html>
         <a href="#" id="pickDir">选择文件夹</a>
         &nbsp; <span id="selCount">0</span> 项已选
       </div>
+    </div>
+
+    <!-- ===================== 剪贴板脱敏（与文件拖放入口平级） ===================== -->
+    <div class="card">
+      <div class="sec-title">剪贴板脱敏（富格式保版式 · 不落盘 · 不可还原）</div>
+      <div class="hint" style="margin-bottom:8px;">
+        把剪贴板里的内容脱敏，结果展示并自动写回剪贴板。
+        <b>保版式</b>：若剪贴板含从 Word/PDF 复制来的 HTML 富格式（表格、加粗等），将只脱敏文字、原样保留版式回写；仅含纯文本时按纯文本处理。
+        <b>不生成映射表，脱敏稿不可还原</b>，请确认无误再粘贴敏感内容。
+        无硬性字数上限（受内存限制）；启用「中文 NER」时超长文本会变慢，单次建议 ≤ 200 KB。
+      </div>
+      <textarea id="clipIn" rows="6" style="width:100%; font:inherit; padding:8px;
+                border:1px solid #d1d5db; border-radius:8px;"
+        placeholder="在此粘贴要脱敏的纯文本（或点「读取剪贴板」）"></textarea>
+      <div class="row" style="margin-top:8px;">
+        <button id="clipRead" type="button">读取剪贴板</button>
+        <button id="clipRun" class="primary" type="button">剪贴板脱敏</button>
+        <span id="clipStatus" style="font-size:13px;"></span>
+      </div>
+      <textarea id="clipOut" rows="6" readonly style="width:100%; font:inherit; padding:8px;
+                border:1px solid #d1d5db; border-radius:8px; margin-top:8px; display:none;"></textarea>
+      <div id="clipWarn" class="hint bad" style="margin-top:6px; display:none;"></div>
     </div>
 
     <div class="card">
@@ -455,6 +477,73 @@ runBtn.addEventListener('click', async () => {
     status.innerHTML = '<span class="bad">请求出错：'+htmlEscape(String(err))+'</span>';
   }
   runBtn.disabled = false;
+});
+
+// ---------------- 剪贴板脱敏 ----------------
+const clipIn = document.getElementById('clipIn');
+const clipOut = document.getElementById('clipOut');
+const clipStatus = document.getElementById('clipStatus');
+const clipWarn = document.getElementById('clipWarn');
+const clipRun = document.getElementById('clipRun');
+const clipRead = document.getElementById('clipRead');
+
+clipRead.addEventListener('click', async () => {
+  try {
+    if (window.isSecureContext && navigator.clipboard.read) {
+      const items = await navigator.clipboard.read();
+      const item = items[0];
+      if (item && item.types.includes('text/html')) {
+        const blob = await item.getType('text/html');
+        window._clipHtml = await blob.text();
+        clipIn.value = window._clipHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        clipStatus.innerHTML = '<span class="ok">已读取 HTML 富文本（脱敏后按原版式回写）。</span>';
+        return;
+      }
+    }
+    const t = await navigator.clipboard.readText();
+    window._clipHtml = "";
+    clipIn.value = t || '';
+    clipStatus.innerHTML = '<span class="ok">已读取纯文本剪贴板。</span>';
+  } catch (e) {
+    clipStatus.innerHTML = '<span class="bad">读取剪贴板失败：' + htmlEscape(String(e)) +
+      '（需 https 或 localhost 授权）</span>';
+  }
+});
+
+clipRun.addEventListener('click', async () => {
+  const text = clipIn.value;
+  if (!text.trim()) { clipStatus.innerHTML = '<span class="bad">请先粘贴或读取要脱敏的文本。</span>'; return; }
+  clipRun.disabled = true; clipStatus.textContent = '脱敏中…'; clipWarn.style.display = 'none';
+  try {
+    const r = await fetch('/api/clipboard', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({text: text, html: window._clipHtml || "", ...opts()})});
+    const data = await r.json();
+    if (!data.ok) { clipStatus.innerHTML = '<span class="bad">失败：' + htmlEscape(data.error||'未知错误') + '</span>'; clipRun.disabled=false; return; }
+    clipOut.value = data.text; clipOut.style.display = 'block';
+    clipStatus.innerHTML = '<span class="ok">已替换 ' + (data.count||0) + ' 处；结果已生成。</span>';
+    clipWarn.style.display = 'block';
+    clipWarn.textContent = '警告：本次未生成映射表，脱敏稿不可还原。';
+    // 写回剪贴板（需安全上下文：https 或 localhost）
+    try {
+      if (window.isSecureContext) {
+        if (data.html) {
+          await navigator.clipboard.write([new ClipboardItem({
+            'text/html': new Blob([data.html], {type:'text/html'}),
+            'text/plain': new Blob([data.text], {type:'text/plain'})
+          })]);
+        } else {
+          await navigator.clipboard.writeText(data.text);
+        }
+      } else {
+        clipWarn.textContent = '警告：当前为非安全上下文（http 非 localhost），浏览器禁止自动复制，请手动复制上方结果。';
+      }
+    } catch (e) {
+      clipWarn.textContent = '结果已生成，但自动复制失败（' + String(e) + '），请手动复制上方结果。';
+    }
+  } catch (err) {
+    clipStatus.innerHTML = '<span class="bad">请求出错：' + htmlEscape(String(err)) + '</span>';
+  }
+  clipRun.disabled = false;
 });
 
 // ---------------- 还原 ----------------
@@ -931,6 +1020,35 @@ def _integrity_action(opts: dict) -> dict:
         return {"ok": False, "text": "",
                 "error": f"校验失败：{type(exc).__name__}: {exc}"}
     return {"ok": report.passed, "text": report.render(), "error": ""}
+
+
+def _clipboard_action(opts: dict) -> dict:
+    """剪贴板脱敏（网页端）：零落盘、不生成映射表（不可还原）、保版式。
+    若传入 ``html`` 富格式则只脱敏文本节点并原样保留版式回写；否则纯文本。
+    复用与文件脱敏一致的 ``_build_cfg``，返回 ``{"ok", "text", "html", "count", "error"}``。
+    """
+    cfg = _build_cfg(opts)
+    from .formats.txt_handler import redact_text_in_memory
+    from .formats.rich_text import redact_rich_html
+    from .mapping import MappingStore
+    from . import ner as _ner
+    from .engine import RedactionEngine
+    html_src = opts.get("html") or ""
+    try:
+        mapping = MappingStore(cfg.password)
+        ner_inst = _ner.get_ner(cfg.use_ner)
+        engine = RedactionEngine(cfg, ner=ner_inst, formula_seed="")
+        if html_src.strip():
+            out_html, out_text, count = redact_rich_html(html_src, engine, mapping)
+            return {"ok": True, "text": out_text, "html": out_html, "count": count, "error": ""}
+        text = opts.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return {"ok": False, "text": "", "html": "", "count": 0, "error": "请输入要脱敏的文本"}
+        result, count = redact_text_in_memory(text, engine, mapping)
+        return {"ok": True, "text": result, "html": "", "count": count, "error": ""}
+    except (RuntimeError, ValueError, MemoryError) as exc:
+        return {"ok": False, "text": "", "html": "", "count": 0,
+                "error": f"脱敏失败：{type(exc).__name__}: {exc}"}
 
 
 def _build_cfg(opts: dict) -> RedactConfig:
@@ -1541,6 +1659,11 @@ class _Handler(BaseHTTPRequestHandler):
                 # r152：独立 JSON 路由，不进脱敏配置链、不调 pipeline.run。
                 opts = json.loads(raw.decode("utf-8", "ignore") or "{}")
                 data = _integrity_action(opts)
+            elif parsed.path == "/api/clipboard":
+                # 剪贴板纯文本脱敏：独立 JSON 路由，复用 _build_cfg，不调 pipeline.run；
+                # 零落盘、不生成映射表（不可还原）、保版式。返回 {"ok","text","count","error"}。
+                opts = json.loads(raw.decode("utf-8", "ignore") or "{}")
+                data = _clipboard_action(opts)
             elif parsed.path == "/api/review_map":
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)
