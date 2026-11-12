@@ -7692,6 +7692,126 @@ def test_r164_presets():
           "compliance_note" in pipe_src and "integrity" not in pipe_src)
 
 
+def test_r171_reliability():
+    """第 68 节（r171）：EXE 批量卡死复盘落地 —— 可观测性 / 推理锁 / 水位门禁。
+
+    依据两份报告：根因诊断 C1/C2 + 复盘 A/B/C/E。核心是「把静默卡死
+    改造成可诊断失败」，且**默认链路逐字节不变**：推理锁默认关、诊断
+    旁路不碰处理状态、心跳零原文。
+    """
+    from pathlib import Path as _P
+    import os as _os
+    import subprocess as _sp
+    import sys as _sys
+    from redact import diagnostics
+    from redact.formats import ocr as _ocr
+    from tests.soak_memory import run_soak, process_commit_bytes
+
+    root = _P(__file__).resolve().parents[1]
+    diag_src = (root / "redact" / "diagnostics.py").read_text(encoding="utf-8")
+    cli_src = (root / "redact" / "cli.py").read_text(encoding="utf-8")
+    pipe_src = (root / "redact" / "pipeline.py").read_text(encoding="utf-8")
+    ocr_src = (root / "redact" / "formats" / "ocr.py").read_text(encoding="utf-8")
+
+    # ① 诊断模块随补丁可达：必须挂在 cli.main 统一入口，而非 main.py。
+    check("r171 诊断：接入 cli.main 统一入口（补丁可覆盖 app/redact）",
+          "diagnostics.start()" in cli_src and "def main(" in cli_src)
+    main_py = (root / "main.py").read_text(encoding="utf-8")
+    check("r171 诊断：未误写入 main.py（该文件不在补丁覆盖范围）",
+          "diagnostics" not in main_py)
+    check("r171 诊断：faulthandler 全线程栈定时转储",
+          "faulthandler.enable" in diag_src
+          and "dump_traceback_later" in diag_src
+          and "all_threads=True" in diag_src)
+    check("r171 诊断：stderr tee 落盘（windowed 不再吞异常）",
+          "_TeeStream" in diag_src and "sys.stderr = _TEE" in diag_src)
+    check("r171 诊断：atexit 取消定时器并恢复原流",
+          "atexit.register(_shutdown)" in diag_src
+          and "cancel_dump_traceback_later" in diag_src)
+    check("r171 诊断：RCS_DIAG=0 可完全关闭",
+          "_read_bool_off(\"RCS_DIAG\")" in diag_src
+          or "_read_bool_off('RCS_DIAG')" in diag_src)
+    check("r171 诊断：幂等（重复 start 不叠加定时器）",
+          "if _STARTED:" in diag_src)
+
+    # ② 心跳零原文：阶段白名单 + 只写时间戳/整数，且接在进度点。
+    check("r171 心跳：阶段白名单归一，杜绝夹带任意原文",
+          "_ALLOWED_PHASES" in diag_src and "safe_phase" in diag_src)
+    check("r171 心跳：pipeline 进度点与收尾均打点",
+          "_diag.beat(cur, total_files, \"progress\")" in pipe_src
+          and "_diag_done.finish(" in pipe_src)
+    check("r171 心跳：未把文件名写入心跳",
+          "beat(" in diag_src and "basename" not in diag_src
+          and "os.path.basename" not in diag_src)
+
+    # ③ 完全离线红线：诊断模块不得引入任何联网能力。
+    check("r171 离线：诊断模块零联网依赖",
+          not any(k in diag_src for k in
+                  ("import requests", "import urllib", "import socket",
+                   "import httpx", "http.client", "urlopen")))
+    check("r171 离线：soak 门禁零联网依赖",
+          not any(k in (root / "tests" / "soak_memory.py").read_text(
+              encoding="utf-8") for k in
+              ("import requests", "import urllib", "import socket",
+               "import httpx", "urlopen")))
+
+    # ④ C1 推理锁：默认关（守住默认链路）+ 与初始化锁分离。
+    check("r171 推理锁：默认关闭（不改默认链路）",
+          _ocr.serial_infer_enabled() is False)
+    check("r171 推理锁：_INFER_LOCK 独立于 _ENGINE_LOCK",
+          "_INFER_LOCK = threading.RLock()" in ocr_src
+          and "_ENGINE_LOCK = threading.Lock()" in ocr_src)
+    check("r171 推理锁：只包 session.Run()，引擎初始化留在锁外",
+          "engine = get_engine(None)" in ocr_src
+          and "with _INFER_LOCK:" in ocr_src)
+    check("r171 推理锁：RCS_SERIAL_OCR 显式开关 + 运行期 setter",
+          "RCS_SERIAL_OCR" in ocr_src and "def set_serial_infer" in ocr_src)
+
+    # ⑤ 运行时冒烟（独立子进程，避免污染本进程 stderr / atexit）。
+    probe = (
+        "import os;os.environ['RCS_DIAG_DUMP_SEC']='0';"
+        "from redact import diagnostics as d;"
+        "assert d.start() is True;assert d.start() is True;"
+        "st=d.status();"
+        "d.beat(3,9,'恶意原文');"
+        "t=open(st['heartbeat'],encoding='utf-8').read();"
+        "assert '恶意' not in t and t.strip().endswith('progress');"
+        "d.finish(9,9);d._shutdown();print('R171_DIAG_OK')"
+    )
+    env = dict(_os.environ)
+    env.pop("RCS_DIAG", None)
+    proc = _sp.run([_sys.executable, "-c", probe], cwd=str(root), env=env,
+                   capture_output=True, text=True, timeout=60)
+    check("r171 运行时：诊断幂等 / 心跳零原文 / finish 生效",
+          proc.returncode == 0 and "R171_DIAG_OK" in proc.stdout,
+          (proc.stdout + proc.stderr)[-200:])
+
+    # ⑥ 内存水位曲线门禁（复盘 C）：真实跑合成文件，专抓累积型退化。
+    if process_commit_bytes() is None:
+        skip("r171 水位门禁", "当前环境无法读取进程 commit")
+    else:
+        soak = run_soak(n_files=40, tolerance=0.35, sample_every=2)
+        check("r171 水位门禁：40 文件采样点足够", len(soak["samples"]) >= 8,
+              str(len(soak["samples"])))
+        check("r171 水位门禁：后半段内存未累积上涨",
+              soak["passed"], soak["reason"])
+
+    # ⑦ 运维与审查清单落地（复盘 B/E）。
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    check("r171 README：大批量可靠性章节与运维建议",
+          all(k in readme for k in
+              ("大批量运行与可靠性", "RCS_DIAG", "RCS_SERIAL_OCR",
+               "分批", "RCS_ORT_INTRA")))
+    checklist = root.parent / "资料库对齐" / "可靠性审查清单.md"
+    if checklist.is_file():
+        text = checklist.read_text(encoding="utf-8")
+        check("r171 审查清单：新增长时程/native/无异常阻塞/跨模块锁类别",
+              all(k in text for k in
+                  ("长时程", "大规模", "native", "无异常阻塞", "跨模块锁")))
+    else:
+        check("r171 审查清单文件存在", False, str(checklist))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -7768,6 +7888,7 @@ def main() -> int:
     test_r162_evalkit()
     test_r163_report_json()
     test_r164_presets()
+    test_r171_reliability()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

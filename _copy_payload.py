@@ -11,6 +11,8 @@ ONNX NER 模型 397MB、thulac 模型 510MB，若作为 datas 交给 PyInstaller
     dist/不动脱敏/app/redact/          业务源码（补丁覆盖这里）
     dist/不动脱敏/models/cluener_onnx/    ONNX 模型（exe 同级）
     dist/不动脱敏/_internal/thulac/models/ thulac 模型（相对 __file__）
+    dist/不动脱敏/README.md              使用说明（关于页优先读本地文件）
+    dist/不动脱敏/WHATSNEW.md           更新记录（关于页优先读本地文件）
 
 用法
 ----
@@ -81,6 +83,24 @@ def main() -> int:
         )
 
     print(f"\n合计复制大文件：{total/1024/1024:.1f} MB")
+
+    # 4) 根文档 README.md / WHATSNEW.md -> 产物根目录
+    #    关于页（redact/about.py 的 _read_doc）优先读本地文件，读不到才回退
+    #    到 about.py 内嵌常量。把这两个文件放进产物根，既能让桌面发行版
+    #    目录里有独立文档可查，又能保证关于页始终显示最新文件内容。
+    docs_copied = 0
+    for _doc in ("README.md", "WHATSNEW.md"):
+        _src = os.path.join(ROOT, _doc)
+        if not os.path.isfile(_src):
+            print(f"[跳过] 根文档不存在：{_doc}")
+            continue
+        _dst = os.path.join(APP_DIR, _doc)
+        shutil.copy2(_src, _dst)
+        docs_copied += 1
+        print(f"[完成] 根文档 -> {os.path.relpath(_dst, ROOT)}")
+    if docs_copied:
+        print(f"\n合计复制根文档：{docs_copied} 个")
+
     return 0
 
 

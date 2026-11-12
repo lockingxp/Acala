@@ -1058,6 +1058,13 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 ext_stats[ext] = ext_stats.get(ext, 0) + 1
             if progress:
                 progress(cur, total_files, os.path.basename(src))
+            # r171：零原文进度心跳（只写时间戳/计数/阶段）。未启用时
+            # beat() 首行即返回；不触碰 total/映射/spans 等任何处理状态。
+            try:
+                from . import diagnostics as _diag
+                _diag.beat(cur, total_files, "progress")
+            except ImportError:
+                pass
             _log(f"[{cur}/{total_files}] {os.path.basename(src)}")
             # r121：材料类型路由。文件级 contextvar：线程池每个任务在各自
             # 线程内 set/reset 成对，同一线程内嵌套任务也不会互相污染；
@@ -1187,6 +1194,13 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             _log(f"报告已写入：{path}")
         except Exception as exc:
             _log(f"报告写入失败：{exc}")
+
+    # r171：正常收尾心跳，供外部看门狗区分「跑完」与「卡住」。
+    try:
+        from . import diagnostics as _diag_done
+        _diag_done.finish(len(report.results), len(report.results))
+    except ImportError:
+        pass
 
     return report
 

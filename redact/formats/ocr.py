@@ -47,6 +47,30 @@ _MAX_INIT_RETRY = 2
 # 单线程行为零变化（无竞争时锁开销为零）。
 _ENGINE_LOCK = threading.Lock()
 
+# r171：推理期并发守卫（C1）。_ENGINE_LOCK 只保护**初始化**，不保护
+# session.Run()。文件级并行 + PDF 页级并行叠加时，多个线程会并发调用同一
+# onnxruntime InferenceSession；4 核上线程池超订时 OpenMP/ORT 的 barrier
+# 等待可能永不满足，表现为「不崩、不抛异常、不前进」的静默挂起。
+# 默认**关闭**（RCS_SERIAL_OCR=1 才启用）：加锁会让并发 OCR 推理串行化，
+# 必然降低吞吐，不得在未经 AB/BA 实测与用户确认前改变默认链路。
+# 引擎初始化刻意留在锁外，避免 _INFER_LOCK → _ENGINE_LOCK 双锁嵌套。
+_INFER_LOCK = threading.RLock()
+_SERIAL_OCR = os.environ.get("RCS_SERIAL_OCR", "").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+
+
+def set_serial_infer(enabled: bool) -> None:
+    """运行期切换推理串行化（供测试 / 运维显式调整；不写回环境变量）。"""
+    global _SERIAL_OCR
+    _SERIAL_OCR = bool(enabled)
+
+
+def serial_infer_enabled() -> bool:
+    """返回当前推理串行化开关状态（默认 False）。"""
+    return _SERIAL_OCR
+
+
 # r87：因资源不足（内存）而**降级识别**的图片计数。降级 = 用更小分辨率
 # 识别，小字可能漏识；实测在提交额度仅 1GB 的环境里会少识别 7~8 处而
 # 流程「看起来成功」。报告据此显式提示，避免静默漏脱。
@@ -535,12 +559,22 @@ def _parse_boxes(data) -> List[Tuple[List, str, float]]:
 
 
 def _call_engine(image):
-    """调用引擎并统一返回 (result, word_result)，兼容不同返回形态。"""
+    """调用引擎并统一返回 (result, word_result)，兼容不同返回形态。
+
+    r171：RCS_SERIAL_OCR=1 时把 session.Run() 串行化（默认关、零行为变化）。
+    get_engine() 在锁外先完成懒加载，避免持锁等待初始化、也避免双锁嵌套。
+    """
     if ENHANCE_OCR_IMAGE:
         image = _enhance_image(image)
     if ADVANCED_PREPROCESS:
         image = _advanced_preprocess(image)
-    raw = get_engine(None)(_normalize_image(image))
+    payload = _normalize_image(image)
+    engine = get_engine(None)
+    if _SERIAL_OCR:
+        with _INFER_LOCK:
+            raw = engine(payload)
+    else:
+        raw = engine(payload)
     if isinstance(raw, tuple):
         result = raw[0]
         word_result = raw[1] if len(raw) > 1 else None

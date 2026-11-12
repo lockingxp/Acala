@@ -112,8 +112,9 @@ def _redact_image_obj(
     if sidecar_lines is not None:
         # 与扫描型 PDF 共用 ocr_sidecar.py：逐词框的 spans 是涂黑已算过的，
         # 这里只复用，不重复 engine.find / OCR。
-        from .ocr_sidecar import (SidecarEmptyError, SidecarLeakError,
-                                  redacted_line, write_sidecar)
+        # 注意：函数内 import 只绑定在本函数局部作用域，外层 redact_image
+        # 的 write_sidecar / SidecarLeakError 需各自导入（见下方 r171 修复）。
+        from .ocr_sidecar import redacted_line
 
     draw = ImageDraw.Draw(img)
     hits = 0
@@ -188,6 +189,12 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     # r124/r125：文字版是主产物之外的附赠件，写在主产物落盘之后。共享模块
     # 负责写前残留闸门（fail-closed）与原子写；拒绝/失败只写备注，不阻断脱敏。
     if sidecar_lines:
+        # r171 修复：函数内 import 是局部绑定，_redact_image_obj 里导入的
+        # 名字对外层不可见。之前此处直接引用 write_sidecar / SidecarLeakError
+        # 会在运行时抛 NameError，导致所有「图片 OCR 文字版」用例失败。
+        # 保持默认关时零导入（热路径零开销），只在真正启用时导入。
+        from .ocr_sidecar import (SidecarEmptyError, SidecarLeakError,
+                                  write_sidecar)
         try:
             sc_path, sc_check = write_sidecar(
                 dst, [(None, sidecar_lines)], mapping, paged=False)

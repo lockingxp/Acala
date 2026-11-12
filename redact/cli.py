@@ -201,6 +201,17 @@ def _parse_entities(text: str, include_all: bool) -> List[str]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    # r171：GUI 双击 / CLI / web 三条入口都经过这里，故在此统一安装诊断
+    # 设施（faulthandler 全线程栈转储 + stderr 落盘 + 进度心跳）。放在
+    # app/redact/*.py 才能随补丁送达已发行 exe；main.py 不在补丁覆盖内。
+    # RCS_DIAG=0 可完全关闭，任何失败都静默降级，不影响原有行为。
+    try:
+        from . import diagnostics
+        diagnostics.start()
+    except ImportError as exc:
+        # start() 内部已收窄所有 IO/信号异常；此处只可能是模块导入失败。
+        print(f"诊断模块不可用（不影响脱敏）：{exc}", file=sys.stderr)
+
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(argv)
