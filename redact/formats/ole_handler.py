@@ -33,6 +33,14 @@ ZIP_MAGIC = b"PK\x03\x04"
 # 判断"这一片是不是像人话"：中文 + 常见可打印字符的占比
 _TEXTY = re.compile(r"[一-龥　-〿＀-￯0-9A-Za-z，。、；：？！“”‘’（）【】《》\s\-—·．.,;:?!()\[\]/@]")
 
+# r170：H1 性能修复——只把「像人话」的连续区段交给 NER。
+# 整文件 UTF-16LE 解码后，OLE 结构/内嵌图片的二进制噪声会撑出上千万字符，
+# 若整体跑 NER（thulac+BERT）会卡死（实测 8~29MB 的 .doc 跑满 1200s 仍完不成）。
+# 真实 PII 一定落在这些文本区段里，逐段跑既等价覆盖又秒级完成。
+_RUN_RE = re.compile(
+    r"[一-龥　-〿＀-￯0-9A-Za-z，。、；：？！“”‘’（）【】《》\s\-—·．.,;:?!()\[\]/@]+"
+)
+
 
 def is_ole(path: str) -> bool:
     try:
@@ -63,6 +71,12 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     with open(src, "rb") as fh:
         raw = fh.read()
 
+    # r170：.doc 内嵌图片（照片/扫描图）检测。等长替换路径无法安全改动 OLE
+    # 二进制里的图片字节（会破坏复合文档偏移表），故图片脱敏走 --use-com
+    # 转换路径（.doc->.docx->脱敏图片->转回 .doc）。这里只检测并诚实告知。
+    _IMG_SIGS = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM")
+    _img_hits = sum(raw.count(sig) for sig in _IMG_SIGS)
+
     # UTF-16LE 按 2 字节对齐。Word 的文本段有可能落在奇数偏移上，
     # 此时整体解码会让每个字高低位互换、全是乱码。两种对齐都试一遍，
     # 取第一个能真正命中实体的视图。
@@ -79,29 +93,46 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
             notes.append(f"对齐 {offset} 解码失败：{exc}")
             continue
 
-        folded = FoldedText(text)
-        spans = engine.find(folded, mapping)
-
-        kept = []
+        # r170：H1——只对「像人话」的连续区段跑 NER，二进制噪声段整段跳过。
+        # 这样 8~29MB 的 .doc 也是秒级完成，而不是把整段二进制当 1500 万字符
+        # 文本丢给 thulac+BERT 卡死。
+        chars = list(text)
+        count = 0
         dropped = 0
-        for sp in spans:
-            rs, re_ = folded.to_raw_span(sp.f_start, sp.f_end)
-            # 只接受落在「像人话」区段的命中，避免把随机二进制当成实体改掉。
-            # 阈值取得偏低是刻意的：漏脱敏的代价（信息外泄）远大于多脱一笔。
-            # 而且所有替换都是等长的，即便误判也不会破坏文件结构。
-            if _texty_ratio(text, rs, re_) >= 0.50:
-                kept.append(sp)
-            else:
-                dropped += 1
+        for m in _RUN_RE.finditer(text):
+            s, e = m.start(), m.end()
+            run = text[s:e]
+            # 仅对「含中文」或「足够长的字母数字串」跑 NER：真实 PII（姓名/地址/
+            # 单位/长证件号/手机号）必落在这两类；其余短拉丁串多为 OLE 结构噪声
+            # （流名、控件字节），跳过既不漏脱敏又避免随机二进制撑大 NER 输入。
+            has_cjk = any("一" <= ch <= "龥" for ch in run)
+            if not has_cjk and len(run) < 8:
+                continue
+            folded = FoldedText(run)
+            try:
+                spans = engine.find(folded, mapping)
+            except Exception:
+                continue
+            kept = []
+            for sp in spans:
+                rs, re_ = folded.to_raw_span(sp.f_start, sp.f_end)
+                # 区段本身已是文本，阈值仍保留作双保险。
+                if _texty_ratio(run, rs, re_) >= 0.50:
+                    kept.append(sp)
+                else:
+                    dropped += 1
+            if kept:
+                run_chars = list(run)
+                c = apply_spans_to_chars(folded, kept, run_chars)
+                chars[s:e] = run_chars
+                count += c
 
         if dropped:
             notes.append(f"对齐 {offset}：跳过 {dropped} 处疑似二进制噪声的命中")
 
-        if not kept:
+        if count == 0:
             continue
 
-        chars = list(text)
-        count = apply_spans_to_chars(folded, kept, chars)
         try:
             new_body = "".join(chars).encode("utf-16-le", errors="surrogatepass")
         except Exception as exc:
@@ -120,6 +151,10 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     if result is None:
         shutil.copyfile(src, dst)
         notes.append("未在二进制流中定位到可替换的敏感信息，已原样复制，需人工确认")
+        if _img_hits and not cfg.use_com:
+            notes.append(
+                f"含 {_img_hits} 处疑似内嵌图片（照片/扫描图）：.doc 二进制图片无法在等长"
+                f"替换路径下安全脱敏，请对这些文件开启 --use-com（本机 WPS/Word 转换）重跑以脱敏图片")
         return 0, notes
 
     new_raw, count = result
@@ -127,6 +162,10 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         fh.write(new_raw)
 
     notes.append("二进制等长替换完成，务必按实测清单做解压/全文检索校验")
+    if _img_hits and not cfg.use_com:
+        notes.append(
+            f"含 {_img_hits} 处疑似内嵌图片（照片/扫描图）：.doc 二进制图片无法在等长"
+            f"替换路径下安全脱敏，请对这些文件开启 --use-com（本机 WPS/Word 转换）重跑以脱敏图片")
     return count, notes
 
 

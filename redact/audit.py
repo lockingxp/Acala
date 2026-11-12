@@ -293,6 +293,16 @@ def _context_of(path: str, needle: str, span: int = _CONTEXT_SPAN) -> str:
     return flat[s:e]
 
 
+def context_of(path: str, needle: str, span: int = _CONTEXT_SPAN) -> str:
+    """公开包装：取 needle 在 path 文本中的上下文窗口（供复核台「上下文预览」复用）。"""
+    return _context_of(path, needle, span)
+
+
+def norm_text(s: str) -> str:
+    """公开包装：文本归一化（供复核台「上下文预览」复用）。"""
+    return _norm(s)
+
+
 def _find_output_files(root: str) -> List[str]:
     """找 `*_脱敏.*` 输出文件（含子目录）"""
     out = []
