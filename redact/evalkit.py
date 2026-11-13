@@ -378,6 +378,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="从隐私清单(JSONL)还原真实黄金集并评测（不持久明文）。")
     p.add_argument("--real-json-out", default="",
                    help="真实召回结论另存为 JSON（只含计数与指标，零样例原文）")
+    p.add_argument("--candidates", metavar="DIR", default="",
+                   help="r184 #369：案卷根，生成去重复核清单（零明文）。"
+                        "配合 --candidate-peek / --candidate-finalize 走复核闭环")
+    p.add_argument("--candidate-peek", metavar="SHA", default="",
+                   help="按 key/sha 前缀查看候选原文（stdout 运行时内存态，不落盘）")
+    p.add_argument("--candidate-finalize", action="store_true",
+                   help="读人工决策回展成 golden_manual.jsonl（零明文）")
     return p
 
 
@@ -427,6 +434,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     payload: dict = {"tool": "不动脱敏 可信评测包 r162",
                      "per_type": args.per_type,
                      "refs": list(STANDARD_REFS)}
+    # r184 #369 候选复核闭环（完全离线、零原文落盘，独立工具，不进默认链路）
+    if args.candidates:
+        from . import golden_candidates as gc
+        if args.candidate_peek:
+            res = gc.run_peek(args.candidates, args.candidate_peek)
+            if not res.get("found"):
+                print(f"未找到匹配候选：{args.candidate_peek}")
+                return 1
+            print(f"【运行时原文片段·勿重定向落盘】匹配 {res['found']} 项，展示前 {len(res['items'])} 项：")
+            for it in res["items"]:
+                print(f"  key={it['key']}  type={it['type']}  masked={it['masked']}"
+                      f"  count={it['count']}")
+                print(f"    sample_text={it['sample_text']}")
+            print("人工裁决请写 <root>/golden_decisions.jsonl：每行 {\"key\":..., \"keep\": true/false}（零明文）")
+            return 0
+        if args.candidate_finalize:
+            res = gc.run_finalize(args.candidates)
+            print(f"回展完成：keep 唯一值 {res['kept_unique']} 个 → "
+                  f"全量 occurrence {res['expanded_occurrences']} 条 → {res['manual']}（零明文）")
+            print("现在可直接运行：不动脱敏_CLI.exe eval --real <案卷根> 得真实召回")
+            return 0
+        res = gc.run_extract(args.candidates)
+        print(f"候选抽取完成：扫描 {res['docs']} 篇 / 初筛 {res['candidates']} 处 / "
+              f"去重 {res['unique']} 唯一值 → {res['queue']}（零明文）")
+        print("复核：eval --candidates <root> --candidate-peek <sha前缀> 查原文；"
+              "决策写入 golden_decisions.jsonl；最后 --candidate-finalize 回展")
+        return 0
     if args.real:
         from . import golden_real as gr
         rgs = gr.build_real_golden_set(args.real)

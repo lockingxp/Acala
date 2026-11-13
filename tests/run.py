@@ -6346,6 +6346,146 @@ def test_r180_origin_provenance() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r184_golden_candidates() -> None:
+    """r184 大功能轮：#369 链路解阻塞——去重复核清单 + 零原文落盘 + 决策回展。
+
+    覆盖：① extract_candidates 按类型过滤且偏移合法；② dedupe 按 (类型,
+    sha256) 去重、count 与 sample 正确；③ masked_display：PERSON 保留姓氏、
+    ORG/ADDRESS 全掩码；④ save/load_review_queue 落盘零明文（不含真实人名/
+    机构/地址）；⑤ 路径防穿越 _safe_join 拒绝 ../；⑥ load_decisions +
+    finalize_manual 只回展 keep 的唯一值到全量 occurrence，格式与
+    golden_real._load_manual 兼容；⑦ CLI 顶层 parser 接受 eval --real/
+    --candidates（修 r184 parse bug）；⑧ 完全离线：模块零联网符号。
+    """
+    print("\n=== r184. #369 黄金集候选复核链路（零原文落盘）===")
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from redact import golden_candidates as gc
+    from redact.evalkit import EntityMatch
+
+    # 合成案卷文本（假数据，含重复值验证去重/回展）
+    docs = [
+        ("sub/a.txt", "当事人张伟到济南市环境保护局办理手续，张伟签字。"),
+        ("sub/b.txt", "张伟与李娜共同居住于济南市历下区某路1号。"),
+    ]
+
+    # 注入式 detector：按固定子串定位，返回 EntityMatch（模拟引擎初筛）
+    def _detector(text: str):
+        out = []
+        targets = [
+            ("张伟", "PERSON"), ("李娜", "PERSON"),
+            ("济南市环境保护局", "ORG"),
+            ("济南市历下区某路1号", "ADDRESS"),
+        ]
+        for val, et in targets:
+            start = 0
+            while True:
+                i = text.find(val, start)
+                if i < 0:
+                    break
+                out.append(EntityMatch(et, val, i, i + len(val)))
+                start = i + len(val)
+        return out
+
+    # ① 抽取：类型过滤 + 偏移合法 + 张伟出现 3 次
+    cands = gc.extract_candidates(docs, _detector)
+    check("① 抽取仅保留 PERSON/ORG/ADDRESS 且偏移合法",
+          len(cands) >= 6
+          and all(c.end <= len(dict(docs)[c.doc]) and c.start < c.end
+                  for c in cands)
+          and all(c.etype in gc.CANDIDATE_TYPES for c in cands))
+    zw = [c for c in cands if c.value == "张伟"]
+    check("① 重复值张伟被逐处抽取（3 处）", len(zw) == 3)
+
+    # ② 去重：张伟 3 处 -> 1 个唯一值，count=3
+    items = gc.dedupe(cands)
+    zw_item = next((it for it in items if it.key.startswith("PERSON:")
+                    and it.masked.startswith("张")), None)
+    check("② dedupe 按 (类型,sha256) 去重，张伟唯一值 count=3",
+          zw_item is not None and zw_item.count == 3 and len(items) == 4)
+
+    # ③ 掩码：PERSON 保留姓氏、ORG/ADDRESS 全掩码、等长
+    check("③ masked_display：PERSON 保姓、ORG/ADDRESS 全掩码且等长",
+          gc.masked_display("PERSON", "张伟") == "张*"
+          and gc.masked_display("ORG", "济南市环境保护局") == "*" * 8
+          and gc.masked_display("ADDRESS", "济南市") == "***")
+
+    # ④ 落盘零明文：清单不含任何真实敏感串
+    tmp = Path(tempfile.mkdtemp(prefix="r184_gc_"))
+    try:
+        qpath = tmp / gc.REVIEW_QUEUE_NAME
+        n = gc.save_review_queue(items, str(qpath))
+        raw = qpath.read_text(encoding="utf-8")
+        secrets = ["张伟", "李娜", "济南市环境保护局", "济南市历下区某路1号"]
+        check("④ 复核清单落盘零明文（不含任何真实敏感串）",
+              n == len(items)
+              and all(s not in raw for s in secrets)
+              and "masked" in raw and "key" in raw)
+        loaded = gc.load_review_queue(str(qpath))
+        check("④ load_review_queue 往返一致",
+              len(loaded) == len(items)
+              and loaded[0].key == items[0].key
+              and loaded[0].sample.start == items[0].sample.start)
+
+        # ⑤ 路径防穿越
+        try:
+            gc._safe_join(str(tmp), "../outside.txt")
+            crossed = True
+        except ValueError:
+            crossed = False
+        check("⑤ _safe_join 拒绝 ../ 路径穿越", crossed is False)
+
+        # ⑥ 决策回展：只 keep 张伟和李娜（PERSON），ORG/ADDRESS discard
+        person_keys = [it.key for it in items if it.etype == "PERSON"]
+        dpath = tmp / gc.DECISIONS_NAME
+        with dpath.open("w", encoding="utf-8") as fh:
+            for k in person_keys:
+                fh.write(json.dumps({"key": k, "keep": True}) + "\n")
+            for it in items:
+                if it.etype != "PERSON":
+                    fh.write(json.dumps({"key": it.key, "keep": False}) + "\n")
+        decisions = gc.load_decisions(str(dpath))
+        recs = gc.finalize_manual(cands, decisions)
+        check("⑥ finalize 只回展 keep 的 PERSON 到全量 occurrence（张伟3+李娜1=4）",
+              len(recs) == 4
+              and all(set(r) == {"doc", "type", "start", "end"} for r in recs)
+              and all(r["type"] == "PERSON" for r in recs)
+              and all(not any(s in json.dumps(r, ensure_ascii=False) for s in secrets)
+                      for r in recs))
+
+        # ⑥b 与 golden_real._load_manual 对接：写 manual 到 root 能被加载
+        from redact import golden_real as gr
+        mpath = tmp / gc.MANUAL_NAME
+        gc.write_manual(recs, str(mpath))
+        manual = gr._load_manual(str(tmp))
+        total = sum(len(v) for v in manual.values())
+        check("⑥b golden_manual.jsonl 被 golden_real._load_manual 正确加载",
+              total == len(recs))
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ⑦ CLI parse 回归（r184 修 eval --real / --candidates 顶层 parse bug）
+    from redact import cli
+    p = cli.build_parser()
+    a = p.parse_args(["eval", "--real", "Z:/x"])
+    b = p.parse_args(["eval", "--candidates", "Z:/x", "--candidate-finalize"])
+    c = p.parse_args(["eval", "--candidates", "Z:/x", "--candidate-peek", "abc"])
+    check("⑦ CLI 顶层 parser 接受 eval --real/--candidates/peek/finalize",
+          a.real == "Z:/x" and b.candidate_finalize is True
+          and c.candidate_peek == "abc")
+
+    # ⑧ 完全离线：模块源码零联网符号
+    import inspect
+    src = inspect.getsource(gc)
+    check("⑧ golden_candidates 零联网调用（完全离线铁律）",
+          all(tok not in src for tok in
+              ("requests.", "urllib.request", "http://", "https://",
+               "socket.", "httpx", "aiohttp")))
+
+
 def test_r133_atomic_and_progress_limits() -> None:
     """第 55 节（r133）：统一原子写信源 + 复核进度 fail-closed 加固。
 
@@ -9175,6 +9315,7 @@ def main() -> int:
     test_r125_split_ocr_sidecar()
     test_r128_pdfium_status()
     test_r180_origin_provenance()
+    test_r184_golden_candidates()
     test_r131_review_enhance()
     test_r133_atomic_and_progress_limits()
     test_r136_formula_transform()
