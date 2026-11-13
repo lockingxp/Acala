@@ -3,6 +3,18 @@
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.101-20261113（r178）
+
+- GUI 版 exe 补齐「短生命周期子进程分片」（直击 r171 根因）：此前只有 CLI 版走 batch_runner.run_sharded，GUI 版进程内跑 pipeline.run，拖大批量（如数千文件）会重演 native 内存累积退化（卡死/弹错零产出）；现 GUI 大批量（≥200 文件/目录）自动走分片，进程退出即归还 native 内存。
+- 关键设计：GUI 是 windowed exe（子进程 stdout→devnull 会使看门狗/进度心跳失效），分片子进程强制改用同目录 console 兄弟 exe（不动脱敏_CLI.exe）；无该 exe 时自动退化为进程内处理。跨进程用 `md5(inputs)` 对齐子进程报告 `_batch_report_<md5>.json`（只记整数/路径，零原文），父编排器据此回收 replaced_total/ok_count/映射表。新增 ShardedReport 适配器，复用现有弹窗与进度条代码（零改动）。cancel 透传至看门狗与逐文件前置检查。
+- CLI 侧 `_should_shard` 委托 batch_runner.should_shard 单源；config_json 子进程分支写回标量汇总。
+
+## v1.0.100-20261113（r177）
+
+- 修复桌面版 1.0.99 实机崩溃：r176 新增的 `pptx_handler.py` 漏同步进分发目录，导致 `from .formats import pptx_handler` 在 `_dispatch` 顶层导入即 `ImportError`、整批零产出；并在 `formats/__init__.py` 末尾显式导出全部 handler，根治「漏同步即崩溃」隐患（缺失文件由桌面同步覆盖补全）。
+- 脱敏日志文件每条加毫秒级墙钟时间戳（此前文件行完全无时间，只有显示端 `[耗时s]` 前缀，逐条追溯时间线困难）。
+- GUI 复核 tab 改用 `QScrollArea` 包裹，窗口较矮时底部控件不再被截断（与脱敏 tab 一致）。
+
 ## v1.0.99-20261113（r176）
 
 - 复用重构与结构清理：抽 `redact/formats/_common.py` 承载 `ensure_dest_dir`/`local_name` 单源工具，10 个老 handler（docx/pptx/xlsx/image/ofd/ole/pdf/rtf/txt）统一改用，消除重复样板；`LengthMismatchError` 从 ooxml_text 迁入中性 `_common`（ooxml_text re-export 兼容）；EML 复用既有 `txt_handler.redact_text_in_memory` 纯文本脱敏核心；HTML `clean_metadata` 修正 `HTMLParser` 缺 encoding 导致的非 ASCII 双重编码。

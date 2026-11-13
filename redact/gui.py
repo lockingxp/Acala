@@ -141,7 +141,10 @@ class DropListWidget(QListWidget):
             if paths:
                 self.pathsDropped.emit(paths)
             event.acceptProposedAction()
-            self.dragLeaveEvent(event)
+            # r177：直接复位高亮样式，切勿再调 self.dragLeaveEvent(event)——
+            # 该方法的形参类型是 QDragLeaveEvent，而 dropEvent 拿到的是
+            # QDropEvent，误传会触发 TypeError（见诊断错误.log 实录）。
+            self.setStyleSheet(_STYLE_IDLE)
         else:
             super().dropEvent(event)
 
@@ -1067,6 +1070,11 @@ class MainWindow(QMainWindow):
         默认不生成映射表时此处无数据可载，与 r93「默认不可还原」口径一致。
         复核稿从【源文件】重跑生成，仅被改动的条目使用新值，其余与正常脱敏一致。
         """
+        # r177：用 QScrollArea 包裹整个内容。复核页控件较多（设置 / 表格 /
+        # 批量 / 进度 / 补录 / 日志 / 进度条），窗口较矮时底部会被截断且无滚动；
+        # 包裹后内容超高可滚动，与「脱敏」页（r90 已用 QScrollArea）保持一致。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(12, 12, 12, 12)
@@ -1256,7 +1264,8 @@ class MainWindow(QMainWindow):
         self.review_manuals: list = []    # r104：人工补录条目 ManualEntry 列表
         self.review_history = None        # r131：撤销栈，载入映射表时初始化
         self._review_guard = False        # r131：程序化改控件时抑制信号重复入栈
-        return w
+        scroll.setWidget(w)
+        return scroll
 
     def _pick_review_map(self) -> None:
         p, _ = QFileDialog.getOpenFileName(
@@ -2155,7 +2164,49 @@ class MainWindow(QMainWindow):
         self.page_progress.setValue(0)
         self.page_progress.setFormat("PDF 逐页进度（处理 PDF 时激活）")
 
+        # r178：大批量走短生命周期子进程分片（直击 r171 根因）；小批量仍进程内
+        # pipeline.run（字节级产物逐字节不变）。GUI 是 windowed exe，分片子进程
+        # 必须改用同目录 console 兄弟 exe（不动脱敏_CLI.exe），否则 stdout→devnull
+        # 会让看门狗/进度心跳失效。
+        from pathlib import Path as _P
+        import sys as _sys
+        import tempfile as _tempfile
+        from .batch_runner import should_shard, run_sharded, ShardedReport
+
+        use_shard = should_shard(inputs)
+        override_exe = None
+        if use_shard:
+            frozen = getattr(_sys, "frozen", False) and hasattr(_sys, "_MEIPASS")
+            if frozen:
+                cli_exe = _P(_sys.executable).with_name("不动脱敏_CLI.exe")
+                if cli_exe.exists():
+                    override_exe = str(cli_exe)
+                else:
+                    # 无 console 兄弟 exe：退化为进程内处理，避免 windowed 子进程
+                    # 看门狗失效导致卡死无反馈。
+                    use_shard = False
+            # 源码态：子进程走 -m redact.cli，stdout 正常，无需 override_exe。
+            cfg_json_dir = _P(_tempfile.gettempdir()) / "acala_batch"
+        else:
+            cfg_json_dir = None
+
         def fn(log, progress, cancel, page_progress=None):
+            if use_shard:
+                summary = run_sharded(
+                    inputs, cfg, log=log, progress=progress, cancel=cancel,
+                    recursive=getattr(cfg, "recursive", True),
+                    override_exe=override_exe,
+                    cfg_json_dir=cfg_json_dir,
+                )
+                return ShardedReport(
+                    done=summary["done"], hold=summary["hold"],
+                    skipped=summary["skipped"],
+                    replaced_total=summary["replaced_total"],
+                    ok_count=summary["ok_count"],
+                    mapping_files=summary["mapping_files"],
+                    elapsed=summary.get("elapsed", 0.0),
+                    write_mapping=cfg.write_mapping,
+                )
             return pipeline.run(inputs, cfg, log=log, progress=progress,
                                cancel=cancel, page_progress_callback=page_progress)
 
