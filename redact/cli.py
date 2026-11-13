@@ -125,6 +125,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--preset", default="", choices=tuple(_PRESETS),
                    help="r164：场景化隐名预设（默认不启用；casefile=案卷流转 / "
                         "public_doc=上网文书公开，两者用途不同，不作合规认定）")
+    r.add_argument("--config-json", default="",
+                   help="r173：从 JSON 载入 RedactConfig（大批量分片子进程间传配置；"
+                        "普通用户无需使用）")
+    r.add_argument("--batch-shard", action="store_true",
+                   help="r173：强制启用大批量短生命周期子进程分片（默认大批量自动启用）")
+    r.add_argument("--no-batch-shard", action="store_true",
+                   help="r173：关闭大批量自动分片，强制进程内处理")
 
     s = sub.add_parser("restore", help="按映射表还原（仅供内部核对）")
     s.add_argument("-i", "--input", action="append", required=True)
@@ -301,7 +308,66 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 1
 
 
+def _should_shard(inputs: Sequence[str]) -> bool:
+    """r173：任一目录输入含 ≥ CHUNK_DIR_AUTO 个文件即自动启用分片。
+
+    根因防范：长生命周期进程内处理大批量 → native 内存累积只增不减；
+    分片把处理拆到短生命周期子进程，进程退出即归还 native 内存。
+    """
+    from pathlib import Path as _P
+    from .batch_runner import CHUNK_DIR_AUTO
+
+    total = 0
+    for raw in inputs:
+        p = _P(raw)
+        if not p.is_dir():
+            total += 1
+            if total >= CHUNK_DIR_AUTO:
+                return True
+            continue
+        try:
+            for _root, _dirs, files in os.walk(p):
+                total += len(files)
+                if total >= CHUNK_DIR_AUTO:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def _run_redact(args) -> int:
+    # r173：子进程分片路径——配置由 --config-json 提供，直接进程内跑 pipeline.run。
+    # 父编排器对每个分片启动的子进程走这里（不重解析其他 CLI 选项，避免冲突）。
+    if getattr(args, "config_json", ""):
+        from pathlib import Path as _P
+        from .batch_runner import cfg_from_json
+
+        cfg = cfg_from_json(_P(args.config_json))
+
+        def log(msg: str) -> None:
+            print(msg, flush=True)
+
+        def progress(done: int, total: int, name: str) -> None:
+            print(f"  进度 {done}/{total} {name}", flush=True)
+
+        def page_progress(done: int, total: int, note: str) -> None:
+            print(f"    [页 {done}/{total}] {note}", flush=True)
+
+        report = pipeline.run(args.input, cfg, log=log, progress=progress,
+                              page_progress_callback=page_progress)
+        print()
+        print(report.render())
+        if getattr(args, "json_report", ""):
+            from . import __version__
+            from .report_json import write_machine_report
+            try:
+                write_machine_report(args.json_report, report, __version__)
+                print(f"机器可读报告：{args.json_report}")
+            except (OSError, ValueError) as exc:
+                print(f"机器可读报告写出失败：{type(exc).__name__}")
+                return 1
+        return 0 if report.ok_count > 0 or not report.results else 1
+
     cfg = RedactConfig()
     cfg.strategy = args.strategy
     cfg.detect_seals = args.detect_seals
@@ -348,6 +414,27 @@ def _run_redact(args) -> int:
         from .config import MASK_KEEP
 
         MASK_KEEP["OFFICER_ID"] = (0, min(cfg.mask_keep_tail, 0))
+
+    # r173：大批量短生命周期子进程分片（直击 r171 根因）。
+    # 小批量（<阈值）仍走下方原进程内 pipeline.run，字节级产物逐字节不变。
+    auto_shard = (not getattr(args, "no_batch_shard", False)) and _should_shard(args.input)
+    if getattr(args, "batch_shard", False) or auto_shard:
+        from pathlib import Path as _P
+        from . import batch_runner
+
+        summary = batch_runner.run_sharded(
+            args.input, cfg, cfg_json_dir=_P.cwd(),
+            recursive=not args.no_recursive,
+        )
+        done = summary.get("done", 0)
+        hold = summary.get("hold", 0)
+        skipped = summary.get("skipped", 0)
+        print()
+        print(f"大批量分片处理完成：完成(有产物) {done}  隔离 {hold}  "
+              f"工具跳过 {skipped}")
+        print("（隔离文件见各 _batch_logs_* 目录，可二次处理；"
+              "断点续跑：重跑同一命令自动跳过已完成项）")
+        return 0 if done > 0 else 1
 
     def log(msg: str) -> None:
         print(msg, flush=True)

@@ -109,6 +109,9 @@ SUPPORTED_EXT = {
     # r89：OFD（GB/T 33190-2016 版式文档）——党政机关电子公文/档案标准格式，
     # 信创场景刚需（此前 .ofd 会被直接跳过，等于整份文件零脱敏）。
     ".ofd",
+    # r175 #359：RTF 富文本（老版 Office / 法律模板常见），复用 rich_text 已有
+    # 的完整 RTF 脱敏器（控制字/分组结构保留，仅脱文本跑），接入成本极低、ROI 高。
+    ".rtf",
 }
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -117,6 +120,8 @@ OOXML_SHEET_EXT = {".xlsx", ".xlsm"}
 OLE_EXT = {".doc", ".wps"}
 PDF_EXT = {".pdf"}
 TEXT_EXT = {".txt", ".md", ".csv"}
+# r175 #359：RTF 富文本（独立格式，非纯文本，需经 rich_text 专用脱敏器）。
+RTF_EXT = {".rtf"}
 # r89：OFD 版式文档（ZIP 容器 + XML）
 OFD_EXT = {".ofd"}
 

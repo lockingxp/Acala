@@ -13,6 +13,7 @@ from ..config import (
     OOXML_WORD_EXT,
     OLE_EXT,
     PDF_EXT,
+    RTF_EXT,
     TEXT_EXT,
 )
 
@@ -57,6 +58,8 @@ def classify(path: str) -> str:
         return "pdf" if ext in PDF_EXT else "image"
     if ext in OOXML_SHEET_EXT:
         return "sheet"
+    if ext in RTF_EXT:
+        return "rtf"
     if ext in TEXT_EXT:
         return "text"
     return "unknown"

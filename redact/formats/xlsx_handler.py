@@ -10,6 +10,7 @@ xlsx / xlsm 脱敏。
 
 from __future__ import annotations
 
+import io
 import os
 import zipfile
 from typing import Callable
@@ -54,6 +55,39 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         total += count
                     elif "docprops" in low and cfg.clean_metadata:
                         data = _clean_docprops(data)
+                elif (low.startswith("xl/media/")
+                      and not low.endswith(".xml")
+                      and not getattr(cfg, "skip_images", False)):
+                    # r175：xlsx 内嵌图片（证件照 / 截图 / 扫描件）像素级脱敏，
+                    # 与 docx 的 word/media/*、OFD 的 Res/ 图片同口径，复用同一
+                    # OCR 涂黑核心；不改动时保留原始字节。
+                    try:
+                        from PIL import Image
+
+                        from . import image_handler
+
+                        im = Image.open(io.BytesIO(data))
+                        if im.mode not in ("RGB", "L"):
+                            im = im.convert("RGB")
+                        obj, hits, im_notes, _ = image_handler._redact_image_obj(
+                            im, engine, mapping, cfg, log, embedded=True)
+                        if obj is not None:
+                            fmt = (im.format or "PNG").upper()
+                            buf = io.BytesIO()
+                            if fmt in ("JPEG", "JPG"):
+                                obj.save(buf, format="JPEG", quality=95)
+                            else:
+                                obj.save(buf, format=fmt)
+                            data = buf.getvalue()
+                            total += hits
+                            if hits and log:
+                                log(f"XLSX 内嵌图片脱敏：{name} 命中 {hits} 处已像素级涂黑")
+                        elif im_notes and log:
+                            log(f"XLSX 内嵌图片脱敏：{name} {im_notes[0]}")
+                    except Exception as exc:
+                        if log:
+                            log(f"XLSX 内嵌图片脱敏跳过 {name}："
+                                f"{type(exc).__name__}: {exc}")
 
                 zout.writestr(info, data)
     return total

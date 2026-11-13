@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -38,6 +39,17 @@ from .engine import RedactionEngine
 from .formats import CancelledByUser, FileResult, classify
 from .mapping import MappingStore, restore_text
 from .material import MATERIAL_CTX, detect_material, note_for, resolve_material
+
+
+# r174：跨文件假名「提交闸门」——消除文件级并行下假名分配顺序的非确定性。
+# 文件级并行时，OCR（重量级、onnxruntime 释放 GIL）在 _ThreadSafeEngine 锁外
+# 真正并行；但 engine.find 写共享 MappingStore 的 seq 递增依赖「提交顺序」。
+# 若按 OCR 完成顺序提交，则同一批文件的假名分配顺序每次运行都不同，导致分片 /
+# 进程内 / 并行三路径产物字节不一致（test_r174 捕获）。此处用按「文件规范排序
+# 下标」严格排队的闸门，强制 find 的映射写按 collect_files 已 sorted 的顺序串行
+# 提交；OCR 仍并行，仅映射写被序列化，开销可忽略，且不改变任何派生算法与 seq
+# 取值（默认链路逐字节不变红线保持）。
+_COMMIT_INDEX: "contextvars.ContextVar[int]" = contextvars.ContextVar("_COMMIT_INDEX")
 
 
 # 疑似类型的显示名（不注册进 ENTITY_LABELS：它不是可脱敏类型，
@@ -689,7 +701,7 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             不计为失败。
     """
     from .formats import docx_handler, image_handler, ole_handler
-    from .formats import ofd_handler, pdf_handler, txt_handler, xlsx_handler
+    from .formats import ofd_handler, pdf_handler, rtf_handler, txt_handler, xlsx_handler
 
     kind = classify(src)
     res = FileResult(source=src, output=dst)
@@ -777,6 +789,13 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             res.replaced = n
             res.notes.extend(notes)
             res.ok = True
+        elif kind == "rtf":
+            # r175 #359：RTF 富文本（复用 rich_text.redact_rich_rtf 成熟脱敏器，
+            # 控制字/分组结构保留，仅脱文本跑）。
+            n, notes = rtf_handler.redact_rtf(src, dst, engine, mapping, cfg, log)
+            res.replaced = n
+            res.notes.extend(notes)
+            res.ok = True
     except CancelledByUser:
         # r111：运行中文件被用户取消——处理器已在页边界抛出，dst 未写盘。
         # 记为 skipped（未产出），不计失败，不掩盖错误。
@@ -794,23 +813,67 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
 # ---------------------------------------------------------------- 并行支持
 #
 # 文件级并行（r64）：同一「输出根」下的文件共享一个映射表，必须保证
-# 「同原文 -> 同假名」跨文件一致。检测（candidates/arbitrate）是纯函数、
-# 不依赖映射状态，因此 spans 与并行与否无关；但 engine.find 会写入
-# mapping / pseudo._used / stats / detected / review。把 find 用一把锁串行化，
-# 文件 I/O 与 OCR（session.run 释放 GIL）在锁外并行，即可在不改脱敏结果的
-# 前提下让多个文件的 OCR 真正重叠。假名的「分配顺序」在不同运行间可能不同，
-# 但组内始终是一一映射；测试套件只校验 spans 与结构，不依赖具体假名值。
+# 「同原文 -> 同假名」跨文件一致，且**假名分配顺序在不同运行 / 分片 / 进程内
+# 三路径间必须完全一致**（r174 补强：否则分片产物与进程内产物字节不一致，
+# 被 test_r174 捕获）。检测（candidates/arbitrate）是纯函数、不依赖映射状态，
+# 因此 spans 与并行与否无关；但 engine.find 会写入 mapping / pseudo._used /
+# stats / detected / review。把 find 用一把锁串行化（线程安全），并用
+# _ThreadSafeEngine 的「提交闸门」强制 find 的映射写按文件规范排序严格串行
+# 提交；OCR（session.run 释放 GIL）在锁外真正并行，仅映射写被序列化，开销
+# 可忽略，且不改变任何派生算法与 seq 取值（默认链路逐字节不变红线保持）。
 
 class _ThreadSafeEngine:
-    """把 RedactionEngine.find 串行化，使共享同一映射表的并发文件处理安全。"""
+    """把 RedactionEngine.find 串行化，使共享同一映射表的并发文件处理安全。
+
+    r174：除线程安全外，额外用「提交闸门」保证映射写按文件规范排序下标严格
+    串行提交，消除并行下假名分配顺序的非确定性（详见模块级 _COMMIT_INDEX
+    注释）。OCR 仍在锁外并行，仅 find 的映射写被闸门序列化。
+    """
 
     def __init__(self, engine: "RedactionEngine"):
         self._engine = engine
         self._lock = threading.Lock()
+        # 提交闸门：_owner 为当前持有提交权（已 claim）的文件下标；
+        # _next 为下一个允许 claim 的文件下标（从 0 起，与规范排序一致）。
+        self._gate = threading.Condition()
+        self._owner = None
+        self._next = 0
 
     def find(self, folded, mapping):
+        idx = _COMMIT_INDEX.get(None)
+        if idx is None:
+            # 非闸门模式（如非 _process_one 上下文的调用）：仅做线程安全保护。
+            with self._lock:
+                return self._engine.find(folded, mapping)
+        # 闸门模式：等待轮到本文件下标，claim 后释放闸门（不长期持锁），
+        # 真正的引擎 find 在 _lock 下执行（OCR 已在 handler 锁外完成）。
+        with self._gate:
+            while self._next != idx:
+                self._gate.wait()
+            if self._owner is None:
+                self._owner = idx
         with self._lock:
             return self._engine.find(folded, mapping)
+
+    def release_file(self, idx: int) -> None:
+        """文件处理完毕（无论是否真正调用过 find）释放其提交权，放行下一文件。
+
+        必须放在 _process_one 的 finally 中调用，避免任一文件异常导致闸门死锁。
+        从未 claim（如被跳过 / 不支持类型）的文件：仅推进 _next。
+        """
+        with self._gate:
+            if self._owner == idx:
+                self._owner = None
+                self._next = idx + 1
+            elif self._next == idx:
+                # 该文件全程未进入 find（跳过 / 无实体），直接放行。
+                self._next = idx + 1
+            else:
+                # 不应发生：顺序错位。显式报错而非静默，便于定位并发缺陷。
+                raise RuntimeError(
+                    f"release_file 顺序错位：期望 _next={self._next} "
+                    f"但收到 {idx}（owner={self._owner}）")
+            self._gate.notify_all()
 
     # 报告阶段只读访问底层引擎的累计状态（find 已串行化，故无竞争）
     @property
@@ -1047,10 +1110,16 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             _apply_ort_thread_tuning(workers)
         safe_engine = _ThreadSafeEngine(engine) if parallel else engine
         _state_lock = threading.Lock()
-        todo = list(items)
+        # r174：规范排序（与 collect_files 的 sorted 一致），使提交下标的语义
+        # 固定为「按文件全路径升序」，无论 plan 实际返回顺序如何，闸门强制的
+        # 映射写顺序都等同于单线程遍历顺序 —— 跨运行 / 分片 / 进程内恒一致。
+        todo = sorted(items, key=lambda sd: sd[0])
 
-        def _process_one(src: str, dst: str, eng) -> FileResult:
+        def _process_one(src: str, dst: str, eng, commit_index: int = 0) -> FileResult:
             nonlocal done
+            # r174：本线程的提交下标——handler 内所有 engine.find 经闸门排队时
+            # 以此下标决定提交顺序；必须在进入 _dispatch 前设置。
+            _COMMIT_INDEX.set(commit_index)
             with _state_lock:
                 done += 1
                 cur = done
@@ -1079,12 +1148,19 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 )
                 _mtoken = MATERIAL_CTX.set(_mkey)
             try:
-                res = _dispatch(src, dst, eng, mapping, cfg, log,
-                               page_progress=page_progress_callback,
-                               cancel=cancel)
+                try:
+                    res = _dispatch(src, dst, eng, mapping, cfg, log,
+                                   page_progress=page_progress_callback,
+                                   cancel=cancel)
+                finally:
+                    if _mtoken is not None:
+                        MATERIAL_CTX.reset(_mtoken)
             finally:
-                if _mtoken is not None:
-                    MATERIAL_CTX.reset(_mtoken)
+                # r174：无论本文件是否真正调用过 find（跳过/异常/不支持类型），
+                # 都必须释放提交权，否则后续文件永久阻塞在闸门上导致死锁。
+                # 仅并行闸门模式（eng 带 release_file）需要。
+                if getattr(eng, "release_file", None) is not None:
+                    eng.release_file(commit_index)
             if _mkey is not None:
                 res.notes.insert(0, note_for(_mkey))
             with _state_lock:
@@ -1099,11 +1175,12 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         if parallel:
             with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as _ex:
                 futures = []
-                for src, dst in todo:
+                for ci, (src, dst) in enumerate(todo):
                     if cancel and cancel():
                         _log("已取消（剩余任务不再提交）")
                         break
-                    futures.append(_ex.submit(_process_one, src, dst, safe_engine))
+                    futures.append(
+                        _ex.submit(_process_one, src, dst, safe_engine, ci))
                 # r85：取消的第二检查点。900 文件场景下提交循环毫秒级跑完，
                 # 用户点取消时全部任务往往已 submit 入队——原来的实现然后直接
                 # f.result() 等全部完成，取消形同虚设。这里在进入等待前再查一次：
@@ -1120,12 +1197,12 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                         continue
                     f.result()
         else:
-            for src, dst in todo:
+            for ci, (src, dst) in enumerate(todo):
                 if cancel and cancel():
                     _log("已取消")
                     report.elapsed = time.time() - report.started
                     return report
-                _process_one(src, dst, engine)
+                _process_one(src, dst, engine, ci)
 
         # r93：只有开启开关（或显式指定历史映射路径）才落盘。
         if should_write:

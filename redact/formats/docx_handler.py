@@ -26,7 +26,13 @@ _DEL = "{%s}delText" % W
 _INSTR = "{%s}instrText" % W
 _P = "{%s}p" % W
 
-TEXT_TAGS = (_T, _DEL, _INSTR)
+# r175：OMML 公式文本。公式（m:oMath）内嵌在 w:p 里，其文本节点 m:t 走
+# 与 w:t 完全相同的「块内拼接 -> 折叠识别 -> 等长替换 -> 按原长切回」路径；
+# collect_blocks 会把 m:t 挂到最近的 w:p 块（或 orphan 桶），无需新增块标签。
+M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+_MT = "{%s}t" % M
+
+TEXT_TAGS = (_T, _DEL, _INSTR, _MT)
 BLOCK_TAGS = (_P,)
 
 # 需要清空的文档属性标签（本地名）
@@ -94,12 +100,15 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 
 
 def _looks_like_wordprocessingml(data: bytes) -> bool:
-    """快速判断该 XML 是否含 wordprocessingml 文本节点（避免解析无关部件）。
+    """快速判断该 XML 是否含 wordprocessingml / OMML 文本节点（避免解析无关部件）。
 
-    收口：标准 `<w:t>`、无命名空间变体 `<t>`、`<w:t `（属性前）。"""
+    收口：标准 `<w:t>`、无命名空间变体 `<t>`、`<w:t `（属性前）；
+    r175 增补 OMML 公式 `<m:t` / `<m:oMath`（公式所在的 document.xml 通常也含
+    `<w:t`，但独立公式部件或仅含公式的页眉页脚也可能只有 `<m:t`，须一并识别）。"""
     return (b"<w:t" in data[:20000] or b"<w:t" in data[-20000:]
             or b"<w:t " in data
-            or b"<t>" in data[:20000] or b"<t>" in data[-20000:])
+            or b"<t>" in data[:20000] or b"<t>" in data[-20000:]
+            or b"<m:t" in data or b"<m:oMath" in data)
 
 
 def _clean_docprops(data: bytes) -> bytes:
