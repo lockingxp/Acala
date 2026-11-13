@@ -181,6 +181,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help="用现网引擎跑真实评测（如实输出，不宣称达标）")
     e.add_argument("--json-out", default="",
                    help="把可复算结论另存为 JSON（只含计数与指标）")
+    # r184：补齐 evalkit 既有但顶层 parser 未声明的真实评测/候选复核参数，
+    # 修复「eval --real 从 CLI 进不去」的 parse bug（顶层 parse_args 全量校验）。
+    e.add_argument("--real", metavar="DIR", default="",
+                   help="真实案卷黄金集评测（高精度自动标注 + 现网引擎真实召回）")
+    e.add_argument("--real-manifest", metavar="JSONL", default="",
+                   help="从隐私清单(JSONL)还原真实黄金集并评测")
+    e.add_argument("--real-json-out", default="",
+                   help="真实召回结论另存为 JSON（零样例原文）")
+    e.add_argument("--candidates", metavar="DIR", default="",
+                   help="r184 #369：案卷根，生成去重复核清单（零明文）")
+    e.add_argument("--candidate-peek", metavar="SHA", default="",
+                   help="按 key/sha 前缀查看候选原文（stdout 运行时内存态，不落盘）")
+    e.add_argument("--candidate-finalize", action="store_true",
+                   help="读人工决策回展成 golden_manual.jsonl（零明文）")
 
     sub.add_parser("presets",
                    help="r164：列出场景化隐名预设（案卷流转 / 上网文书公开）及口径")

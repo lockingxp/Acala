@@ -3,6 +3,12 @@
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.103-20261114（r184）
+
+- 解阻塞 #369 黄金集人工复核「链路第一环断裂」：新增 `redact/golden_candidates.py`，提供「真实案卷 → 引擎初筛候选 → 按 (类型,sha256) 去重 → 零明文复核清单 → 人工裁决 → 回展全量 occurrence → `golden_manual.jsonl`」闭环，`eval --real` 可直接消费得真实召回。全程完全离线、清单/决策/manual 三处**零原文落盘**（只记偏移+短指纹+等长掩码），peek 按偏移从只读案卷原位取原文、仅进 stdout 内存态。
+- 修复 `eval --real` / `--real-manifest` / `--real-json-out` 从 CLI 顶层 parser 进不去的 parse bug（cli.py 的 eval 子命令补齐声明，与 evalkit 对齐）；新增 `eval --candidates / --candidate-peek / --candidate-finalize` 三个复核入口。默认脱敏链路逐字节不变。
+- 配套 `test_r184_golden_candidates`（11 断言）：去重/掩码/零明文落盘/路径防穿越/决策回展/与 `golden_real._load_manual` 对接/CLI parse 回归/完全离线；neg_fuzz 双回检 PERSON 误报 0；真实案卷 e2e 冒烟 12 篇→141 候选→27 唯一值→回展 15 条 manual，源案卷零污染。
+
 ## v1.0.102-20261114（r180）
 
 - 依赖安全自检加固（dep_audit）：新增 version.json `origin` 来源校验——按已知合法 PDFium 源构建标记（pdfium / sourcebuild / chromium / toolchained / pdfium-binaries）做启发式来源确认，结果进 `PdfiumStatus.provenance` / `provenance_ok`，仅诊断提示、不阻断主链路、不改变 CVE 判定。
