@@ -8369,6 +8369,687 @@ def test_r174_shard_byte_equality() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_r176_folder_naming() -> None:
+    """r176 文件夹嵌套输出命名：内部镜像树的每个目录段与文件段都加 _脱敏 后缀。
+
+    源：case/a.txt, case/附件/b.txt, case/附件/子目录/c.txt
+    期望产物（plan 规划 + 实际落盘）：
+        case_脱敏/a_脱敏.txt
+        case_脱敏/附件_脱敏/b_脱敏.txt
+        case_脱敏/附件_脱敏/子目录_脱敏/c_脱敏.txt
+    同时验证 batch_runner 沿祖先向上爬能定位深埋在祖父根下的产物。
+    """
+    print("\n=== 72. r176 文件夹嵌套输出命名（每个目录与文件加 _脱敏）===")
+    import os as _os
+    import tempfile as _tf
+    import shutil as _sh
+    from pathlib import Path as _P
+    from redact import pipeline as _pl
+    from redact.batch_runner import _canonical_dir_output, find_output
+    from redact.config import RedactConfig
+
+    work = _tf.mkdtemp(prefix="r176_")
+    try:
+        case = _P(work) / "案卷张三案"
+        (case / "附件" / "子目录").mkdir(parents=True)
+        (case / "a.txt").write_text("当事人李四，电话 13800138000。", encoding="utf-8")
+        (case / "附件" / "b.txt").write_text("王五 身份证 110101199001011234。",
+                                             encoding="utf-8")
+        (case / "附件" / "子目录" / "c.txt").write_text("赵六 住址 北京市海淀区。",
+                                                       encoding="utf-8")
+
+        # 1) plan() 规划路径符合新约定（每段目录与文件都加 _脱敏）
+        pairs = _pl.plan([str(case)], recursive=True)
+        dst_by_src = {_os.path.normpath(s): _os.path.normpath(d)
+                      for (s, d, r) in pairs}
+        expected = {
+            str(case / "a.txt"): str(_P(work) / "案卷张三案_脱敏" / "a_脱敏.txt"),
+            str(case / "附件" / "b.txt"):
+                str(_P(work) / "案卷张三案_脱敏" / "附件_脱敏" / "b_脱敏.txt"),
+            str(case / "附件" / "子目录" / "c.txt"):
+                str(_P(work) / "案卷张三案_脱敏" / "附件_脱敏" / "子目录_脱敏"
+                    / "c_脱敏.txt"),
+        }
+        for src, exp in expected.items():
+            got = dst_by_src.get(_os.path.normpath(src))
+            check(f"r176 plan 命名一致：{_os.path.basename(src)}",
+                  got == _os.path.normpath(exp), f"got={got}\n exp={exp}")
+
+        # 2) 实际落盘：跑 pipeline.run，验证产物真实落位
+        rep = _pl.run([str(case)], RedactConfig(recursive=True), log=lambda m: None)
+        check("r176 处理成功 3 文件", rep.ok_count == 3, f"ok={rep.ok_count}")
+        out_root = _pl.out_root_for(str(case))
+        check("r176 输出根存在", _os.path.isdir(out_root), out_root)
+        for src, exp in expected.items():
+            check(f"r176 实际产物落位：{_os.path.basename(exp)}",
+                  _os.path.isfile(exp), exp)
+
+        # 3) batch_runner 沿祖先上爬能定位深埋在祖父根下的产物
+        for src, exp in expected.items():
+            canon = _canonical_dir_output(_P(src))
+            check(f"r176 规范路径计算：{_os.path.basename(exp)}",
+                  canon is not None
+                  and _os.path.normpath(str(canon)) == _os.path.normpath(exp),
+                  str(canon))
+            found = find_output(_P(src))
+            check(f"r176 find_output 命中：{_os.path.basename(exp)}",
+                  found is not None
+                  and _os.path.normpath(str(found)) == _os.path.normpath(exp),
+                  str(found))
+    finally:
+        _sh.rmtree(work, ignore_errors=True)
+
+
+def test_pptx():
+    """r176：PPTX（OOXML 演示文稿）脱敏——文本层 a:t 复用 ooxml_text 等长替换、
+    图片层 ppt/media/* 复用 image_handler、docProps 按 clean_metadata 清理。
+
+    验证：身份证/手机号被等长脱净、包结构（部件名集合）不变、a:t 文本总长不变、
+    内嵌无 PII 图片字节原样保留、docProps/core.xml 的 creator 被清空、输出可重解析。
+    """
+    print("\n=== 22a. PPTX 演示文稿脱敏 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    import zipfile
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+    from tests import _mkdocx
+
+    id_card = _valid_id_18("11010119900101123")
+    phone = "13800138000"
+    text = "当事人身份证 " + id_card + " 联系电话 " + phone
+
+    tmp = tempfile.mkdtemp(prefix="redact_pptx_")
+    try:
+        src = _os.path.join(tmp, "汇报.pptx")
+        _mkdocx.make_pptx(src, text, creator="张三")
+        check("classify 识别为 presentation", classify(src) == "presentation",
+              classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"      # 仅靠规则识别身份证/手机号，确定性、离线
+        cfg.use_ocr = False
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("PPTX 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".pptx") and f != "汇报.pptx":
+                    out = _os.path.join(dp, f)
+        check("PPTX 输出文件存在", out is not None and _os.path.isfile(out), str(out))
+        if out:
+            with zipfile.ZipFile(src) as zin, zipfile.ZipFile(out) as zout:
+                in_names = set(zin.namelist())
+                out_names = set(zout.namelist())
+                in_media = zin.read("ppt/media/image1.png")
+                out_media = zout.read("ppt/media/image1.png")
+            check("包结构不变（部件名集合一致）", in_names == out_names,
+                  f"in={sorted(in_names)} out={sorted(out_names)}")
+            check("内嵌无 PII 图片字节原样保留",
+                  in_media == out_media, f"{len(in_media)}/{len(out_media)}")
+
+            in_text = _mkdocx.read_pptx_text(src)
+            out_text = _mkdocx.read_pptx_text(out)
+            check("身份证已脱敏", id_card not in out_text, out_text)
+            check("手机号已脱敏", phone not in out_text, out_text)
+            check("a:t 文本总长等长不变（版式不跳）",
+                  len(out_text) == len(in_text),
+                  f"{len(in_text)}->{len(out_text)}")
+
+            creator = _mkdocx.read_pptx_core_creator(out)
+            check("docProps/core.xml creator 已清空", creator == "", repr(creator))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_gif_multipage():
+    """r176：动画 GIF（多帧）逐帧脱敏——复用 #358 多页图片路径，新增 GIF 合成
+    （loop=0/duration/disposal=2）。验证：输出仍为多帧、页数保留、每帧 PII 被脱净
+    （OCR 可用且输入可识别时断言，否则 skip 而非误判）。"""
+    print("\n=== 22b. 动画 GIF 多帧脱敏 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    from PIL import Image
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify, ocr as _ocr
+    from tests import _mkdocx
+
+    id_card = _valid_id_18("11010119900101123")
+
+    tmp = tempfile.mkdtemp(prefix="redact_gif_mp_")
+    try:
+        src = _os.path.join(tmp, "动图.gif")
+        ok_font = _mkdocx.render_pii_gif(src, 3, "身份证 " + id_card)
+        check("classify 识别为 image", classify(src) == "image", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = True
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("动画 GIF 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".gif") and f != "动图.gif":
+                    out = _os.path.join(dp, f)
+        check("GIF 输出文件存在", out is not None and _os.path.isfile(out), str(out))
+        if out:
+            out_im = Image.open(out)
+            n = getattr(out_im, "n_frames", 1) or 1
+            check("输出仍为多帧（页数保留 >=3）", n >= 3, str(n))
+
+            if not ok_font or not _ocr.available():
+                skip("动画 GIF 图片 OCR 脱敏断言",
+                     "本机无中文字体或 OCR 组件"
+                     if not ok_font else "未安装 OCR 组件")
+            else:
+                in_im = Image.open(src)
+                in_text = " ".join(b[1] for b in _ocr.word_boxes(in_im, None) if b[1])
+                if id_card not in in_text:
+                    skip("动画 GIF 图片 OCR 脱敏断言",
+                         "输入图 OCR 未读出身份证（字体/渲染环境所致）")
+                else:
+                    residual = 0
+                    for idx in range(n):
+                        out_im.seek(idx)
+                        page = out_im.copy().convert("RGB")
+                        out_text = " ".join(
+                            b[1] for b in _ocr.word_boxes(page, None) if b[1])
+                        if id_card in out_text:
+                            residual += 1
+                    check("每一帧身份证均已脱敏（无残留）", residual == 0,
+                          f"{residual} 帧残留原号")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_odf():
+    """r176：OpenDocument（ODT）脱敏——content.xml 文本跨 <text:span> 且用 .tail 衔接，
+    复用 xml_text 混合内容核心；styles.xml 页脚文本一并脱净；包结构不变。
+
+    验证：身份证/手机号被等长脱净、跨 span 拼接识别生效、styles.xml 页脚手机号脱净、
+    ZIP 部件名集合不变、输出可重解析。
+    """
+    print("\n=== 22c. OpenDocument(ODT) 脱敏 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    import zipfile
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+
+    id_card = _valid_id_18("510104198801011234")
+    phone = "138-0013-8000"
+    content_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<office:document-content '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+        '<office:body><office:text>'
+        '<text:p>当事人：张  伟（性别男）</text:p>'
+        '<text:p>身份证号：<text:span>' + id_card + '</text:span></text:p>'
+        '<text:p>联系电话：' + phone + '</text:p>'
+        '<text:p>执法证号 15060519088</text:p>'
+        '</office:text></office:body></office:document-content>'
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<office:document-styles '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0">'
+        '<office:master-styles><style:master-page>'
+        '<style:footer><text:p>页脚联系人 ' + phone + '</text:p></style:footer>'
+        '</style:master-page></office:master-styles>'
+        '</office:document-styles>'
+    )
+
+    tmp = tempfile.mkdtemp(prefix="redact_odf_")
+    try:
+        src = _os.path.join(tmp, "处罚书.odt")
+        with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("content.xml", content_xml)
+            z.writestr("styles.xml", styles_xml)
+        check("classify 识别为 opendocument", classify(src) == "opendocument",
+              classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = False
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("ODT 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".odt") and f != "处罚书.odt":
+                    out = _os.path.join(dp, f)
+        check("ODT 输出文件存在", out is not None and _os.path.isfile(out), str(out))
+        if out:
+            with zipfile.ZipFile(src) as zin, zipfile.ZipFile(out) as zout:
+                in_names = set(zin.namelist())
+                out_names = set(zout.namelist())
+                out_content = zout.read("content.xml").decode("utf-8", "replace")
+                out_styles = zout.read("styles.xml").decode("utf-8", "replace")
+            check("包结构不变（部件名集合一致）", in_names == out_names,
+                  f"in={sorted(in_names)} out={sorted(out_names)}")
+            check("身份证已脱敏（跨 span 拼接识别生效）",
+                  id_card not in out_content, out_content)
+            check("正文手机号已脱敏", phone not in out_content, out_content)
+            check("执法证号已脱敏", "15060519088" not in out_content, out_content)
+            check("styles.xml 页脚手机号已脱净",
+                  phone not in out_styles, out_styles)
+            check("姓名已脱敏", "张  伟" not in out_content, out_content[:60])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_html():
+    """r176：HTML 脱敏——可见文本跨 <span> 且用 .tail 衔接，复用 xml_text；
+    <script>/<style> 子树排除（不脱 JS/CSS，结构不变）。
+
+    验证：正文 PII 被脱净、跨 span 拼接识别生效、<script> 内文本保持原样（跳过）。
+    """
+    print("\n=== 22d. HTML 脱敏 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+
+    id_card = _valid_id_18("510104198801011234")
+    phone = "138-0013-8000"
+    html = (
+        "<!DOCTYPE html><html><head><title>处罚决定书</title></head><body>"
+        "<p>当事人：张  伟（性别男）</p>"
+        "<p>身份证号：<span>" + id_card + "</span></p>"
+        "<p>联系电话：<span>" + phone + "</span></p>"
+        "<script>var officer='张  伟';var id='" + id_card + "';</script>"
+        "</body></html>"
+    )
+    tmp = tempfile.mkdtemp(prefix="redact_html_")
+    try:
+        src = _os.path.join(tmp, "处罚书.html")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        check("classify 识别为 html", classify(src) == "html", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = False
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("HTML 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".html") and f != "处罚书.html":
+                    out = _os.path.join(dp, f)
+        check("HTML 输出文件存在", out is not None and _os.path.isfile(out), str(out))
+        if out:
+            with open(out, "r", encoding="utf-8") as fh:
+                out_html = fh.read()
+            # 正文（可见）里的 id_card 必须被等长脱净（span 原号消失）
+            check("身份证已脱敏（跨 span 拼接识别生效）",
+                  ("<span>" + id_card) not in out_html, out_html)
+            # 正文（可见）里的手机号必须被脱净
+            check("手机号已脱敏", ("<span>" + phone) not in out_html, out_html)
+            # <script> 子树被跳过：原号/原名仍原样保留（结构不破坏）
+            check("<script> 内文本保持原样（跳过不脱）",
+                  ("var officer='张  伟'" in out_html
+                   and ("var id='" + id_card + "'") in out_html), out_html[:200])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_eml():
+    """r176：EML 邮件脱敏——标准库 email 解析，正文 text/plain + text/html 跑引擎，
+    邮件头显示名与地址本地名一并脱敏，附件原样保留（MIME 结构不变）。
+
+    验证：正文身份证/手机号脱净、From 头显示名脱敏、邮件地址本地名被掩
+    （域名保留）、MIME 结构/附件字节不变。
+    """
+    print("\n=== 22e. EML 邮件脱敏 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    from email.message import EmailMessage
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+
+    id_card = _valid_id_18("510104198801011234")
+    phone = "138-0013-8000"
+    tmp = tempfile.mkdtemp(prefix="redact_eml_")
+    try:
+        src = _os.path.join(tmp, "邮件.eml")
+        msg = EmailMessage()
+        msg["From"] = "张  伟 <zhangsan@example.com>"
+        msg["To"] = "lisi@example.org"
+        msg["Subject"] = "关于处罚的决定"
+        msg.set_content(
+            "当事人：张  伟\n身份证号：" + id_card + "\n联系电话：" + phone)
+        html_body = (
+            "<html><body><p>当事人：张  伟</p>"
+            "<p>身份证号：<span>" + id_card + "</span></p></body></html>")
+        msg.add_alternative(html_body, subtype="html")
+        with open(src, "wb") as fh:
+            fh.write(msg.as_bytes())
+
+        check("classify 识别为 eml", classify(src) == "eml", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = False
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("EML 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".eml") and f != "邮件.eml":
+                    out = _os.path.join(dp, f)
+        check("EML 输出文件存在", out is not None and _os.path.isfile(out), str(out))
+        if out:
+            with open(out, "rb") as fh:
+                out_text = fh.read().decode("utf-8", "replace")
+            check("正文身份证已脱敏", id_card not in out_text, out_text[:200])
+            check("正文手机号已脱敏", phone not in out_text, out_text[:200])
+            check("From 头显示名已脱敏", "张  伟" not in out_text, out_text[:200])
+            check("邮件地址本地名被掩（zhangsan 不再出现）",
+                  "zhangsan" not in out_text, out_text[:200])
+            check("MIME 结构保留（含 multipart/alternative）",
+                  "multipart/alternative" in out_text, out_text[:200])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_svg():
+    """r176：SVG 脱敏——<text>/<tspan> 文本复用 xml_text，<script> 子树排除。
+
+    验证：可见文本 PII 脱净、跨 tspan 拼接识别生效、<script> 内文本保持原样。
+    """
+    print("\n=== 22f. SVG 脱敏 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+
+    id_card = _valid_id_18("510104198801011234")
+    phone = "138-0013-8000"
+    svg = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60">'
+        '<text x="10" y="20">当事人：张  伟</text>'
+        '<text x="10" y="40">身份证号：<tspan>' + id_card + '</tspan> 电话 '
+        + phone + '</text>'
+        '<script>var name=\'张  伟\';var id=\'' + id_card + '\';</script>'
+        '</svg>'
+    )
+    tmp = tempfile.mkdtemp(prefix="redact_svg_")
+    try:
+        src = _os.path.join(tmp, "图.svg")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(svg)
+        check("classify 识别为 svg", classify(src) == "svg", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = False
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("SVG 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".svg") and f != "图.svg":
+                    out = _os.path.join(dp, f)
+        check("SVG 输出文件存在", out is not None and _os.path.isfile(out), str(out))
+        if out:
+            with open(out, "r", encoding="utf-8") as fh:
+                out_svg = fh.read()
+            # 可见文本（tspan）里的 id_card 必须被等长脱净
+            check("身份证已脱敏（跨 tspan 拼接识别生效）",
+                  ("<tspan>" + id_card) not in out_svg, out_svg)
+            check("手机号已脱敏", phone not in out_svg, out_svg)
+            # <script> 子树被跳过：原号/原名仍原样保留
+            check("<script> 内文本保持原样（跳过不脱）",
+                  ("var name='张  伟'" in out_svg
+                   and ("var id='" + id_card + "'") in out_svg), out_svg[:200])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_xml():
+    """r176：通用 XML 脱敏——整棵树作为一块按文档顺序拼接识别。
+
+    验证：元素文本中的身份证/手机号/姓名被脱净、输出仍是合法 XML。
+    """
+    print("\n=== 22g. 通用 XML 脱敏 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    import xml.dom.minidom as minidom
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+
+    id_card = _valid_id_18("510104198801011234")
+    phone = "138-0013-8000"
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<root><record><name>张  伟</name>'
+        '<id>' + id_card + '</id>'
+        '<contact>电话 ' + phone + '</contact>'
+        '<note>当事人 张  伟 已登记</note></record></root>'
+    )
+    tmp = tempfile.mkdtemp(prefix="redact_xml_")
+    try:
+        src = _os.path.join(tmp, "数据.xml")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(xml)
+        check("classify 识别为 xml", classify(src) == "xml", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = False
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("XML 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".xml") and f != "数据.xml":
+                    out = _os.path.join(dp, f)
+        check("XML 输出文件存在", out is not None and _os.path.isfile(out), str(out))
+        if out:
+            with open(out, "r", encoding="utf-8") as fh:
+                out_xml = fh.read()
+            check("身份证已脱敏", id_card not in out_xml, out_xml)
+            check("手机号已脱敏", phone not in out_xml, out_xml)
+            check("姓名已脱敏", "张  伟" not in out_xml, out_xml)
+            try:
+                minidom.parseString(out_xml)
+                ok_xml = True
+            except Exception:
+                ok_xml = False
+            check("输出仍是合法 XML", ok_xml, out_xml[:120])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_svg_harden():
+    """r176：SVG 安全硬化（RedactConfig.strip_active_content 开关，默认关）。
+
+    验证：默认关时外链 image href 与 on* 事件属性保留（零产物变化）；
+    开启时剥离外链 image href 与 on* 事件属性，但可见文本 PII 仍等长脱净、
+    <script> 仍跳过、文件仍为合法 XML。
+    """
+    print("\n=== 22h. SVG 安全硬化 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    import xml.dom.minidom as minidom
+    from redact.config import RedactConfig
+    from redact import pipeline
+
+    id_card = _valid_id_18("510104198801011234")
+    phone = "138-0013-8000"
+    svg = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80">'
+        '<image href="http://evil.example.com/track.png" x="0" y="0" width="10" height="10"/>'
+        '<rect onclick="steal()" x="0" y="0" width="10" height="10"/>'
+        '<text x="10" y="20">当事人：张  伟</text>'
+        '<text x="10" y="40">身份证号：<tspan>' + id_card + '</tspan> 电话 '
+        + phone + '</text>'
+        '<script>var n=\'张  伟\';</script>'
+        '</svg>'
+    )
+
+    def _run(strip: bool):
+        tmp = tempfile.mkdtemp(prefix="redact_svg_harden_")
+        try:
+            src = _os.path.join(tmp, "图.svg")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write(svg)
+            cfg = RedactConfig()
+            cfg.use_ner = "off"
+            cfg.use_ocr = False
+            cfg.strip_active_content = strip
+            rep = pipeline.run([src], cfg, log=lambda m: None)
+            check("SVG 处理成功(strip=%s)" % strip, rep.ok_count == 1, str(rep.results))
+            out = None
+            for dp, dn, fn in _os.walk(tmp):
+                for f in fn:
+                    if f.lower().endswith(".svg") and f != "图.svg":
+                        out = _os.path.join(dp, f)
+            if not (out and _os.path.isfile(out)):
+                return None
+            with open(out, "r", encoding="utf-8") as fh:
+                return fh.read()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    out_off = _run(False)
+    check("默认关：外链 image href 保留",
+          out_off is not None and 'href="http://evil.example.com/track.png"' in out_off,
+          str(out_off)[:300] if out_off else "NO_OUT")
+    check("默认关：onclick 事件属性保留",
+          out_off is not None and 'onclick=' in out_off,
+          str(out_off)[:300] if out_off else "NO_OUT")
+
+    out_on = _run(True)
+    check("开启：外链 image href 已剥离",
+          out_on is not None and 'http://evil.example.com/track.png' not in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    check("开启：onclick 事件属性已剥离",
+          out_on is not None and 'onclick' not in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    check("开启：身份证已脱敏（跨 tspan 拼接识别生效）",
+          out_on is not None and ("<tspan>" + id_card) not in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    check("开启：手机号已脱敏",
+          out_on is not None and phone not in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    if out_on:
+        try:
+            minidom.parseString(out_on)
+            ok_xml = True
+        except Exception:
+            ok_xml = False
+        check("开启后仍是合法 XML", ok_xml, out_on[:200])
+
+
+def test_html_harden():
+    """r176：HTML 安全硬化（RedactConfig.strip_active_content 开关，默认关）。
+
+    验证：默认关时外链 img src 与 on* 事件属性保留；开启时剥离，但可见文本
+    PII 仍等长脱净、<script> 仍跳过、<a> 正常导航外链保留（非资源标签不剥）。
+    """
+    print("\n=== 22i. HTML 安全硬化 ===")
+    import os as _os
+    import shutil
+    import tempfile
+    from redact.config import RedactConfig
+    from redact import pipeline
+
+    id_card = _valid_id_18("510104198801011234")
+    phone = "138-0013-8000"
+    html = (
+        "<!DOCTYPE html><html><head><title>处罚决定书</title></head><body>"
+        "<img src=\"http://evil.example.com/track.png\"/>"
+        "<div onclick=\"steal()\">当事人：张  伟（性别男）</div>"
+        "<p>身份证号：<span>" + id_card + "</span></p>"
+        "<p>联系电话：<span>" + phone + "</span></p>"
+        "<a href=\"http://keep.example.com/nav\">正常导航链接</a>"
+        "<script>var n='张  伟';</script>"
+        "</body></html>"
+    )
+
+    def _run(strip: bool):
+        tmp = tempfile.mkdtemp(prefix="redact_html_harden_")
+        try:
+            src = _os.path.join(tmp, "处罚书.html")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write(html)
+            cfg = RedactConfig()
+            cfg.use_ner = "off"
+            cfg.use_ocr = False
+            cfg.strip_active_content = strip
+            rep = pipeline.run([src], cfg, log=lambda m: None)
+            check("HTML 处理成功(strip=%s)" % strip, rep.ok_count == 1, str(rep.results))
+            out = None
+            for dp, dn, fn in _os.walk(tmp):
+                for f in fn:
+                    if f.lower().endswith(".html") and f != "处罚书.html":
+                        out = _os.path.join(dp, f)
+            if not (out and _os.path.isfile(out)):
+                return None
+            with open(out, "r", encoding="utf-8") as fh:
+                return fh.read()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    out_off = _run(False)
+    check("默认关：外链 img src 保留",
+          out_off is not None and 'src="http://evil.example.com/track.png"' in out_off,
+          str(out_off)[:300] if out_off else "NO_OUT")
+    check("默认关：onclick 事件属性保留",
+          out_off is not None and 'onclick=' in out_off,
+          str(out_off)[:300] if out_off else "NO_OUT")
+
+    out_on = _run(True)
+    check("开启：外链 img src 已剥离",
+          out_on is not None and 'http://evil.example.com/track.png' not in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    check("开启：onclick 事件属性已剥离",
+          out_on is not None and 'onclick' not in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    check("开启：身份证已脱敏（跨 span 拼接识别生效）",
+          out_on is not None and ("<span>" + id_card) not in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    check("开启：手机号已脱敏",
+          out_on is not None and phone not in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    check("开启：a 正常导航外链保留（非资源标签不剥）",
+          out_on is not None and 'http://keep.example.com/nav' in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+    check("开启：<script> 内文本保持原样（跳过不脱）",
+          out_on is not None and "var n='张  伟'" in out_on,
+          str(out_on)[:300] if out_on else "NO_OUT")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -8453,6 +9134,16 @@ def main() -> int:
     test_r171_reliability()
     test_r173_sharded_batch()
     test_r174_shard_byte_equality()
+    test_r176_folder_naming()
+    test_pptx()
+    test_gif_multipage()
+    test_odf()
+    test_html()
+    test_eml()
+    test_svg()
+    test_xml()
+    test_svg_harden()
+    test_html_harden()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

@@ -3,11 +3,11 @@
 
 输出命名规则（按需求）：
   * 单文件   D:\\案卷\\询问笔录.docx      ->  D:\\案卷\\询问笔录_脱敏.docx
-  * 文件夹   D:\\案卷\\2026张三案          ->  D:\\案卷\\2026张三案\\2026张三案_脱敏\\
-             内含 D:\\案卷\\2026张三案\\附件\\照片1.jpg
-                ->  D:\\案卷\\2026张三案\\2026张三案_脱敏\\附件\\照片1_脱敏.jpg
-    （输出文件夹建在**原文件夹下**，内部镜像子目录结构；扫描时自动排除输出目录，
-      避免自己吃自己。）
+  * 文件夹   D:\\案卷\\2026张三案          ->  D:\\案卷\\2026张三案_脱敏\\
+             内部**完整镜像**子目录树，且**每个目录与文件都加 _脱敏 后缀**：
+             D:\\案卷\\2026张三案\\附件\\照片1.jpg
+                ->  D:\\案卷\\2026张三案_脱敏\\附件_脱敏\\照片1_脱敏.jpg
+    （输出文件夹建在**源文件夹同级**，扫描时自动排除输出目录，避免自己吃自己。）
 
 一致性分组：
     同一个「输出根」下的所有文件共用一个映射表 -> 同一当事人的假名全案一致；
@@ -595,9 +595,10 @@ class BatchReport:
 def out_root_for(src: str) -> str:
     """文件夹输入时的输出根目录：<源文件夹的父目录>/<源文件夹名>_脱敏。
 
-    r80 变更：从「建在源文件夹**内**」（<源>/<源名>_脱敏）改为「建在源文件夹
-    **同级**（父目录下），避免脱敏产物和原件混在同一目录、也避免递归扫描时
-    把刚生成的输出又吃进来。内部子目录树保持不变（见 plan()）。
+    r80 变更：从「建在源文件夹**内**」改为「建在源文件夹**同级**（父目录下），
+    避免脱敏产物和原件混在同一目录、也避免递归扫描时把刚生成的输出又吃进来。
+    r176 变更：内部镜像子目录树的**每一个目录段与文件段**都加 _脱敏 后缀
+    （根 A_脱敏 已带后缀，保持不变；见 plan()）。
     """
     src = src.rstrip(os.sep)
     parent = os.path.dirname(src) or "."
@@ -652,13 +653,14 @@ def plan(inputs: Sequence[str], recursive: bool = True) -> List[Tuple[str, str, 
     规划输出。返回 [(源文件, 输出文件, 输出根), ...]。
     输出根决定一致性分组（同一输出根共用一个映射表）。
 
-    输出位置（r80 变更）：
+    输出位置（r80 变更，r176 强化）：
       * 单文件   D:\\案卷\\询问笔录.docx      ->  D:\\案卷\\询问笔录_脱敏.docx
                 （保持原地，与源文件同目录）
       * 文件夹   D:\\案卷\\2026张三案          ->  D:\\案卷\\2026张三案_脱敏\\
-                （建在**源文件夹同级**，即父目录下；内部镜像子目录树）
+                （建在**源文件夹同级**，即父目录下；内部完整镜像）
                 D:\\案卷\\2026张三案\\附件\\照片1.jpg
-                  ->  D:\\案卷\\2026张三案_脱敏\\附件\\照片1_脱敏.jpg
+                  ->  D:\\案卷\\2026张三案_脱敏\\附件_脱敏\\照片1_脱敏.jpg
+                （r176：每个目录段与文件段都加 _脱敏 后缀）
     """
     pairs: List[Tuple[str, str, str]] = []
     for raw in inputs:
@@ -669,13 +671,20 @@ def plan(inputs: Sequence[str], recursive: bool = True) -> List[Tuple[str, str, 
             dst = os.path.join(parent, out_name_for(os.path.basename(src)))
             pairs.append((src, dst, parent))
         elif os.path.isdir(src):
-            # 文件夹：输出根建在源文件夹**同级**（父目录下），内部镜像子目录树
+            # 文件夹：输出根建在源文件夹**同级**（父目录下），根名加 _脱敏；
+            # r176：内部镜像子目录树的**每个目录段与文件段**都加 _脱敏 后缀，
+            # 结构与原文件夹完全一致（根 A_脱敏 已带后缀，保持不变）。
             root = out_root_for(src)
             for f in collect_files(src, recursive, exclude_dirs=[root]):
                 rel = os.path.relpath(f, src)
-                parts = list(os.path.split(rel))
-                parts[-1] = out_name_for(parts[-1])
-                dst = os.path.join(root, *parts)
+                parts = rel.split(os.sep)
+                new_parts = []
+                for i, p in enumerate(parts):
+                    if i == len(parts) - 1:
+                        new_parts.append(out_name_for(p))     # 末段：文件
+                    else:
+                        new_parts.append(p + OUT_DIR_SUFFIX)  # 中间目录段
+                dst = os.path.join(root, *new_parts)
                 pairs.append((f, dst, root))
         else:
             if not os.path.exists(src):
@@ -701,7 +710,9 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             不计为失败。
     """
     from .formats import docx_handler, image_handler, ole_handler
-    from .formats import ofd_handler, pdf_handler, rtf_handler, txt_handler, xlsx_handler
+    from .formats import (eml_handler, html_handler, odf_handler, ofd_handler,
+                          pdf_handler, pptx_handler, rtf_handler, txt_handler,
+                          xlsx_handler, xml_handler)
 
     kind = classify(src)
     res = FileResult(source=src, output=dst)
@@ -795,6 +806,44 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             n, notes = rtf_handler.redact_rtf(src, dst, engine, mapping, cfg, log)
             res.replaced = n
             res.notes.extend(notes)
+            res.ok = True
+        elif kind == "presentation":
+            # r176：PPTX（OOXML 演示文稿）——文本层 ppt/* 的 a:t 复用 ooxml_text
+            # 等长替换（slides/layouts/masters/notesSlides），图片层 ppt/media/*
+            # 复用 image_handler 像素涂黑；包结构不变，版式不跳。
+            res.replaced = pptx_handler.redact_pptx(
+                src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "opendocument":
+            # r176：OpenDocument（ODT/ODS/ODP，ZIP+XML）——文本层 content.xml/
+            # styles.xml 复用 xml_text 混合内容核心（跨 <text:span> 且用 .tail 衔接），
+            # 图片层 Pictures/* 复用 image_handler 像素涂黑，meta.xml 按 clean_metadata
+            # 清空作者；包结构不变，版式不跳。
+            res.replaced = odf_handler.redact_odf(
+                src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "html":
+            # r176：HTML/HTM——可见文本跨元素且用 .tail 衔接，复用 xml_text 混合内容
+            # 核心；script/style 子树排除（不脱 JS/CSS）。
+            res.replaced = html_handler.redact_html(
+                src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "eml":
+            # r176：EML 邮件（RFC822+MIME）——标准库 email 解析，正文 text/plain +
+            # text/html 跑引擎，附件原样保留，邮件头显示名与地址本地名一并脱敏。
+            res.replaced = eml_handler.redact_eml(
+                src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "svg":
+            # r176：SVG 矢量图——<text>/<tspan> 文本复用 xml_text 混合内容核心，
+            # script 子树排除；纯 XML，无容器。
+            res.replaced = xml_handler.redact_svg(
+                src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "xml":
+            # r176：通用 XML——整棵树作为一块按文档顺序拼接识别；纯 XML，无容器。
+            res.replaced = xml_handler.redact_xml(
+                src, dst, engine, mapping, cfg, log)
             res.ok = True
     except CancelledByUser:
         # r111：运行中文件被用户取消——处理器已在页边界抛出，dst 未写盘。

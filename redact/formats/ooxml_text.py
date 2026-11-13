@@ -20,14 +20,8 @@ from ..engine import apply_spans_to_chars
 from ..textnorm import FoldedText
 
 
-class LengthMismatchError(ValueError):
-    """替换串与原文不等长。
-
-    docx / xlsx / OFD 的版式依赖「字符数不变」：OFD 的 TextCode 逐字定位、
-    DeltaX 字间距数组都不会重算。旧实现把变长替换直接写进 chars，随后按
-    原长度切回各节点 —— 不报错，但字符会落进错误节点或尾部丢失，静默产出
-    坏文件。宁可明确失败，也不能把这种文件当成脱敏成功。
-    """
+# LengthMismatchError 定义已迁至 redact/formats/_common，此处 re-export 保持兼容
+from ._common import LengthMismatchError
 
 
 def nearest_ancestor(el, tags: Sequence[str]):

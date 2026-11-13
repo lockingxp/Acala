@@ -361,7 +361,7 @@ python main.py web --port 9000 --no-browser
 
 |---|---|---|
 
-| 文件夹 | **源文件夹的父目录**下 `<源文件夹名>_脱敏/`（子目录结构镜像） | `原名_脱敏.扩展名` |
+| 文件夹 | **源文件夹的父目录**下 `<源文件夹名>_脱敏/`（完整镜像子目录树，**每个目录与文件都加 `_脱敏`**） | `原名_脱敏.扩展名` |
 
 | 单个文件 | 与源文件同一目录 | `原名_脱敏.扩展名` |
 
@@ -867,6 +867,12 @@ WHATSNEW_DOC = r"""
 
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
+
+## v1.0.99-20261113（r176）
+
+- 复用重构与结构清理：抽 `redact/formats/_common.py` 承载 `ensure_dest_dir`/`local_name` 单源工具，10 个老 handler（docx/pptx/xlsx/image/ofd/ole/pdf/rtf/txt）统一改用，消除重复样板；`LengthMismatchError` 从 ooxml_text 迁入中性 `_common`（ooxml_text re-export 兼容）；EML 复用既有 `txt_handler.redact_text_in_memory` 纯文本脱敏核心；HTML `clean_metadata` 修正 `HTMLParser` 缺 encoding 导致的非 ASCII 双重编码。
+- SVG / HTML 安全硬化（新增开关，默认关）：`RedactConfig.strip_active_content` 开启后剥离 `on*` 事件属性、`javascript:`/`vbscript:`/`data:text/html` 伪协议、以及资源型标签（img/image/iframe/link/script 等）的 HTTP(S)/FTP/相对协议外链资源属性；`<a>` 正常导航外链与 `data:` 内嵌图像不剥，默认关零产物变化。
+- 格式覆盖补齐（r176 代码此前已落地）：OpenDocument（ODT/ODS/ODP）、HTML/HTM、EML 邮件、SVG、通用 XML 五项格式支持，复用 lxml + 标准库 + ZIP，零新增依赖；ODF/HTML 内嵌图片与 meta 作者清理，SVG/HTML 跳过 `<script>`/`<style>`，EML 邮件头与地址本地名掩码、MIME 结构保留。配套回归测试全过。
 
 ## v1.0.98-20261113（r174+r175）
 

@@ -99,7 +99,7 @@ class DropListWidget(QListWidget):
         )
         self.setToolTip(
             "拖入文件夹：自动递归子目录，输出建在源文件夹【同级】"
-            "「源文件夹名_脱敏」（内部镜像子目录树）。\n"
+            "「源文件夹名_脱敏」（内部每个目录与文件都加 `_脱敏` 后缀）。\n"
             "拖入单文件：输出保存在源文件同目录「源文件名_脱敏」。\n"
             "右侧「处理选项」里可分别关闭图片 / PDF / OFD 的处理。")
 
@@ -1272,7 +1272,9 @@ class MainWindow(QMainWindow):
     def _pick_review_source_file(self) -> None:
         p, _ = QFileDialog.getOpenFileName(
             self, "选择源文件",
-            filter="文档 (*.doc *.docx *.wps *.pdf *.xlsx *.txt *.md *.csv *.ofd);;所有文件 (*.*)")
+            filter=("文档 (*.doc *.docx *.wps *.pdf *.xlsx *.xlsm *.txt *.md *.csv "
+                    "*.ofd *.rtf *.pptx *.odt *.ods *.odp *.html *.htm *.eml "
+                    "*.svg *.xml *.gif);;所有文件 (*.*)"))
         if p:
             self.ed_review_source.setText(p)
 

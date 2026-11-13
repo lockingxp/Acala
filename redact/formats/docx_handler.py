@@ -10,9 +10,9 @@ docx / wps(OOXML) 脱敏。
 from __future__ import annotations
 
 import io
-import os
 import shutil
 import zipfile
+from ._common import ensure_dest_dir, local_name
 from typing import Callable, List
 
 from PIL import Image
@@ -45,7 +45,7 @@ _META_LOCAL = {
 def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 log: Callable[[str], None] | None = None) -> int:
     """返回替换总数。"""
-    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    ensure_dest_dir(dst)
 
     total = 0
     with zipfile.ZipFile(src, "r") as zin:
@@ -125,7 +125,7 @@ def _clean_docprops(data: bytes) -> bytes:
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
-        local = el.tag.rsplit("}", 1)[-1]
+        local = local_name(el.tag)
         if local in _META_LOCAL and el.text:
             el.text = ""
             changed = True
@@ -152,7 +152,7 @@ def _strip_comments_persons(data: bytes) -> bytes:
         if not isinstance(el.tag, str):
             continue
         for attr in list(el.attrib.keys()):
-            local = attr.rsplit("}", 1)[-1]
+            local = local_name(attr)
             if local in ("personId", "initials", "userId", "providerId"):
                 del el.attrib[attr]
                 changed = True

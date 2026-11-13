@@ -13,8 +13,8 @@ RTF 是「控制字 + 文本跑」的流式标记格式，纯标准库即可解�
 
 from __future__ import annotations
 
-import os
 from typing import Callable, List, Tuple
+from ._common import ensure_dest_dir
 
 from ..config import RedactConfig
 from . import rich_text
@@ -24,7 +24,7 @@ def redact_rtf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                log: Callable[[str], None] | None = None) -> Tuple[int, List[str]]:
     """返回 (替换数, 备注列表)。RTF 文件入口。"""
     notes: List[str] = []
-    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    ensure_dest_dir(dst)
 
     try:
         with open(src, "r", encoding="latin1") as fh:

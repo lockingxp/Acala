@@ -1,0 +1,111 @@
+"""
+OpenDocument（ODT 文本 / ODS 表格 / ODP 演示）脱敏（r176 格式扩展）。
+
+ODF 是 ZIP 容器（与 docx / ofd 同构）：
+  * 文本层：content.xml / styles.xml 的 ``<text:p>`` / ``<text:h>`` 等节点，文本
+    跨 ``<text:span>`` 边界并用 ``.tail`` 衔接 -> 复用 xml_text.redact_mixed
+    （混合内容核心）；
+  * 图片层：Pictures/* 内嵌位图，复用 image_handler._redact_image_obj 像素涂黑；
+  * 文档属性：meta.xml 的 dc:creator / meta:initial-creator 等，按 cfg.clean_metadata
+    清空。
+
+整包遍历，文本 / 图片 / 属性部件分别处理，其余部件原样回写；包结构不变，版式不跳。
+零新增第三方依赖（仅 zipfile + lxml + PIL，均为项目既有依赖）。
+"""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from typing import Callable, Set
+
+from PIL import Image
+from ..config import RedactConfig
+from . import image_handler
+from ._common import ensure_dest_dir, local_name
+from .xml_text import redact_mixed_bytes
+
+# ODF 文本块边界：段落 / 标题（单元格内 <text:p> 会作为独立块被递归处理，
+# 故不必把 table:table-cell 也列入，避免跨单元格拼接）。
+ODF_BLOCK_TAGS: Set[str] = {"p", "h"}
+# 不需要脱敏文本的 ODF 子树（修订注释等保留结构，避免误伤）。
+ODF_SKIP_TAGS: Set[str] = set()
+
+# 需清空的文档属性本地名（meta.xml）。作者类 PII 是脱敏重点。
+ODF_META_LOCAL = {"creator", "initial-creator", "author", "company"}
+
+
+def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
+               log: Callable[[str], None] | None = None) -> int:
+    """返回替换总数。"""
+    ensure_dest_dir(dst)
+
+    total = 0
+    with zipfile.ZipFile(src, "r") as zin:
+        names = zin.namelist()
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for name in names:
+                info = zin.getinfo(name)
+                data = zin.read(name)
+                low = name.lower()
+
+                # 内嵌图片：Pictures/ 下的位图（skip_images 时整类跳过）
+                if (low.startswith("pictures/")
+                        and not low.endswith(".xml")
+                        and not getattr(cfg, "skip_images", False)):
+                    try:
+                        im = Image.open(io.BytesIO(data))
+                        orig_fmt = (im.format or "PNG").upper()
+                        obj, hits, im_notes, _ = image_handler._redact_image_obj(
+                            im, engine, mapping, cfg, log, embedded=True)
+                        if obj is not None:
+                            buf = io.BytesIO()
+                            obj.save(buf, format=orig_fmt)
+                            data = buf.getvalue()
+                            total += hits
+                            if hits and log:
+                                log(f"图片脱敏：{name} 命中 {hits} 处已像素级涂黑")
+                        elif im_notes and log:
+                            log(f"图片脱敏：{name} {im_notes[0]}")
+                    except Exception as exc:
+                        if log:
+                            log(f"图片脱敏跳过 {name}：{type(exc).__name__}: {exc}")
+                    zout.writestr(info, data)
+                    continue
+
+                if low.endswith(".xml") and low in ("content.xml", "styles.xml"):
+                    new_data, count = redact_mixed_bytes(
+                        data, engine, mapping,
+                        block_tags=ODF_BLOCK_TAGS, skip_tags=ODF_SKIP_TAGS)
+                    data = new_data
+                    total += count
+                elif (low.endswith(".xml") and low == "meta.xml"
+                      and getattr(cfg, "clean_metadata", False)):
+                    data = _clean_meta(data)
+
+                zout.writestr(info, data)
+    return total
+
+
+def _clean_meta(data: bytes) -> bytes:
+    """清空 meta.xml 里的作者 / 公司等隐私属性。"""
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        local = local_name(el.tag)
+        if local in ODF_META_LOCAL and el.text and el.text.strip():
+            el.text = ""
+            changed = True
+
+    if not changed:
+        return data
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
