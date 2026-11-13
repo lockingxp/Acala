@@ -309,30 +309,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def _should_shard(inputs: Sequence[str]) -> bool:
-    """r173：任一目录输入含 ≥ CHUNK_DIR_AUTO 个文件即自动启用分片。
+    """r178：单源委托给 batch_runner.should_shard（GUI 与 CLI 共用）。"""
+    from .batch_runner import should_shard
 
-    根因防范：长生命周期进程内处理大批量 → native 内存累积只增不减；
-    分片把处理拆到短生命周期子进程，进程退出即归还 native 内存。
-    """
-    from pathlib import Path as _P
-    from .batch_runner import CHUNK_DIR_AUTO
-
-    total = 0
-    for raw in inputs:
-        p = _P(raw)
-        if not p.is_dir():
-            total += 1
-            if total >= CHUNK_DIR_AUTO:
-                return True
-            continue
-        try:
-            for _root, _dirs, files in os.walk(p):
-                total += len(files)
-                if total >= CHUNK_DIR_AUTO:
-                    return True
-        except OSError:
-            continue
-    return False
+    return should_shard(inputs)
 
 
 def _run_redact(args) -> int:
@@ -357,6 +337,22 @@ def _run_redact(args) -> int:
                               page_progress_callback=page_progress)
         print()
         print(report.render())
+        # r178：写跨进程标量汇总（零原文：只整数/路径）。父编排器据此回收
+        # replaced_total/ok_count/mapping_files。key 用 md5(inputs) 与编排器对齐。
+        try:
+            import json as _json
+            from pathlib import Path as _P2
+            from .batch_runner import report_path_for_inputs
+
+            _rp = report_path_for_inputs(args.input, _P2(args.config_json))
+            _rp.write_text(_json.dumps({
+                "replaced_total": report.replaced_total,
+                "ok_count": report.ok_count,
+                "mapping_files": report.mapping_files,
+                "elapsed": getattr(report, "elapsed", 0.0) or 0.0,
+            }, ensure_ascii=False), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"[BATCH-REPORT] 写出失败：{type(exc).__name__}", flush=True)
         if getattr(args, "json_report", ""):
             from . import __version__
             from .report_json import write_machine_report

@@ -100,3 +100,32 @@ def _sniff_ole_or_zip(path: str) -> str:
     if head[:2] == b"PK":
         return "word_zip"
     return "unknown"
+
+
+# r177：显式导出全部处理器。
+#
+# 必要性（实机崩溃 #366 复现）：目录版 exe 的 app/redact 由 main._AppPackageFinder
+# 从磁盘加载，pipeline._dispatch 用 `from .formats import pptx_handler` 按「属性查找」
+# 取子模块。源码态 Python 会在属性缺失时回退到「导入子模块」所以工作正常；但分发目录
+# 一旦漏同步某个 handler 文件（r176 的 pptx_handler 就曾漏打），属性查找 + 子模块回退
+# 双双失败 → ImportError → 顶层 import 崩溃 → 整批零产出。
+#
+# 在 __init__ 末尾把各 handler 显式绑定为包属性，使 `from .formats import X` 永远走
+# 属性查找成功，彻底消除「漏同步即崩溃」的隐患；同时让本包对外契约明确。
+# 各 handler 仅依赖 _common / config / image_handler / ooxml_text，不反向 import
+# 本 __init__ 顶层名，故此处导入无循环依赖。
+from . import (
+    docx_handler,
+    eml_handler,
+    html_handler,
+    image_handler,
+    odf_handler,
+    ofd_handler,
+    ole_handler,
+    pdf_handler,
+    pptx_handler,
+    rtf_handler,
+    txt_handler,
+    xlsx_handler,
+    xml_handler,
+)

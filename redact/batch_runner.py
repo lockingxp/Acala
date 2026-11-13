@@ -26,14 +26,17 @@ _run_batch.py 已用这套思路在真实 2666 文件 / 118 目录实战验证�
 * 零原文落盘：状态文件只记「路径 → done/hold/skip」状态，不记敏感内容。
 * 不改脱敏结果：子进程就是调同一份 pipeline.run，字节级产物与原进程内路径一致。
 
-只覆盖 app/redact/*.py，随补丁即时送达已发行 exe 的 CLI 侧；GUI 线程模型改造
-（让 GUI 也走子进程编排）须重建 exe，属后续轮，不对齐回退。
+r178：GUI 大批量也走短生命周期子进程分片。GUI 是 windowed exe（子进程 stdout→
+devnull 会让看门狗失效），故分片子进程强制用同目录 console 兄弟 exe
+（不动脱敏_CLI.exe，通过 override_exe 注入）。纯 app/redact 源码改动随补丁即时
+送达已发行 exe，无需重建 exe（_AppPackageFinder 优先磁盘源码覆盖）。
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -64,15 +67,24 @@ def _is_frozen() -> bool:
     return getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
 
 
-def _child_base_cmd() -> List[str]:
-    """构造子进程启动命令基（兼容源码与冻结 exe 两种形态）。"""
+def _child_base_cmd(override_exe: Optional[str] = None) -> List[str]:
+    """构造子进程启动命令基（兼容源码与冻结 exe 两种形态）。
+
+    override_exe：GUI 场景专用。GUI 自身是 windowed exe（stdout→devnull），
+    若用它做子进程，batch_runner 的进度心跳读取/看门狗会失效。故 GUI 分片
+    必须改用同目录的 console 兄弟 exe（不动脱敏_CLI.exe）。仅冻结态生效，
+    源码态忽略（源码态子进程走 ``-m redact.cli``，stdout 正常）。
+    """
+    if override_exe and _is_frozen():
+        return [override_exe]
     if _is_frozen():
         return [sys.executable]                       # exe 自身即 CLI 入口
     return [sys.executable, "-m", "redact.cli"]         # 源码：模块入口
 
 
 def build_child_cmd(cfg_json: Path, inputs: Sequence[str],
-                    extra: Optional[Sequence[str]] = None) -> List[str]:
+                    extra: Optional[Sequence[str]] = None,
+                    override_exe: Optional[str] = None) -> List[str]:
     """构造一条子进程命令：用 --config-json 传递配置，避免 CLI 参数脆弱重建。
 
     Args:
@@ -81,8 +93,9 @@ def build_child_cmd(cfg_json: Path, inputs: Sequence[str],
         extra: 额外标志（如 ["--no-ocr"]），放在所有 -i 之后，绝不混入
             输入列表（否则会被当成 -i 的取值，触发 argparse "expected one
             argument"）。
+        override_exe: GUI 分片专用，强制子进程走同目录 console 兄弟 exe。
     """
-    cmd = _child_base_cmd() + ["redact", "--config-json", str(cfg_json)]
+    cmd = _child_base_cmd(override_exe) + ["redact", "--config-json", str(cfg_json)]
     for c in inputs:
         cmd += ["-i", str(c)]
     if extra:
@@ -103,6 +116,98 @@ def cfg_from_json(path: Path):
 
     data = json.loads(path.read_text(encoding="utf-8"))
     return RedactConfig(**data)
+
+
+# ---------------- 跨进程标量汇总（零原文：只整数/路径）----------------
+
+def _input_key(inputs: Sequence[str]) -> str:
+    """跨进程稳定命名：必须用 md5（hash() 进程间不稳定），父编排器与子进程
+    才能对上同一份报告文件。"""
+    return hashlib.md5(
+        ("|".join(sorted(inputs))).encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def report_path_for_inputs(inputs: Sequence[str], cfg_json: Path) -> Path:
+    """子进程报告落点（与 cfg_json 同级）；父子双方用同一 _input_key 对齐。"""
+    return cfg_json.parent / f"_batch_report_{_input_key(inputs)}.json"
+
+
+def _read_child_report(path: Path) -> Dict[str, object]:
+    """读子进程写的标量汇总；缺失/损坏返回空字典（不阻断主流程）。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {
+        "replaced_total": int(data.get("replaced_total", 0) or 0),
+        "ok_count": int(data.get("ok_count", 0) or 0),
+        "mapping_files": list(data.get("mapping_files", []) or []),
+    }
+
+
+def should_shard(inputs: Sequence[str]) -> bool:
+    """r173/r178：任一目录输入含 ≥ CHUNK_DIR_AUTO 个文件即自动启用分片。
+
+    单源（GUI 与 CLI 共用），直击 r171 根因：长生命周期进程内处理大批量 →
+    native 内存累积只增不减；分片把处理拆到短生命周期子进程，进程退出即归还。
+    """
+    total = 0
+    for raw in inputs:
+        p = Path(raw)
+        if not p.is_dir():
+            total += 1
+            if total >= CHUNK_DIR_AUTO:
+                return True
+            continue
+        try:
+            for _root, _dirs, files in os.walk(p):
+                total += len(files)
+                if total >= CHUNK_DIR_AUTO:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _count_input_files(inputs: Sequence[str], recursive: bool) -> int:
+    """分片前预估输入文件总数（用于驱动 GUI 进度条）。"""
+    total = 0
+    for raw in inputs:
+        p = Path(raw)
+        if p.is_dir():
+            try:
+                if recursive:
+                    total += sum(1 for _ in p.rglob("*") if _.is_file())
+                else:
+                    total += sum(1 for _ in p.iterdir() if _.is_file())
+            except OSError:
+                continue
+        elif p.is_file():
+            total += 1
+    return total
+
+
+def _state_processed(state: Dict) -> int:
+    """状态文件中已处理（done/hold/skipped）的文件数，用于进度条基准。"""
+    return sum(1 for v in state.get("files", {}).values()
+               if v in ("done", "hold", "skipped"))
+
+
+_PROG_RE = re.compile(r"  进度 (\d+)/(\d+)\s*(.*)")
+
+
+def _read_progress_state(logfile: Path):
+    """返回 (心跳行数, 最近一条进度元组 or None)，供看门狗与进度回传。"""
+    try:
+        data = logfile.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return 0, None
+    count = data.count(PROGRESS_PREFIX)
+    last = None
+    for m in _PROG_RE.finditer(data):
+        last = (int(m.group(1)), int(m.group(2)), m.group(3).strip())
+    return count, last
 
 
 def _count_progress(logfile: Path) -> int:
@@ -139,9 +244,17 @@ def _run_child(cmd: List[str], cwd: Path, logfile: Path,
 
 
 def _run_chunk_with_watchdog(chunk: Sequence[str], cfg_json: Path, cwd: Path,
-                             logfile: Path) -> Tuple[int, bool]:
-    """目录分片处理 + 看门狗（监控进度心跳）。返回 (exit_code, killed_by_watchdog)。"""
-    cmd = build_child_cmd(cfg_json, chunk)
+                             logfile: Path,
+                             progress_cb: Optional[Callable] = None,
+                             cancel: Optional[Callable[[], bool]] = None,
+                             override_exe: Optional[str] = None
+                             ) -> Tuple[int, bool, Dict[str, object]]:
+    """目录分片处理 + 看门狗（监控进度心跳）。
+
+    返回 (exit_code, killed_by_watchdog, child_scalars)。child_scalars 为子进程
+    写回的标量汇总（replaced_total/ok_count/mapping_files），缺失时为空字典。
+    """
+    cmd = build_child_cmd(cfg_json, chunk, override_exe=override_exe)
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     try:
@@ -151,7 +264,7 @@ def _run_chunk_with_watchdog(chunk: Sequence[str], cfg_json: Path, cwd: Path,
             )
     except OSError as exc:
         print(f"[CHUNK] 启动失败 {chunk}: {exc}", flush=True)
-        return -1, False
+        return -1, False, {}
 
     last_count = 0
     last_change = time.time()
@@ -160,10 +273,22 @@ def _run_chunk_with_watchdog(chunk: Sequence[str], cfg_json: Path, cwd: Path,
         rc = proc.poll()
         if rc is not None:
             break
-        cur = _count_progress(logfile)
+        # 取消：尽快杀掉运行中的子进程（不产出当前未完成文件），主流程随后停止。
+        if cancel and cancel():
+            print(f"[CANCEL] 收到取消，杀掉分片子进程 {chunk}", flush=True)
+            proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+            killed = True
+            break
+        cur, last = _read_progress_state(logfile)
         if cur != last_count:
             last_count = cur
             last_change = time.time()
+        if last is not None and progress_cb:
+            progress_cb(last[0], last[1], last[2])
         if time.time() - last_change > WATCHDOG_STALL:
             print(f"[WATCHDOG] 分片 {chunk} 超过 {WATCHDOG_STALL}s 无进度，判定卡死，杀进程",
                   flush=True)
@@ -175,7 +300,9 @@ def _run_chunk_with_watchdog(chunk: Sequence[str], cfg_json: Path, cwd: Path,
             killed = True
             break
         time.sleep(5)
-    return (rc if rc is not None else -1), killed
+    rc = rc if rc is not None else (proc.poll() or -1)
+    scalars = _read_child_report(report_path_for_inputs(chunk, cfg_json))
+    return rc, killed, scalars
 
 
 def _dir_mode_root(src_dir: Path) -> Path:
@@ -263,25 +390,39 @@ def _total_files(chunks: Sequence[Sequence[str]]) -> int:
     return sum(len(c) for c in chunks)
 
 
-def _process_file(src: Path, cfg_json: Path, logs_dir: Path) -> str:
-    """逐文件处理（文件模式 + 硬超时与 --no-ocr 重试）。返回 done/hold/skipped。"""
-    logfile = logs_dir / f"file_{abs(hash(str(src))) % 100000:05d}.log"
+def _process_file(src: Path, cfg_json: Path, logs_dir: Path,
+                  cancel: Optional[Callable[[], bool]] = None,
+                  override_exe: Optional[str] = None
+                  ) -> Tuple[str, Dict[str, object]]:
+    """逐文件处理（文件模式 + 硬超时与 --no-ocr 重试）。
+
+    返回 (outcome, child_scalars)。outcome ∈ done/hold/skipped。
+    child_scalars 为子进程写回的标量汇总（缺失时为空字典）。
+    """
+    # 跨进程稳定命名：用 md5 而非 hash()（后者进程间不稳定，父编排器读不到）。
+    logfile = logs_dir / f"file_{_input_key([str(src)])}.log"
     attempts = 0
     cwd = Path.cwd()
     while attempts < MAX_FILE_ATTEMPTS:
+        # 取消：未开始的逐文件直接隔离（不产出），由主流程停止后续。
+        if cancel and cancel():
+            print(f"[CANCEL] 取消，逐文件跳过：{src.name}", flush=True)
+            return "skipped", {}
         attempts += 1
         # 重试时关闭 OCR：避免 OCR 卡死/慢导致的硬超时循环；extra 单独传，
         # 绝不塞进 inputs（否则会被 build_child_cmd 当成 -i 的值）。
         extra = ["--no-ocr"] if attempts > 1 else []
         t0 = time.time()
-        rc = _run_child(build_child_cmd(cfg_json, [str(src)], extra=extra),
+        rc = _run_child(build_child_cmd(cfg_json, [str(src)], extra=extra,
+                                        override_exe=override_exe),
                         cwd, logfile, timeout=FILE_TIMEOUT)
         dt = time.time() - t0
         if find_output(src):
             unify_move(src)
             print(f"[FILE] 完成 ({dt:.0f}s, rc={rc}, attempt={attempts})：{src.name}",
                   flush=True)
-            return "done"
+            return "done", _read_child_report(
+                report_path_for_inputs([str(src)], cfg_json))
         if rc == -9:
             print(f"[FILE] 超时杀掉 ({dt:.0f}s, attempt={attempts})：{src.name}",
                   flush=True)
@@ -291,29 +432,34 @@ def _process_file(src: Path, cfg_json: Path, logs_dir: Path) -> str:
                   flush=True)
             continue
         print(f"[FILE] 退出0但无产物，视为跳过：{src.name}", flush=True)
-        return "skipped"
+        return "skipped", {}
     print(f"[FILE] 隔离（多次尝试失败）：{src.name}", flush=True)
-    return "hold"
+    return "hold", {}
 
 
 def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]] = None,
                 progress: Optional[Callable[[int, int, str], None]] = None,
+                cancel: Optional[Callable[[], bool]] = None,
                 recursive: bool = True, workers: int = 1,
-                cfg_json_dir: Optional[Path] = None) -> Dict[str, int]:
+                cfg_json_dir: Optional[Path] = None,
+                override_exe: Optional[str] = None) -> Dict[str, object]:
     """大批量短生命周期子进程编排主入口（直击 r171 根因）。
 
     Args:
         inputs: 原始 -i 输入（文件或目录）。
         cfg: RedactConfig（已应用 preset 等最终配置）。
-        log / progress: 回调（透传给子进程不实际，这里用于聚合汇报）。
+        log / progress: 回调。progress(done, total, name) 驱动 GUI 进度条。
+        cancel: 回调，返回 True 时尽快中断（杀运行中子进程 + 停止后续分片）。
         recursive: 是否递归子目录（仅对目录分片内的文件枚举生效；目录分片本身
             由子进程按文件夹模式处理）。
         workers: 并发目录分片数（默认 1，保守；r171 实测 3 路文件级并发 + native
             累积是根因之一，故目录级并发默认 1，避免多子进程同时吃内存）。
         cfg_json_dir: 配置 JSON 与状态文件落盘目录（默认临时目录）。
+        override_exe: GUI 分片专用，强制子进程走同目录 console 兄弟 exe。
 
     Returns:
-        dict：done / hold / skipped / chunks 计数（状态文件为权威值）。
+        dict：done / hold / skipped / chunks 计数（状态文件为权威值）+ 跨进程
+            回收标量 replaced_total / ok_count / mapping_files / elapsed。
     """
     def _log(msg: str) -> None:
         if log:
@@ -341,12 +487,20 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
 
     state = _load_state(state_path)
     cwd = Path.cwd()
-    summary = {"done": 0, "hold": 0, "skipped": 0, "chunks": 0}
+    total = _count_input_files(inputs, recursive)
+    summary = {"done": 0, "hold": 0, "skipped": 0, "chunks": 0,
+               "replaced_total": 0, "ok_count": 0, "mapping_files": []}
     t_start = time.time()
     lock = threading.Lock()
 
-    def process_chunk(chunk: List[str]) -> Dict[str, int]:
-        result = {"done": 0, "hold": 0, "skipped": 0, "total": 0}
+    def _emit(name: str = "") -> None:
+        if progress:
+            d = _state_processed(state)
+            progress(min(d, total) if total else 0, total, name)
+
+    def process_chunk(chunk: List[str]) -> Dict[str, object]:
+        result = {"done": 0, "hold": 0, "skipped": 0, "total": 0,
+                  "replaced_total": 0, "ok_count": 0, "mapping_files": []}
         # 拆分目录目标与文件目标（_enumerate_chunks 已保证二者在输入上不重叠：
         # 目录输入各成一目录分片，文件输入按父目录聚成文件分片）。
         dir_targets = [Path(c) for c in chunk if Path(c).is_dir()]
@@ -354,6 +508,10 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
 
         # ---- 目录目标：文件夹模式（模型只加载一次）----
         for d in dir_targets:
+            # 取消：未开始的目录分片直接跳过。
+            if cancel and cancel():
+                _log(f"[CANCEL] 跳过待处理目录分片：{d}")
+                continue
             ds = str(d)
             prod = _dir_mode_root(d)
             # 断点续跑：本目录此前已标记完成且产物根仍在 -> 直接计入。
@@ -367,11 +525,24 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                         cnt += 1
                 result["done"] += cnt
                 result["total"] += cnt
+                _emit(d.name)
                 continue
-            # 跑文件夹模式子进程
+            # 跑文件夹模式子进程（模型只加载一次）；进度回传以 base+局部进度映射。
             _log(f"[CHUNK] 目录分片开始：{ds}")
-            logfile = logs_dir / f"chunk_{abs(hash(ds)) % 100000:05d}.log"
-            rc, killed = _run_chunk_with_watchdog([ds], cfg_json, cwd, logfile)
+            logfile = logs_dir / f"chunk_{_input_key([ds])}.log"
+            base = _state_processed(state)
+
+            def _chunk_prog(ld: int, lt: int, nm: str) -> None:
+                if progress:
+                    progress(min(base + ld, total) if total else 0, total,
+                             nm or d.name)
+
+            rc, killed, scalars = _run_chunk_with_watchdog(
+                [ds], cfg_json, cwd, logfile,
+                progress_cb=_chunk_prog, cancel=cancel, override_exe=override_exe)
+            result["replaced_total"] += scalars.get("replaced_total", 0)
+            result["ok_count"] += scalars.get("ok_count", 0)
+            result["mapping_files"].extend(scalars.get("mapping_files", []) or [])
             if prod.is_dir() and _count_dir_files(prod) > 0:
                 cnt = 0
                 for f in sorted(d.rglob("*")):
@@ -382,6 +553,7 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 result["done"] += cnt
                 result["total"] += cnt
                 _save_state(state_path, state)
+                _emit(d.name)
                 _log(f"[CHUNK] 目录分片完成：{ds}  done={cnt}  rc={rc}")
                 continue
             # 降级：枚举该目录下的文件，逐个文件处理（目录绝不传给 _process_file）。
@@ -395,8 +567,16 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                     result["total"] += 1
                     state["files"][str(f)] = "done"
                     continue
-                outcome = _process_file(f, cfg_json, logs_dir)
+                if cancel and cancel():
+                    _log(f"[CANCEL] 降级逐文件中止：{f.name}")
+                    break
+                outcome, fscalars = _process_file(
+                    f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe)
                 state["files"][str(f)] = outcome
+                result["replaced_total"] += fscalars.get("replaced_total", 0)
+                result["ok_count"] += fscalars.get("ok_count", 0)
+                result["mapping_files"].extend(
+                    fscalars.get("mapping_files", []) or [])
                 if outcome == "done":
                     result["done"] += 1
                 elif outcome == "hold":
@@ -405,18 +585,28 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                     result["skipped"] += 1
                 result["total"] += 1
                 _save_state(state_path, state)
+                _emit(f.name)
             state["dirs"][ds] = True
             _save_state(state_path, state)
 
         # ---- 文件目标：逐文件模式 ----
         for f in file_targets:
+            # 取消：未开始的文件目标直接跳过。
+            if cancel and cancel():
+                _log(f"[CANCEL] 跳过待处理文件：{f.name}")
+                break
             fs = str(f)
             if state["files"].get(fs) == "done" and find_output(f):
                 result["done"] += 1
                 result["total"] += 1
+                _emit(f.name)
                 continue
-            outcome = _process_file(f, cfg_json, logs_dir)
+            outcome, fscalars = _process_file(
+                f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe)
             state["files"][fs] = outcome
+            result["replaced_total"] += fscalars.get("replaced_total", 0)
+            result["ok_count"] += fscalars.get("ok_count", 0)
+            result["mapping_files"].extend(fscalars.get("mapping_files", []) or [])
             if outcome == "done":
                 result["done"] += 1
             elif outcome == "hold":
@@ -425,6 +615,7 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 result["skipped"] += 1
             result["total"] += 1
             _save_state(state_path, state)
+            _emit(f.name)
 
         _log(f"[CHUNK] 结束：{chunk}  done={result['done']} hold={result['hold']} "
              f"skip={result['skipped']} / {result['total']}")
@@ -438,11 +629,15 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 r = fut.result()
             except Exception as exc:  # noqa: BLE001
                 _log(f"[ERR] 分片处理异常 {c}: {exc}")
-                r = {"done": 0, "hold": 0, "skipped": 0, "total": 0}
+                r = {"done": 0, "hold": 0, "skipped": 0, "total": 0,
+                     "replaced_total": 0, "ok_count": 0, "mapping_files": []}
             with lock:
                 summary["done"] += r["done"]
                 summary["hold"] += r["hold"]
                 summary["skipped"] += r["skipped"]
+                summary["replaced_total"] += r.get("replaced_total", 0)
+                summary["ok_count"] += r.get("ok_count", 0)
+                summary["mapping_files"].extend(r.get("mapping_files", []) or [])
                 summary["chunks"] += 1
             elapsed = time.time() - t_start
             _log(f"[PROGRESS] 已完成分片 {summary['chunks']}/{len(chunks)}  "
@@ -455,9 +650,12 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
     _log("=" * 60)
     _log(f"全部分片处理完毕。总用时 {elapsed/60:.1f}min")
     _log(f"累计（状态文件权威值）：完成 {cnt['done']}  隔离 {cnt['hold']}  "
-         f"工具跳过 {cnt['skipped']}")
+         f"工具跳过 {cnt['skipped']}  替换实体 {summary['replaced_total']}")
+    if progress:
+        progress(total, total, "完成")
     summary.update(cnt)
     summary["chunks"] = len(chunks)
+    summary["elapsed"] = elapsed
     return summary
 
 
@@ -496,3 +694,48 @@ def _count_dir_files(d: Path) -> int:
         return sum(1 for _ in d.rglob("*") if _.is_file())
     except OSError:
         return 0
+
+
+# ---------------- 适配器：把分片汇总喂给现有 GUI 弹窗/摘要 ----------------
+
+class ShardedReport:
+    """r178：把 run_sharded 的标量汇总包装成「看起来像 pipeline.Report」的适配器。
+
+    目的：GUI 的大批量分片路径复用现有 ``_on_done`` / ``_show_summary``，无需改动
+    弹窗与进度条代码。只暴露这两个方法实际消费的字段/方法：
+
+    * ``results``（长度 = 已处理文件总数，仅用于 len）
+    * ``ok_count`` / ``replaced_total`` / ``elapsed`` / ``write_mapping``
+    * ``stats``（跨进程不聚合类型分布，留空） / ``mapping_files``
+
+    零红线：所有数据均为整数/路径，绝不携带任何原文。
+    """
+
+    def __init__(self, done: int, hold: int, skipped: int,
+                 replaced_total: int, ok_count: int,
+                 mapping_files: Sequence[str], elapsed: float,
+                 write_mapping: bool = True) -> None:
+        self._processed = int(done) + int(hold) + int(skipped)
+        # len(report.results) 显示「处理文件数」；与 ok_count 区分成功数。
+        self.results = list(range(self._processed))
+        self.ok_count = int(ok_count) if ok_count is not None else int(done)
+        self.replaced_total = int(replaced_total or 0)
+        self.elapsed = float(elapsed or 0.0)
+        self.write_mapping = bool(write_mapping)
+        self.stats: Dict[str, int] = {}
+        self.mapping_files = list(mapping_files or [])
+
+    def render(self) -> str:
+        total = self._processed
+        if self.mapping_files:
+            mapping_line = f"映射表：{len(self.mapping_files)} 个（请本机妥善保管）"
+        else:
+            mapping_line = "映射表：未生成（默认，产物不可还原）"
+        return "\n".join([
+            "脱敏（大批量分片子进程）完成",
+            "=" * 50,
+            f"处理文件：{total} 个（成功 {self.ok_count}）",
+            f"替换实体：{self.replaced_total} 处",
+            f"耗时：{self.elapsed:.1f} 秒",
+            mapping_line,
+        ])

@@ -22,6 +22,7 @@ import re
 import sys
 import threading
 import time
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from dataclasses import dataclass, field
@@ -125,7 +126,14 @@ def _append_log_file(msg: str) -> None:
     try:
         with _LOG_LOCK:
             with open(_log_path(), "a", encoding="utf-8") as fh:
-                fh.write(msg + "\n")
+                # r177：每条日志加毫秒级墙钟时间戳。此前文件行完全无时间，
+                # 只有显示端 _log 的 [耗时s] 前缀，逐条追溯时间线很困难。
+                # 用 datetime.now()（非 time.strftime）避免触碰 _log_path 的
+                # 时间戳缓存（tests 据此断言逐条不再调 strftime）。
+                _now = datetime.now()
+                _ts = _now.strftime("%Y-%m-%d %H:%M:%S.") \
+                    + "%03d" % (_now.microsecond // 1000)
+                fh.write(f"[{_ts}] {msg}\n")
     except OSError:
         # 唯一允许静默的边界：日志落盘失败不得影响脱敏主流程；
         # 只收窄到 IO 类异常，不再吞掉所有 Exception。
