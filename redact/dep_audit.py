@@ -41,6 +41,10 @@ r143 双 CVE 基线 + r144 更正（实测随包 version.json = 156/8076/pdfium-
   绝不抛出、绝不阻断主链路；
 * 只报告版本号与 build 号，绝不携带任何案卷原文；
 * 不进 ``pipeline._dispatch`` 热路径，只在关于页展示时调用一次。
+* r180 新增 origin 校验：读取 ``version.json`` 的 ``origin`` 字段，按已知合法
+  PDFium 源构建标记（pdfium / sourcebuild / chromium / toolchained / pdfium-binaries）
+  做启发式来源确认，结果进 ``PdfiumStatus.provenance`` / ``provenance_ok``，仅诊断提示、
+  不阻断主链路、不据此改变 CVE 判定。
 """
 from __future__ import annotations
 
@@ -93,6 +97,20 @@ CVE_BASELINES = (
 CVE_ID = CVE_BASELINES[0].cve_id
 CVE_FIX_FIRST_BUILD = CVE_BASELINES[0].fix_first_build
 OFFLINE_UPGRADE_HINT = "pypdfium2 ≥5.15.2（实测内嵌 8149，含 110155+118345+113022+121113 修复；5.15.1 已上游撤回）离线升级包"
+
+# 已知合法的 PDFium 源构建 origin 标记（启发式，非安全硬闸门）。
+# 真实随包 version.json 的 origin 字段形如 "sourcebuild-toolchained"；
+# 官方 pypdfium2 wheel 历史上为 "pdfium-binaries"。只要 origin 含下列任一子串，
+# 即认为来自合法 PDFium 源构建；空 / None / 无匹配则来源存疑（仅诊断提示，不阻断主链路）。
+_KNOWN_ORIGIN_TOKENS = ("pdfium", "sourcebuild", "chromium", "toolchained", "pdfium-binaries")
+
+
+def _origin_ok(origin) -> bool:
+    """version.json 的 origin 字段是否指向合法 PDFium 源构建（启发式）。"""
+    if not origin:
+        return False
+    low = str(origin).lower()
+    return any(tok in low for tok in _KNOWN_ORIGIN_TOKENS)
 
 
 # ============================================================================
@@ -183,6 +201,10 @@ class PdfiumStatus:
     note: str
     # 逐 CVE 状态：(cve_id, fixed: bool, fix_first_build: int)，便于关于页分条展示。
     cve_status: tuple = ()
+    # 来源校验（origin 校验，r180 新增）：version.json 的 origin 字段原始值 +
+    # 是否命中已知合法 PDFium 源构建标记。仅诊断提示，不阻断主链路。
+    provenance: str = ""
+    provenance_ok: bool = False
 
     @property
     def has_all_cve_fixes(self) -> bool:
@@ -206,7 +228,12 @@ def _build_cve_status(build: int) -> tuple:
 
 
 def _note_for(build: int, version: str, origin: str) -> str:
-    head = f"随包 PDFium {version}（{origin}）"
+    # 坐标系澄清：CVE 基线均为 PDFium build 号（chromium 坐标系），
+    # 与 pypdfium2 版本号（如 5.15.2）属两套坐标系，不可直接比较；
+    # 本机随包 version.json 的 build 字段即在此坐标系内逐 CVE 比对。
+    head = (f"随包 PDFium {version}（build={build}，来源 {origin}）："
+            "CVE 基线采用 PDFium build 号（chromium 坐标系），"
+            "与 pypdfium2 版本号属两套坐标系、不直接比较")
     parts: list[str] = []
     vulnerable: list[CveBaseline] = []
     for b in CVE_BASELINES:
@@ -217,7 +244,8 @@ def _note_for(build: int, version: str, origin: str) -> str:
             parts.append(f"⚠ 早于 {b.fix_first_build}，未含 {b.cve_id} 修复")
     body = "；".join(parts)
     tail = ("；" + "；".join(b.hint for b in vulnerable)) if vulnerable else ""
-    return f"{head}：{body}{tail}"
+    prov = "来源校验通过" if _origin_ok(origin) else "⚠ 来源存疑（version.json origin 非预期 PDFium 源构建）"
+    return f"{head}；{body}{tail}；{prov}"
 
 
 def status_from_version_json(path: Path) -> PdfiumStatus:
@@ -246,6 +274,7 @@ def status_from_version_json(path: Path) -> PdfiumStatus:
         True, build, version,
         _note_for(build, version, origin),
         _build_cve_status(build),
+        origin, _origin_ok(origin),
     )
 
 

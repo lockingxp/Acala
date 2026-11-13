@@ -6289,6 +6289,63 @@ def test_r128_pdfium_status() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r180_origin_provenance() -> None:
+    """r180：version.json origin 来源校验（启发式 provenance 信号，不阻断主链路）。
+
+    覆盖：① 真实随包 origin=sourcebuild-toolchained 命中已知标记 → provenance_ok；
+    ② 伪造/未知 origin、缺失 origin 均判来源存疑 → provenance_ok=False；
+    ③ PdfiumStatus 含 provenance / provenance_ok 字段；④ note 反映来源校验结论。
+    """
+    print("\n=== 54. version.json 来源校验（r180）===")
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from redact import dep_audit
+
+    tmp = Path(tempfile.mkdtemp(prefix="r180_dep_"))
+    try:
+        def _write(name: str, data: dict) -> Path:
+            p = tmp / name
+            p.write_text(json.dumps(data), encoding="utf-8")
+            return p
+
+        real = _write("real.json", {
+            "major": 159, "minor": 0, "build": 8149, "patch": 0,
+            "origin": "sourcebuild-toolchained"})
+        s_real = dep_audit.status_from_version_json(real)
+        check("① 真实 origin 命中已知标记 → provenance_ok",
+              s_real.provenance == "sourcebuild-toolchained"
+              and s_real.provenance_ok is True
+              and "来源校验通过" in s_real.note)
+
+        fake = _write("fake.json", {
+            "major": 159, "minor": 0, "build": 8149, "patch": 0,
+            "origin": "some-unknown-mirror"})
+        s_fake = dep_audit.status_from_version_json(fake)
+        check("② 伪造/未知 origin → 来源存疑",
+              s_fake.provenance == "some-unknown-mirror"
+              and s_fake.provenance_ok is False
+              and "来源存疑" in s_fake.note)
+
+        miss = _write("miss.json", {
+            "major": 159, "minor": 0, "build": 8149, "patch": 0})
+        s_miss = dep_audit.status_from_version_json(miss)
+        check("② 缺失 origin → 来源存疑（不为空串掩盖）",
+              s_miss.provenance_ok is False)
+
+        # 来源校验只做诊断提示，不改变 CVE 判定（8149 仍全部已含修复）。
+        check("③ 来源校验不干扰 CVE 判定",
+              s_fake.has_all_cve_fixes is True
+              and s_miss.has_all_cve_fixes is True)
+        check("③ PdfiumStatus 含 provenance / provenance_ok 字段",
+              hasattr(s_real, "provenance")
+              and hasattr(s_real, "provenance_ok"))
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_r133_atomic_and_progress_limits() -> None:
     """第 55 节（r133）：统一原子写信源 + 复核进度 fail-closed 加固。
 
@@ -9117,6 +9174,7 @@ def main() -> int:
     test_r124_image_ocr_sidecar()
     test_r125_split_ocr_sidecar()
     test_r128_pdfium_status()
+    test_r180_origin_provenance()
     test_r131_review_enhance()
     test_r133_atomic_and_progress_limits()
     test_r136_formula_transform()

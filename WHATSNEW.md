@@ -3,6 +3,12 @@
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.102-20261114（r180）
+
+- 依赖安全自检加固（dep_audit）：新增 version.json `origin` 来源校验——按已知合法 PDFium 源构建标记（pdfium / sourcebuild / chromium / toolchained / pdfium-binaries）做启发式来源确认，结果进 `PdfiumStatus.provenance` / `provenance_ok`，仅诊断提示、不阻断主链路、不改变 CVE 判定。
+- 关于页安全披露澄清「两套坐标系」：CVE 基线均为 PDFium build 号（chromium 坐标系），与 pypdfium2 版本号（如 5.15.2）属两套坐标系、不可直接比较；关于页头部状态行显式标注 build 号与来源，消除历史多轮修正留下的混淆。零 CVE 基线数字改动。
+- 配套 `test_r180_origin_provenance` 用例。
+
 ## v1.0.101-20261113（r178）
 
 - GUI 版 exe 补齐「短生命周期子进程分片」（直击 r171 根因）：此前只有 CLI 版走 batch_runner.run_sharded，GUI 版进程内跑 pipeline.run，拖大批量（如数千文件）会重演 native 内存累积退化（卡死/弹错零产出）；现 GUI 大批量（≥200 文件/目录）自动走分片，进程退出即归还 native 内存。
