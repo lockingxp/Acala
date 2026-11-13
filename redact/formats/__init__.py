@@ -7,14 +7,20 @@ from dataclasses import dataclass, field
 from typing import Dict, List
 
 from ..config import (
+    EML_EXT,
+    HTML_EXT,
     IMAGE_EXT,
     OFD_EXT,
+    OOXML_PRES_EXT,
     OOXML_SHEET_EXT,
     OOXML_WORD_EXT,
     OLE_EXT,
+    OPENDOCUMENT_EXT,
     PDF_EXT,
     RTF_EXT,
+    SVG_EXT,
     TEXT_EXT,
+    XML_EXT,
 )
 
 
@@ -43,12 +49,17 @@ class CancelledByUser(Exception):
 
 
 def classify(path: str) -> str:
-    """判断文件类型：word_zip / word_ole / sheet / pdf / image / text / ofd / unknown"""
+    """判断文件类型：word_zip / word_ole / sheet / pdf / image / text / ofd /
+    presentation / opendocument / html / eml / svg / xml / unknown"""
     ext = os.path.splitext(path)[1].lower()
 
     # r89：OFD 是 ZIP 容器，必须**先于** ZIP 嗅探判定，否则会被当成 docx
     if ext in OFD_EXT:
         return "ofd"
+    # r176：PPTX 是 OOXML ZIP 容器（演示文稿），扩展名已唯一确定，直接归类，
+    # 不必嗅探（与 .docx 同处理念，避免落入 unknown 被整份跳过）。
+    if ext in OOXML_PRES_EXT:
+        return "presentation"
     if ext in OLE_EXT or ext in OOXML_WORD_EXT or ext in PDF_EXT or ext in IMAGE_EXT:
         # .doc/.wps 可能是 OLE2，也可能是新版 WPS 的 OOXML；靠文件头判断
         if ext in OLE_EXT:
@@ -62,6 +73,18 @@ def classify(path: str) -> str:
         return "rtf"
     if ext in TEXT_EXT:
         return "text"
+    # r176 格式扩展：以下纯扩展名即可唯一确定（ZIP 容器或纯文本/纯 XML），
+    # 无需嗅探，直接归类避免落入 unknown 被整份跳过。
+    if ext in OPENDOCUMENT_EXT:
+        return "opendocument"
+    if ext in HTML_EXT:
+        return "html"
+    if ext in EML_EXT:
+        return "eml"
+    if ext in SVG_EXT:
+        return "svg"
+    if ext in XML_EXT:
+        return "xml"
     return "unknown"
 
 

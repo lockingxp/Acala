@@ -112,11 +112,33 @@ SUPPORTED_EXT = {
     # r175 #359：RTF 富文本（老版 Office / 法律模板常见），复用 rich_text 已有
     # 的完整 RTF 脱敏器（控制字/分组结构保留，仅脱文本跑），接入成本极低、ROI 高。
     ".rtf",
+    # r176 格式扩展：PPTX（OOXML 演示文稿，与 docx/xlsx 同构），文本层 a:t 复用
+    # ooxml_text、图片层 ppt/media/* 复用 image_handler。最高价值新增格式。
+    ".pptx",
+    # r176 格式扩展：动画 GIF（多帧）——image_handler._redact_multipage 已支持
+    # 逐帧脱敏后按原顺序合成多帧输出（loop/duration/disposal 保留）；此处仅补
+    # 扩展名注册，否则 classify 会落到 unknown 被整份跳过（测试捕获）。
+    ".gif",
+    # r176 格式扩展：OpenDocument（ODT 文本 / ODS 表格 / ODP 演示）—— 信创/开源
+    # 办公套件（LibreOffice/OpenOffice）刚需，与 docx 同构（ZIP+XML），文本层复用
+    # xml_text 混合内容核心，零新增依赖。
+    ".odt", ".ods", ".odp",
+    # r176 格式扩展：HTML / HTM —— 网页/导出文档/报表常见，可见文本跨元素且用
+    # .tail 衔接，复用 xml_text 混合内容核心；script/style 子树排除。
+    ".html", ".htm",
+    # r176 格式扩展：EML 邮件（RFC822 + MIME）—— 执法/政务邮件归档刚需；标准库
+    # email 解析，正文 text/plain + text/html 跑引擎，附件原样保留，零新增依赖。
+    ".eml",
+    # r176 格式扩展：SVG 矢量图文本（<text>/<tspan>），复用 xml_text，script 排除。
+    ".svg",
+    # r176 格式扩展：通用 XML 数据/配置文件（整树作为一块），零新增依赖。
+    ".xml",
 }
 
-IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".gif"}
 OOXML_WORD_EXT = {".docx"}
 OOXML_SHEET_EXT = {".xlsx", ".xlsm"}
+OOXML_PRES_EXT = {".pptx"}
 OLE_EXT = {".doc", ".wps"}
 PDF_EXT = {".pdf"}
 TEXT_EXT = {".txt", ".md", ".csv"}
@@ -124,6 +146,16 @@ TEXT_EXT = {".txt", ".md", ".csv"}
 RTF_EXT = {".rtf"}
 # r89：OFD 版式文档（ZIP 容器 + XML）
 OFD_EXT = {".ofd"}
+# r176 格式扩展：OpenDocument（ODT/ODS/ODP）
+OPENDOCUMENT_EXT = {".odt", ".ods", ".odp"}
+# r176 格式扩展：HTML / HTM
+HTML_EXT = {".html", ".htm"}
+# r176 格式扩展：EML 邮件
+EML_EXT = {".eml"}
+# r176 格式扩展：SVG 矢量图
+SVG_EXT = {".svg"}
+# r176 格式扩展：通用 XML
+XML_EXT = {".xml"}
 
 # ---------------------------------------------------------------- 组件下载
 
@@ -200,6 +232,12 @@ class RedactConfig:
     skip_ofd: bool = False
     context_enhance: bool = True          # 上下文置信度增强（r58：仅按类型匹配标签词提分）
     clean_metadata: bool = True
+    # r176：SVG / HTML 安全硬化（默认关，需显式开启）。
+    # 剥离 on* 事件属性与 javascript:/vbscript:/data:text/html 伪协议、
+    # 以及资源型标签（img/image/iframe/link/script 等）的 HTTP(S)/FTP/相对
+    # 协议外链资源属性，降低「脱敏后文件被打开时触发脚本或向第三方泄露 URL」
+    # 的风险。默认关：零产物变化。
+    strip_active_content: bool = False
     # r92 P1：只**检测并计数**疑似红色印章区域，不改动图像。
     # 默认关：4GB 机器上避免为每张图额外跑一次色彩分割。
     detect_seals: bool = False

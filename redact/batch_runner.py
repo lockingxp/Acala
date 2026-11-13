@@ -44,6 +44,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from .config import OUT_DIR_SUFFIX
+
 # ---------- 常量（r171 实战标定）----------
 WATCHDOG_STALL = 600          # 目录子进程多久无新进度行视为挂死（秒）
 FILE_TIMEOUT = 300            # 逐文件硬超时（秒）
@@ -181,29 +183,56 @@ def _dir_mode_root(src_dir: Path) -> Path:
     return src_dir.parent / (src_dir.name + OUT_FILE_SUFFIX)
 
 
+def _canonical_dir_output(src: Path) -> Optional[Path]:
+    """文件夹模式下 src 的规范产物路径（不检查存在）。
+
+    沿 src 的祖先目录向上找到最近的、已存在的 ``<父>_脱敏`` 输出根，再把 src
+    相对于该根的相对路径**每一段**（目录与文件）都加上 _脱敏 后缀（r176 输出
+    约定：内部镜像树的每个目录段与文件段都加后缀），返回规范产物位置。
+
+    找不到任何已存在的输出根（纯文件模式、无文件夹输入）时返回 None。
+    """
+    p = src
+    while p.parent != p:                       # 直到文件系统根
+        parent_dir = p.parent
+        froot = _dir_mode_root(parent_dir)
+        if froot.is_dir():
+            rel = src.relative_to(parent_dir)   # 形如 dir1/dir2/file.ext
+            parts = list(rel.parts)
+            name = f"{src.stem}{OUT_FILE_SUFFIX}{src.suffix}"
+            transformed = [
+                (part + OUT_DIR_SUFFIX) if i < len(parts) - 1 else name
+                for i, part in enumerate(parts)
+            ]
+            return froot / Path(*transformed)
+        p = parent_dir
+    return None
+
+
 def find_output(src: Path) -> Optional[Path]:
     """查找某源文件的实际产物（兼容三种落点）。"""
     name = f"{src.stem}{OUT_FILE_SUFFIX}{src.suffix}"
+    # 文件模式：直接兄弟产物（<源文件同级>/<名>_脱敏.<ext>）
     cand = src.parent / name
     if cand.exists():
         return cand
-    froot = _dir_mode_root(src.parent)
-    if froot.is_dir():
-        hits = list(froot.rglob(name))
-        if hits:
-            return hits[0]
+    # 文件夹模式：规范产物路径（r176：中间目录也带 _脱敏）
+    canon = _canonical_dir_output(src)
+    if canon is not None and canon.exists():
+        return canon
     return None
 
 
 def unify_move(src: Path) -> None:
-    """把文件模式产生的兄弟产物移入 <dir>_脱敏/ 对应相对位置。"""
+    """把文件模式产生的兄弟产物移入规范文件夹产物树对应相对位置（r176）。"""
     name = f"{src.stem}{OUT_FILE_SUFFIX}{src.suffix}"
     out = src.parent / name
     if not out.exists():
         return
-    froot = _dir_mode_root(src.parent)
-    rel = src.relative_to(src.parent)
-    dest = froot / rel.with_name(name)
+    canon = _canonical_dir_output(src)
+    if canon is None:
+        return
+    dest = canon
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         dest.unlink()

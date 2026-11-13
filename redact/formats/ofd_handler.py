@@ -36,6 +36,7 @@ from typing import Callable, List, Optional
 from lxml import etree
 
 from .ooxml_text import LengthMismatchError, redact_blocks
+from ._common import ensure_dest_dir
 
 # OFD 命名空间（GB/T 33190-2016）。实际文件可能带不同前缀或无前缀，
 # 故解析时一律用「标签后缀匹配」，不依赖具体前缀。
@@ -167,7 +168,7 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
     Returns:
         替换实体总数。
     """
-    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    ensure_dest_dir(dst)
 
     total = 0
     pages = 0

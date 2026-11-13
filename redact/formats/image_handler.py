@@ -12,8 +12,8 @@ r170：把核心逻辑抽成 ``_redact_image_obj``（内存内 PIL Image -> 脱�
 from __future__ import annotations
 
 import io
-import os
 import re
+from ._common import ensure_dest_dir
 from typing import Callable, List, Optional, Tuple
 
 from ..config import RedactConfig
@@ -160,13 +160,17 @@ def _redact_image_obj(
     return (img if changed else None), hits, notes, sidecar_lines
 
 
-def _redact_tiff_multipage(img, dst: str, engine, mapping, cfg: RedactConfig,
-                           log, n_frames: int) -> tuple:
-    """#358：多页 TIFF 逐帧脱敏后合成多页输出，确保每一页 PII 都不漏网。
+def _redact_multipage(img, dst: str, engine, mapping, cfg: RedactConfig,
+                      log, n_frames: int, fmt: str) -> tuple:
+    """#358/#176：多页 TIFF / 动画 GIF 逐帧脱敏后合成多页输出，确保每一页 PII 都不漏网。
 
     旧实现走单页路径，``Image.open`` 只会物化首页，后续页完全零脱敏。这里
     显式 ``seek`` 每一帧、独立 OCR 涂黑、再 ``save_all`` 按原顺序合成多页
-    TIFF（保留页数，不丢页）。各帧先统一转 RGB，规避 P/L/1/PA 等异模式混入。
+    输出（保留页数，不丢页）。各帧先统一转 RGB，规避 P/L/1/PA 等异模式混入。
+
+    TIFF 走 ``tiff_deflate`` 无损压缩；GIF 保留 ``loop=0``（无限循环）与逐帧
+    ``duration``，逐帧涂黑后由 Pillow 自动量化回 256 色（可能丢失透明/轻微色差，
+    但 PII 已被像素级涂黑，隐私不受影响）。
 
     返回 (命中总数, 备注列表)。
     """
@@ -174,9 +178,12 @@ def _redact_tiff_multipage(img, dst: str, engine, mapping, cfg: RedactConfig,
 
     notes: List[str] = []
     frames = []
+    durations = []
     total_hits = 0
     for idx in range(n_frames):
         img.seek(idx)
+        dur = img.info.get("duration")
+        durations.append(dur if dur is not None else 100)
         frame = img.copy()  # 物化当前帧（脱离惰性 opener，可独立转换/绘制）
         if frame.mode not in ("RGB", "L"):
             frame = frame.convert("RGB")
@@ -195,9 +202,14 @@ def _redact_tiff_multipage(img, dst: str, engine, mapping, cfg: RedactConfig,
             f"多页图片已逐帧做像素级涂黑（共 {total_hits} 处，{n_frames} 页），不可还原")
 
     # 至少 2 帧（n_frames>1 才进此分支），frames[1:] 非空。
-    frames[0].save(
-        dst, save_all=True, append_images=frames[1:],
-        format="TIFF", compression="tiff_deflate")
+    if fmt == "GIF":
+        frames[0].save(
+            dst, save_all=True, append_images=frames[1:],
+            format="GIF", loop=0, duration=durations, disposal=2)
+    else:
+        frames[0].save(
+            dst, save_all=True, append_images=frames[1:],
+            format="TIFF", compression="tiff_deflate")
     return total_hits, notes
 
 
@@ -207,7 +219,7 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     from PIL import Image
 
     notes: List[str] = []
-    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    ensure_dest_dir(dst)
 
     img = Image.open(src)
     fmt = (img.format or "").upper()
@@ -215,8 +227,8 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     # #358：多页 TIFF 逐帧脱敏（必须在 ``convert`` 之前判断，否则 ``seek``
     # 会因帧绑定在惰性 opener 上而失效）。单页/非 TIFF 走下方既有单页路径。
     n_frames = getattr(img, "n_frames", 1) or 1
-    if n_frames > 1 and fmt == "TIFF":
-        return _redact_tiff_multipage(img, dst, engine, mapping, cfg, log, n_frames)
+    if n_frames > 1 and fmt in ("TIFF", "GIF"):
+        return _redact_multipage(img, dst, engine, mapping, cfg, log, n_frames, fmt)
 
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")

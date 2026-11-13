@@ -24,6 +24,7 @@ import shutil
 from typing import Callable
 
 from ..config import RedactConfig
+from ._common import ensure_dest_dir
 from ..engine import apply_spans_to_chars
 from ..textnorm import FoldedText
 
@@ -66,7 +67,7 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     二进制 .doc 脱敏。返回 (替换数, 备注列表)。
     """
     notes: list[str] = []
-    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    ensure_dest_dir(dst)
 
     with open(src, "rb") as fh:
         raw = fh.read()

@@ -4,8 +4,8 @@
 
 from __future__ import annotations
 
-import os
 from typing import Callable
+from ._common import ensure_dest_dir
 
 from ..config import RedactConfig
 from ..engine import apply_spans_to_chars
@@ -31,7 +31,7 @@ def redact_text(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 log: Callable[[str], None] | None = None) -> tuple:
     """返回 (替换数, 备注列表)。"""
     notes: list[str] = []
-    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    ensure_dest_dir(dst)
 
     raw = _read(src)
     result, count = redact_text_in_memory(raw, engine, mapping)

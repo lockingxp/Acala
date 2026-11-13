@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..textnorm import FoldedText
+from ._common import ensure_dest_dir
 from . import CancelledByUser
 # r124：OCR 文字版统一到共享模块（脱敏行生成 + 写前残留闸门 + 原子写），
 # 扫描页与独立图片不再各写一套。
@@ -802,7 +803,7 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     from . import cnfont as _cnfont
 
     _cnfont.drain_font_warnings()  # 丢弃上一批次残留，避免跨批次串味
-    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    ensure_dest_dir(dst)
     total = 0
 
     mode = (getattr(cfg, "pdf_mode", "clean") or "clean").lower()
@@ -1155,7 +1156,7 @@ def restore_pdf(src: str, dst: str, mapping, cfg=None, log=None) -> Tuple[int, L
     from . import cnfont as _cnfont
 
     _cnfont.drain_font_warnings()
-    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    ensure_dest_dir(dst)
 
     # 反向表：假名 -> (实体类型, 归一化原文)
     reverse = [(v, k[0], k[1]) for k, v in mapping.entries.items() if v]
