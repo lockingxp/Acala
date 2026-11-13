@@ -28,6 +28,7 @@ OFD 本质是 **ZIP 容器 + XML 描述**：
 
 from __future__ import annotations
 
+import io
 import os
 import zipfile
 from typing import Callable, List, Optional
@@ -106,6 +107,31 @@ def _looks_like_ofd_xml(data: bytes) -> bool:
     return b"TextObject" in head or b"TextCode" in head
 
 
+# r175：OFD 内嵌栅格图片（印章 / 证件照 / 扫描页）的底层文件，需像素级脱敏。
+# 这些正是此前「完全漏网」的一类——OFD 只处理 TextObject，ImageObject 零覆盖。
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff",
+               ".webp", ".jp2", ".jpx", ".j2k")
+
+
+def _is_ofd_image(name: str, data: bytes) -> bool:
+    """判断 OFD 包内某条目是否是栅格图片（ImageObject 的底层文件）。
+
+    按扩展名优先判断；Res 目录下无扩展名的文件再用文件头 magic 兜底，避免
+    漏掉 WPS 导出的无扩展名图片。非图片部件（XML / 字体 / 矢量）一律 False，
+    绝不误改——与 docx 的 ``word/media/*`` 路径判定同口径。
+    """
+    low = name.lower()
+    if any(low.endswith(ext) for ext in _IMAGE_EXTS):
+        return True
+    if "/res/" in low and data[:4] in (
+        b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"\xff\xd8\xff\xdb",
+        b"\x89PNG", b"BM\x00\x00", b"GIF8", b"II*\x00", b"MM\x00*",
+        b"RIFF", b"\x00\x00\x00\x0cjP",
+    ):
+        return True
+    return False
+
+
 def _collect_text_blocks(root) -> List[List]:
     """收集块：每个 TextObject 下的全部 TextCode 节点。
 
@@ -161,6 +187,38 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                             data = new_data
                             total += count
                             pages += npages
+                    elif (_is_ofd_image(name, data)
+                          and not getattr(cfg, "skip_images", False)):
+                        # r175：OFD 内嵌栅格图片（印章/证件照/扫描页）。复用与
+                        # docx 内嵌图片完全相同的 OCR 像素级涂黑核心；不改动
+                        # 图片时保留原始字节（避免无谓重编码与 digest 漂移）。
+                        try:
+                            from PIL import Image
+
+                            from . import image_handler
+
+                            im = Image.open(io.BytesIO(data))
+                            if im.mode not in ("RGB", "L"):
+                                im = im.convert("RGB")
+                            obj, hits, im_notes, _ = image_handler._redact_image_obj(
+                                im, engine, mapping, cfg, log, embedded=True)
+                            if obj is not None:
+                                fmt = (im.format or "PNG").upper()
+                                buf = io.BytesIO()
+                                if fmt in ("JPEG", "JPG"):
+                                    obj.save(buf, format="JPEG", quality=95)
+                                else:
+                                    obj.save(buf, format=fmt)
+                                data = buf.getvalue()
+                                total += hits
+                                if hits and log:
+                                    log(f"OFD 图片脱敏：{name} 命中 {hits} 处已像素级涂黑")
+                            elif im_notes and log:
+                                log(f"OFD 图片脱敏：{name} {im_notes[0]}")
+                        except Exception as exc:
+                            if log:
+                                log(f"OFD 图片脱敏跳过 {name}："
+                                    f"{type(exc).__name__}: {exc}")
                     zout.writestr(info, data)
     except (OFDFormatError, LengthMismatchError) as exc:
         # 结构校验失败时 zip 已经开了个头，必须删掉半成品，避免输出目录里

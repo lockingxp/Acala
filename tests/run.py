@@ -153,6 +153,49 @@ def test_docx_e2e():
           os.path.basename(dst))
 
 
+# ---------------------------------------------------------------- 测试 2a：docx OMML 公式脱敏（r175）
+
+def test_docx_formula():
+    """r175：docx 内嵌 OMML 公式（m:oMath/m:t）里的 PII 必须一并脱净。
+
+    旧实现 TEXT_TAGS 只含 w:t/delText/instrText，公式文本节点 m:t 完全漏网——
+    含公式的处罚决定书里写在公式中的身份证号/手机号零脱敏。修复后 m:t 走与
+    w:t 相同的「块内拼接->折叠识别->等长替换->按原长切回」路径。"""
+    print("\n=== 2a. docx OMML 公式：公式内 PII 一并脱净 ===")
+    tmp = tempfile.mkdtemp(prefix="redact_formula_test_")
+    src = os.path.join(tmp, "含公式处罚书.docx")
+    id_card = _valid_id_18("510104198801011234")        # 仅出现在正文
+    id_card_f = _valid_id_18("44030119900202234")       # 仅出现在公式（隔离断言）
+    phone_f = "13912345678"                             # 公式内手机号
+    lines = [
+        "农业行政处罚立案审批表",
+        f"当事人：张  伟，身份证号{id_card}",
+        "联系电话：138-0013-8000",
+    ]
+    formula_runs = [f"案号校验 {id_card_f} 报案电话 {phone_f}"]
+    _mkdocx.make_docx_with_formula(src, lines, formula_runs)
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.write_mapping = True
+    report = pipeline.run([src], cfg, log=lambda m: None)
+    res = report.results[0]
+    check("含公式 docx 处理成功", res.ok, str(res.notes))
+    dst = res.output
+
+    out_all = _mkdocx.read_docx_text_all(dst)
+    check("正文身份证已脱敏", id_card not in out_all, out_all[-120:])
+    check("正文手机号已脱敏", "13800138000" not in out_all, out_all[-120:])
+    # 关键：公式内 PII 也被脱净（r175 覆盖点）
+    check("公式内身份证已脱敏", id_card_f not in out_all, out_all[-200:])
+    check("公式内手机号已脱敏", phone_f not in out_all, out_all[-200:])
+    # 等长守卫：公式 m:t 总字符数不变（版式不跳、不破坏公式结构）
+    before = _mkdocx.count_mt_chars(src)
+    after = _mkdocx.count_mt_chars(dst)
+    check("公式 m:t 字符数等长不变", before == after and before > 0,
+          f"before={before} after={after}")
+
+
 # ---------------------------------------------------------------- 测试 2b：PDF 真清洗 + 可逆还原
 
 def _make_pdf(path: str, text: str) -> None:
@@ -1783,6 +1826,372 @@ def test_ofd_support():
         rep2 = pipeline.run([src], cfg2, log=lambda m: None)
         check("skip_ofd=True 时跳过", rep2.results and rep2.results[0].skipped,
               str(rep2.results))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_ofd_image():
+    """r175：OFD 内嵌栅格图片（印章 / 证件照 / 扫描页）一并像素级脱敏。
+
+    旧实现 ofd_handler 只处理 TextObject，ImageObject 的底层图片文件完全漏网——
+    含印章/证件照/扫描页的 OFD 等于图片区域零脱敏。修复后复用与 docx 内嵌图片
+    相同的 OCR 像素级涂黑核心，按图片底层文件路径就地脱敏。
+    """
+    print("\n=== 21b. OFD 内嵌图片脱敏 ===")
+    import io
+    import shutil
+    import zipfile
+    from PIL import Image, ImageDraw, ImageFont
+
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify, ofd_handler, cnfont
+    from redact.formats import ocr as _ocr
+
+    NS = "http://www.ofdspec.org/2016"
+    id_card = _valid_id_18("11010119900101123")   # 合法 18 位身份证
+
+    def _render_jpg(path: str, text: str) -> bool:
+        """用本机中文字体渲染 PII 到 JPG；无字体返回 False（调用方 skip）。"""
+        paths = cnfont.pil_font_paths()
+        if not paths:
+            return False
+        img = Image.new("RGB", (1000, 160), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        try:
+            f = ImageFont.truetype(paths[0], 56)
+        except (OSError, IOError):
+            return False
+        d.text((20, 50), text, fill=(0, 0, 0), font=f)
+        img.save(path, "JPEG", quality=95)
+        return True
+
+    # 文本层：把身份证写进 TextObject（复用等长替换链路，验证 OFD 主体仍正常）
+    text_layer = "当事人证件" + id_card
+    delta = " ".join(["10"] * len(text_layer))
+    page = ('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+            '<ofd:Page xmlns:ofd="%s">'
+            '<ofd:Area><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:Area>'
+            '<ofd:Content><ofd:Layer ID="1">'
+            '<ofd:TextObject ID="2" Boundary="10 10 120 10" Font="3">'
+            '<ofd:TextCode X="0" Y="0" DeltaX="%s">%s</ofd:TextCode>'
+            '</ofd:TextObject>'
+            '<ofd:ImageObject ID="3" Boundary="10 30 100 40" ResourceID="4"/>'
+            '</ofd:Layer></ofd:Content></ofd:Page>' % (NS, delta, text_layer))
+    doc = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+           '<ofd:Document xmlns:ofd="%s"><ofd:Pages>'
+           '<ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>'
+           '<ofd:PageResources><ofd:Resource ID="4" Type="Image">'
+           '<ofd:ImageFileFormat>JPEG</ofd:ImageFileFormat>'
+           '<ofd:Location>Res/evidence.jpg</ofd:Location>'
+           '</ofd:Resource></ofd:PageResources></ofd:Document>' % NS)
+    root_xml = ('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+                '<ofd:OFD xmlns:ofd="%s" DocType="OFD" Version="1.0">'
+                '<ofd:DocBody><ofd:DocInfo><ofd:DocID>1</ofd:DocID>'
+                '</ofd:DocInfo><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>'
+                '</ofd:DocBody></ofd:OFD>' % NS)
+
+    tmp = tempfile.mkdtemp(prefix="redact_ofd_img_")
+    try:
+        src = os.path.join(tmp, "证据.ofd")
+        jpg_path = os.path.join(tmp, "evidence.jpg")
+        ok_font = _render_jpg(jpg_path, "身份证 " + id_card)
+        with open(jpg_path, "rb") as fh:
+            jpg_bytes = fh.read()
+        with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("OFD.xml", root_xml)
+            z.writestr("Doc_0/Document.xml", doc)
+            z.writestr("Doc_0/Pages/Page_0/Content.xml", page)
+            z.writestr("Doc_0/Pages/Page_0/Res/evidence.jpg", jpg_bytes)
+
+        check("classify 识别为 ofd", classify(src) == "ofd", classify(src))
+        check("OFD 图片条目被识别为图片", ofd_handler._is_ofd_image(
+            "Doc_0/Pages/Page_0/Res/evidence.jpg", jpg_bytes))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = True
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("OFD 处理成功", rep.ok_count == 1, str(rep.results))
+        check("OFD 文本层已脱敏（replaced_total>=1）", rep.replaced_total >= 1,
+              str(rep.replaced_total))
+
+        ofd_out = None
+        for dp, dn, fn in os.walk(tmp):
+            for f in fn:
+                if f.endswith(".ofd") and f != "证据.ofd":
+                    ofd_out = os.path.join(dp, f)
+        check("OFD 输出文件存在", ofd_out is not None and os.path.isfile(ofd_out),
+              str(ofd_out))
+        if ofd_out:
+            with zipfile.ZipFile(ofd_out) as z:
+                names = z.namelist()
+                check("OFD 包结构保留", "OFD.xml" in names, str(names))
+                content = z.read("Doc_0/Pages/Page_0/Content.xml").decode("utf-8")
+                out_jpg = z.read("Doc_0/Pages/Page_0/Res/evidence.jpg")
+            check("文本层身份证已脱敏", id_card not in content, content[-160:])
+
+            # 图片层：仅当 OCR 可用且能读入输入图时才做断言，否则 skip
+            if not ok_font or not _ocr.available():
+                skip("OFD 图片 OCR 脱敏断言",
+                     "本机无中文字体或 OCR 组件，跳过图片层断言"
+                     if not ok_font else "未安装 OCR 组件")
+            else:
+                # 输入图必须可读出身份证，否则渲染/字体问题，skip 而非误判
+                in_im = Image.open(io.BytesIO(jpg_bytes))
+                in_text = " ".join(b[1] for b in _ocr.word_boxes(in_im, None) if b[1])
+                if id_card not in in_text:
+                    skip("OFD 图片 OCR 脱敏断言",
+                         "输入图 OCR 未读出身份证（字体/渲染环境所致）")
+                else:
+                    out_im = Image.open(io.BytesIO(out_jpg))
+                    out_text = " ".join(
+                        b[1] for b in _ocr.word_boxes(out_im, None) if b[1])
+                    check("OFD 图片身份证已脱敏（重 OCR 不含原号）",
+                          id_card not in out_text, out_text[:160])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_xlsx_image():
+    """r175：xlsx 内嵌图片（证件照 / 截图 / 扫描件）一并像素级脱敏。
+
+    旧实现 xlsx_handler 把图片列为「原样搬运」部件，内嵌图片的 PII 完全漏网。
+    修复后复用与 docx word/media/*、OFD Res/ 相同的 OCR 像素级涂黑核心。
+    """
+    print("\n=== 21c. xlsx 内嵌图片脱敏 ===")
+    import io
+    import os
+    import shutil
+    import tempfile
+    import zipfile
+    from PIL import Image
+
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify, ocr as _ocr
+    from tests import _mkdocx
+
+    id_card = _valid_id_18("11010119900101123")   # 合法 18 位身份证
+
+    CT = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-'
+          'package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          '<Default Extension="jpg" ContentType="image/jpeg"/>'
+          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.'
+          'openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/'
+          'vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+          '</Types>')
+    RELS = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
+            '2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+            'officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>')
+    WB = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+          '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1" '
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/'
+          'relationships"/></sheets></workbook>')
+    WBRELS = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
+              '2006/relationships">'
+              '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+              'officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+              '</Relationships>')
+    SHEET = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/'
+             '2006/main"><sheetData/></worksheet>')
+
+    tmp = tempfile.mkdtemp(prefix="redact_xlsx_img_")
+    try:
+        src = os.path.join(tmp, "表.xlsx")
+        jpg_path = os.path.join(tmp, "evidence.jpg")
+        ok_font = _mkdocx.render_pii_jpg(jpg_path, "身份证 " + id_card)
+        with open(jpg_path, "rb") as fh:
+            jpg_bytes = fh.read()
+        with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", CT)
+            z.writestr("_rels/.rels", RELS)
+            z.writestr("xl/workbook.xml", WB)
+            z.writestr("xl/_rels/workbook.xml.rels", WBRELS)
+            z.writestr("xl/worksheets/sheet1.xml", SHEET)
+            z.writestr("xl/media/evidence.jpg", jpg_bytes)
+
+        check("classify 识别为 sheet", classify(src) == "sheet", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = True
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("xlsx 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in os.walk(tmp):
+            for f in fn:
+                if f.endswith(".xlsx") and f != "表.xlsx":
+                    out = os.path.join(dp, f)
+        check("xlsx 输出文件存在", out is not None and os.path.isfile(out), str(out))
+        if out:
+            with zipfile.ZipFile(out) as z:
+                names = z.namelist()
+                check("xlsx 包结构保留", "xl/workbook.xml" in names, str(names))
+                out_jpg = z.read("xl/media/evidence.jpg")
+            # 仅当 OCR 可用且能读入输入图时才做断言，否则 skip
+            if not ok_font or not _ocr.available():
+                skip("xlsx 图片 OCR 脱敏断言",
+                     "本机无中文字体或 OCR 组件" if not ok_font else "未安装 OCR 组件")
+            else:
+                in_im = Image.open(io.BytesIO(jpg_bytes))
+                in_text = " ".join(b[1] for b in _ocr.word_boxes(in_im, None) if b[1])
+                if id_card not in in_text:
+                    skip("xlsx 图片 OCR 脱敏断言", "输入图 OCR 未读出身份证")
+                else:
+                    out_im = Image.open(io.BytesIO(out_jpg))
+                    out_text = " ".join(
+                        b[1] for b in _ocr.word_boxes(out_im, None) if b[1])
+                    check("xlsx 图片身份证已脱敏（重 OCR 不含原号）",
+                          id_card not in out_text, out_text[:160])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_tiff_multipage():
+    """r175 #358：多页 TIFF 逐帧脱敏，所有页面 PII 不漏网。
+
+    旧实现走单页路径，``Image.open`` 只会物化首页，后续页完全零脱敏——
+    案卷里多页扫描型 TIFF 的 2..N 页等于图片区域零脱敏。修复后 ``image_handler``
+    检测多页 TIFF 并 ``seek`` 每一帧独立 OCR 涂黑、``save_all`` 按原序合成多页。
+    """
+    print("\n=== 21e. 多页 TIFF 全帧脱敏 ===")
+    import io
+    import shutil
+    import tempfile
+    from PIL import Image
+
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify, ocr as _ocr
+    from tests import _mkdocx
+
+    id_card = _valid_id_18("11010119900101123")   # 合法 18 位身份证
+
+    tmp = tempfile.mkdtemp(prefix="redact_tiff_mp_")
+    try:
+        src = os.path.join(tmp, "证据.tif")
+        ok_font = _mkdocx.render_pii_tiff(src, 3, "身份证 " + id_card)
+        check("classify 识别为 image", classify(src) == "image", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = True
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("多页 TIFF 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".tif") and f != "证据.tif":
+                    out = os.path.join(dp, f)
+        check("TIFF 输出文件存在", out is not None and os.path.isfile(out), str(out))
+        if out:
+            out_im = Image.open(out)
+            n = getattr(out_im, "n_frames", 1) or 1
+            check("输出仍为多页（页数保留 >=3）", n >= 3, str(n))
+
+            # 仅当 OCR 可用且输入可识别时才断言图片层，否则 skip
+            if not ok_font or not _ocr.available():
+                skip("多页 TIFF 图片 OCR 脱敏断言",
+                     "本机无中文字体或 OCR 组件"
+                     if not ok_font else "未安装 OCR 组件")
+            else:
+                # 输入须能被 OCR 读出身份证（所有页相同文本，首页即可代表）
+                in_im = Image.open(src)
+                in_text = " ".join(
+                    b[1] for b in _ocr.word_boxes(in_im, None) if b[1])
+                if id_card not in in_text:
+                    skip("多页 TIFF 图片 OCR 脱敏断言",
+                         "输入图 OCR 未读出身份证（字体/渲染环境所致）")
+                else:
+                    residual = 0
+                    for idx in range(n):
+                        out_im.seek(idx)
+                        page = out_im.copy()
+                        out_text = " ".join(
+                            b[1] for b in _ocr.word_boxes(page, None) if b[1])
+                        if id_card in out_text:
+                            residual += 1
+                    check("每一页身份证均已脱敏（无残留）", residual == 0,
+                          f"{residual} 页残留原号")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_rtf():
+    """r175 #359：RTF 富文本脱敏——复用 rich_text 已有脱敏器，仅脱文本跑、
+    保留 \\par / \\b 等控制字与分组结构。
+
+    验证：身份证/手机号被等长脱净、RTF 外壳（{\\rtf / \\par）保留、输出可再解析。
+    """
+    print("\n=== 21f. RTF 富文本脱敏 ===")
+    import os as _os
+    import shutil
+    import tempfile
+
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+
+    id_card = _valid_id_18("11010119900101123")
+    phone = "13800138000"
+    # 最小合法 RTF：控制字与分组保留，证件号/电话作为文本跑（PII 为 ASCII，
+    # 避免 latin1 编码问题；中文如需嵌入应走 \\u 转义，由 rich_text 负责解码）。
+    rtf_src = (
+        "{\\rtf1\\ansi\\ansicpg936\\deff0"
+        "{\\fonttbl{\\f0\\fnil\\fcharset134 SimSun;}}"
+        "\\viewkind4\\uc1\\pard\\lang2052\\f0\\fs24 "
+        "IDCard " + id_card + " Phone " + phone + "\\par}"
+    )
+
+    tmp = tempfile.mkdtemp(prefix="redact_rtf_")
+    try:
+        src = _os.path.join(tmp, "文书.rtf")
+        with open(src, "w", encoding="latin1") as fh:
+            fh.write(rtf_src)
+        check("classify 识别为 rtf", classify(src) == "rtf", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = False
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("RTF 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".rtf") and f != "文书.rtf":
+                    out = _os.path.join(dp, f)
+        check("RTF 输出文件存在", out is not None and _os.path.isfile(out), str(out))
+        if out:
+            with open(out, "r", encoding="latin1") as fh:
+                out_rtf = fh.read()
+            check("RTF 外壳保留（{\\rtf 开头）", out_rtf.startswith("{\\rtf"),
+                  out_rtf[:40])
+            check("RTF 段落控制字保留（\\par）", "\\par" in out_rtf, out_rtf[-40:])
+            check("身份证已脱敏", id_card not in out_rtf, out_rtf[-120:])
+            check("手机号已脱敏", phone not in out_rtf, out_rtf[-120:])
+            # 输出必须能再被 token 化（控制字/分组未破损导致结构错乱）
+            from redact.formats import rich_text
+            try:
+                segs, _cp = rich_text._tokenize_rtf(out_rtf)
+                check("RTF 输出可再解析（结构未破损）", isinstance(segs, list),
+                      f"{len(segs)} 段")
+            except Exception as exc:  # noqa: BLE001
+                check("RTF 输出可再解析（结构未破损）", False,
+                      f"{type(exc).__name__}: {exc}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -7812,9 +8221,158 @@ def test_r171_reliability():
         check("r171 审查清单文件存在", False, str(checklist))
 
 
+def test_r173_sharded_batch() -> None:
+    """第 69 节（r173）：大批量短生命周期子进程分片 —— 离线红线 / CLI 开关 /
+    build_child_cmd 入参与重试标志分离 / 配置 JSON 往返 / 目录降级枚举文件。
+
+    直击本轮回填的真实缺陷：
+      * build_child_cmd 曾把 --no-ocr 重试标志塞进输入列表，被当成 -i 的值，
+        触发 argparse "expected one argument"；
+      * 目录分片降级曾把「目录路径」传给只处理文件的 _process_file。
+    """
+    import tempfile
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    br_src = (root / "redact" / "batch_runner.py").read_text(encoding="utf-8")
+    cli_src = (root / "redact" / "cli.py").read_text(encoding="utf-8")
+
+    # ① 完全离线红线：batch_runner 不得引入任何联网能力（与 r171 同口径）。
+    check("r173 离线：batch_runner 零联网依赖",
+          not any(k in br_src for k in
+                  ("import requests", "import urllib", "import socket",
+                   "import httpx", "http.client", "urlopen")))
+
+    # ② CLI 三开关齐备（随补丁覆盖 app/redact 即可生效，无需重建 exe）。
+    for flag in ("--batch-shard", "--no-batch-shard", "--config-json"):
+        check(f"r173 CLI：开关存在 {flag}", flag in cli_src)
+
+    # ③ build_child_cmd：输入与重试标志严格分离（修复 argparse 误判）。
+    from redact.batch_runner import build_child_cmd
+    cfg = _P(tempfile.mktemp(suffix=".json"))
+    cmd = build_child_cmd(cfg, ["in1.txt", "in2.txt"], extra=["--no-ocr"])
+    check("r173 build_child_cmd：-i 数量等于输入数（2）",
+          cmd.count("-i") == 2, str(cmd.count("-i")))
+    check("r173 build_child_cmd：--no-ocr 仅出现一次且位于末尾",
+          cmd.count("--no-ocr") == 1 and cmd[-1] == "--no-ocr", str(cmd))
+    bad = any(cmd[i] == "-i" and cmd[i + 1] == "--no-ocr"
+              for i in range(len(cmd) - 1))
+    check("r173 build_child_cmd：--no-ocr 绝不混入 -i 取值", not bad)
+    check("r173 build_child_cmd：每个 -i 后紧跟真实输入",
+          cmd[cmd.index("-i") + 1] == "in1.txt"
+          and cmd[cmd.index("-i", cmd.index("-i") + 1) + 1] == "in2.txt")
+
+    # ④ 配置 JSON 往返一致（子进程间传配置的唯一通道）。
+    from redact.batch_runner import cfg_to_json, cfg_from_json
+    from redact.config import RedactConfig
+    tmp = _P(tempfile.mktemp(suffix=".json"))
+    src_cfg = RedactConfig(use_ocr=False, write_mapping=True)
+    cfg_to_json(src_cfg, tmp)
+    back = cfg_from_json(tmp)
+    check("r173 配置往返：关键字段一致",
+          back.use_ocr is False and back.write_mapping is True
+          and back.enabled == src_cfg.enabled
+          and back.strategy == src_cfg.strategy)
+
+    # ⑤ 目录降级必须枚举文件，绝不把目录传给 _process_file（结构断言）。
+    check("r173 降级：目录分片枚举文件后逐文件处理",
+          "sorted(p for p in d.rglob" in br_src
+          and "_process_file(f, cfg_json, logs_dir)" in br_src)
+    check("r173 降级：_process_file 仅接受文件（docstring 声明）",
+          '"""逐文件处理' in br_src)
+
+    # ⑥ 入口与自动分片判定可用。
+    from redact.batch_runner import run_sharded
+    check("r173 入口：run_sharded 可调用", callable(run_sharded))
+    # _should_shard 定义在 cli.py（文本断言，避免触发 cli 的模型加载）。
+    check("r173 自动分片：_should_shard 已在 cli 定义",
+          "def _should_shard(" in cli_src)
+
+
+def test_r174_shard_byte_equality() -> None:
+    """第 70 节（r174 审计速度轮）：分片子进程产物与进程内产物逐字节一致。
+
+    直击 r173 安全承诺「不改脱敏结果」：父编排器把目录拆给短生命周期子进程，
+    子进程就是调同一份 pipeline.run。本断言实证——同一源目录，分片处理与不分片
+    （进程内文件夹模式）产出的脱敏内容文件逐文件 sha256 完全一致、且 PII 已脱敏。
+    注：脱敏报告.txt 含「耗时」运行时字段，两路墙钟不同属正常，故仅比内容文件。
+    """
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    py = root / ".venv" / "Scripts" / "python.exe"
+    if not py.exists():
+        py = _P(sys.executable)
+    cli = ["-m", "redact.cli", "redact"]
+
+    samples = {
+        "a.txt": "联系人 张三 电话 13812345678 身份证 110101199001011234 "
+                 "住址 北京市海淀区中关村大街1号\n",
+        "b.txt": "李四 手机 13987654321 住址 上海市浦东新区世纪大道100号\n",
+        "c.txt": "王五 电话 13700137000 身份证 310101198502023456\n",
+    }
+    SKIP = {"脱敏报告.txt", "脱敏映射表.map"}
+    work = _P(tempfile.mkdtemp(prefix="r174_"))
+    try:
+        srcA = work / "srcA" / "case"; srcA.mkdir(parents=True)
+        srcB = work / "srcB" / "case"; srcB.mkdir(parents=True)
+        for name, content in samples.items():
+            (srcA / name).write_text(content, encoding="utf-8")
+            (srcB / name).write_text(content, encoding="utf-8")
+
+        def run_redact(src: _P, shard: bool) -> int:
+            cmd = [str(py), *cli, "-i", str(src), "--no-ocr"]
+            if shard:
+                cmd.append("--batch-shard")
+            env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1")
+            r = subprocess.run(cmd, cwd=str(work), env=env,
+                               capture_output=True, text=True, timeout=300)
+            return r.returncode
+
+        rcA = run_redact(srcA, True)    # 分片（强制 --batch-shard）
+        rcB = run_redact(srcB, False)   # 进程内文件夹模式（不分片）
+        check("r174 分片：返回码 0", rcA == 0, str(rcA))
+        check("r174 原进程内：返回码 0", rcB == 0, str(rcB))
+
+        outA = srcA.parent / "case_脱敏"   # 文件夹输出建在源同级
+        outB = srcB.parent / "case_脱敏"
+        check("r174 分片：产出 *_脱敏 目录", outA.is_dir())
+        check("r174 原进程内：产出 *_脱敏 目录", outB.is_dir())
+
+        filesA = sorted(p.name for p in outA.iterdir() if p.is_file()
+                        and p.name not in SKIP)
+        filesB = sorted(p.name for p in outB.iterdir() if p.is_file()
+                        and p.name not in SKIP)
+        check("r174 内容文件集一致", filesA == filesB, f"{filesA} vs {filesB}")
+
+        def digest(p: _P) -> str:
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+
+        all_eq = True
+        for name in filesA:
+            da, db = digest(outA / name), digest(outB / name)
+            if da != db:
+                all_eq = False
+            check(f"r174 逐字节一致 {name}", da == db, f"{da[:8]} vs {db[:8]}")
+        check("r174 全内容文件逐字节一致（分片不改脱敏结果）", all_eq)
+
+        raw_phone = "13812345678"
+        leaked = any(raw_phone in (outA / n).read_text(encoding="utf-8",
+                      errors="ignore") for n in filesA)
+        check("r174 分片：原手机号已脱敏（无残留）", not leaked)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
+    test_docx_formula()
     test_pdf_restore()
     test_low_confidence_review()
     test_low_confidence_review_e2e()
@@ -7841,6 +8399,10 @@ def main() -> int:
     test_ner_model_dir_resolution()
     test_adaptive_ner_tier()
     test_ofd_support()
+    test_ofd_image()
+    test_xlsx_image()
+    test_tiff_multipage()
+    test_rtf()
     test_ner_tier_labels_unique()
     test_format_switch_defaults()
     test_gui_layout_structure()
@@ -7889,6 +8451,8 @@ def main() -> int:
     test_r163_report_json()
     test_r164_presets()
     test_r171_reliability()
+    test_r173_sharded_batch()
+    test_r174_shard_byte_equality()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
