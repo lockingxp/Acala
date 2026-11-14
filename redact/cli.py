@@ -17,15 +17,45 @@ from .config import ENTITY_LABELS, OPTIONAL_ENTITIES, RedactConfig
 from . import pipeline
 
 
+class ChineseArgumentParser(argparse.ArgumentParser):
+    """r202 复核：将 argparse 自动生成的英文框架文本中文化，满足 zh_guard 门禁。
+
+    argparse 在运行时（而非源码）拼出 usage:/options:/positional arguments:/
+    show this help message and exit 等英文，zh_guard 对 --help 输出做硬性扫描。
+    此处仅在最终渲染字符串上做等价替换，不改任何解析逻辑，零行为风险。
+    """
+
+    _USAGE = "用法："
+    _OPTIONS = "可选参数："
+    _OPTIONAL = "可选参数："          # 旧版 Python 用 "optional arguments:"
+    _POSITIONAL = "位置参数："
+    _REQUIRED = "必填参数："
+    _EXIT = "显示此帮助信息并退出"
+
+    def format_usage(self) -> str:
+        return super().format_usage().replace("usage:", self._USAGE)
+
+    def format_help(self) -> str:
+        text = super().format_help()
+        return (
+            text.replace("usage:", self._USAGE)
+                .replace("options:", self._OPTIONS)
+                .replace("optional arguments:", self._OPTIONAL)
+                .replace("positional arguments:", self._POSITIONAL)
+                .replace("required arguments:", self._REQUIRED)
+                .replace("show this help message and exit", self._EXIT)
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     # r139：模板表是纯本地数据，供 --material-profile 的 choices 校验使用。
     from . import material
 
-    p = argparse.ArgumentParser(
+    p = ChineseArgumentParser(
         prog="不动脱敏",
         description="不动脱敏：doc/docx/wps/PDF/xlsx/扫描件/图片，本地离线运行",
     )
-    sub = p.add_subparsers(dest="cmd")
+    sub = p.add_subparsers(dest="cmd", parser_class=ChineseArgumentParser)
 
     sub.add_parser("gui", help="启动图形界面（PySide6）")
 

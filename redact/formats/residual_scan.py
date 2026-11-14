@@ -64,6 +64,8 @@ class ResidualScanResult:
     info_fields: tuple = ()          # 非空的可能泄漏 Info 字段名（去斜杠）
     xmp_present: bool = False
     annotation_count: int = 0
+    link_annotation_count: int = 0   # r209/J3：/Subtype /Link 超链接注释（URI 可能含 PII）
+    file_attachment_count: int = 0  # r213：/Subtype /FileAttachment 内嵌文件（可能含 PII）
     embedded_file_count: int = 0
     incremental_sections: int = 0    # %%EOF 段数（>=2 表示增量更新）
     note: str = ""
@@ -84,7 +86,9 @@ class ResidualScanResult:
         只进 deep_summary() 供人工复核参考。
         """
         return bool(self.info_fields) or self.xmp_present \
-            or self.annotation_count > 0 or self.embedded_file_count > 0 \
+            or self.annotation_count > 0 or self.link_annotation_count > 0 \
+            or self.file_attachment_count > 0 \
+            or self.embedded_file_count > 0 \
             or self.incremental_sections >= 2 \
             or self.acroform_fields > 0 or self.javascript_actions > 0 \
             or self.ocg_layers > 0 or self.status == "error"
@@ -114,6 +118,10 @@ class ResidualScanResult:
             parts.append("XMP")
         if self.annotation_count:
             parts.append(f"注释{self.annotation_count}处")
+        if self.link_annotation_count:
+            parts.append(f"超链接注释{self.link_annotation_count}处")
+        if self.file_attachment_count:
+            parts.append(f"附件注释{self.file_attachment_count}处")
         if self.embedded_file_count:
             parts.append(f"嵌入文件{self.embedded_file_count}")
         if self.incremental_sections >= 2:
@@ -168,6 +176,54 @@ def _count_text_annotations(reader) -> int:
                     count += 1
                 elif subtype in _TEXT_ANNOT_SUBTYPES:
                     # 无显式文本但属文本型注释，仍记为潜在隐藏层（保守）。
+                    count += 1
+    except Exception:
+        pass
+    return count
+
+
+def _count_link_annotations(reader) -> int:
+    """r209/J3：统计 /Subtype /Link 的超链接注释（其 /A<<</URI>>> 可能含 PII）。
+
+    与 _count_text_annotations 互补：文本型注释靠 /Contents 或子类型命中，
+    Link 注释通常无 /Contents 文本，须按子类型单独计数；二者任一 >0 即视为
+    结构残留（warn）。
+    """
+    count = 0
+    try:
+        for page in reader.pages:
+            annots = _deref(page.get("/Annots"))
+            if annots is None or not hasattr(annots, "__iter__"):
+                continue
+            for a in annots:
+                o = _deref(a)
+                if o is None or getattr(o, "get", None) is None:
+                    continue
+                if o.get("/Subtype") == "/Link":
+                    count += 1
+    except Exception:
+        pass
+    return count
+
+
+def _count_file_attachments(reader) -> int:
+    """r213：统计 /Subtype /FileAttachment 的附件注释（其内嵌文件可能含 PII）。
+
+    与 _count_link_annotations 同口径：按子类型遍历页面 /Annots；
+    内嵌文件经 r205 全量重写已剥离根级 EmbeddedFiles 名树，但随页 /Annots
+    的附件注释仍会保留，须单独计数以告警（并由 redact_pdf 主动剥离）。
+    """
+    count = 0
+    try:
+        for page in reader.pages:
+            annots = _deref(page.get("/Annots"))
+            if annots is None or not hasattr(annots, "__iter__"):
+                continue
+            for a in annots:
+                o = _deref(a)
+                if o is None or getattr(o, "get", None) is None:
+                    continue
+                if o.get("/Subtype") == "/FileAttachment":
                     count += 1
     except Exception:
         pass
@@ -340,6 +396,8 @@ def scan_pdf_residual(path: str, cfg=None) -> ResidualScanResult:
         with PdfReader(path) as reader:
             info_fields = _leak_prone_info_fields(reader.metadata)
             annotation_count = _count_text_annotations(reader)
+            link_annotation_count = _count_link_annotations(reader)
+            file_attachment_count = _count_file_attachments(reader)
             embedded_file_count = _count_embedded_files(reader, raw)
             deep = _scan_deep_structures(reader, raw)
     except Exception as exc:
@@ -353,6 +411,8 @@ def scan_pdf_residual(path: str, cfg=None) -> ResidualScanResult:
         info_fields=info_fields,
         xmp_present=xmp_present,
         annotation_count=annotation_count,
+        link_annotation_count=link_annotation_count,
+        file_attachment_count=file_attachment_count,
         embedded_file_count=embedded_file_count,
         incremental_sections=incremental,
         **deep,

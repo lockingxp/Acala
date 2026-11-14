@@ -9620,6 +9620,361 @@ def test_html_harden():
           str(out_on)[:300] if out_on else "NO_OUT")
 
 
+def test_r204_prune_stale() -> None:
+    """r204：上传前清理同名旧节点（离线单测，不联网）。
+
+    import-local-file 实为「新建节点」，同名旧节点会累积。prune_stale_before_upload
+    在 import 之前把 parent 下全部同名旧节点 move 到回收区。本测试 mock http_request
+    返回 3 个同名节点，断言 move_node 被调用 3 次且均传入 RECYCLE_PARENT，不同名
+    节点（n4）不被清理。
+    """
+    print("\n=== r204. 上传前清理同名旧节点（离线单测）===")
+    import _upload_drive as ud
+
+    title = "脱敏引擎_tests工具链_v1.0.40-20261111"
+    parent = "REDACTED_NODE_ID"
+    rec = ud.RECYCLE_PARENT
+    fake_nodes = [
+        {"nodeId": "n1", "title": title},
+        {"nodeId": "n2", "title": title},
+        {"nodeId": "n3", "title": title},
+        {"nodeId": "n4", "title": "其他无关节点"},
+    ]
+    envelope = {"code": 0, "msg": "ok", "data": {"nodes": fake_nodes, "hasMore": False}}
+
+    calls: list = []
+    orig_http = ud.http_request
+    orig_move = ud.move_node
+
+    def fake_http(method, path, **kw):
+        return envelope
+
+    def fake_move(node_id, target_parent_id):
+        calls.append((node_id, target_parent_id))
+        return {"code": 0, "data": {}}
+
+    ud.http_request = fake_http
+    ud.move_node = fake_move
+    try:
+        cleaned = ud.prune_stale_before_upload(parent, title)
+    finally:
+        ud.http_request = orig_http
+        ud.move_node = orig_move
+
+    check("r204 清理数量=3", cleaned == 3, f"cleaned={cleaned}")
+    check("r204 move_node 被调用 3 次", len(calls) == 3, f"calls={calls}")
+    check("r204 全部移入回收区 RECYCLE_PARENT",
+          all(t == rec for _, t in calls), str(calls))
+    check("r204 仅同名节点被清理（不动 n4）",
+          sorted(n for n, _ in calls) == ["n1", "n2", "n3"], str(calls))
+
+
+def test_r205_pdf_full_rewrite() -> None:
+    """r205：B3 审计守护——脱敏产物 PDF 必须全量重写（无增量 revision 残留）。
+
+    增量保存（incremental save）会让脱敏前的 PII 以旧 revision 残留在文件里，
+    属灾难级缺陷。守护：脱敏后产物字节 %%EOF 仅 1 次（单次 xref、全量写），
+    且底层文本层不含原证号。
+    """
+    print("\n=== r205. B3 审计：脱敏 PDF 全量重写（无增量 revision）===")
+    from redact.formats import cnfont, pdf_handler
+
+    if cnfont.register_cn_font("CN_FIXTURE")[0] is None:
+        skip("r205 B3 守护", "本机无可用中文字体，跳过 PDF 真清洗断言")
+        return
+
+    tmp = tempfile.mkdtemp(prefix="r205_b3_")
+    src = os.path.join(tmp, "in.pdf")
+    red = os.path.join(tmp, "in_脱敏.pdf")
+    text = "执法人员 张  伟 执法证号15060519088 电话13800138000"
+    _make_pdf(src, text)
+
+    cfg = RedactConfig(strategy="pseudonym", pdf_mode="clean",
+                       use_ner="auto", use_ocr=False)
+    mapping = MappingStore("")
+    engine = RedactionEngine(cfg, logger=lambda m: None)
+    n, _notes = pdf_handler.redact_pdf(src, red, engine, mapping, cfg)
+    check("r205 PDF 脱敏替换 > 0", n > 0, f"n={n}")
+
+    data = open(red, "rb").read()
+    eof_count = data.count(b"%%EOF")
+    check("r205 产物 %%EOF 仅 1 次（全量重写）", eof_count == 1, f"%%EOF={eof_count}")
+    check("r205 产物无 /Prev（trailer 无旧 xref 指针）",
+          b"/Prev" not in data, "含 /Prev -> 增量保存残留")
+    check("r205 底层文本层不含原执法证号",
+          "15060519088" not in _pdf_text(red), _pdf_text(red)[:60])
+
+
+def test_r205_ocr_models_pinned() -> None:
+    """r205：D2 审计守护——离线 ML 供应链 SHA 钉死。
+
+    onnxruntime / rapidocr_onnxruntime 须按 SHA256 钉死版本；OCR 三个 .onnx 模型
+    须按 SHA256 钉死。本测试读 env_lock 清单断言这些条目存在且均为 64 位 hex sha。
+    说明：核心 onnxruntime 无 ORT_CUSTOM_OP_LIBRARY 环境变量（仅 onnxruntime-genai
+    有 ORTGENAI_ALLOW_CUSTOM_OPS_LIBRARY 且默认拒绝加载），且本工程从不调用
+    register_custom_ops_library 加载未审计路径——等效防御，见 r205 日志。
+    """
+    print("\n=== r205. D2 审计：ONNX/模型 SHA 钉死 ===")
+    import re as _re
+
+    wheels = os.path.join(ROOT, "dist", "_env_lock", "wheels.manifest.sha256")
+    models = os.path.join(ROOT, "dist", "_env_lock", "env", "models.sha256")
+    check("r205 wheels.manifest.sha256 存在", os.path.isfile(wheels), wheels)
+    check("r205 env/models.sha256 存在", os.path.isfile(models), models)
+    if not (os.path.isfile(wheels) and os.path.isfile(models)):
+        return
+    wtext = open(wheels, encoding="utf-8").read()
+    mtext = open(models, encoding="utf-8").read()
+    sha_re = _re.compile(r"^[0-9a-f]{64}\s", _re.M)
+
+    def has(patterns, text, label):
+        miss = [p for p in patterns if p not in text]
+        check(f"r205 {label} SHA 钉死", len(miss) == 0, f"缺失: {miss}")
+
+    has(["onnxruntime-1.20.1", "rapidocr_onnxruntime-1.2.3"], wtext, "wheels")
+    onnx_pat = ["ch_PP-OCRv3_det_infer.onnx", "ch_PP-OCRv3_rec_infer.onnx",
+                "ch_ppocr_mobile_v2.0_cls_infer.onnx"]
+    has(onnx_pat, mtext, "OCR onnx 模型")
+    w_lines = [l for l in wtext.splitlines() if l.strip()]
+    m_lines = [l for l in mtext.splitlines() if l.strip()]
+    check("r205 wheels 清单条目均为 SHA256",
+          all(sha_re.match(l) for l in w_lines), "存在非 SHA256 行")
+    check("r205 models 清单条目均为 SHA256",
+          all(sha_re.match(l) for l in m_lines), "存在非 SHA256 行")
+
+
+def test_r205_nfkc_pre_detection() -> None:
+    """r205：H4 审计守护——识别前 NFKC 归一防止 homoglyph/全角/零宽绕过。
+
+    对抗场景：攻击者用全角数字 １３８００１３８０００ 或零宽连接符 张\u200b伟 规避 \\d 正则。
+    守护：引擎在识别前对文本做 NFKC 折叠（全角->ASCII、去零宽），使上述变体被
+    正常识别并脱敏。三表示泄漏扫描（text+meta）由 scan_pdf_residual / output_audit
+    覆盖（见 test_structural_residual / test_r161_deep_residual）。
+    """
+    print("\n=== r205. H4 审计：NFKC 前置归一防绕过 ===")
+    from redact.textnorm import FoldedText
+    from redact import evalkit
+
+    # 全角数字电话：NFKC 折叠后变 ASCII，引擎识别为 PHONE
+    cfg = RedactConfig(use_ner="off")
+    engine = RedactionEngine(cfg, logger=lambda m: None)
+    ft = FoldedText("联系电话 １３８００１３８０００")
+    spans = engine.find(ft, MappingStore())
+    check("r205 全角电话被识别为 PHONE", "PHONE" in {s.type for s in spans},
+          str({s.type for s in spans}))
+
+    # 零宽连接符注入姓名：归一后移除，姓名连成可识别串
+    zw = "当\u200b事\u200b人"
+    norm = evalkit.normalize_for_detection(zw)
+    check("r205 零宽连接符被移除", "\u200b" not in norm and "当事人" in norm, repr(norm))
+
+
+def test_r209_strip_link_annotations() -> None:
+    """r209/J3：脱敏产物须剥离超链接(Link)注释，防止 URI 中 PII 泄漏。
+
+    r208 搜索轮核实：pdf_handler 全量重写（PdfWriter() 重建 + add_page 页内容）
+    天然剥离文档元数据 / 书签大纲 / 嵌入文件，但 add_page 携带原页 /Annots 使
+    Link 注释（含 /A<<</URI>>>）随页保留，且 residual_scan 此前未覆盖——
+    若超链接 URI 含 PII（如 http://.../张三/...）则文本层已遮但 URI 未脱敏、未告警。
+    本函数守护三件事：
+      1) residual_scan 能检出 Link 注释（防御纵深探测器可用）；
+      2) redact_pdf(clean) 后产物 Link 注释被剥离、URI 中 PII 不残留；
+      3) 文本层脱敏不受影响（回归护栏）。
+    """
+    print("\n=== r209. J3 审计：剥离超链接(Link)注释防 URI 泄漏 ===")
+    from redact.formats import cnfont, pdf_handler
+    from redact.formats.residual_scan import scan_pdf_residual
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import (ArrayObject, DictionaryObject, NameObject,
+                               NumberObject, TextStringObject)
+
+    if cnfont.register_cn_font("CN_FIXTURE")[0] is None:
+        skip("r209 J3 守护", "本机无可用中文字体，跳过 PDF Link 剥离断言")
+        return
+
+    tmp = tempfile.mkdtemp(prefix="r209_j3_")
+    src = os.path.join(tmp, "in.pdf")
+    with_link = os.path.join(tmp, "in_link.pdf")
+    red = os.path.join(tmp, "in_脱敏.pdf")
+    text = "执法人员 张  伟 执法证号15060519088 电话13800138000"
+    _make_pdf(src, text)
+
+    # 注入一个 URI 含 PII 的 Link 注释到源页
+    pii_uri = "https://example.com/张三/13800138000"
+    reader = PdfReader(src)
+    page = reader.pages[0]
+    annot = DictionaryObject()
+    annot[NameObject("/Type")] = NameObject("/Annot")
+    annot[NameObject("/Subtype")] = NameObject("/Link")
+    annot[NameObject("/Rect")] = ArrayObject(
+        [NumberObject(50), NumberObject(50), NumberObject(300), NumberObject(70)])
+    action = DictionaryObject()
+    action[NameObject("/S")] = NameObject("/URI")
+    action[NameObject("/URI")] = TextStringObject(pii_uri)
+    annot[NameObject("/A")] = action
+    existing = page.get("/Annots")
+    if existing is None:
+        page[NameObject("/Annots")] = ArrayObject([annot])
+    else:
+        existing.append(annot)
+    with open(with_link, "wb") as fh:
+        w = PdfWriter()
+        w.append_pages_from_reader(reader)
+        w.write(fh)
+
+    # 1) 探测器应能在未脱敏副本上检出 Link 注释（防御纵深可用）
+    rl = scan_pdf_residual(with_link, RedactConfig(use_ner="off"))
+    check("r209 探测器检出未脱敏副本的 Link 注释",
+          rl.link_annotation_count >= 1, f"link={rl.link_annotation_count}")
+
+    # 2) 脱敏（clean 模式）
+    cfg = RedactConfig(strategy="pseudonym", pdf_mode="clean",
+                       use_ner="auto", use_ocr=False)
+    mapping = MappingStore("")
+    engine = RedactionEngine(cfg, logger=lambda m: None)
+    n, _notes = pdf_handler.redact_pdf(with_link, red, engine, mapping, cfg)
+    check("r209 PDF 脱敏替换 > 0", n > 0, f"n={n}")
+
+    # 3) 产物须无 Link 注释（URI 中 PII 被剥离）
+    rr = scan_pdf_residual(red, cfg)
+    check("r209 产物超链接注释被剥离（link_annotation_count==0）",
+          rr.link_annotation_count == 0, f"link={rr.link_annotation_count}")
+
+    # 4) URI 中 PII 不残留（解码产物字节，UTF-16 亦覆盖）
+    red_text = open(red, "rb").read().decode("utf-8", "ignore")
+    check("r209 产物不含原电话号码（文本层 + URI 均无）",
+          "13800138000" not in red_text, "原电话号码仍残留")
+
+    # 5) 回归护栏：文本层脱敏仍生效（原证号不在文本层）
+    check("r209 底层文本层不含原执法证号（回归护栏）",
+          "15060519088" not in _pdf_text(red), _pdf_text(red)[:60])
+
+
+def test_r213_strip_dangerous_annotations() -> None:
+    """r213/J3-class：r212 搜索轮锁定目标——把 J3 的 Link 剥离升级为通用「危险注释
+    剥离」，一并去除文本型注释（FreeText/Text/Stamp/Comment，凡 /Contents 非空）与
+    FileAttachment（内嵌文件），防 PII 经注释字典/内嵌文件泄漏。residual_scan 同步
+    新增 file_attachment_count 防御纵深。守护三件事：
+      1) 单元层：_strip_dangerous_annotations 只剥危险子类型，保留非危险注释；
+      2) 集成层：脱敏产物 FreeText/Link/FileAttachment 全被剥、内嵌文件 PII 字节不残留；
+      3) 回归护栏：文本层脱敏仍生效（r209 行为不变）。
+    """
+    print("\n=== r213. J3-class 审计：剥离文本型 + FileAttachment 危险注释 ===")
+    from redact.formats import cnfont, pdf_handler
+    from redact.formats.residual_scan import scan_pdf_residual
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import (ArrayObject, DictionaryObject, NameObject,
+                               NumberObject, TextStringObject, DecodedStreamObject)
+
+    # ---- 单元层：剥离函数只剥危险子类型，保留非危险 ----
+    from redact.formats.pdf_handler import _strip_dangerous_annotations
+
+    def _mk_annot(subtype: str, contents=None):
+        a = DictionaryObject()
+        a[NameObject("/Type")] = NameObject("/Annot")
+        a[NameObject("/Subtype")] = NameObject(subtype)
+        if contents is not None:
+            a[NameObject("/Contents")] = TextStringObject(contents)
+        a[NameObject("/Rect")] = ArrayObject(
+            [NumberObject(1), NumberObject(1), NumberObject(2), NumberObject(2)])
+        return a
+
+    page = DictionaryObject()
+    page[NameObject("/Annots")] = ArrayObject([
+        _mk_annot("/Link", "https://example.com/张三"),
+        _mk_annot("/FreeText", "备注 张三 110101199003071234"),
+        _mk_annot("/FileAttachment"),
+        _mk_annot("/Stamp"),          # 无 /Contents，应保留
+        _mk_annot("/Highlight"),      # 非危险，应保留
+        _mk_annot("/Widget"),         # 表单控件，应保留
+    ])
+    changed = _strip_dangerous_annotations(page)
+    kept = [a.get_object().get("/Subtype") for a in page.get("/Annots")]
+    check("r213 剥离函数发生改动", changed is True)
+    check("r213 Link 被剥", "/Link" not in kept)
+    check("r213 FreeText(含文本) 被剥", "/FreeText" not in kept)
+    check("r213 FileAttachment 被剥", "/FileAttachment" not in kept)
+    check("r213 无文本 Stamp 保留", "/Stamp" in kept)
+    check("r213 Highlight 保留", "/Highlight" in kept)
+    check("r213 Widget 保留", "/Widget" in kept)
+
+    if cnfont.register_cn_font("CN_FIXTURE")[0] is None:
+        skip("r213 J3-class 集成守护", "本机无可用中文字体，跳过 PDF 集成断言")
+        return
+
+    # ---- 集成层：真实脱敏产物不残留危险注释与内嵌文件 PII ----
+    tmp = tempfile.mkdtemp(prefix="r213_j3c_")
+    src = os.path.join(tmp, "in.pdf")
+    PII_ID = "110101199003071234"
+    _make_pdf(src, f"当事人张三 身份证号{PII_ID}")
+
+    reader = PdfReader(src)
+    p0 = reader.pages[0]
+    # FreeText（文本型，含 PII）
+    ft = DictionaryObject()
+    ft[NameObject("/Type")] = NameObject("/Annot")
+    ft[NameObject("/Subtype")] = NameObject("/FreeText")
+    ft[NameObject("/Contents")] = TextStringObject(f"内部备注 张三 {PII_ID}")
+    ft[NameObject("/Rect")] = ArrayObject(
+        [NumberObject(50), NumberObject(50), NumberObject(300), NumberObject(70)])
+    # FileAttachment（内嵌文件，含 PII 字节）
+    embedded = DecodedStreamObject()
+    embedded.set_data(f"attach secret {PII_ID}".encode("utf-8"))
+    embedded[NameObject("/Type")] = NameObject("/EmbeddedFile")
+    fspec = DictionaryObject()
+    fspec[NameObject("/Type")] = NameObject("/Filespec")
+    fspec[NameObject("/F")] = TextStringObject("attach.txt")
+    fspec[NameObject("/EF")] = DictionaryObject({NameObject("/F"): embedded})
+    fa = DictionaryObject()
+    fa[NameObject("/Type")] = NameObject("/Annot")
+    fa[NameObject("/Subtype")] = NameObject("/FileAttachment")
+    fa[NameObject("/FS")] = fspec
+    fa[NameObject("/Rect")] = ArrayObject(
+        [NumberObject(50), NumberObject(50), NumberObject(80), NumberObject(80)])
+    # Link（URI 含 PII）
+    lk = DictionaryObject()
+    lk[NameObject("/Type")] = NameObject("/Annot")
+    lk[NameObject("/Subtype")] = NameObject("/Link")
+    lk[NameObject("/Rect")] = ArrayObject(
+        [NumberObject(50), NumberObject(50), NumberObject(300), NumberObject(70)])
+    lk_act = DictionaryObject()
+    lk_act[NameObject("/S")] = NameObject("/URI")
+    lk_act[NameObject("/URI")] = TextStringObject(f"https://example.com/{PII_ID}")
+    lk[NameObject("/A")] = lk_act
+    p0[NameObject("/Annots")] = ArrayObject([ft, fa, lk])
+    with open(src, "wb") as fh:
+        w = PdfWriter()
+        w.append_pages_from_reader(reader)
+        w.write(fh)
+
+    red = os.path.join(tmp, "in_脱敏.pdf")
+    cfg = RedactConfig(strategy="pseudonym", pdf_mode="clean",
+                       use_ner="auto", use_ocr=False)
+    mapping = MappingStore("")
+    engine = RedactionEngine(cfg, logger=lambda m: None)
+    n, _notes = pdf_handler.redact_pdf(src, red, engine, mapping, cfg)
+    check("r213 文本层脱敏替换 > 0（回归护栏）", n > 0)
+
+    rl = scan_pdf_residual(red, cfg)
+    check("r213 产物文本注释计数==0", rl.annotation_count == 0,
+          f"annotation_count={rl.annotation_count}")
+    check("r213 产物超链接注释==0（J3 不变）", rl.link_annotation_count == 0,
+          f"link={rl.link_annotation_count}")
+    check("r213 产物附件注释==0", rl.file_attachment_count == 0,
+          f"file_attachment={rl.file_attachment_count}")
+    check("r213 产物无结构残留", (rl.has_residual is False and rl.status == "clean"),
+          f"status={rl.status}")
+    red_bytes = open(red, "rb").read()
+    check("r213 产物不含内嵌文件 PII 字节",
+          (f"attach secret {PII_ID}").encode() not in red_bytes)
+    out_reader = PdfReader(red)
+    out_texts = "\n".join(
+        str(a.get("/Contents")) for pg in out_reader.pages
+        for a in (pg.annotations or []) if a.get("/Contents") is not None)
+    check("r213 产物注释层不含 PII", (PII_ID not in out_texts) and ("张三" not in out_texts),
+          out_texts[:60])
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -9719,6 +10074,12 @@ def main() -> int:
     test_xml()
     test_svg_harden()
     test_html_harden()
+    test_r204_prune_stale()
+    test_r205_pdf_full_rewrite()
+    test_r205_ocr_models_pinned()
+    test_r205_nfkc_pre_detection()
+    test_r209_strip_link_annotations()
+    test_r213_strip_dangerous_annotations()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

@@ -771,6 +771,63 @@ def _scan_policy(mem: Dict) -> Dict:
             "total": total, "avail": avail}
 
 
+# r209/r213：页面级危险注释（PII 载体）剥离集合
+_LINK_SUBTYPES = {"/Link", "/FileAttachment"}
+_TEXT_ANNOT_SUBTYPES = {"/FreeText", "/Text", "/Stamp", "/Comment"}
+
+
+def _strip_dangerous_annotations(page) -> bool:
+    """r209/r213：移除页面上的危险注释，防 PII 经注释字典 / 内嵌文件泄漏。
+
+    r208 搜索轮核实：全量重写（``PdfWriter()`` 重建 + ``add_page`` 页内容）
+    天然剥离文档元数据 / 书签大纲 / 根级嵌入文件，但 ``add_page`` 携带原页
+    ``/Annots``，页面注释随页保留。r209 仅剥 ``/Subtype /Link``（URI 含 PII）；
+    r212 搜索轮实证：``FreeText/Text/Stamp/Comment``（注释文本层）+ ``FileAttachment``
+    （内嵌文件）同样经 ``/Annots`` 残留 PII，且 ``residual_scan`` 仅告警不清洗。
+    本函数一并剥离上述子类型——``Link``（URI 含 PII）与 ``FileAttachment``（内嵌
+    文件含 PII）一律剥；文本型仅在有 ``/Contents`` 时剥离，避免误删无文本图形标记——
+    返回是否发生改动。
+
+    防御口径：这些是独立于文本层的 PII 载体，在任意输出模式（clean/raster/overlay）
+    剥离均属正确安全默认；还原流程（restore_pdf）不调用本函数，以保留原始文档结构。
+    """
+    try:
+        from pypdf.generic import ArrayObject, NameObject
+        annots = page.get("/Annots")
+        if annots is None:
+            return False
+        kept: list = []
+        removed = 0
+        for a in annots:
+            try:
+                obj = a.get_object() if hasattr(a, "get_object") else a
+                if getattr(obj, "get", None) is None:
+                    kept.append(a)
+                    continue
+                sub = obj.get("/Subtype")
+                if sub in _LINK_SUBTYPES:
+                    removed += 1
+                    continue
+                if sub in _TEXT_ANNOT_SUBTYPES:
+                    # 文本型注释仅在有可见文本时剥离（无 /Contents 的纯图形标记保留）
+                    c = obj.get("/Contents")
+                    if c is not None and str(c).strip():
+                        removed += 1
+                        continue
+            except Exception:
+                pass
+            kept.append(a)
+        if removed == 0:
+            return False
+        if kept:
+            page[NameObject("/Annots")] = ArrayObject(kept)
+        else:
+            del page[NameObject("/Annots")]
+        return True
+    except Exception:
+        return False
+
+
 def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                page_progress=None, cancel=None) -> tuple:
     """
@@ -1034,6 +1091,7 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
 
         for pg in pages_out:
             if pg is not None:
+                _strip_dangerous_annotations(pg)  # r209/r213：剥离危险注释防 PII 泄漏
                 writer.add_page(pg)
 
     with open(dst, "wb") as fh:
