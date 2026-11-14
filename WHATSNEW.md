@@ -3,6 +3,11 @@
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.106-20261114（r192）
+
+- 落实 r189/r191 反复登记的复核交互健壮性（r190 已证数据完整性成立，此为体验收尾）：`--candidate-review` 交互式批量裁决遇到 **Ctrl-C（KeyboardInterrupt）/ stdin EOF（EOFError）** 时优雅收尾（打印「已中断、可断点续裁」、置 quit 返回），不再 traceback 逃逸到调用方；`peek` 单篇异常（如候选 sample 文档被移走）按可观测跳过（stderr/stdout 仅异常类型名、零原文零明细、计入 peek_failed/skipped、不中断整轮、不写决策），与 r185 detector 失败可观测哲学一致。决策仍逐条增量落盘零丢失、断点续裁不重不漏（r190 500 项压测回归 PASS）。默认脱敏链路零变化、完全离线、零新增依赖。
+- 配套测试扩到 22 断言：EOF/Ctrl-C 优雅收尾、peek 异常可观测跳过且第 2 项仍裁决、零原文/明细；neg_fuzz 双回检 PERSON 误报 0。
+
 ## v1.0.105-20261114（r188）
 
 - #369 复核链路补齐「好用」一环：新增 `eval --candidates <root> --candidate-review` 交互式批量裁决。逐个展示 masked+类型+出现次数+按偏移从只读案卷原位抽取的原文（原文仅进 stdout 运行时内存态、绝不落盘），人工 y/n/s/q 裁决 keep/discard/稍后/退出；决策增量写 `golden_decisions.jsonl`（仅 key+keep 零明文），支持断点续裁（已决策项跳过），未识别输入 fail-closed 按「稍后」不默认 keep。把 r184 打通的「extract→peek→finalize」从能用推到好用。完全离线、纯 CLI、零新增依赖，默认脱敏链路逐字节不变。

@@ -330,12 +330,20 @@ def review_candidates(items: Sequence[ReviewItem],
     已有决策的项默认跳过（断点续裁）。每条决策通过 decision_sink 立即持久化，
     中断/退出不丢已完成部分。零明文：决策只含 key + keep 布尔。
 
+    r192 健壮性（r189/r191 反复登记项，r190 已证数据完整性成立、此为体验收尾）：
+      * 用户 Ctrl-C（KeyboardInterrupt）/ stdin EOF（EOFError）时**优雅收尾**——
+        打印「已中断、可断点续裁」并置 quit=True 返回，不再 traceback 逃逸到调用方；
+      * peek_fn 单篇异常（如 sample 文档被移走）按**可观测跳过**：告警进
+        output_fn（仅异常类型名，不落原文/明细）、计入 peek_failed/skipped，
+        不中断整轮、不写决策（与 r185 detector 失败可观测哲学一致）。
+
     Args:
         items: 复核清单；peek_fn: 取原文（生产侧=peek_value）；
         existing: 已有决策 {key: keep}；decision_sink: 决策落盘回调；
         input_fn: 读一行人工输入；output_fn: 输出一行（默认 print）。
     Returns:
-        统计 dict：total / kept / discarded / skipped / already / quit。
+        统计 dict：total / kept / discarded / skipped / already / quit /
+        peek_failed。
     """
     _KEEP = {"y", "yes", "1", "k", "keep", "是", "保留"}
     _DROP = {"n", "no", "0", "d", "discard", "否", "丢弃"}
@@ -343,16 +351,35 @@ def review_candidates(items: Sequence[ReviewItem],
     _QUIT = {"q", "quit", "exit", "退出"}
 
     stat = {"total": len(items), "kept": 0, "discarded": 0,
-            "skipped": 0, "already": 0, "quit": False}
+            "skipped": 0, "already": 0, "quit": False, "peek_failed": 0}
+
+    def _finish(reason: str) -> dict:
+        stat["quit"] = True
+        output_fn(f"  {reason}；此前决策均已增量落盘，下次可断点续裁。")
+        return stat
+
     for idx, it in enumerate(items, 1):
         if it.key in existing:
             stat["already"] += 1
             continue
         output_fn(f"\n[{idx}/{stat['total']}] key={it.key} type={it.etype} "
                   f"masked={it.masked} count={it.count}")
-        output_fn(f"  原文（运行时展示，勿重定向落盘）：{peek_fn(it)}")
+        # peek 单篇失败：可观测跳过，不中断整轮、不写决策、零原文/明细
+        try:
+            plain = peek_fn(it)
+        except Exception as exc:  # noqa: BLE001 —— peek 后端异常类型不可预知
+            stat["peek_failed"] += 1
+            stat["skipped"] += 1
+            output_fn(f"  [跳过] 原文抽取失败（{type(exc).__name__}），该项留待续裁；"
+                      f"不写入决策、不含原文/明细。")
+            continue
+        output_fn(f"  原文（运行时展示，勿重定向落盘）：{plain}")
         output_fn("  裁决 [y=保留 / n=丢弃 / s=稍后 / q=退出]：")
-        ans = (input_fn("") or "").strip().lower()
+        # Ctrl-C / EOF：优雅收尾（r190 已证中断不丢数据），不再 traceback 逃逸
+        try:
+            ans = (input_fn("") or "").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return _finish("已中断（Ctrl-C / 输入结束）")
         if ans in _QUIT:
             stat["quit"] = True
             output_fn("  已退出；此前决策均已增量落盘，下次可断点续裁。")
