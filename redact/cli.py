@@ -266,7 +266,20 @@ def build_parser() -> argparse.ArgumentParser:
     lg.add_argument("--verify", action="store_true",
                     help="校验链式哈希完整性（默认动作）")
     lg.add_argument("--export", default="",
-                    help="把台账复制为只读证据副本到该路径（先校验后复制）")
+                   help="把台账复制为只读证据副本到该路径（先校验后复制）")
+
+    ev = sub.add_parser(
+        "evidence",
+        help="组装合规审计证据导出包（台账+派生记录，零原文，r226）")
+    ev_sub = ev.add_subparsers(dest="sub")
+    ev_b = ev_sub.add_parser("bundle",
+                             help="把台账 + 派生处理活动记录组装成证据包")
+    ev_b.add_argument("-m", "--ledger", required=True,
+                      help="台账文件路径（.jsonl，须先通过链式校验）")
+    ev_b.add_argument("-o", "--out-dir", required=True,
+                      help="证据包输出目录（建议放在脱敏输出树之外）")
+    ev_b.add_argument("--reports-dir", default="",
+                      help="可选：report_json 副本所在目录，一并收入证据包")
     return p
 
 
@@ -395,6 +408,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .ledger import main as _ledger_main
 
         return _ledger_main(argv[1:])
+
+    if args.cmd == "evidence":
+        # r226：合规审计证据导出包，与 stats/ledger 同构（只读聚合，不进 pipeline.run）。
+        from .evidence import main as _evidence_main
+
+        return _evidence_main(argv[1:])
 
     parser.print_help()
     return 1
