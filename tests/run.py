@@ -9975,6 +9975,87 @@ def test_r213_strip_dangerous_annotations() -> None:
           out_texts[:60])
 
 
+def test_r218_map_stats() -> None:
+    """r218：stats 子命令——映射表分类型计数（只读、零原文、零联网）。"""
+    import contextlib
+    import io
+    import json as _json
+
+    from redact.stats import main as stats_main
+
+    print("\n=== 79. stats 映射表分类型统计（r218）===")
+    # 用确定性 factory 造假名，便于断言「假名不泄漏进统计输出」。
+    def _factory(entity_type: str, plain: str, seq: int) -> str:
+        return f"替身DBG_{entity_type}_{seq}"
+
+    with tempfile.TemporaryDirectory(prefix="r218stats_") as td:
+        store = MappingStore()
+        for t, orig in [("PERSON", "周扒皮_原始DBG"),
+                        ("PERSON", "李四_原始DBG"),
+                        ("ORG", "某公司_原始DBG"),
+                        ("ADDRESS", "某市某区_原始DBG")]:
+            store.get_or_create(t, orig, _factory)
+        # 标记一条人工补录（公开属性，复核对账语义）
+        store.manual_keys.add(store.order[0])
+        mp_plain = os.path.join(td, "plain.map")
+        store.save(mp_plain)
+
+        enc = MappingStore(password="s3cret口令")
+        for t, orig in [("PERSON", "加密人_原始DBG"), ("ORG", "加密机构_原始DBG")]:
+            enc.get_or_create(t, orig, _factory)
+        mp_enc = os.path.join(td, "enc.map")
+        enc.save(mp_enc)
+
+        def _run(*argv: str):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = stats_main(list(argv))
+            return rc, out.getvalue(), err.getvalue()
+
+        # 1) 明文表：rc=0、分类型计数正确、总数与人工补录数正确
+        label = ENTITY_LABELS.get("PERSON", "PERSON")
+        rc, out, _err = _run("-m", mp_plain)
+        check("r218 明文表 rc=0", rc == 0, f"rc={rc} err={_err[:120]}")
+        check("r218 PERSON 计数行正确", f"PERSON（{label}）：2" in out, out[:200])
+        check("r218 总数行正确", "合计不同实体：4 个" in out, out[:200])
+        check("r218 人工补录计数正确", "人工补录 1 条" in out, out[:200])
+
+        # 2) 零原文 / 零假名：统计输出不得含任何原文或假名
+        leak_hits = [s for s in ("周扒皮_原始DBG", "李四_原始DBG", "某公司_原始DBG",
+                                 "某市某区_原始DBG", "替身DBG_PERSON_",
+                                 "替身DBG_ORG_", "替身DBG_ADDRESS_")
+                     if s in out]
+        check("r218 统计输出零原文零假名", not leak_hits, f"leak={leak_hits}")
+
+        # 3) --json：schema、计数一致、同样零泄漏
+        jp = os.path.join(td, "stats.json")
+        rc, out2, _err2 = _run("-m", mp_plain, "--json", jp)
+        check("r218 --json rc=0", rc == 0, f"rc={rc} err={_err2[:120]}")
+        blob = open(jp, "r", encoding="utf-8").read()
+        data = _json.loads(blob)
+        check("r218 JSON schema 正确", data.get("schema") == "acala.stats.v1",
+              str(data.get("schema")))
+        check("r218 JSON 分类型计数一致",
+              data.get("by_type", {}).get("PERSON") == 2
+              and data.get("total_entities") == 4,
+              str(data.get("by_type")))
+        json_leak = [s for s in ("周扒皮_原始DBG", "替身DBG_") if s in blob]
+        check("r218 JSON 零原文零假名", not json_leak, f"leak={json_leak}")
+
+        # 4) 加密表：无口令拒绝（rc=1）；正确口令通过且计数正确
+        rc, _o, e = _run("-m", mp_enc)
+        check("r218 加密表无口令拒绝 rc=1", rc == 1,
+              f"rc={rc} err={e[:120]}")
+        rc, out3, _e3 = _run("-m", mp_enc, "-p", "s3cret口令")
+        check("r218 加密表正确口令 rc=0", rc == 0, f"rc={rc} err={_e3[:120]}")
+        check("r218 加密表计数正确（ORG=1）",
+              "ORG（%s）：1" % ENTITY_LABELS.get("ORG", "ORG") in out3, out3[:200])
+
+        # 5) 不存在的映射表：rc=1
+        rc, _o5, _e5 = _run("-m", os.path.join(td, "nope.map"))
+        check("r218 映射表不存在 rc=1", rc == 1, f"rc={rc}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -10080,6 +10161,7 @@ def main() -> int:
     test_r205_nfkc_pre_detection()
     test_r209_strip_link_annotations()
     test_r213_strip_dangerous_annotations()
+    test_r218_map_stats()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
