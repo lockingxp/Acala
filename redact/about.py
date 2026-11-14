@@ -786,6 +786,11 @@ WHATSNEW_DOC = r"""
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.105-20261114（r188）
+
+- #369 复核链路补齐「好用」一环：新增 `eval --candidates <root> --candidate-review` 交互式批量裁决。逐个展示 masked+类型+出现次数+按偏移从只读案卷原位抽取的原文（原文仅进 stdout 运行时内存态、绝不落盘），人工 y/n/s/q 裁决 keep/discard/稍后/退出；决策增量写 `golden_decisions.jsonl`（仅 key+keep 零明文），支持断点续裁（已决策项跳过），未识别输入 fail-closed 按「稍后」不默认 keep。把 r184 打通的「extract→peek→finalize」从能用推到好用。完全离线、纯 CLI、零新增依赖，默认脱敏链路逐字节不变。
+- 配套测试扩到 19 断言：review 全分支计数、决策零明文+原文仅 stdout、未识别输入不默认保留、断点续裁、CLI 双 parser 对齐；真实案卷 e2e 27 唯一值→裁决 5→续裁 already=5→源案卷零污染；neg_fuzz 双回检 PERSON 误报 0。
+
 ## v1.0.104-20261114（r185）
 
 - 审计速度轮修真 bug：`golden_candidates.extract_candidates` 原 `except Exception: continue` **静默吞掉检测后端异常**（零记录零告警），若 NER 系统性失败会产出空/残缺候选清单却无任何信号，进而误导 `eval --real` 的真实召回结论——正对应项目历史教训「engine 曾吞 NER 后端 TypeError 而测试全绿」。改为可观测化：失败篇相对路径收集进 `failed_docs`，异常类型名进运行时 stderr（不落盘、不含原文/明细），单篇失败不中断整批的设计意图不变。
