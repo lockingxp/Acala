@@ -186,9 +186,122 @@ def read_pypdf_status() -> PypdfStatus:
     return PypdfStatus(True, ver, ok, note)
 
 
+# ============================================================================
+# ONNX / onnxruntime 生态 CVE 判定基线（r235 新增）
+# ----------------------------------------------------------------------------
+# 与 PDFium/pypdf 的「版本基线比对」不同：本产品完全离线（远程攻击向量
+# AV:N 不成立），且 NER/OCR 只加载随包分发、哈希校验的**自带受信模型**
+# （cluener_onnx 与 PP-OCRv3），从不解析用户上传的第三方 ONNX 模型。
+# 下列已知 CVE 的触发前提无一例外都是「处理不可信/恶意构造的模型文件」
+# 或 onnxruntime 的 Node.js 打包路径依赖（deepmerge / brace-expansion，
+# Python 发行线不含）。故这里记录的是**产品侧判定「不受影响」+理由**，
+# 而非升级基线——盲目升级 onnxruntime 需重建整个离线分卷并重跑 NER/OCR
+# 回归（r145 式大工程），与实际威胁不匹配。
+#
+# 判定重新评估的触发条件（任一成立即需重审）：
+# 1) 产品新增「加载用户提供的模型文件」能力；
+# 2) onnxruntime 被用于解析非随包分发的模型；
+# 3) 案件场景引入不可信文档内嵌的 ONNX 载荷。
+# ============================================================================
+@dataclass(frozen=True)
+class OnnxCveNote:
+    """ONNX 生态单条 CVE 的产品侧判定记录（纯本地措辞，不联网）。"""
+
+    cve_id: str
+    severity: str        # 公告评级（来源：NVD / GHSA / 发行版公告）
+    trigger: str         # 触发前提
+    product_verdict: str  # 本产品判定理由
+
+
+ONNX_CVE_NOTES = (
+    OnnxCveNote(
+        "CVE-2026-0994", "medium",
+        "onnxruntime DoS 类缺陷，需处理不可信输入",
+        "本产品离线运行且只加载自带受信模型，触发前提不成立",
+    ),
+    OnnxCveNote(
+        "CVE-2026-44512", "medium",
+        "onnx version_converter 空指针解引用（onnx < 1.22.0），需转换恶意模型",
+        "本产品不做版本转换、不加载外部模型，触发前提不成立",
+    ),
+    OnnxCveNote(
+        "CVE-2026-14647", "medium",
+        "onnx convPoolShapeInference_opset19 越界读，需解析恶意模型图",
+        "本产品只推理自带模型，不解析外部模型图，触发前提不成立",
+    ),
+    OnnxCveNote(
+        "CVE-2026-115922", "medium (CVSS 6.2)",
+        "onnx 2/4-bit unpack 无界内存分配（onnx < 1.22.0），需加载恶意量化模型",
+        "本产品模型随包分发且经哈希校验，触发前提不成立",
+    ),
+    OnnxCveNote(
+        "CVE-2026-93753", "high",
+        "onnxruntime 的 JS 依赖 deepmerge 原型污染，需合并不可信对象",
+        "该 JS 依赖仅在 onnxruntime 的 Node.js 打包路径，Python 发行线不含",
+    ),
+    OnnxCveNote(
+        "CVE-2026-102276", "high",
+        "onnxruntime 的 JS 依赖 brace-expansion 栈耗尽 DoS，需解析恶意 brace 模式",
+        "该 JS 依赖仅在 onnxruntime 的 Node.js 打包路径，Python 发行线不含",
+    ),
+)
+
+
+@dataclass(frozen=True)
+class OnnxStatus:
+    """已安装 onnxruntime 的只读状态与 ONNX 生态 CVE 判定。"""
+
+    available: bool
+    version: str
+    note: str
+    # 逐 CVE 判定：(cve_id, verdict_text)，便于关于页分条展示。
+    cve_status: tuple = ()
+
+    @property
+    def not_affected(self) -> bool:
+        """所有已登记 CVE 按本产品威胁模型均判定不受影响。"""
+        return self.available and bool(self.cve_status)
+
+
+def _onnx_note(version: str, available: bool) -> str:
+    if not available:
+        return ("onnxruntime 未安装（中文 NER / OCR 可选组件缺失），"
+                "不存在 ONNX 攻击面")
+    head = (f"onnxruntime {version}（随包受信模型，完全离线）："
+            "ONNX 生态已知 CVE 按本产品威胁模型均判定不受影响")
+    parts = [f"{n.cve_id}（{n.severity}）{n.product_verdict}" for n in ONNX_CVE_NOTES]
+    return head + "；" + "；".join(parts)
+
+
+def read_onnx_status() -> OnnxStatus:
+    """读取已安装 onnxruntime 版本并给出 ONNX 生态 CVE 判定。异常一律回退。
+
+    只读 importlib.metadata，不联网、不写文件、加载模型，与 dep_audit
+    其余部分一致。
+    """
+    try:
+        import importlib.metadata as _m
+        ver = _m.version("onnxruntime")
+    except Exception as exc:
+        return OnnxStatus(
+            False, "",
+            f"onnxruntime 未安装或版本不可读（{type(exc).__name__}），"
+            "不存在 ONNX 攻击面",
+            (),
+        )
+    return OnnxStatus(
+        True, ver, _onnx_note(ver, True),
+        tuple((n.cve_id, n.product_verdict) for n in ONNX_CVE_NOTES),
+    )
+
+
 def read_dependency_status() -> dict:
     """聚合所有依赖安全自检，供关于页 / CLI 单次调用。"""
-    return {"pdfium": read_pdfium_status(), "pypdf": read_pypdf_status()}
+    return {
+        "pdfium": read_pdfium_status(),
+        "pypdf": read_pypdf_status(),
+        "onnx": read_onnx_status(),
+    }
 
 
 @dataclass(frozen=True)
