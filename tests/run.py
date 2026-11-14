@@ -6578,6 +6578,44 @@ def test_r184_golden_candidates() -> None:
     check("⑫ CLI/顶层 parser 接受 --candidate-review",
           c2.candidate_review is True)
 
+    # ⑬ r192：EOF / Ctrl-C 优雅收尾（不再 traceback 逃逸）+ 友好提示
+    def _eof(_p: str) -> str:
+        raise EOFError()
+
+    def _ctrlc(_p: str) -> str:
+        raise KeyboardInterrupt()
+
+    for exc_name, fn in (("EOF", _eof), ("Ctrl-C", _ctrlc)):
+        shown3: list[str] = []
+        st3 = gc.review_candidates(
+            _items[:1], _peek, {}, lambda k, v: None,
+            input_fn=fn, output_fn=shown3.append)
+        check(f"⑬ {exc_name} 优雅收尾（quit=True、友好提示、不逃逸）",
+              st3["quit"] is True and st3["peek_failed"] == 0
+              and any("中断" in s and "续裁" in s for s in shown3))
+
+    # ⑭ r192：peek 单篇异常可观测跳过（不中断整轮、不写决策、零原文/明细）
+    written4: list[tuple[str, bool]] = []
+    shown4: list[str] = []
+    two = _items[:2]
+
+    _bad_key = two[0].key
+
+    def _peek_flaky(it) -> str:
+        if it.key == _bad_key:
+            raise OSError("doc moved")
+        return "正常原文"
+
+    answers4 = iter(["y"])
+    st4 = gc.review_candidates(
+        two, _peek_flaky, {}, lambda k, v: written4.append((k, v)),
+        input_fn=lambda _p: next(answers4), output_fn=shown4.append)
+    check("⑭ peek 异常可观测跳过：peek_failed=1、第2项仍裁决、零原文/明细",
+          st4["peek_failed"] == 1 and st4["skipped"] >= 1
+          and len(written4) == 1  # 仅第2项写决策
+          and any("跳过" in s and "doc moved" not in s for s in shown4)
+          and all("doc moved" not in s for s in shown4))
+
 
 def test_r133_atomic_and_progress_limits() -> None:
     """第 55 节（r133）：统一原子写信源 + 复核进度 fail-closed 加固。
