@@ -800,6 +800,10 @@ WHATSNEW_DOC = r"""
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
 
+## v1.0.118-20261115（r231）
+
+- 修复 thulac 中文 NER 本地模型包路径死路径（ISSUE-2026-11-14-01）：`ThulacNER` 此前只在 `model_dir/thulac_models` 查本地模型，而 `default_model_dir` 已解析到 ONNX 子目录（models/cluener_onnx），导致工程自带 `models/thulac_models` 副本永远不被命中（沦为约 487MB 死路径）。改为向上回退到 `models` 根命中，并抽出可单测的 `_resolve_thulac_path` 静态方法；新增 `test_r231_thulac_override_path` 离线断言（4/4 通过）。默认链路（thulac 默认关）产物 e2e digest 逐字节不变；纯路径解析修正，不改动任何脱敏逻辑、不新增配置字段。
+
 ## v1.0.117-20261114（r226）
 
 - 新增合规审计证据导出包（`evidence bundle -m <台账> -o <目录> [--reports-dir <dir>]`，默认关）：把 r222 审计台账（防篡改操作日志）与派生的「处理活动记录（分类型计数/时间跨度/策略快照/完整性哈希）」及可选 report_json 副本组装成审计员可直接采信的证据包——含 `ledger.jsonl`（原样复制的操作日志）、`processing_activity_record.json`（派生处理活动记录）、`reports/`（可选 report_json 副本）、`manifest.json`（证据清单：逐条类型/来源/sha256/收录时间 + 包级 sha256 + 证据链完整标记 + 合规条款映射）、`bundle.sha256.txt`（包级摘要）。零原文零假名（仅含计数/策略/哈希/时间/路径）；纯附加、不进 pipeline、不增配置字段、默认链路产物逐字节不变。法规映射：GB/T 35273 修订草案「处理活动记录」由「宜建立」升级为「应妥善记录」（类型/数量维度）、GB/T 46903-2025 §4.2.2「未经篡改的原始记录」+ 证据哈希/时间/类型登记、§4.2.5 电子审计底稿、PIPL 第五十六条（保存期不少于 3 年、举证倒置）。`test_r226_evidence_bundle` 12 项断言全过（聚合计数正确/零原文/CLI 口径），真实案卷端到端冒烟通过（12 类分类型计数、链式完整），默认链路 e2e digest 逐字节不变。
