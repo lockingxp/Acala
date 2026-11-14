@@ -800,6 +800,10 @@ WHATSNEW_DOC = r"""
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
 
+## v1.0.115-20261114（r218）
+
+- 新增 `stats` 子命令（映射表分类型统计，只读、零原文）：`MappingStore.summary_by_type` 早已具备分类型计数能力但无任何界面入口，用户为回答「这批材料脱敏了多少人 / 多少地址」只能打开含全部原文与假名的最高密级映射表手数。现以 `stats -m <映射表> [-p 口令] [--json out.json]` 直接输出分类型计数、不同实体总数、人工补录条数与映射表文件哈希；输出只含类型 / 中文标签 / 计数 / 哈希，绝不输出原文、假名或任何条目内容，只读打开不改动映射表，纯标准库零联网。与 integrity / evalkit 同构（独立模块 + CLI 转发），不进 pipeline.run、不新增配置字段、不碰默认链路；配套 `test_r218_map_stats` 13 项断言全过（含零原文零假名泄漏、加密表口令拒绝 / 通过、JSON 口径），默认链路 e2e digest 逐字节不变。
+
 ## v1.0.114-20261114（r215）
 
 - 命令行帮助中文化（补做 r202 中文硬约束）：`redact/cli.py` 的 `build_parser` 改用 `ChineseArgumentParser`（覆盖 `format_usage`/`format_help`，把 argparse 运行时生成的 `usage:`/`options:`/`positional arguments:`/`show this help message and exit` 等价翻为中文），主解析器与全部子命令统一走中文框架文本；`tests/zh_guard.py` 硬性门禁现 0 违规。纯文本渲染改动，解析逻辑零变化，默认链路 e2e digest 不变。

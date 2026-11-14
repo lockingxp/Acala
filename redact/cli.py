@@ -243,6 +243,16 @@ def build_parser() -> argparse.ArgumentParser:
     from .config import DEFAULT_ENABLED
 
     sub.add_parser("types", help="列出所有实体类型")
+
+    st = sub.add_parser(
+        "stats",
+        help="统计映射表分类型实体数（只读，零原文，r218）")
+    st.add_argument("-m", "--mapping", required=True,
+                    help="映射表文件路径（.map）")
+    st.add_argument("-p", "--password", default="",
+                    help="映射表口令（若加密）")
+    st.add_argument("--json", default="",
+                    help="可选：把统计写成 JSON 文件（原子写）")
     return p
 
 
@@ -358,6 +368,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .presets import main as _presets_main
 
         return _presets_main(argv[1:])
+
+    if args.cmd == "stats":
+        # r218：与 integrity / eval 同构——只读统计工具，不进 pipeline.run、
+        # 不新增配置字段、不碰默认链路，产物逐字节不变。
+        from .stats import main as _stats_main
+
+        return _stats_main(argv[1:])
 
     parser.print_help()
     return 1
