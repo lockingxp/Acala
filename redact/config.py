@@ -333,6 +333,15 @@ class RedactConfig:
     # 可用 config.json 的 batch_shard_threshold 或 CLI --batch-shard-threshold
     # 覆盖，进程内产物仍逐字节不变（分片路径本身字节级一致，见 r174）。
     batch_shard_threshold: int = 100
+    # r197：大批量分片「尺寸维度」——任一输入目录/文件集合的总字节 ≥ 此值（MB）
+    # 也自动启用短生命周期子进程分片（与 batch_shard_threshold 取「或」）。
+    # 直击 r196 暴露的真问题：少数巨型扫描件（如 3 个 500MB PDF = 1.5GB OCR
+    # 负载）按文件数只有 3 < 100，会留在父进程内处理 → 父进程 native 内存
+    # 累积（r171 退化重演）。加尺寸维度后，巨文件强制进分片，每个文件走独立
+    # 短命子进程，内存有界。默认 1024MB（1GB）；可用 config.json 或
+    # CLI --batch-shard-size-mb 覆盖。per-chunk 切分预算亦复用此值（单片超
+    # 此字节即切下一片，修「单巨型目录 = 1 个长驻子进程」问题；见 batch_runner）。
+    batch_shard_size_mb: float = 1024.0
 
     def strategy_for(self, entity_type: str) -> str:
         if self.strategy == "per_type":

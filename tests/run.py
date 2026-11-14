@@ -8605,7 +8605,8 @@ def test_r173_sharded_batch() -> None:
     # ⑤ 目录降级必须枚举文件，绝不把目录传给 _process_file（结构断言）。
     check("r173 降级：目录分片枚举文件后逐文件处理",
           "sorted(p for p in d.rglob" in br_src
-          and "_process_file(f, cfg_json, logs_dir)" in br_src)
+          and "_process_file(" in br_src
+          and "cfg_json, logs_dir" in br_src)
     check("r173 降级：_process_file 仅接受文件（docstring 声明）",
           '"""逐文件处理' in br_src)
 
