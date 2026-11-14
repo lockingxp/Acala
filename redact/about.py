@@ -786,6 +786,9 @@ WHATSNEW_DOC = r"""
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.107-20261114（r193）
+- 速度轮：清理 `golden_real.evaluate_real` 恒真 `precision`/`f1` 计算与 `fp_checked` dead code；明确真实召回分类别受限精度口径指向 `per_type.detection_recall`，输出 schema 零变化。
+
 ## v1.0.106-20261114（r192）
 
 - 落实 r189/r191 反复登记的复核交互健壮性（r190 已证数据完整性成立，此为体验收尾）：`--candidate-review` 交互式批量裁决遇到 **Ctrl-C（KeyboardInterrupt）/ stdin EOF（EOFError）** 时优雅收尾（打印「已中断、可断点续裁」、置 quit 返回），不再 traceback 逃逸到调用方；`peek` 单篇异常（如候选 sample 文档被移走）按可观测跳过（stderr/stdout 仅异常类型名、零原文零明细、计入 peek_failed/skipped、不中断整轮、不写决策），与 r185 detector 失败可观测哲学一致。决策仍逐条增量落盘零丢失、断点续裁不重不漏（r190 500 项压测回归 PASS）。默认脱敏链路零变化、完全离线、零新增依赖。
