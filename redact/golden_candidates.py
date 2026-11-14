@@ -313,6 +313,98 @@ def peek_value(root: str, item: ReviewItem) -> str:
 
 # ------------------------------------------------------------------ 高层动作（供 evalkit.main 调用）
 
+def review_candidates(items: Sequence[ReviewItem],
+                      peek_fn: Callable[[ReviewItem], str],
+                      existing: dict[str, bool],
+                      decision_sink: Callable[[str, bool], None],
+                      input_fn: Callable[[str], str],
+                      output_fn: Callable[[str], None] = print) -> dict:
+    """r188：交互式批量裁决（可注入 IO 的纯决策循环，便于测试）。
+
+    逐项展示 masked + 类型 + 出现次数 + peek 原文（原文由 peek_fn 提供，**只经
+    output_fn 进运行时内存态/终端，绝不落盘**）。人工输入：
+      y / yes / 1 / k / keep  -> keep=True
+      n / no  / 0 / d / discard -> keep=False
+      s / skip -> 跳过该项（不写决策，留待下次续裁）
+      q / quit -> 提前结束（已决策项已增量落盘，不丢失）
+    已有决策的项默认跳过（断点续裁）。每条决策通过 decision_sink 立即持久化，
+    中断/退出不丢已完成部分。零明文：决策只含 key + keep 布尔。
+
+    Args:
+        items: 复核清单；peek_fn: 取原文（生产侧=peek_value）；
+        existing: 已有决策 {key: keep}；decision_sink: 决策落盘回调；
+        input_fn: 读一行人工输入；output_fn: 输出一行（默认 print）。
+    Returns:
+        统计 dict：total / kept / discarded / skipped / already / quit。
+    """
+    _KEEP = {"y", "yes", "1", "k", "keep", "是", "保留"}
+    _DROP = {"n", "no", "0", "d", "discard", "否", "丢弃"}
+    _SKIP = {"s", "skip", "", "跳过"}
+    _QUIT = {"q", "quit", "exit", "退出"}
+
+    stat = {"total": len(items), "kept": 0, "discarded": 0,
+            "skipped": 0, "already": 0, "quit": False}
+    for idx, it in enumerate(items, 1):
+        if it.key in existing:
+            stat["already"] += 1
+            continue
+        output_fn(f"\n[{idx}/{stat['total']}] key={it.key} type={it.etype} "
+                  f"masked={it.masked} count={it.count}")
+        output_fn(f"  原文（运行时展示，勿重定向落盘）：{peek_fn(it)}")
+        output_fn("  裁决 [y=保留 / n=丢弃 / s=稍后 / q=退出]：")
+        ans = (input_fn("") or "").strip().lower()
+        if ans in _QUIT:
+            stat["quit"] = True
+            output_fn("  已退出；此前决策均已增量落盘，下次可断点续裁。")
+            break
+        if ans in _SKIP:
+            stat["skipped"] += 1
+            continue
+        if ans in _KEEP:
+            decision_sink(it.key, True)
+            stat["kept"] += 1
+        elif ans in _DROP:
+            decision_sink(it.key, False)
+            stat["discarded"] += 1
+        else:
+            # 未识别输入按 skip 处理，绝不默认 keep（fail-closed，避免误纳入黄金集）
+            stat["skipped"] += 1
+            output_fn("  未识别输入，按「稍后」处理（不写入决策）。")
+    return stat
+
+
+def run_review(root: str) -> dict:
+    """r188 动作四：交互式批量裁决（生产 IO 包装，完全离线、零明文落盘）。
+
+    依赖 run_extract 先产出复核清单；决策增量写 <root>/golden_decisions.jsonl。
+    原文仅按偏移从只读案卷原位抽取、打印到 stdout（运行时内存态，不落盘）。
+    """
+    qpath = os.path.join(root, REVIEW_QUEUE_NAME)
+    dpath = os.path.join(root, DECISIONS_NAME)
+    if not os.path.exists(qpath):
+        raise FileNotFoundError(f"复核清单不存在，请先 extract：{qpath}")
+    items = load_review_queue(qpath)
+    existing = load_decisions(dpath)
+
+    def _sink(key: str, keep: bool) -> None:
+        # 增量追加（append），已有决策不改写；每条零明文
+        with open(dpath, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"key": key, "keep": keep},
+                                ensure_ascii=False) + "\n")
+
+    stat = review_candidates(
+        items=items,
+        peek_fn=lambda it: peek_value(root, it),
+        existing=existing,
+        decision_sink=_sink,
+        input_fn=input,
+        output_fn=print,
+    )
+    stat["decisions_path"] = DECISIONS_NAME
+    stat["zero_plaintext"] = True
+    return stat
+
+
 def run_extract(root: str, detector: Optional[Detector] = None) -> dict:
     """动作一：生成去重复核清单（零明文）。
 

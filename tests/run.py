@@ -6523,6 +6523,61 @@ def test_r184_golden_candidates() -> None:
         import shutil
         shutil.rmtree(tmp2, ignore_errors=True)
 
+    # ⑪ r188：review_candidates 注入 IO 的全分支决策逻辑
+    from redact.evalkit import EntityMatch as _EM
+    _items = gc.dedupe(gc.extract_candidates(docs, _detector))
+    _decisions: dict[str, bool] = {}
+    _shown: list[str] = []
+
+    def _sink(k: str, keep: bool) -> None:
+        _decisions[k] = keep
+
+    def _peek(it) -> str:
+        # 模拟按偏移取原文（测试用固定串，生产侧 peek_value 从源案卷取）
+        return "张伟"
+
+    # 4 个唯一值，输入序列：y(保留) / n(丢弃) / s(稍后) / q(退出)
+    answers = iter(["y", "n", "s", "q"])
+    stat = gc.review_candidates(
+        _items, _peek, {}, _sink,
+        input_fn=lambda _prompt: next(answers),
+        output_fn=_shown.append,
+    )
+    check("⑪ review 全分支：keep/discard/skip/quit 计数正确",
+          stat["kept"] == 1 and stat["discarded"] == 1
+          and stat["skipped"] == 1 and stat["quit"] is True
+          and len(_decisions) == 2)
+    # 原文只进 output_fn（内存态），决策 dict 只含 key+bool（零明文）
+    check("⑪ 决策零明文 + 原文仅进 stdout 内存态",
+          all(isinstance(v, bool) for v in _decisions.values())
+          and any("张伟" in s for s in _shown)
+          and all("张伟" not in str(k) for k in _decisions))
+
+    # 断点续裁 + fail-closed：已有决策项跳过；未识别输入不写任何决策（不默认 keep）
+    _written2: list[tuple[str, bool]] = []
+    _one = _items[:1]
+    stat2 = gc.review_candidates(
+        _one, _peek, {}, lambda k, v: _written2.append((k, v)),
+        input_fn=lambda _prompt: "乱码输入",
+        output_fn=lambda _s: None,
+    )
+    check("⑪ 未识别输入 fail-closed：按 skip 且不写决策（不默认 keep）",
+          stat2["skipped"] == 1 and len(_written2) == 0)
+    # 已有决策的项被跳过（断点续裁）
+    stat3 = gc.review_candidates(
+        _one, _peek, {_one[0].key: True}, lambda k, v: _written2.append((k, v)),
+        input_fn=lambda _prompt: "y",
+        output_fn=lambda _s: None,
+    )
+    check("⑪ 断点续裁：已决策项跳过（already>=1、不重复写）",
+          stat3["already"] == 1 and len(_written2) == 0)
+
+    # ⑫ r188 CLI parse：--candidate-review 顶层双 parser 均接受
+    p2 = cli.build_parser()
+    c2 = p2.parse_args(["eval", "--candidates", "Z:/x", "--candidate-review"])
+    check("⑫ CLI/顶层 parser 接受 --candidate-review",
+          c2.candidate_review is True)
+
 
 def test_r133_atomic_and_progress_limits() -> None:
     """第 55 节（r133）：统一原子写信源 + 复核进度 fail-closed 加固。

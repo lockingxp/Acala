@@ -385,6 +385,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="按 key/sha 前缀查看候选原文（stdout 运行时内存态，不落盘）")
     p.add_argument("--candidate-finalize", action="store_true",
                    help="读人工决策回展成 golden_manual.jsonl（零明文）")
+    p.add_argument("--candidate-review", action="store_true",
+                   help="r188 交互式批量裁决：逐个 masked+peek 原文+记 keep/discard"
+                        "（原文仅 stdout 内存态，决策零明文增量落盘，可断点续裁）")
     return p
 
 
@@ -437,6 +440,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # r184 #369 候选复核闭环（完全离线、零原文落盘，独立工具，不进默认链路）
     if args.candidates:
         from . import golden_candidates as gc
+        if args.candidate_review:
+            res = gc.run_review(args.candidates)
+            print(f"\n裁决完成：共 {res['total']} 唯一值 / 保留 {res['kept']} / "
+                  f"丢弃 {res['discarded']} / 稍后 {res['skipped']} / "
+                  f"已裁过 {res['already']}" + ("（提前退出）" if res['quit'] else ""))
+            print(f"决策已增量写入 {res['decisions_path']}（零明文）；"
+                  f"全部裁决后运行 eval --candidates <root> --candidate-finalize 回展")
+            return 0
         if args.candidate_peek:
             res = gc.run_peek(args.candidates, args.candidate_peek)
             if not res.get("found"):

@@ -195,6 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="按 key/sha 前缀查看候选原文（stdout 运行时内存态，不落盘）")
     e.add_argument("--candidate-finalize", action="store_true",
                    help="读人工决策回展成 golden_manual.jsonl（零明文）")
+    e.add_argument("--candidate-review", action="store_true",
+                   help="r188 交互式批量裁决（原文仅 stdout 内存态，决策零明文）")
 
     sub.add_parser("presets",
                    help="r164：列出场景化隐名预设（案卷流转 / 上网文书公开）及口径")
