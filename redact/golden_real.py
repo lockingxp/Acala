@@ -377,8 +377,9 @@ def evaluate_real(rgs: RealGoldenSet, json_out: str = "",
     """对真实黄金集跑现网引擎，输出**真实召回**结论（复用 evalkit 指标语义）。
 
     性能：每篇文档的 full-text 仅跑一次引擎（按 text 记忆化），避免同一文档多实体
-    重复推理。recall / miss_rate 为核心 KPI；precision 为「已标注类型内」的受限精度
-    （未标注的 PERSON/ORG/ADDRESS 不计入分母），避免被未标注实体虚高 FP。
+    重复推理。recall / miss_rate / core_recall 为核心 KPI；分类别受限精度体现为
+    per_type 的 detection_recall（引擎对该类型检测中覆盖到标注实体的比例），不对
+    未标注的 PERSON/ORG/ADDRESS 估算全量 precision（分母失真），以免虚高。
     """
     from .evalkit import _engine_detector, EvalReport
     detector = _engine_detector()
@@ -414,18 +415,9 @@ def evaluate_real(rgs: RealGoldenSet, json_out: str = "",
         d["tp"] += int(hit)
         d["fn"] += int(not hit)
         d["boundary_strict"] += int(strict)
-        # 受限精度：引擎对「已标注类型」的检测是否落到某个黄金用例
-        for m in actual:
-            if m.entity_type == c.entity_type and fold_value(m.value, "alnum") == key:
-                d.setdefault("fp_checked", 0)
-                d["fp_checked"] += 1
-                break
 
     rep.per_type = per
-    rep.precision = rep.tp / (rep.tp + rep.fp) if (rep.tp + rep.fp) else 0.0
     rep.recall = rep.tp / (rep.tp + rep.fn) if (rep.tp + rep.fn) else 0.0
-    rep.f1 = (2 * rep.precision * rep.recall / (rep.precision + rep.recall)
-              if (rep.precision + rep.recall) else 0.0)
     rep.miss_rate = rep.fn / rep.total if rep.total else 0.0
     rep.boundary_strict_rate = (rep.boundary_strict / rep.total
                                 if rep.total else 0.0)
