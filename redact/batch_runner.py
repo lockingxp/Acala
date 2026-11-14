@@ -146,24 +146,27 @@ def _read_child_report(path: Path) -> Dict[str, object]:
     }
 
 
-def should_shard(inputs: Sequence[str]) -> bool:
-    """r173/r178：任一目录输入含 ≥ CHUNK_DIR_AUTO 个文件即自动启用分片。
+def should_shard(inputs: Sequence[str],
+                 threshold: int = CHUNK_DIR_AUTO) -> bool:
+    """r173/r178/r196：任一目录输入含 ≥ threshold 个文件即自动启用分片。
 
     单源（GUI 与 CLI 共用），直击 r171 根因：长生命周期进程内处理大批量 →
     native 内存累积只增不减；分片把处理拆到短生命周期子进程，进程退出即归还。
+    threshold 默认落 CHUNK_DIR_AUTO（安全兜底常量）；实际值来自 RedactConfig
+    .batch_shard_threshold（默认 100，r196 起可配置，原硬常量 200）。
     """
     total = 0
     for raw in inputs:
         p = Path(raw)
         if not p.is_dir():
             total += 1
-            if total >= CHUNK_DIR_AUTO:
+            if total >= threshold:
                 return True
             continue
         try:
             for _root, _dirs, files in os.walk(p):
                 total += len(files)
-                if total >= CHUNK_DIR_AUTO:
+                if total >= threshold:
                     return True
         except OSError:
             continue

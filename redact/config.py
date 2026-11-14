@@ -325,6 +325,15 @@ class RedactConfig:
     # 必须低于 low_conf_threshold；两线之间 = 「保留但标记复核」。
     drop_line: float = 0.5
 
+    # r196：大批量（自动子进程分片）阈值——文件总数 ≥ 此值即自动启用
+    # 短生命周期子进程分片（直击 r171 长驻进程 native 内存累积根因）。
+    # 原硬常量 CHUNK_DIR_AUTO=200 改为可配置：调低更早切子进程（低内存机
+    # 更安全，代价是子进程模型重载开销），调高则更大批量才分片。默认 100
+    #（较原 200 更保守，常见案卷目录几十~上百文件即享子进程内存安全）；
+    # 可用 config.json 的 batch_shard_threshold 或 CLI --batch-shard-threshold
+    # 覆盖，进程内产物仍逐字节不变（分片路径本身字节级一致，见 r174）。
+    batch_shard_threshold: int = 100
+
     def strategy_for(self, entity_type: str) -> str:
         if self.strategy == "per_type":
             return self.per_type_strategy.get(entity_type, "pseudonym")

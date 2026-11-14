@@ -2173,7 +2173,7 @@ class MainWindow(QMainWindow):
         import tempfile as _tempfile
         from .batch_runner import should_shard, run_sharded, ShardedReport
 
-        use_shard = should_shard(inputs)
+        use_shard = should_shard(inputs, getattr(cfg, "batch_shard_threshold", 100))
         override_exe = None
         if use_shard:
             frozen = getattr(_sys, "frozen", False) and hasattr(_sys, "_MEIPASS")
