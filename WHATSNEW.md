@@ -3,6 +3,10 @@
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.108-20261114（r196）
+
+- 大批量自动分片阈值从硬常量 200 改为可配置：新增 `RedactConfig.batch_shard_threshold`（默认 100，较原 200 更保守，常见案卷目录几十~上百文件即享子进程内存安全）；CLI `--batch-shard-threshold N` 与 `config.json` 均可覆盖，`--no-batch-shard` 时本参数无效。GUI/CLI 共用同一判定单源（`batch_runner.should_shard`）；进程内与分片产物逐字节一致（分片路径字节级一致，r174）。零新增依赖、默认链路零变化。
+
 ## v1.0.107-20261114（r193）
 - 速度轮：清理 `golden_real.evaluate_real` 恒真 `precision`/`f1` 计算与 `fp_checked` dead code；明确真实召回分类别受限精度口径指向 `per_type.detection_recall`，输出 schema 零变化。
 

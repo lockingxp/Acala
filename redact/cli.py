@@ -132,6 +132,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="r173：强制启用大批量短生命周期子进程分片（默认大批量自动启用）")
     r.add_argument("--no-batch-shard", action="store_true",
                    help="r173：关闭大批量自动分片，强制进程内处理")
+    r.add_argument("--batch-shard-threshold", type=int, default=100,
+                   help="r196：大批量自动分片阈值（文件总数 ≥ 此值启用短生命周期"
+                        "子进程分片）；默认 100（较原 200 更保守），--no-batch-shard "
+                        "时本参数无效；可用 config.json 的 batch_shard_threshold 覆盖")
 
     s = sub.add_parser("restore", help="按映射表还原（仅供内部核对）")
     s.add_argument("-i", "--input", action="append", required=True)
@@ -324,11 +328,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 1
 
 
-def _should_shard(inputs: Sequence[str]) -> bool:
-    """r178：单源委托给 batch_runner.should_shard（GUI 与 CLI 共用）。"""
+def _should_shard(inputs: Sequence[str], threshold: int = 100) -> bool:
+    """r178/r196：单源委托给 batch_runner.should_shard（GUI 与 CLI 共用）。
+
+    threshold 来自 RedactConfig.batch_shard_threshold（默认 100，r196 起可配置）。
+    """
     from .batch_runner import should_shard
 
-    return should_shard(inputs)
+    return should_shard(inputs, threshold)
 
 
 def _run_redact(args) -> int:
@@ -417,6 +424,8 @@ def _run_redact(args) -> int:
         bl = bl + [x.strip() for x in args.blacklist.split(",") if x.strip()]
     cfg.blacklist = bl
     cfg.password = args.password
+    # r196：大批量自动分片阈值（默认 100，可配置；--no-batch-shard 时不参与判定）。
+    cfg.batch_shard_threshold = getattr(args, "batch_shard_threshold", 100)
     # r164：场景化隐名预设（默认不传时完全不碰 cfg，产物逐字节不变）。
     from . import presets
     presets.apply_preset(cfg, getattr(args, "preset", ""))
@@ -427,9 +436,10 @@ def _run_redact(args) -> int:
 
         MASK_KEEP["OFFICER_ID"] = (0, min(cfg.mask_keep_tail, 0))
 
-    # r173：大批量短生命周期子进程分片（直击 r171 根因）。
+    # r173/r196：大批量短生命周期子进程分片（直击 r171 根因）。
     # 小批量（<阈值）仍走下方原进程内 pipeline.run，字节级产物逐字节不变。
-    auto_shard = (not getattr(args, "no_batch_shard", False)) and _should_shard(args.input)
+    auto_shard = (not getattr(args, "no_batch_shard", False)) and \
+        _should_shard(args.input, cfg.batch_shard_threshold)
     if getattr(args, "batch_shard", False) or auto_shard:
         from pathlib import Path as _P
         from . import batch_runner
