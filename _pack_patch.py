@@ -37,6 +37,7 @@ import json
 import os
 import re as _re
 import shutil
+import subprocess
 import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -60,6 +61,62 @@ def _hash_file(path: str) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# 双机协同（防分叉/抢占/篡夺）：把补丁归属信息内嵌进 _patch_meta.json，使「谁拥有
+# 哪个版本、内容是否一致」可审计。云端标题机器限定在 _upload_drive.py 落地。
+KNOWN_HOSTS = {"ZJL-PC-5b2e4801": "MACHINE_A", "REDACTED_HOSTNAME": "MACHINE_B"}
+
+
+def _machine_tag(override: str = "") -> str:
+    if override:
+        return _re.sub(r"[^A-Z0-9]", "", override.upper())[:12]
+    import socket
+    h = socket.gethostname()
+    if h in KNOWN_HOSTS:
+        return KNOWN_HOSTS[h]
+    return _re.sub(r"[^A-Z0-9]", "", h.upper())[:6] or "UNKNOWN"
+
+
+def _git_short() -> str:
+    """当前 git HEAD 短哈希；非 git 仓库或失败返回 ''（不阻断打包）。"""
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, cwd=ROOT, timeout=20,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _src_tree_sha() -> str:
+    """redact/ 下全部 .py 与白名单资产的确定性树哈希（排序后拼接 sha256）。
+
+    双机同版本不同源码树 → 树哈希不同 = 分叉特征，供 patch_ledger 账本审计发现。
+    """
+    files = []
+    for root, dirs, names in os.walk(SRC_DIR):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for fn in names:
+            if fn.endswith(".py"):
+                files.append(os.path.relpath(os.path.join(root, fn), SRC_DIR))
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        h.update(rel.replace("\\", "/").encode("utf-8"))
+        h.update(b"\x00")
+        h.update(_hash_file(os.path.join(SRC_DIR, rel)).encode("ascii"))
+    return h.hexdigest()
+
+
+def _whatsnew_round() -> str:
+    """WHATSNEW 头里的轮次（如 r235）；解析失败返回 ''。"""
+    p = os.path.join(ROOT, "WHATSNEW.md")
+    if not os.path.isfile(p):
+        return ""
+    with open(p, "r", encoding="utf-8") as fh:
+        m = _re.search(r"^##\s+v\d[\d.]*-\d{8}（r(\d+)", fh.read(), _re.M)
+    return "r" + m.group(1) if m else ""
 
 
 def _collect_sources() -> dict:
@@ -229,6 +286,7 @@ README_TXT = """不动脱敏 —— 更新补丁
 
 def _write_meta(cur_files: dict, changed: list, added: list, removed: list,
                 version: str = DATE) -> str:
+    tag = _machine_tag()
     payload = {
         "version": version,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -236,6 +294,12 @@ def _write_meta(cur_files: dict, changed: list, added: list, removed: list,
         "added": sorted(added),
         "removed": sorted(removed),
         "files": cur_files,
+        # 双机协同归属信息（所有权 + 分叉可审计）
+        "builder_machine": tag,
+        "builder_round": _whatsnew_round(),
+        "git_commit": _git_short(),
+        "src_sha256": _src_tree_sha(),
+        "cloud_title": f"{PATCH_STEM}{version}__{tag}",
     }
     path = os.path.join(ROOT, "_patch_meta.json")
     with open(path, "w", encoding="utf-8") as fh:
@@ -366,6 +430,17 @@ def make_patch() -> None:
         print(f"   + {f}")
     for f in sorted(removed):
         print(f"   - {f}")
+
+    # 双机协同收尾：打印机器限定上传命令 + 账本记账命令（归属 git/源码树/补丁哈希）。
+    tag = _machine_tag()
+    patch_sha = _hash_file(zip_path)
+    title = f"{PATCH_STEM}{new_version}__{tag}"
+    print()
+    print("【双机协同】上传（标题机器限定，防抢占/篡夺）：")
+    print(f"  python _upload_drive.py \"{zip_path}\" REDACTED_NODE_ID \"{title}\" --machine-tag {tag}")
+    print("【双机协同】记账（防分叉，使「谁拥有此版本」可审计）：")
+    print(f"  python ../工程工具链/patch_ledger.py claim {new_version} "
+          f"{_git_short()} {_src_tree_sha()} {patch_sha}")
 
 
 def main() -> None:
