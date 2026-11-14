@@ -8908,6 +8908,37 @@ def test_r199_shard_crossproc() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_r201_seq_collision_resistance() -> None:
+    """r201：_stable_seq 碰撞抵抗守卫（固化 r200 搜索轮发现）。
+
+    r200 实证：4 字节/2^31 空间下，同类型 ≥5.5 万不同实体约 50% 概率撞同一 seq
+    → 同一假名（分片文件模式跨子进程错误合并）。r201 扩为 8 字节/2^63 空间。
+    本测试直接断言：在远超现实单文件夹批量规模（这里取 5 万同类型不同实体）下，
+    _stable_seq 对同一类型不同实体零碰撞——防止将来被回退成 4 字节时静默复现缺陷。
+    """
+    from redact.mapping import _stable_seq
+    from redact.textnorm import normalize_for_key
+
+    print("\n=== 78. _stable_seq 碰撞抵抗（r201）===")
+    # 用一个固定类型，5 万个语义不同的实体（长度/内容均异），统计同 seq 碰撞。
+    N = 50000
+    seen: dict = {}
+    collisions = 0
+    for i in range(N):
+        plain = normalize_for_key(f"实体_{i}_salt{(i * 2654435761) % 10**9}")
+        s = _stable_seq("PERSON", plain)
+        bucket = seen.setdefault(s, 0)
+        if bucket:
+            collisions += 1
+        seen[s] = bucket + 1
+    check("5 万同类型不同实体 _stable_seq 零碰撞（r201 8 字节空间）",
+          collisions == 0, f"collisions={collisions}, unique_seqs={len(seen)}")
+    # 类型隔离：同一 plain 在不同类型下应得不同 seq（key 含 entity_type）。
+    a = _stable_seq("PERSON", "张三")
+    b = _stable_seq("ORG", "张三")
+    check("不同类型同原文 seq 隔离", a != b, f"PERSON={a} ORG={b}")
+
+
 def test_r176_folder_naming() -> None:
     """r176 文件夹嵌套输出命名：内部镜像树的每个目录段与文件段都加 _脱敏 后缀。
 
@@ -9677,6 +9708,7 @@ def main() -> int:
     test_r174_shard_byte_equality()
     test_r197_shard_split_equality()
     test_r199_shard_crossproc()
+    test_r201_seq_collision_resistance()
     test_r176_folder_naming()
     test_pptx()
     test_gif_multipage()
