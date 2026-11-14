@@ -6485,6 +6485,44 @@ def test_r184_golden_candidates() -> None:
               ("requests.", "urllib.request", "http://", "https://",
                "socket.", "httpx", "aiohttp")))
 
+    # ⑨ r185 修复：detector 失败不再静默吞，failed_docs 可观测 + count 正确
+    def _flaky(text: str):
+        if "b.txt" in text or "历下区" in text:
+            raise RuntimeError("NER backend down")
+        return _detector(text)
+
+    failed: list[str] = []
+    partial = gc.extract_candidates(docs, _flaky, failed_docs=failed)
+    check("⑨ detector 异常被收集（不静默吞），其余篇仍出候选",
+          len(failed) == 1 and failed[0] == "sub/b.txt"
+          and len(partial) > 0 and len(partial) < len(cands))
+
+    # ⑩ r185 fail-closed：注入失败 detector 的 run_extract 报 complete=False
+    tmp2 = Path(tempfile.mkdtemp(prefix="r185_gc_"))
+    try:
+        # 用合成 docs/detector 直接验证高层语义（monkeypatch iter_case_texts）
+        import redact.golden_candidates as _gcm
+        orig_iter = _gcm.iter_case_texts
+        _gcm.iter_case_texts = lambda root: docs
+        try:
+            r_ext = _gcm.run_extract(str(tmp2), detector=_flaky)
+            check("⑩ run_extract 失败篇可观测且 complete=False",
+                  r_ext["detector_failed"] == 1 and r_ext["complete"] is False)
+            # 写一份决策 + 复核清单（extract 已写），finalize 应拒绝写 manual
+            (tmp2 / gc.DECISIONS_NAME).write_text(
+                json.dumps({"key": gc.load_review_queue(
+                    str(tmp2 / gc.REVIEW_QUEUE_NAME))[0].key, "keep": True}) + "\n",
+                encoding="utf-8")
+            r_fin = _gcm.run_finalize(str(tmp2), detector=_flaky)
+            check("⑩ run_finalize fail-closed：失败时拒绝写 manual（written=False）",
+                  r_fin["complete"] is False and r_fin["written"] is False
+                  and not (tmp2 / gc.MANUAL_NAME).exists())
+        finally:
+            _gcm.iter_case_texts = orig_iter
+    finally:
+        import shutil
+        shutil.rmtree(tmp2, ignore_errors=True)
+
 
 def test_r133_atomic_and_progress_limits() -> None:
     """第 55 节（r133）：统一原子写信源 + 复核进度 fail-closed 加固。
