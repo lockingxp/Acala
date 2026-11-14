@@ -592,6 +592,29 @@ class ThulacNER:
 
     name = "thulac"
 
+    @staticmethod
+    def _resolve_thulac_path(model_dir: Optional[str]) -> Optional[str]:
+        """解析 thulac 本地模型包目录（含 coreDict.txt / model_c_*.bin 等）。
+
+        候选顺序：
+          1. ``model_dir`` 自身下的 ``thulac_models/``（旧约定）
+          2. ``model_dir`` 的父级（即 ``models`` 根）下的 ``thulac_models/``
+
+        两者皆不存在返回 ``None``，调用方据此让 thulac 退回自带 bundled 模型。
+
+        ISSUE-2026-11-14-01：此前只查 ``model_dir/thulac_models``，而 ``model_dir``
+        已被 ``default_model_dir`` 解析到 ONNX 子目录（``models/cluener_onnx``），
+        导致工程自带的 ``models/thulac_models`` 永远不被命中——本地副本成死路径。
+        向父级回退一层即可命中。
+        """
+        if not model_dir:
+            return None
+        for base in (model_dir, os.path.dirname(model_dir)):
+            cand = os.path.join(base, "thulac_models")
+            if os.path.isdir(cand):
+                return cand
+        return None
+
     def __init__(self, logger=None, model_dir: Optional[str] = None):
         try:
             import thulac  # 延迟导入：未安装时由上层捕获并提示
@@ -601,10 +624,11 @@ class ThulacNER:
             ) from exc
         self._logger = logger
         kwargs = {}
-        if model_dir:
-            cand = os.path.join(model_dir, "thulac_models")
-            if os.path.isdir(cand):
-                kwargs["model_path"] = cand
+        # thulac 本地模型包候选（见 _resolve_thulac_path 文档）：兼容旧约定并
+        # 修复 ISSUE-2026-11-14-01 死路径——向上回退到 models 根命中工程自带副本。
+        thu_path = self._resolve_thulac_path(model_dir)
+        if thu_path:
+            kwargs["model_path"] = thu_path
         # 优先快速分词模式（seg_only=True）；极少数版本不支持时退回带词性路径。
         self._seg_only = True
         try:

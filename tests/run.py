@@ -1665,6 +1665,42 @@ def test_ner_model_dir_resolution():
         check("config 存在", os.path.isfile(os.path.join(d, "config.json")), d)
 
 
+def test_r231_thulac_override_path():
+    """r231（ISSUE-2026-11-14-01）：thulac 本地模型包路径解析必须命中工程自带副本。
+
+    default_model_dir 已解析到 ONNX 子目录（models/cluener_onnx），thulac 模型包
+    却在 models 根下的 thulac_models/。修复前只查 ``model_dir/thulac_models``，
+    导致工程自带副本永远是死路径。本测试纯路径逻辑、无需 thulac 安装、离线可跑。
+    """
+    print("\n=== 78. thulac 本地模型包路径解析（ISSUE-2026-11-14-01）===")
+    from redact import ner
+
+    proj_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proj_models = os.path.join(proj_root, "models")
+    onnx_sub = ner._resolve_model_dir(proj_models) if os.path.isdir(proj_models) else ""
+
+    # 1) 给定已解析的 ONNX 子目录，必须向上回退到 models 根命中 thulac_models
+    if onnx_sub and os.path.isdir(onnx_sub):
+        got = ner.ThulacNER._resolve_thulac_path(onnx_sub)
+        expect = os.path.join(proj_models, "thulac_models")
+        check("ONNX 子目录可向上命中 thulac_models（死路径修复）",
+              got == expect and os.path.isdir(got), f"got={got}")
+    else:
+        print("  [INFO] 本机工程根无 ONNX 模型目录，跳过回退层断言")
+
+    # 2) 给定 models 根本身，应直接命中 thulac_models（兼容旧约定）
+    if os.path.isdir(proj_models):
+        got2 = ner.ThulacNER._resolve_thulac_path(proj_models)
+        check("models 根直接命中 thulac_models",
+              got2 == os.path.join(proj_models, "thulac_models"), f"got={got2}")
+
+    # 3) None 与不存在目录必须返回 None（退回 bundled，不误用不存在路径）
+    check("model_dir=None 返回 None", ner.ThulacNER._resolve_thulac_path(None) is None)
+    check("不存在目录返回 None",
+          ner.ThulacNER._resolve_thulac_path(os.path.join(proj_root, "no_such_models"))
+          is None)
+
+
 def test_adaptive_ner_tier():
     """r88：自适应 NER 分档 —— auto 必须**真按机器性能**选组合。
 
@@ -10280,6 +10316,7 @@ def main() -> int:
     test_id_card_suspect()
     test_ocr_degraded_notice()
     test_ner_model_dir_resolution()
+    test_r231_thulac_override_path()
     test_adaptive_ner_tier()
     test_ofd_support()
     test_ofd_image()
