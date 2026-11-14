@@ -27,6 +27,23 @@ MAGIC = "REDACT-MAP-1"
 SALT = b"redaction-tool-mapping-v1"
 
 
+def _stable_seq(entity_type: str, plain: str) -> int:
+    """r198：把假名派生用的 seq 从「进程本地发现顺序计数器」改为「按实体确定性派生」。
+
+    原 seq = len(self.order)+1 是进程本地的实体发现顺序计数器：同一实体在
+    不同子进程 / 分片 / 批处理顺序下被不同时间登记 → 拿到的 seq 不同 → 生成的
+    假名不同。后果：① 大批量跨分片时同一真实人会脱成两个不同假名（批内匿名化
+    一致性被破坏）；② 同批重跑顺序不同结果不可复现；③ 违反 r174「分片不改
+    脱敏结果」的字节级承诺。现改为 sha256(entity_type\\x00plain) 取头 4 字节
+    模 (2^31-2) 再 +1，同一实体（归一化等价串同值）必得同一 seq → 同一假名，
+    与进程 / 分片 / 顺序无关；同时因哈希空间大，不同实体撞同一 seq→同一假名
+    的概率较原顺序计数器更低。
+    """
+    digest = hashlib.sha256(
+        f"{entity_type}\x00{plain}".encode("utf-8")).digest()
+    return (int.from_bytes(digest[:4], "big") % 2147483646) + 1
+
+
 @lru_cache(maxsize=4096)
 def _loose_pattern_cached(value: str) -> "re.Pattern[str]":
     """``build_loose_pattern`` 的纯函数缓存（r153 速度轮）。
@@ -124,7 +141,12 @@ class MappingStore:
         if key in self.entries:
             return self.entries[key]
         plain = "".join(ch for ch in original if not ch.isspace())
-        value = factory(entity_type, plain, len(self.order) + 1)
+        # r198：seq 改为「按实体确定性派生」（见 _stable_seq），取代原
+        # len(self.order)+1 的进程本地发现顺序计数器。同一实体（含归一化等价
+        # 的 "张  伟"=="张伟"）在任何进程 / 分片 / 批处理顺序下必得同一 seq →
+        # 同一假名，修复「大批量跨分片同一真实人被打成两个不同假名」的批内
+        # 匿名化一致性缺陷，并恢复 r174「分片不改脱敏结果」的字节级承诺。
+        value = factory(entity_type, plain, _stable_seq(key[0], key[1]))
         self.entries[key] = value
         self.order.append(key)
         return value
