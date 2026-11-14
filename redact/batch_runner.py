@@ -54,6 +54,8 @@ WATCHDOG_STALL = 600          # 目录子进程多久无新进度行视为挂死
 FILE_TIMEOUT = 300            # 逐文件硬超时（秒）
 MAX_FILE_ATTEMPTS = 2         # 单个文件最大尝试次数（含一次 --no-ocr 重试）
 CHUNK_DIR_AUTO = 200          # 文件总数 ≥ 此值且含目录输入时自动启用分片
+CHUNK_SIZE_AUTO_MB = 1024      # 总字节 ≥ 此值（MB）也自动启用分片（尺寸维度，r197）
+MB = 1024 * 1024               # r197：MB 换算字节
 PROGRESS_PREFIX = "  进度 "   # 来自 cli._run_redact 的 progress 回调
 
 SKIP_NAMES = {"脱敏报告.txt", "脱敏映射表.map"}
@@ -147,29 +149,47 @@ def _read_child_report(path: Path) -> Dict[str, object]:
 
 
 def should_shard(inputs: Sequence[str],
-                 threshold: int = CHUNK_DIR_AUTO) -> bool:
-    """r173/r178/r196：任一目录输入含 ≥ threshold 个文件即自动启用分片。
+                 threshold: int = CHUNK_DIR_AUTO,
+                 size_mb: float = CHUNK_SIZE_AUTO_MB) -> bool:
+    """r173/r178/r196/r197：自动分片总开关（数量维度「或」尺寸维度）。
 
-    单源（GUI 与 CLI 共用），直击 r171 根因：长生命周期进程内处理大批量 →
-    native 内存累积只增不减；分片把处理拆到短生命周期子进程，进程退出即归还。
-    threshold 默认落 CHUNK_DIR_AUTO（安全兜底常量）；实际值来自 RedactConfig
-    .batch_shard_threshold（默认 100，r196 起可配置，原硬常量 200）。
+    满足以下任一即启用短生命周期子进程分片（直击 r171 长驻进程 native
+    内存累积根因）：
+      - 文件总数 ≥ threshold（数量维度，r196 起可配置，默认 100）；
+      - 总字节 ≥ size_mb（尺寸维度，r197 新增，默认 1024MB）。
+    尺寸维度专治「少数巨型扫描件按数量不触发分片、却留在父进程内累积内存」
+    的退化（例：3 个 500MB PDF = 1.5GB OCR 负载，文件数仅 3 < 100）。
+    threshold / size_mb 实际来自 RedactConfig（batch_shard_threshold /
+    batch_shard_size_mb）。
     """
     total = 0
+    total_bytes = 0
+    limit_bytes = int(size_mb * MB) if size_mb and size_mb > 0 else 0
     for raw in inputs:
         p = Path(raw)
-        if not p.is_dir():
+        if p.is_dir():
+            try:
+                for _root, _dirs, files in os.walk(p):
+                    for f in files:
+                        total += 1
+                        try:
+                            total_bytes += os.path.getsize(os.path.join(_root, f))
+                        except OSError:
+                            pass
+                        if total >= threshold or (
+                                limit_bytes and total_bytes >= limit_bytes):
+                            return True
+            except OSError:
+                continue
+        elif p.is_file():
             total += 1
-            if total >= threshold:
+            try:
+                total_bytes += os.path.getsize(p)
+            except OSError:
+                pass
+            if total >= threshold or (
+                    limit_bytes and total_bytes >= limit_bytes):
                 return True
-            continue
-        try:
-            for _root, _dirs, files in os.walk(p):
-                total += len(files)
-                if total >= threshold:
-                    return True
-        except OSError:
-            continue
     return False
 
 
@@ -369,23 +389,109 @@ def unify_move(src: Path) -> None:
     shutil.move(str(out), str(dest))
 
 
-def _enumerate_chunks(inputs: Sequence[str], recursive: bool) -> List[List[str]]:
-    """把输入切分为分片：目录输入各成一目录分片；文件输入按父目录聚合。
+def _walk_dir_files(d: Path, recursive: bool) -> Tuple[List[Path], List[int]]:
+    """递归枚举目录内文件并取其字节大小（r197）。
 
-    返回分片列表，每片是「目录路径」或「文件路径列表」的字符串列表。
+    返回 (路径列表, 对应字节大小列表)，OSError 跳过；字节取不到记 0。
+    """
+    paths: List[Path] = []
+    sizes: List[int] = []
+    try:
+        gen = d.rglob("*") if recursive else (
+            x for x in d.iterdir() if x.is_file())
+        for f in gen:
+            if f.is_file():
+                paths.append(f)
+                try:
+                    sizes.append(f.stat().st_size)
+                except OSError:
+                    sizes.append(0)
+    except OSError:
+        pass
+    return paths, sizes
+
+
+def _split_by_budget(paths: Sequence[Path], sizes: Sequence[int],
+                    max_files: int, max_bytes: int) -> List[List[str]]:
+    """r197：按「文件数预算 + 字节预算」把 (路径, 字节) 序列打包成分片。
+
+    任一分片不超过 max_files 个文件且不超过 max_bytes 字节；单文件本身超
+    max_bytes 时独占一片（避免死循环）。返回分片列表（字符串路径）。
+    """
+    chunks: List[List[str]] = []
+    cur: List[str] = []
+    cur_n = 0
+    cur_b = 0
+    for p, sz in zip(paths, sizes):
+        # 当前片非空且再加本文件会超任一预算 → 先 flush，本文件另起一片。
+        if cur and (cur_n + 1 > max_files or cur_b + sz > max_bytes):
+            chunks.append(cur)
+            cur, cur_n, cur_b = [], 0, 0
+        cur.append(str(p))
+        cur_n += 1
+        cur_b += sz
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _enumerate_chunks(inputs: Sequence[str], recursive: bool,
+                     max_files: int = 10**9,
+                     max_bytes: int = 10**12) -> List[List[str]]:
+    """把输入切分为分片（r173/r178/r197）。
+
+    - 目录输入：递归枚举文件。若总数与总字节都在预算内 → 整目录作为一片
+      （文件夹模式，模型只加载一次）；否则按预算切分为多片文件列表
+      （文件模式，每片内存有界、失败隔离；修 r196 暴露的「单巨型目录 =
+      1 个长驻子进程」问题）。
+    - 文件输入：按父目录聚合；每组若超预算再切分。
+    返回分片列表，每片是「目录路径」或「文件路径列表」。
     """
     dir_chunks: List[List[str]] = []
-    file_by_parent: Dict[str, List[Path]] = {}
+    file_paths: List[Path] = []
+    file_sizes: List[int] = []
+
     for raw in inputs:
         p = Path(raw)
         if p.is_dir():
-            dir_chunks.append([str(p)])
+            paths, sizes = _walk_dir_files(p, recursive)
+            if not paths:
+                continue
+            total_n = len(paths)
+            total_b = sum(sizes)
+            if total_n <= max_files and total_b <= max_bytes:
+                dir_chunks.append([str(p)])          # 文件夹模式整目录一片
+            else:
+                dir_chunks.extend(                    # 超预算：文件模式多片
+                    _split_by_budget(paths, sizes, max_files, max_bytes))
         elif p.is_file():
-            file_by_parent.setdefault(str(p.parent), []).append(p)
+            file_paths.append(p)
+            try:
+                file_sizes.append(p.stat().st_size)
+            except OSError:
+                file_sizes.append(0)
         # 不存在的路径由子进程自行报错，这里跳过以免编排器提前失败。
-    file_chunks: List[List[str]] = [
-        [str(f) for f in files] for files in file_by_parent.values()
-    ]
+
+    # 文件输入按父目录聚合后再按预算切分（与目录输入同口径）。
+    by_parent: Dict[str, List[Path]] = {}
+    by_parent_size: Dict[str, List[int]] = {}
+    for p, sz in zip(file_paths, file_sizes):
+        key = str(p.parent)
+        by_parent.setdefault(key, []).append(p)
+        by_parent_size.setdefault(key, []).append(sz)
+
+    file_chunks: List[List[str]] = []
+    for key in by_parent:
+        paths = by_parent[key]
+        sizes = by_parent_size[key]
+        total_n = len(paths)
+        total_b = sum(sizes)
+        if total_n <= max_files and total_b <= max_bytes:
+            file_chunks.append([str(x) for x in paths])
+        else:
+            file_chunks.extend(
+                _split_by_budget(paths, sizes, max_files, max_bytes))
+
     return dir_chunks + file_chunks
 
 
@@ -457,6 +563,9 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
             由子进程按文件夹模式处理）。
         workers: 并发目录分片数（默认 1，保守；r171 实测 3 路文件级并发 + native
             累积是根因之一，故目录级并发默认 1，避免多子进程同时吃内存）。
+        max_files / max_bytes: r197 单分片预算（来自 RedactConfig.batch_shard_
+            threshold / batch_shard_size_mb）。超预算的目录/文件组被切分为多片
+            （文件模式），每片内存有界、失败隔离。
         cfg_json_dir: 配置 JSON 与状态文件落盘目录（默认临时目录）。
         override_exe: GUI 分片专用，强制子进程走同目录 console 兄弟 exe。
 
@@ -470,7 +579,26 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
         else:
             print(msg, flush=True)
 
-    chunks = _enumerate_chunks(inputs, recursive)
+    # r197：单分片预算（文件数 + 字节），来自 RedactConfig；超预算的目录/
+    # 文件组被切分为多片文件模式分片，内存有界、失败隔离。
+    max_files = int(getattr(cfg, "batch_shard_threshold", CHUNK_DIR_AUTO)
+                    or CHUNK_DIR_AUTO)
+    size_mb = getattr(cfg, "batch_shard_size_mb", CHUNK_SIZE_AUTO_MB)
+    max_bytes = int((size_mb or CHUNK_SIZE_AUTO_MB) * MB)
+
+    # r197：为「会被切分为文件模式的巨型目录」预建 <dir>_脱敏 输出根，确保
+    # 文件模式子进程产生的兄弟产物经 unify_move 能归位到规范的文件夹树
+    # （_canonical_dir_output 要求根已存在）。普通小目录保持文件夹模式，预建
+    # 根对其无害（exist_ok）；纯文件输入无目录根，不受影响。
+    for raw in inputs:
+        p = Path(raw)
+        if p.is_dir():
+            try:
+                _dir_mode_root(p).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+
+    chunks = _enumerate_chunks(inputs, recursive, max_files, max_bytes)
     if not chunks:
         _log("[SHARD] 无有效输入，跳过")
         return {"done": 0, "hold": 0, "skipped": 0, "chunks": 0}
