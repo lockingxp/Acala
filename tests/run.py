@@ -10150,6 +10150,108 @@ def test_r222_audit_ledger() -> None:
         check("r222 台账不存在 rc=1", rc == 1, f"rc={rc}")
 
 
+def test_r226_evidence_bundle() -> None:
+    """r226：合规审计证据导出包——聚合台账 + 派生记录 + manifest，零原文。"""
+    import contextlib
+    import io
+    import json as _json
+    import types
+
+    from redact.evidence import build_bundle, main as evidence_main
+    from redact.ledger import append_record, build_record, verify
+
+    print("\n=== 81. 合规审计证据导出包（r226）===")
+    with tempfile.TemporaryDirectory(prefix="r226ev_") as td:
+        inp = os.path.join(td, "输入")
+        os.makedirs(inp)
+        src = os.path.join(inp, "卷宗.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("张三瞿_原文DBG周 在 某机构DBG\n")
+        out = os.path.join(td, "out", "卷宗_脱敏.txt")
+        os.makedirs(os.path.dirname(out))
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("某甲 在 某机构\n")
+        mapp = os.path.join(td, "out", "脱敏映射表.map")
+        with open(mapp, "w", encoding="utf-8") as fh:
+            fh.write("# 映射表\n")
+
+        rep = types.SimpleNamespace(
+            results=[types.SimpleNamespace(output=out)],
+            mapping_files=[mapp],
+            detected={"PERSON": ["瞿_原文DBG周", "李四_原文DBG周"],
+                      "ORG": ["某机构DBG"], "ADDRESS": ["某路DBG号"]},
+            review={}, suspect={},
+            replaced_total=4, ok_count=1,
+            audit_pass=1, audit_residual=0, audit_suspect=0, audit_errors=0,
+        )
+        cfg = RedactConfig()
+        ledger = os.path.join(td, "audit", "台账.jsonl")
+        for i in range(2):
+            rec = build_record(rep, cfg, [inp], "1.0.116-20261114")
+            rec["replaced_total"] = 4 + i
+            append_record(ledger, rec)
+
+        # 1) 台账先过链式校验
+        res = verify(ledger)
+        check("r226 前置台账链式校验通过", res["ok"] and res["records"] == 2, str(res))
+
+        # 2) 组装证据包
+        bundle = os.path.join(td, "证据包")
+        ok, info = build_bundle(ledger, bundle)
+        check("r226 证据包组装成功", ok, "\n".join(info[:3]))
+        check("r226 产物文件齐全",
+              all(os.path.isfile(os.path.join(bundle, f)) for f in (
+                  "ledger.jsonl", "processing_activity_record.json",
+                  "manifest.json", "bundle.sha256.txt")), "")
+
+        # 3) manifest 证据项含操作日志 + 处理活动记录，且包级 sha256 非空
+        mf = _json.loads(
+            open(os.path.join(bundle, "manifest.json"), encoding="utf-8").read())
+        types_present = {it["type"] for it in mf["evidence_items"]}
+        check("r226 manifest 含操作日志与处理活动记录",
+              {"操作日志", "处理活动记录"} <= types_present, str(types_present))
+        check("r226 包级 sha256 非空", bool(mf.get("bundle_sha256")), "")
+        check("r226 台账链式完整标记为真",
+              mf["ledger_chain"]["intact"] and mf["ledger_chain"]["records"] == 2,
+              str(mf["ledger_chain"]))
+
+        # 4) 派生处理活动记录聚合正确（类型/数量）
+        rec_j = _json.loads(open(
+            os.path.join(bundle, "processing_activity_record.json"),
+            encoding="utf-8").read())
+        check("r226 聚合分类型计数正确",
+              rec_j["detected_by_type_total"] == {
+                  "PERSON": 4, "ORG": 2, "ADDRESS": 2},
+              str(rec_j["detected_by_type_total"]))
+        check("r226 聚合总替换数正确", rec_j["replaced_total"] == 9,
+              str(rec_j["replaced_total"]))
+        check("r226 运行次数正确", rec_j["run_count"] == 2,
+              str(rec_j["run_count"]))
+
+        # 5) 零原文：整个证据包文本不得含任何原文或假名串
+        blob = ""
+        for f in ("ledger.jsonl", "processing_activity_record.json",
+                  "manifest.json", "bundle.sha256.txt"):
+            blob += open(os.path.join(bundle, f), encoding="utf-8").read()
+        leak = [s for s in ("瞿_原文DBG周", "李四_原文DBG周", "某机构DBG",
+                            "某路DBG号", "张三") if s in blob]
+        check("r226 证据包零原文零假名", not leak, f"leak={leak}")
+
+        # 6) CLI：evidence bundle rc=0；缺失台账 rc=1
+        def _run_ev(*argv):
+            o, e = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+                rc = evidence_main(list(argv))
+            return rc, o.getvalue(), e.getvalue()
+
+        rc, out, _e = _run_ev("bundle", "-m", ledger, "-o", bundle)
+        check("r226 evidence bundle rc=0", rc == 0, f"rc={rc} {out[:120]}")
+        rc, _o2, _e2 = _run_ev("bundle", "-m",
+                               os.path.join(td, "nope.jsonl"), "-o",
+                               os.path.join(td, "坏包"))
+        check("r226 缺失台账 rc=1", rc == 1, f"rc={rc}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -10257,6 +10359,7 @@ def main() -> int:
     test_r213_strip_dangerous_annotations()
     test_r218_map_stats()
     test_r222_audit_ledger()
+    test_r226_evidence_bundle()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
