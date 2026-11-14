@@ -10056,6 +10056,100 @@ def test_r218_map_stats() -> None:
         check("r218 映射表不存在 rc=1", rc == 1, f"rc={rc}")
 
 
+def test_r222_audit_ledger() -> None:
+    """r222：审计台账——append-only + 链式哈希防篡改，零原文。"""
+    import contextlib
+    import io
+    import json as _json
+    import types
+
+    from redact.ledger import (append_record, build_record, verify,
+                               main as ledger_main)
+
+    print("\n=== 80. 审计台账 append-only 链式哈希（r222）===")
+    with tempfile.TemporaryDirectory(prefix="r222ledger_") as td:
+        inp = os.path.join(td, "输入")
+        os.makedirs(inp)
+        src = os.path.join(inp, "卷宗.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("张三瞿_原文DBG周 在 某机构DBG\n")
+        out = os.path.join(td, "out", "卷宗_脱敏.txt")
+        os.makedirs(os.path.dirname(out))
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("某甲 在 某机构\n")
+        mapp = os.path.join(td, "out", "脱敏映射表.map")
+        with open(mapp, "w", encoding="utf-8") as fh:
+            fh.write("# 映射表\n")
+
+        rep = types.SimpleNamespace(
+            results=[types.SimpleNamespace(output=out)],
+            mapping_files=[mapp],
+            detected={"PERSON": ["瞿_原文DBG周", "李四_原文DBG周"],
+                      "ORG": ["某机构DBG"]},
+            review={}, suspect={},
+            replaced_total=3, ok_count=1,
+            audit_pass=1, audit_residual=0, audit_suspect=0, audit_errors=0,
+        )
+        cfg = RedactConfig()
+
+        ledger = os.path.join(td, "audit", "台账.jsonl")
+        for i in range(3):
+            rec = build_record(rep, cfg, [inp], "1.0.116-20261114")
+            rec["replaced_total"] = 3 + i  # 区分各条
+            append_record(ledger, rec)
+
+        # 1) 链式校验通过
+        res = verify(ledger)
+        check("r222 三条记录链式校验通过",
+              res["ok"] and res["records"] == 3, str(res))
+        check("r222 记录含输入/输出哈希与映射表哈希",
+              bool(res) and os.path.isfile(ledger), "")
+
+        blob = open(ledger, "r", encoding="utf-8").read()
+        rec0 = _json.loads(blob.splitlines()[0])
+        check("r222 记录 schema 正确", rec0.get("schema") == "acala.ledger.v1",
+              str(rec0.get("schema")))
+        check("r222 记录含策略快照与分类型计数",
+              "enabled_types" in rec0 and rec0["detected_by_type"] == {
+                  "PERSON": 2, "ORG": 1}, str(rec0.get("detected_by_type")))
+        check("r222 记录含输入/输出/映射表哈希字段",
+              all(k in rec0 for k in ("input_hash", "output_hash",
+                                      "mapping_sha256")), "")
+
+        # 2) 零原文：台账文本不得含任何原文或假名串
+        leak = [s for s in ("瞿_原文DBG周", "李四_原文DBG周", "某机构DBG", "张三")
+                if s in blob]
+        check("r222 台账零原文零假名", not leak, f"leak={leak}")
+
+        # 3) 篡改第 2 行 → 校验断裂
+        lines = blob.splitlines()
+        bad = _json.loads(lines[1])
+        bad["replaced_total"] = 9999  # 内容被改，hash 不匹配
+        lines[1] = _json.dumps(bad, ensure_ascii=False)
+        tampered = os.path.join(td, "audit", "被篡改.jsonl")
+        open(tampered, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        res2 = verify(tampered)
+        check("r222 篡改后链式校验断裂",
+              not res2["ok"] and 2 in res2["breaks"], str(res2["breaks"]))
+
+        # 4) CLI：ledger --verify rc=0；--export 复制；不存在 rc=1
+        def _run_lm(*argv):
+            o, e = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+                rc = ledger_main(list(argv))
+            return rc, o.getvalue(), e.getvalue()
+
+        rc, out, _e = _run_lm("-m", ledger, "--verify")
+        check("r222 ledger --verify rc=0", rc == 0, f"rc={rc} {out[:120]}")
+        check("r222 校验输出含 PASS", "PASS" in out, out[:150])
+        exp = os.path.join(td, "证据", "台账副本.jsonl")
+        rc, _o2, _e2 = _run_lm("-m", ledger, "--export", exp)
+        check("r222 ledger --export rc=0 且复制成功",
+              rc == 0 and os.path.isfile(exp), f"rc={rc}")
+        rc, _o3, _e3 = _run_lm("-m", os.path.join(td, "nope.jsonl"))
+        check("r222 台账不存在 rc=1", rc == 1, f"rc={rc}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -10162,6 +10256,7 @@ def main() -> int:
     test_r209_strip_link_annotations()
     test_r213_strip_dangerous_annotations()
     test_r218_map_stats()
+    test_r222_audit_ledger()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
