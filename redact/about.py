@@ -800,6 +800,18 @@ WHATSNEW_DOC = r"""
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
 
+## v1.0.114-20261114（r215）
+
+- 命令行帮助中文化（补做 r202 中文硬约束）：`redact/cli.py` 的 `build_parser` 改用 `ChineseArgumentParser`（覆盖 `format_usage`/`format_help`，把 argparse 运行时生成的 `usage:`/`options:`/`positional arguments:`/`show this help message and exit` 等价翻为中文），主解析器与全部子命令统一走中文框架文本；`tests/zh_guard.py` 硬性门禁现 0 违规。纯文本渲染改动，解析逻辑零变化，默认链路 e2e digest 不变。
+
+## v1.0.113-20261114（r213）
+
+- PDF 危险注释剥离升级（J3 安全加固深化）：r209 仅剥 Link 注释，经 r212 系统审计发现文本型注释（FreeText/Text/Stamp/Comment，凡 `/Contents` 非空即含 PII 文字）与 FileAttachment 注释（内嵌文件可能含 PII 字节）同样随 `add_page` 残留泄漏。`_strip_dangerous_annotations` 现一并剥离 Link/FileAttachment（一律）与文本型非空注释，且删除 FileAttachment 后内嵌文件随之脱钩；`restore_pdf` 仍保留原始结构（不剥离）。`residual_scan` 新增 `file_attachment_count` 独立计数并纳入 `has_residual` 判定，防御纵深。默认链路 e2e digest 因真实案卷无此类注释而逐字节不变。配套回归测试 `test_r213_strip_dangerous_annotations` 全过。
+
+## v1.0.112-20261114（r209）
+
+- PDF 超链接(Link)注释剥离（J3 安全加固）：脱敏重写产物现强制移除页面超链接注释，防止 URI 中 PII（如 `http://…/张三/…`）经注释字典泄漏——此前全量重写会天然剥离元数据/书签大纲/嵌入文件，却漏掉随 `add_page` 携带的 Link 注释；`residual_scan` 同步新增 Link 注释检测作为防御纵深。默认链路 e2e digest 因真实案卷无超链接而逐字节不变。配套回归测试 `test_r209_strip_link_annotations` 全过。
+
 ## v1.0.111-20261114（r201）
 
 - `_stable_seq` 碰撞加固：假名派生 seq 由「sha256 头 4 字节模 2^31-2（≈2^31 空间）」扩为「头 8 字节模 2^63-1（≈2^63 空间）」。r200 搜索轮实证原方案在单案件文件夹累积 ≥5.5 万同类型不同实体时约 50% 概率撞同一 seq→同一假名，且分片文件模式跨子进程时 `_used` 重试兜底不生效、表现为不同真实人共用同一假名的错误合并；8 字节方案 20 万+ 实测 0 碰撞。纯算术派生、无随机源，不破坏 r198 跨进程确定性；默认链路 e2e digest 因 seq 值变化刷新（属刻意合理变更，已复现稳定）。
