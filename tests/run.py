@@ -4962,7 +4962,12 @@ def test_r119_birthday_link() -> None:
     sp = e2.find(FoldedText("会议于2026年05月12日召开。"), MappingStore())
     val = [s.replacement for s in sp if s.type == "DATE"]
     gen = PseudonymGenerator.__new__(PseudonymGenerator)
-    expect = gen._date("2026年05月12日", 1)
+    # r198：seq 改为「按实体确定性派生」(_stable_seq)，不再是进程本地计数 1；
+    # 期望值须用引擎实际派生的 seq 计算，才能与引擎输出逐位一致（测试不变式：
+    # 无证日期的产物恒等于 _date(text, 引擎派生 seq)，与分片/顺序无关）。
+    from redact.mapping import _stable_seq
+    seq = _stable_seq("DATE", normalize_for_key("2026年05月12日"))
+    expect = gen._date("2026年05月12日", seq)
     check("无证日期与 _date 公式逐位一致", val == [expect], f"got={val} expect={expect}")
     check("无证日期不联动日历合法",
           len(val) == 1 and val[0] == expect, val)
@@ -8698,6 +8703,95 @@ def test_r174_shard_byte_equality() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_r197_shard_split_equality() -> None:
+    """第 75 节（r197 大功能轮 → r198 速度轮）：巨型目录被按预算切分为多片文件
+    模式子进程后，产物与进程内文件夹模式逐字节一致。
+
+    r197 把「单目录=整片文件夹模式」改为「超预算则沿 os.walk 切多片文件模式」，
+    修掉「巨型目录=1 个长驻子进程」内存风险。本断言实证这一新路径的正确性：
+    低 batch_shard_threshold 强制把 7 文件目录切成 4 片（2+2+2+1），其汇总产物
+    与进程内（7<100 不触发分片，文件夹模式）逐文件 sha256 完全一致、且 PII 已脱敏。
+    用 --no-ocr --ner off 关闭模型，纯正则脱敏，秒级、零模型依赖。
+    """
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    py = root / ".venv" / "Scripts" / "python.exe"
+    if not py.exists():
+        py = _P(sys.executable)
+    cli = ["-m", "redact.cli", "redact"]
+
+    samples = {
+        "a.txt": "联系人 张三 电话 13812345678 身份证 110101199001011234 "
+                 "住址 北京市海淀区中关村大街1号\n",
+        "b.txt": "李四 手机 13987654321 住址 上海市浦东新区世纪大道100号\n",
+        "c.txt": "王五 电话 13700137000 身份证 310101198502023456\n",
+        "d.txt": "赵六 邮箱 zhaoliu@example.com 电话 13522223333\n",
+        "e.txt": "孙七 身份证 440101199003034567 住址 广州市天河区天河路200号\n",
+        "f.txt": "周八 手机 13644445555 住址 深圳市南山区科技园南路9号\n",
+        "g.txt": "吴九 电话 18866667777 身份证 500101198804045678\n",
+    }
+    SKIP = {"脱敏报告.txt", "脱敏映射表.map"}
+    work = _P(tempfile.mkdtemp(prefix="r197split_"))
+    try:
+        srcA = work / "srcA" / "case"; srcA.mkdir(parents=True)
+        srcB = work / "srcB" / "case"; srcB.mkdir(parents=True)
+        for name, content in samples.items():
+            (srcA / name).write_text(content, encoding="utf-8")
+            (srcB / name).write_text(content, encoding="utf-8")
+
+        def run_redact(src: _P, shard_threshold: int) -> int:
+            cmd = [str(py), *cli, "-i", str(src), "--no-ocr", "--ner", "off"]
+            if shard_threshold > 0:
+                # 低阈值强制分片并触发预算切分（7 文件 / 阈值 2 → 4 片）
+                cmd += ["--batch-shard", "--batch-shard-threshold",
+                        str(shard_threshold)]
+            env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1")
+            r = subprocess.run(cmd, cwd=str(work), env=env,
+                               capture_output=True, text=True, timeout=300)
+            return r.returncode
+
+        rcA = run_redact(srcA, 2)     # 分片 + 预算切分（split 路径）
+        rcB = run_redact(srcB, 0)     # 进程内文件夹模式（不分片）
+        check("r197 split：分片子进程返回码 0", rcA == 0, str(rcA))
+        check("r197 split：原进程内返回码 0", rcB == 0, str(rcB))
+
+        outA = srcA.parent / "case_脱敏"
+        outB = srcB.parent / "case_脱敏"
+        check("r197 split：分片产出 *_脱敏 目录", outA.is_dir())
+        check("r197 split：原进程内产出 *_脱敏 目录", outB.is_dir())
+
+        filesA = sorted(p.name for p in outA.iterdir() if p.is_file()
+                        and p.name not in SKIP)
+        filesB = sorted(p.name for p in outB.iterdir() if p.is_file()
+                        and p.name not in SKIP)
+        check("r197 split：内容文件集一致", filesA == filesB, f"{filesA} vs {filesB}")
+        check("r197 split：7 个文件全部产出", len(filesA) == 7, str(len(filesA)))
+
+        def digest(p: _P) -> str:
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+
+        all_eq = True
+        for name in filesA:
+            da, db = digest(outA / name), digest(outB / name)
+            if da != db:
+                all_eq = False
+                check(f"r197 split 逐字节一致 {name}", False, f"{da[:8]} vs {db[:8]}")
+        check("r197 split：全内容文件逐字节一致（split 不改脱敏结果）", all_eq)
+
+        raw_phone = "13812345678"
+        leaked = any(raw_phone in (outA / n).read_text(encoding="utf-8",
+                      errors="ignore") for n in filesA)
+        check("r197 split：原手机号已脱敏（无残留）", not leaked)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def test_r176_folder_naming() -> None:
     """r176 文件夹嵌套输出命名：内部镜像树的每个目录段与文件段都加 _脱敏 后缀。
 
@@ -9465,6 +9559,7 @@ def main() -> int:
     test_r171_reliability()
     test_r173_sharded_batch()
     test_r174_shard_byte_equality()
+    test_r197_shard_split_equality()
     test_r176_folder_naming()
     test_pptx()
     test_gif_multipage()
