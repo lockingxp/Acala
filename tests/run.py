@@ -8792,6 +8792,122 @@ def test_r197_shard_split_equality() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_r199_shard_crossproc() -> None:
+    """第 76 节（r199）：分片子进程两个行为基线（用户点题实证固化）。
+
+    ① **同文件夹跨子进程假名一致性**：同一文件夹 6 个内容完全相同的文件，
+      以低阈值强制切为文件模式后，**每个文件独占一个子进程**（6 个独立进程，
+      各自独立 MappingStore）。若跨子进程假名不一致，6 个产物必然不同 →
+      断言 6 个产物逐字节一致即直接守护 r198 `_stable_seq` 的跨进程确定性。
+    ② **单个分片子进程不跨文件夹**：monkeypatch `build_child_cmd` 记录每个
+      子进程实际收到的 `-i` 输入，断言每个子进程只收到恰好 1 个输入（目录
+      模式=1 个目录、文件模式=每文件 1 子进程），且顶层文件夹互不串。
+    驱动 batch_runner.run_sharded 真实跨进程；纯文本 + ner off，秒级、零模型。
+    """
+    import hashlib
+    import os
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+
+    from redact import batch_runner as _br
+    from redact.config import RedactConfig as _RC
+
+    print("\n=== 76. 分片子进程行为基线（r199：跨子进程假名一致 + 不跨文件夹）===")
+    root = _P(__file__).resolve().parents[1]
+    os.environ["PYTHONPATH"] = str(root)   # 子进程 -m redact.cli 需可导入
+
+    NAME, PHONE = "王志强", "13812345678"
+    SKIP = {"脱敏报告.txt", "脱敏映射表.map"}
+    content = f"经办人{NAME}负责本案，联系电话{PHONE}。\n"
+
+    work = _P(tempfile.mkdtemp(prefix="r199shard_"))
+    try:
+        caseA = work / "caseA"              # 6 同内容文件 → 超阈值 → 文件模式
+        topB = work / "topB"                # 2 文件 ≤ 阈值 → 文件夹模式
+        topC = work / "topC"                # 2 文件 ≤ 阈值 → 文件夹模式
+        big = work / "big"                  # 4 文件跨 2 子目录 → 文件模式
+        for d in (caseA, topB, topC):
+            d.mkdir()
+        (big / "sub1").mkdir(parents=True)
+        (big / "sub2").mkdir(parents=True)
+        for i in range(6):
+            (caseA / f"f{i+1}.txt").write_text(content, encoding="utf-8")
+        for d in (topB, topC):
+            for i in range(2):
+                (d / f"g{i+1}.txt").write_text(content, encoding="utf-8")
+        for i in range(2):
+            (big / "sub1" / f"x{i+1}.txt").write_text(content, encoding="utf-8")
+            (big / "sub2" / f"y{i+1}.txt").write_text(content, encoding="utf-8")
+
+        # 记录每个子进程实际收到的 -i 输入
+        recorded = []
+        _orig_bcc = _br.build_child_cmd
+
+        def _spy(cfg_json, inputs, extra=None, override_exe=None):
+            recorded.append(list(inputs))
+            return _orig_bcc(cfg_json, inputs, extra=extra,
+                             override_exe=override_exe)
+
+        _br.build_child_cmd = _spy
+        try:
+            cfg = _RC(use_ner="off", use_ocr=False, batch_shard_threshold=2)
+            _br.run_sharded([str(caseA), str(topB), str(topC), str(big)],
+                            cfg=cfg, recursive=True, workers=1,
+                            cfg_json_dir=work / "_cfg")
+        finally:
+            _br.build_child_cmd = _orig_bcc
+
+        # ---------- ② 单个子进程不跨文件夹 ----------
+        check("每个分片子进程只收到 1 个 -i 输入（一个目录或一个文件）",
+              bool(recorded) and all(len(x) == 1 for x in recorded),
+              f"输入数集合={sorted({len(x) for x in recorded})}")
+        tops = {"caseA", "topB", "topC", "big"}
+        cross = []
+        for x in recorded:
+            p = _P(x[0])
+            hit = ({p.name} if p.parent == work
+                   else {p.relative_to(work).parts[0]}) & tops
+            if not hit:
+                cross.append(str(p))
+        check("没有子进程跨「顶层文件夹」处理（caseA/topB/topC/big 各自独立）",
+              not cross, f"违规={cross}")
+        dir_subs = [x[0] for x in recorded if _P(x[0]).is_dir()]
+        caseA_files = sorted(x[0] for x in recorded
+                             if str(x[0]).startswith(str(caseA))
+                             and _P(x[0]).is_file())
+        big_files = sorted(x[0] for x in recorded
+                           if str(x[0]).startswith(str(big))
+                           and _P(x[0]).is_file())
+        check("文件夹模式：topB/topC 各由 1 个子进程处理整目录",
+              sorted(_P(d).name for d in dir_subs) == ["topB", "topC"],
+              f"目录模式子进程={sorted(_P(d).name for d in dir_subs)}")
+        check("caseA 超预算 → 6 文件各由独立子进程处理（每子进程 1 文件）",
+              len(caseA_files) == 6 and len(set(caseA_files)) == 6,
+              f"子进程数={len(caseA_files)}")
+        big_subdirs = {_P(f).relative_to(big).parts[0] for f in big_files}
+        check("big 超预算 → 4 文件各由独立子进程处理（覆盖 sub1+sub2）",
+              len(big_files) == 4 and big_subdirs == {"sub1", "sub2"},
+              f"big 子进程文件数={len(big_files)} 子目录={sorted(big_subdirs)}")
+
+        # ---------- ① 同文件夹跨子进程假名一致性 ----------
+        outA = caseA.parent / (caseA.name + "_脱敏")
+        outs = {p.name: p.read_text(encoding="utf-8")
+                for p in sorted(outA.rglob("*"))
+                if p.is_file() and p.name not in SKIP}
+        digests = {hashlib.sha256(t.encode("utf-8")).hexdigest()
+                   for t in outs.values()}
+        check("caseA 6 文件经 6 个不同子进程：产物逐字节一致（跨子进程假名一致）",
+              len(outs) == 6 and len(digests) == 1,
+              f"产物数={len(outs)} 唯一哈希数={len(digests)}（期望 1）")
+        any_out = next(iter(outs.values())) if outs else ""
+        check("产物中实体确已脱敏（原文姓名/电话零残留）",
+              NAME not in any_out and PHONE not in any_out
+              and any_out != content)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def test_r176_folder_naming() -> None:
     """r176 文件夹嵌套输出命名：内部镜像树的每个目录段与文件段都加 _脱敏 后缀。
 
@@ -9560,6 +9676,7 @@ def main() -> int:
     test_r173_sharded_batch()
     test_r174_shard_byte_equality()
     test_r197_shard_split_equality()
+    test_r199_shard_crossproc()
     test_r176_folder_naming()
     test_pptx()
     test_gif_multipage()
