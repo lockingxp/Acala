@@ -151,6 +151,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--json-report", default="",
                    help="r163：额外写出机器可读 JSON 报告到指定路径（默认关，"
                         "只含计数/状态/文件哈希，零原文零假名，不改动默认产物）")
+    r.add_argument("--audit-ledger", default="",
+                   help="r222：向指定 JSONL 台账追加一条本次处理记录（默认关，"
+                        "append-only + 链式哈希防篡改，只含时间/策略快照/计数/"
+                        "哈希，零原文零假名；不写入输出树，不改动默认产物）")
     from .presets import PRESETS as _PRESETS
     r.add_argument("--preset", default="", choices=tuple(_PRESETS),
                    help="r164：场景化隐名预设（默认不启用；casefile=案卷流转 / "
@@ -253,6 +257,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="映射表口令（若加密）")
     st.add_argument("--json", default="",
                     help="可选：把统计写成 JSON 文件（原子写）")
+
+    lg = sub.add_parser(
+        "ledger",
+        help="校验/导出脱敏处理审计台账（链式哈希，r222）")
+    lg.add_argument("-m", "--ledger", required=True,
+                    help="台账文件路径（.jsonl）")
+    lg.add_argument("--verify", action="store_true",
+                    help="校验链式哈希完整性（默认动作）")
+    lg.add_argument("--export", default="",
+                    help="把台账复制为只读证据副本到该路径（先校验后复制）")
     return p
 
 
@@ -376,6 +390,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         return _stats_main(argv[1:])
 
+    if args.cmd == "ledger":
+        # r222：台账校验/导出工具，与 stats 同构（只读，不进 pipeline.run）。
+        from .ledger import main as _ledger_main
+
+        return _ledger_main(argv[1:])
+
     parser.print_help()
     return 1
 
@@ -439,6 +459,16 @@ def _run_redact(args) -> int:
             except (OSError, ValueError) as exc:
                 print(f"机器可读报告写出失败：{type(exc).__name__}")
                 return 1
+        # r222：审计台账（默认关；失败仅提示，不阻断脱敏主流程）。
+        if getattr(args, "audit_ledger", ""):
+            from . import __version__
+            from .ledger import write_ledger_after_run
+            try:
+                write_ledger_after_run(
+                    args.audit_ledger, report, cfg, args.input, __version__)
+                print(f"审计台账已追加：{args.audit_ledger}")
+            except (OSError, ValueError) as exc:
+                print(f"[LEDGER] 台账写入失败：{type(exc).__name__}")
         return 0 if report.ok_count > 0 or not report.results else 1
 
     cfg = RedactConfig()
@@ -513,6 +543,9 @@ def _run_redact(args) -> int:
               f"工具跳过 {skipped}")
         print("（隔离文件见各 _batch_logs_* 目录，可二次处理；"
               "断点续跑：重跑同一命令自动跳过已完成项）")
+        if getattr(args, "audit_ledger", ""):
+            print("[LEDGER] 分片批处理模式暂不写审计台账（该路径无完整报告对象；"
+                  "台账面向单进程批处理，可用 --no-batch-shard 走进程内路径）")
         return 0 if done > 0 else 1
 
     def log(msg: str) -> None:
@@ -541,6 +574,16 @@ def _run_redact(args) -> int:
         except (OSError, ValueError) as exc:
             print(f"机器可读报告写出失败：{type(exc).__name__}")
             return 1
+    # r222：审计台账（默认关；失败仅提示，不阻断脱敏主流程）。
+    if getattr(args, "audit_ledger", ""):
+        from . import __version__
+        from .ledger import write_ledger_after_run
+        try:
+            write_ledger_after_run(
+                args.audit_ledger, report, cfg, args.input, __version__)
+            print(f"审计台账已追加：{args.audit_ledger}")
+        except (OSError, ValueError) as exc:
+            print(f"[LEDGER] 台账写入失败：{type(exc).__name__}")
     return 0 if report.ok_count > 0 or not report.results else 1
 
 
