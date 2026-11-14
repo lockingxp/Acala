@@ -6330,6 +6330,83 @@ def test_r128_pdfium_status() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r235_onnx_status() -> None:
+    """r235：ONNX / onnxruntime 生态 CVE 判定基线（只读、异常回退、关于页可见）。
+
+    覆盖：① ONNX_CVE_NOTES 注册表六条 CVE 结构正确；② 本机已装 onnxruntime
+    时状态可用且逐条判定不受影响；③ 未装时优雅回退不抛异常；④ 聚合接口
+    含 onnx 键；⑤ 关于页新增 onnxruntime 状态行；⑥ 判定措辞含威胁模型
+    关键词（离线 / 受信模型）且无联网、无写文件调用。
+    """
+    print("\n=== 79. ONNX 生态 CVE 判定基线（r235）===")
+    from pathlib import Path
+
+    from redact import about, dep_audit
+
+    ids = [n.cve_id for n in dep_audit.ONNX_CVE_NOTES]
+    check("① 注册表含六条已知 CVE",
+          len(dep_audit.ONNX_CVE_NOTES) == 6
+          and "CVE-2026-0994" in ids and "CVE-2026-44512" in ids
+          and "CVE-2026-14647" in ids and "CVE-2026-115922" in ids
+          and "CVE-2026-93753" in ids and "CVE-2026-102276" in ids
+          and all(n.trigger and n.product_verdict and n.severity
+                  for n in dep_audit.ONNX_CVE_NOTES))
+
+    s = dep_audit.read_onnx_status()
+    if s.available:
+        check("② 本机 onnxruntime 状态可用且逐条判定不受影响",
+              s.available and s.version and s.not_affected
+              and len(s.cve_status) == 6
+              and all(v for _, v in s.cve_status))
+    else:
+        check("② onnxruntime 未安装（无 ONNX 攻击面，判定成立）",
+              "未安装" in s.note)
+    if s.available:
+        check("② 判定措辞含威胁模型关键词",
+              "离线" in s.note and "受信模型" in s.note
+              and "CVE-2026-115922" in s.note)
+
+    # 未装 onnxruntime 的回退路径：让 importlib.metadata.version 抛异常
+    import builtins
+    _real_meta = builtins.__import__
+    import importlib.metadata as _meta
+
+    def _fake_version(name):
+        if name == "onnxruntime":
+            raise ModuleNotFoundError("No module named 'onnxruntime'")
+        return _meta.version(name)
+
+    _orig_version = _meta.version
+    _meta.version = _fake_version
+    try:
+        s2 = dep_audit.read_onnx_status()
+    finally:
+        _meta.version = _orig_version
+    check("③ onnxruntime 未安装时优雅回退不抛异常",
+          not s2.available and not s2.not_affected
+          and "未安装" in s2.note)
+
+    agg = dep_audit.read_dependency_status()
+    check("④ 聚合接口含 onnx 键",
+          "onnx" in agg and "pdfium" in agg and "pypdf" in agg)
+
+    txt = about.summary_text("1.0.119-20261115")
+    check("⑤ 关于页含 onnxruntime 状态行",
+          "onnxruntime" in txt and "1.0.119-20261115" in txt)
+    check("⑤ 状态行不携带任何案卷原文",
+          all(w not in txt for w in (
+              "迟荣海", "370102196301024517", "13805311234")))
+
+    src = Path(dep_audit.__file__).read_text(encoding="utf-8")
+    check("⑥ dep_audit 仍无联网关键词",
+          not any(k in src for k in (
+              "urlopen", "requests.", "http.client", "socket.",
+              "httpx", "urllib.request")))
+    check("⑥ dep_audit 仍无写文件调用",
+          ".write_text(" not in src and ".write_bytes(" not in src
+          and "os.replace" not in src)
+
+
 def test_r180_origin_provenance() -> None:
     """r180：version.json origin 来源校验（启发式 provenance 信号，不阻断主链路）。
 
@@ -10356,6 +10433,7 @@ def main() -> int:
     test_r124_image_ocr_sidecar()
     test_r125_split_ocr_sidecar()
     test_r128_pdfium_status()
+    test_r235_onnx_status()
     test_r180_origin_provenance()
     test_r184_golden_candidates()
     test_r131_review_enhance()

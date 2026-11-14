@@ -800,6 +800,10 @@ WHATSNEW_DOC = r"""
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
 
+## v1.0.119-20261115（r235）
+
+- 依赖安全自检加固（dep_audit）：新增 ONNX / onnxruntime 生态 CVE 判定基线。登记 CVE-2026-0994 / 44512 / 14647 / 115922（模型解析类）与 CVE-2026-93753 / 102276（onnxruntime 的 JS 打包路径依赖），按本产品威胁模型逐条判定**不受影响**（完全离线 + 只加载随包分发、哈希校验的自带受信模型，从不解析用户上传模型；涉事 JS 依赖不在 Python 发行线）。关于页「依赖安全自检」新增 onnxruntime 一行；判定重评估触发条件已固化（新增外部模型加载能力时须重审）。
+
 ## v1.0.118-20261115（r231）
 
 - 修复 thulac 中文 NER 本地模型包路径死路径（ISSUE-2026-11-14-01）：`ThulacNER` 此前只在 `model_dir/thulac_models` 查本地模型，而 `default_model_dir` 已解析到 ONNX 子目录（models/cluener_onnx），导致工程自带 `models/thulac_models` 副本永远不被命中（沦为约 487MB 死路径）。改为向上回退到 `models` 根命中，并抽出可单测的 `_resolve_thulac_path` 静态方法；新增 `test_r231_thulac_override_path` 离线断言（4/4 通过）。默认链路（thulac 默认关）产物 e2e digest 逐字节不变；纯路径解析修正，不改动任何脱敏逻辑、不新增配置字段。
@@ -959,8 +963,9 @@ def summary_text(version: str = "") -> str:
 
     r128：最后一行由 dep_audit 只读本机 ``version.json`` 生成，不联网、
     不写文件；读取失败也只显示「无法判断」，绝不让关于页打不开。
+    r235：追加 onnxruntime 一行（ONNX 生态 CVE 判定，同为只读、零联网）。
     """
-    from .dep_audit import read_pdfium_status
+    from .dep_audit import read_onnx_status, read_pdfium_status
 
     title = "不动脱敏"
     if version:
@@ -971,4 +976,5 @@ def summary_text(version: str = "") -> str:
         COPYRIGHT,
         "本工具完全离线运行，不联网、不回传任何数据。",
         read_pdfium_status().note,
+        read_onnx_status().note,
     ))
