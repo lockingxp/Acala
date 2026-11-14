@@ -451,13 +451,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if args.candidate_finalize:
             res = gc.run_finalize(args.candidates)
+            if not res.get("complete", True) or not res.get("written", True):
+                # r185 fail-closed：detector 失败时拒绝产出残缺 manual。
+                print(f"[FAIL] 检测后端有 {res.get('detector_failed', 0)} 篇失败，"
+                      f"已拒绝写 {res['manual']}（避免误导真实召回结论）。"
+                      f"请修复检测环境后重试 --candidate-finalize。")
+                return 1
             print(f"回展完成：keep 唯一值 {res['kept_unique']} 个 → "
                   f"全量 occurrence {res['expanded_occurrences']} 条 → {res['manual']}（零明文）")
             print("现在可直接运行：不动脱敏_CLI.exe eval --real <案卷根> 得真实召回")
             return 0
         res = gc.run_extract(args.candidates)
         print(f"候选抽取完成：扫描 {res['docs']} 篇 / 初筛 {res['candidates']} 处 / "
-              f"去重 {res['unique']} 唯一值 → {res['queue']}（零明文）")
+              f"去重 {res['unique']} 唯一值 → {res['queue']}（零明文）"
+              f" / 检测失败 {res.get('detector_failed', 0)} 篇")
+        if not res.get("complete", True):
+            print("[告警] 复核清单不完整（检测后端有失败篇），禁止据此下召回结论；"
+                  "请修复检测环境后重新 extract。")
         print("复核：eval --candidates <root> --candidate-peek <sha前缀> 查原文；"
               "决策写入 golden_decisions.jsonl；最后 --candidate-finalize 回展")
         return 0

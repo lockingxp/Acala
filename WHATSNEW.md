@@ -3,6 +3,12 @@
 > 每版只记「改了什么」，一行一条；背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减。
 
+## v1.0.104-20261114（r185）
+
+- 审计速度轮修真 bug：`golden_candidates.extract_candidates` 原 `except Exception: continue` **静默吞掉检测后端异常**（零记录零告警），若 NER 系统性失败会产出空/残缺候选清单却无任何信号，进而误导 `eval --real` 的真实召回结论——正对应项目历史教训「engine 曾吞 NER 后端 TypeError 而测试全绿」。改为可观测化：失败篇相对路径收集进 `failed_docs`，异常类型名进运行时 stderr（不落盘、不含原文/明细），单篇失败不中断整批的设计意图不变。
+- fail-closed 加固：`run_extract` 返回 `detector_failed`/`complete`；`run_finalize` 检测到失败篇时**拒绝写残缺 `golden_manual.jsonl`**（`written=False`），CLI 相应分支返回非 0 并提示修复检测环境后重试，杜绝基于不完整 occurrence 下召回结论。默认脱敏链路零变化（跨版 digest 硬断言相等）。
+- 配套新增 3 断言（共 14/14）：detector 异常被收集且其余篇仍出候选、`run_extract` 报 `complete=False`、`run_finalize` fail-closed 拒绝写 manual；neg_fuzz 双回检 PERSON 误报 0。
+
 ## v1.0.103-20261114（r184）
 
 - 解阻塞 #369 黄金集人工复核「链路第一环断裂」：新增 `redact/golden_candidates.py`，提供「真实案卷 → 引擎初筛候选 → 按 (类型,sha256) 去重 → 零明文复核清单 → 人工裁决 → 回展全量 occurrence → `golden_manual.jsonl`」闭环，`eval --real` 可直接消费得真实召回。全程完全离线、清单/决策/manual 三处**零原文落盘**（只记偏移+短指纹+等长掩码），peek 按偏移从只读案卷原位取原文、仅进 stdout 内存态。

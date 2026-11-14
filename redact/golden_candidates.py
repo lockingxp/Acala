@@ -115,11 +115,18 @@ def masked_display(etype: str, value: str) -> str:
 
 def extract_candidates(docs: Iterable[tuple[str, str]],
                        detector: Detector,
-                       types: tuple[str, ...] = CANDIDATE_TYPES) -> list[Candidate]:
+                       types: tuple[str, ...] = CANDIDATE_TYPES,
+                       failed_docs: Optional[list[str]] = None) -> list[Candidate]:
     """从 (相对路径, 文本) 序列抽取候选（内存态，含 value，不落盘）。
 
     docs 与文件 IO 解耦，便于注入合成语料测试；生产侧用 iter_case_texts 适配。
-    越界/空命中一律跳过，绝不因单个 detector 异常中断整批。
+    越界/空命中一律跳过；单篇 detector 失败不中断整批（既定设计），但**绝不
+    静默吞**：失败篇的相对路径会追加进 failed_docs（可选输出参数），由上层
+    汇总计数并告警。r185 修：原实现 ``except Exception: continue`` 静默吞掉
+    检测后端异常，若 NER 系统性失败会产出空/残缺候选清单却无任何信号，进而
+    误导 eval --real 的「真实召回」结论（对应项目历史教训：engine 曾吞 NER
+    后端 TypeError 而测试全绿）。failed_docs 只记路径、零原文、零异常明细，
+    异常类型名仅进运行时 stderr（不落盘）。
     """
     out: list[Candidate] = []
     for rel, text in docs:
@@ -127,9 +134,13 @@ def extract_candidates(docs: Iterable[tuple[str, str]],
             continue
         try:
             matches = detector(text)
-        except Exception:
-            # detector 属外部注入/本地模型，单篇失败不应中断整批复核清单；
-            # 具体类型无法预知（NER 后端各异），此处记录后跳过该篇。
+        except Exception as exc:  # noqa: BLE001 —— detector 后端异常类型不可预知
+            if failed_docs is not None:
+                failed_docs.append(rel)
+            import sys
+            print(f"[候选抽取告警] 检测失败已跳过：doc={rel!r} "
+                  f"异常类型={type(exc).__name__}（不落盘、不含原文/明细）",
+                  file=sys.stderr)
             continue
         for m in matches:
             if m.entity_type not in types:
@@ -303,15 +314,21 @@ def peek_value(root: str, item: ReviewItem) -> str:
 # ------------------------------------------------------------------ 高层动作（供 evalkit.main 调用）
 
 def run_extract(root: str, detector: Optional[Detector] = None) -> dict:
-    """动作一：生成去重复核清单（零明文）。"""
+    """动作一：生成去重复核清单（零明文）。
+
+    r185：detector 失败篇数纳入 detector_failed 并置 complete 标志；
+    complete=False 时复核清单不完整，禁止据此下任何召回结论（fail-closed）。
+    """
     det = detector or default_detector()
     docs = list(iter_case_texts(root))
-    cands = extract_candidates(docs, det)
+    failed: list[str] = []
+    cands = extract_candidates(docs, det, failed_docs=failed)
     items = dedupe(cands)
     qpath = os.path.join(root, REVIEW_QUEUE_NAME)
     n = save_review_queue(items, qpath)
     return {"docs": len(docs), "candidates": len(cands), "unique": n,
-            "queue": REVIEW_QUEUE_NAME, "zero_plaintext": True}
+            "queue": REVIEW_QUEUE_NAME, "zero_plaintext": True,
+            "detector_failed": len(failed), "complete": not failed}
 
 
 def run_peek(root: str, sha_prefix: str) -> dict:
@@ -339,10 +356,19 @@ def run_finalize(root: str, detector: Optional[Detector] = None) -> dict:
     decisions = load_decisions(dpath)
     det = detector or default_detector()
     docs = list(iter_case_texts(root))
-    cands = extract_candidates(docs, det)
+    failed: list[str] = []
+    cands = extract_candidates(docs, det, failed_docs=failed)
     recs = finalize_manual(cands, decisions)
     mpath = os.path.join(root, MANUAL_NAME)
+    # r185 fail-closed：detector 有失败篇时不写残缺 manual，避免 eval --real
+    # 基于不完整 occurrence 得出误导性召回。stderr 已逐篇告警，此处明确拒绝。
+    if failed:
+        return {"kept_unique": sum(1 for v in decisions.values() if v),
+                "expanded_occurrences": 0, "manual": MANUAL_NAME,
+                "zero_plaintext": True, "detector_failed": len(failed),
+                "complete": False, "written": False}
     n = write_manual(recs, mpath)
     kept = sum(1 for v in decisions.values() if v)
     return {"kept_unique": kept, "expanded_occurrences": n,
-            "manual": MANUAL_NAME, "zero_plaintext": True}
+            "manual": MANUAL_NAME, "zero_plaintext": True,
+            "detector_failed": 0, "complete": True, "written": True}
