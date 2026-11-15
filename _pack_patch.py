@@ -434,7 +434,7 @@ def make_patch() -> None:
     # 双机协同收尾：打印机器限定上传命令 + 账本记账命令（归属 git/源码树/补丁哈希）。
     tag = _machine_tag()
     patch_sha = _hash_file(zip_path)
-    title = f"{PATCH_STEM}{new_version}__{tag}"
+    title = f"{PATCH_STEM}{new_version}"
     print()
     print("【双机协同】上传（标题机器限定，防抢占/篡夺）：")
     print(f"  python _upload_drive.py \"{zip_path}\" REDACTED_NODE_ID \"{title}\" --machine-tag {tag}")

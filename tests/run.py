@@ -13,6 +13,7 @@ exit code 非 0 表示有断言失败。
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -1635,6 +1636,68 @@ def test_ocr_degraded_notice():
     txt = rep.render()
     check("有降级时报告给出提示", "资源受限提示" in txt, txt[-160:])
     check("提示含张数", "3 张图" in txt, txt[-200:])
+
+
+def test_r239_ner_degraded_notice():
+    """r239：NER 后端运行时异常必须可观测，不得静默 fail-open。
+
+    与 r87 OCR 降级范式同构：异常不中断批处理，但计数并汇入报告显式提示，
+    否则「流程看起来成功、实际漏识别」无从察觉。全程零原文、零联网。
+    """
+    print("\n=== r239. NER 后端降级 → 报告显式提示 ===")
+    from redact import engine as eng
+    from redact import pipeline
+    from redact import report_json
+
+    check("计数接口存在", callable(getattr(eng, "ner_degraded_segments", None)))
+    check("reset 接口存在", callable(getattr(eng, "reset_ner_degraded", None)))
+    eng.reset_ner_degraded()
+    check("reset 后计数为 0", eng.ner_degraded_segments() == 0)
+
+    # 正常路径：词典层识别不触发异常，计数保持 0（默认链路产物不变的前提）
+    cfg = eng.RedactConfig()
+    e_ok = eng.RedactionEngine(cfg)
+    ok_cands = e_ok.candidates(FoldedText(
+        "张三住在北京市朝阳区，身份证号 11010119900307123X。"))
+    check("正常路径不产生降级计数", eng.ner_degraded_segments() == 0)
+    check("正常路径规则层有候选", len(ok_cands) > 0)
+
+    # 异常路径：NER 后端抛异常 → 计数 +1，且仍能基于规则识别（可用性不回归）
+    # 用不同文本，避免命中 candidates 的 LRU 缓存而绕过候选收集。
+    class BoomNER:
+        def predict(self, text, exclude=None, exclude_strong=None):
+            raise RuntimeError("模拟后端故障")
+
+    e_bad = eng.RedactionEngine(cfg, ner=BoomNER())
+    bad_cands = e_bad.candidates(FoldedText(
+        "李四供职于海淀区某单位，联系电话 13800138000。"))
+    check("异常被降级而非抛出中断", isinstance(bad_cands, list))
+    check("异常后计数为 1", eng.ner_degraded_segments() == 1,
+          str(eng.ner_degraded_segments()))
+    check("降级后规则层仍有识别结果", len(bad_cands) > 0, str(len(bad_cands)))
+
+    # 报告通道：>0 出现提示，0 不出现（正常路径报告零变化）
+    rep = pipeline.BatchReport()
+    check("默认无 NER 降级提示", "识别能力降级提示" not in rep.render())
+    rep.degraded_ner = 2
+    txt = rep.render()
+    check("有降级时报告给出提示", "识别能力降级提示" in txt)
+    check("提示含段数", "2 个文本段" in txt)
+    check("提示含人工核对建议", "人工核对" in txt)
+
+    # 机器可读报告：只写计数，字段默认 0，不含异常详情/原文
+    payload = report_json.to_machine_dict(rep, "1.0.120-20261115")
+    check("JSON 含 degraded_ner 计数", payload.get("degraded_ner") == 2)
+    check("JSON 不泄漏异常详情", "模拟后端故障" not in json.dumps(payload, ensure_ascii=False))
+    rep0 = pipeline.BatchReport()
+    p0 = report_json.to_machine_dict(rep0, "1.0.120-20261115")
+    check("无降级时 JSON 字段为 0", p0.get("degraded_ner") == 0)
+
+    # pipeline 汇聚接口：能取到全局计数
+    check("pipeline 汇聚接口返回当前计数",
+          pipeline._ner_degraded_segments() == 1)
+    eng.reset_ner_degraded()
+    check("批次清零后计数归 0", eng.ner_degraded_segments() == 0)
 
 
 def test_ner_model_dir_resolution():
@@ -10475,6 +10538,7 @@ def main() -> int:
     test_r218_map_stats()
     test_r222_audit_ledger()
     test_r226_evidence_bundle()
+    test_r239_ner_degraded_notice()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

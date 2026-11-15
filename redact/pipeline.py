@@ -79,6 +79,15 @@ def _degraded_ocr_frames() -> int:
         return 0
 
 
+def _ner_degraded_segments() -> int:
+    """取 NER 后端推理异常降级计数（r239）。模块缺失时按 0 处理。"""
+    try:
+        from . import engine as _engine_mod
+        return int(getattr(_engine_mod, "ner_degraded_segments", lambda: 0)())
+    except Exception:
+        return 0
+
+
 def _watermark_dropped_frames() -> int:
     """取文本型水印剔除计数（r115）。模块缺失时按 0 处理。"""
     try:
@@ -302,6 +311,8 @@ class BatchReport:
     suspect: Dict[str, List[Tuple[str, float]]] = field(default_factory=dict)
     # r87：因资源不足而降级识别的图片张数（>0 表示可能漏脱，需人工复核）
     degraded_ocr: int = 0
+    # r239：NER 后端推理异常的文本段数（>0 表示该段只由规则与词典兜底）
+    degraded_ner: int = 0
     # r115：剔除的文本型水印框数（>0 表示 OCR 输入侧已滤掉斜向重复水印）
     watermark_dropped: int = 0
     # r88：本次自适应档的决策信息（档位 / 理由 / 机器画像）
@@ -474,6 +485,12 @@ class BatchReport:
             lines.append("--- ⚠ 资源受限提示（有图因内存不足降级识别，可能漏脱）---")
             lines.append(f"  本次有 {self.degraded_ocr} 张图因内存不足被迫降分辨率识别，")
             lines.append("  这些图上的小字可能未被识别。请核对原件，或在内存充裕的机器上重跑。")
+            lines.append("")
+        if self.degraded_ner:
+            lines.append("--- ⚠ 识别能力降级提示（NER 后端运行时异常，可能漏脱）---")
+            lines.append(f"  本次有 {self.degraded_ner} 个文本段的 NER 推理发生异常，")
+            lines.append("  这些段已自动降级为规则与内置词典识别，人名/机构/地址等")
+            lines.append("  依赖模型的类型可能未被识别。请重点人工核对，或修复环境后重跑。")
             lines.append("")
         if self.watermark_dropped:
             lines.append("--- ℹ 文本型水印处理（r115）---")
@@ -1053,6 +1070,12 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         _ocr_mod.reset_watermark()
     except Exception:
         pass
+    # r239：每批次清零 NER 降级计数（跨次运行不得累积）
+    try:
+        from . import engine as _engine_mod
+        _engine_mod.reset_ner_degraded()
+    except Exception:
+        pass
 
     def _log(msg: str) -> None:
         if log:
@@ -1275,6 +1298,7 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 _log(f"映射表保存失败：{exc}")
 
         grp.degraded_ocr = _degraded_ocr_frames()
+        grp.degraded_ner = _ner_degraded_segments()
         grp.watermark_dropped = _watermark_dropped_frames()
         grp.ner_info = _last_ner_info()
         grp.blacklist_words = report.blacklist_words
@@ -1300,7 +1324,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         for k, v in engine.suspect.items():
             report.suspect.setdefault(k, []).extend(v)
         report.degraded_ocr = max(report.degraded_ocr, grp.degraded_ocr)
-        # 全局单调计数（同 r87），跨输出根取最终值而非累加
+        # 全局单调计数（同 r87 / r239），跨输出根取最终值而非累加
+        report.degraded_ner = max(report.degraded_ner, grp.degraded_ner)
         report.watermark_dropped = max(report.watermark_dropped,
                                         grp.watermark_dropped)
         report.groups.append(root)

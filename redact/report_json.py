@@ -99,6 +99,7 @@ def to_machine_dict(grp, version: str = "") -> dict:
         "ner_tier": str((getattr(grp, "ner_info", {}) or {}).get("tier", "") or ""),
         "blacklist_words": int(getattr(grp, "blacklist_words", 0) or 0),
         "degraded_ocr": int(getattr(grp, "degraded_ocr", 0) or 0),
+        "degraded_ner": int(getattr(grp, "degraded_ner", 0) or 0),
         "watermark_dropped": int(getattr(grp, "watermark_dropped", 0) or 0),
         "files": files,
     }
