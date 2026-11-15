@@ -1685,6 +1685,71 @@ def test_r259_pypdf_floor():
           PypdfStatus._parse("6.21.3rc1") == (6, 21, 3))
 
 
+def test_r261_tmp_cleanup():
+    """r261：webgui 临时目录用完即清，系统临时目录不残留明文（Z-0019）。
+
+    此前五个接口把未脱敏原件与含 original 明文的 .map 写进 mkdtemp 目录后
+    从不清除，脱敏工具自身成为泄漏面。本轮统一由 _tmp_cleanup 装饰器收口，
+    目录在函数退出时（含异常路径）删除。
+    """
+    print("\n=== r261. webgui 临时目录清理 ===")
+    import glob
+    import os
+    import tempfile as _tf
+
+    from redact import webgui
+
+    # ① 正常返回路径：目录与其内容一并消失
+    created = {}
+
+    @webgui._tmp_cleanup("redact_web_test_")
+    def _probe(*, tmp_dir=None):
+        created["dir"] = tmp_dir
+        with open(os.path.join(tmp_dir, "secret.txt"), "w", encoding="utf-8") as fh:
+            fh.write("PLAINTEXT")
+        return tmp_dir
+
+    tmp = _probe()
+    check("临时目录退出后已被删除", not os.path.exists(tmp))
+    check("目录内明文文件随目录一并清除",
+          not os.path.exists(os.path.join(tmp, "secret.txt")))
+
+    # ② 异常路径同样清理，不留半途残留
+    boom_dir = {}
+
+    @webgui._tmp_cleanup("redact_web_test_")
+    def _boom(*, tmp_dir=None):
+        boom_dir["dir"] = tmp_dir
+        raise RuntimeError("boom")
+
+    try:
+        _boom()
+    except RuntimeError:
+        pass  # 刻意触发异常路径，验证 finally 清理生效
+    check("异常路径也完成清理",
+          bool(boom_dir.get("dir")) and not os.path.exists(boom_dir["dir"]))
+
+    # ③ 真实接口：复核台载入（早期失败返回，不触碰脱敏管线）
+    pat = os.path.join(_tf.gettempdir(), "redact_web_reviewmap_*")
+    before = set(glob.glob(pat))
+    res = webgui._review_load_pairs([])
+    after = set(glob.glob(pat))
+    check("复核台载入返回可读错误提示",
+          res.get("ok") is False and "映射表" in res.get("error", ""))
+    check("系统临时目录无新增 redact_web_reviewmap_ 残留", after <= before)
+
+    # ④ 源码断言：所有 mkdtemp 已收口到装饰器内部唯一一处
+    webgui_src = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "redact", "webgui.py")
+    with open(webgui_src, encoding="utf-8") as fh:
+        src = fh.read()
+    check("webgui 中 mkdtemp 仅装饰器内部一处",
+          src.count("tempfile.mkdtemp(") == 1)
+    check("五个接口均已挂载临时目录清理装饰器",
+          src.count("@_tmp_cleanup(") == 5)
+
+
 def test_r239_ner_degraded_notice():
     """r239：NER 后端运行时异常必须可观测，不得静默 fail-open。
 
@@ -10588,6 +10653,7 @@ def main() -> int:
     test_r239_ner_degraded_notice()
     test_r244_residual_count_bars()
     test_r259_pypdf_floor()
+    test_r261_tmp_cleanup()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
