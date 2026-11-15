@@ -47,6 +47,26 @@ _USCC_WEIGHTS = [1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28]
 _ID_WEIGHTS = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
 _ID_CHECK = "10X98765432"
 
+# r239：NER 后端运行时推理异常的降级段数。此前异常只记日志后丢弃，
+# 流程「看起来成功」但识别覆盖率已下降 —— 属静默质量退化（fail-open）。
+# 与 formats/ocr.py 的 _DEGRADED_FRAMES 同构：只计数、绝不记录原文/假名/
+# 异常详情，由 pipeline 汇入报告显式提示，用户方能察觉可能漏脱。
+_NER_DEGRADED_SEGMENTS = 0
+
+
+def ner_degraded_segments() -> int:
+    """本次运行中发生 NER 后端推理异常的文本段数（r239）。
+
+    >0 意味着这些段只由词典与规则兜底，NER 召回未生效，报告需显式提示。
+    """
+    return _NER_DEGRADED_SEGMENTS
+
+
+def reset_ner_degraded() -> None:
+    """清零 NER 降级计数（每次批处理开始时调用）。"""
+    global _NER_DEGRADED_SEGMENTS
+    _NER_DEGRADED_SEGMENTS = 0
+
 # 机构后缀按长度降序预排序（第54轮性能优化）：_org 假名生成每次调用都
 # sorted(ORG_SUFFIXES) 71 项（865 次/篇 ⇒ 865 次重复排序 + 逐后缀 endswith
 # 链）。模块级排序一次，调用处零排序开销，长后缀优先匹配的语义不变。
@@ -919,7 +939,11 @@ class RedactionEngine:
                         continue
                     out.append(Candidate(etype, s, e, sc, "ner"))
             except Exception as exc:
-                self._log(f"NER 推理异常，已忽略：{exc}")
+                # r239：不中断批处理（可用性优先），但必须让降级可见 ——
+                # 计数汇入报告，避免「流程成功、实际漏识别」的静默退化。
+                global _NER_DEGRADED_SEGMENTS
+                _NER_DEGRADED_SEGMENTS += 1
+                self._log(f"NER 推理异常，已降级为规则与词典识别：{exc}")
 
         if cfg.context_enhance:
             self._boost_by_context(folded, out, cfg)
