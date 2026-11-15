@@ -1750,6 +1750,66 @@ def test_r261_tmp_cleanup():
           src.count("@_tmp_cleanup(") == 5)
 
 
+def test_r265_batch_dir_cleanup():
+    """r265：分片批次临时目录批次结束即清，不在系统临时目录残留（Z-0020）。
+
+    分片批次把 ``_batch_cfg.json``（含输入输出路径与 officers 黑名单等配置）、
+    进度状态与子进程日志写进系统临时目录下的 acala_batch 子目录，此前从不清理。
+    本轮把目录按进程号加毫秒时间戳唯一化（多实例不互相覆盖），并在全部子进程
+    结束后统一删除；删除逻辑下沉到 batch_runner.cleanup_batch_dir 以便单测。
+    """
+    print("\n=== r265. 分片批次临时目录清理 ===")
+    import os
+    import tempfile as _tf
+
+    from redact import batch_runner as br
+
+    # ① 进程内模式（None）：不做任何事，返回 False
+    check("cfg_json_dir 为 None 时安全返回", br.cleanup_batch_dir(None) is False)
+
+    # ② 正常清理：批次目录内的配置/状态/日志一并消失，父目录保留
+    parent = _tf.mkdtemp(prefix="acala_batch_selftest_")
+    batch_dir = os.path.join(parent, "run_1234_1700000000000")
+    logs_dir = os.path.join(batch_dir, "_batch_logs_abc123")
+    os.makedirs(logs_dir, exist_ok=True)
+    with open(os.path.join(batch_dir, "_batch_cfg.json"), "w",
+              encoding="utf-8") as fh:
+        fh.write('{"inputs": []}')
+    with open(os.path.join(batch_dir, "_batch_state_abc123.json"), "w",
+              encoding="utf-8") as fh:
+        fh.write('{"files": {}}')
+    with open(os.path.join(logs_dir, "chunk_x.log"), "w",
+              encoding="utf-8") as fh:
+        fh.write("log")
+
+    ok = br.cleanup_batch_dir(batch_dir)
+    check("批次目录被整目录清除", ok is True and not os.path.exists(batch_dir))
+    check("配置与状态文件随目录清除",
+          not os.path.exists(os.path.join(batch_dir, "_batch_cfg.json")))
+    check("子进程日志目录随目录清除", not os.path.exists(logs_dir))
+    check("父目录（多批次共用）不被误删", os.path.isdir(parent))
+
+    # ③ 幂等：目录已不存在时再调不抛异常，返回 False
+    check("重复清理安全（目录已不存在）",
+          br.cleanup_batch_dir(batch_dir) is False)
+
+    # 清掉自测父目录
+    br.cleanup_batch_dir(parent)
+
+    # ④ 源码断言：GUI 侧目录唯一化 + 批次收尾调用清理
+    gui_src = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "redact", "gui.py")
+    with open(gui_src, encoding="utf-8") as fh:
+        gsrc = fh.read()
+    check("批次目录按进程号与毫秒时间戳唯一化",
+          "run_{os.getpid()}_{int(time.time() * 1000)}" in gsrc)
+    check("GUI 批次收尾调用 cleanup_batch_dir",
+          "cleanup_batch_dir(cfg_json_dir)" in gsrc)
+    check("GUI 不再直接写固定 acala_batch 目录",
+          '/ "acala_batch"\n        else:' not in gsrc)
+
+
 def test_r239_ner_degraded_notice():
     """r239：NER 后端运行时异常必须可观测，不得静默 fail-open。
 
@@ -10654,6 +10714,7 @@ def main() -> int:
     test_r244_residual_count_bars()
     test_r259_pypdf_floor()
     test_r261_tmp_cleanup()
+    test_r265_batch_dir_cleanup()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

@@ -193,6 +193,32 @@ def should_shard(inputs: Sequence[str],
     return False
 
 
+def cleanup_batch_dir(cfg_json_dir: Optional[Path]) -> bool:
+    """r265：清理一次分片批次产生的临时目录。
+
+    ``cfg_json_dir`` 内落有三类文件：``_batch_cfg.json``（含输入输出路径与
+    officers 黑名单等配置）、``_batch_state_<hash>.json``（进度状态）与
+    ``_batch_logs_<hash>/``（分片子进程日志）。批次全部子进程结束后调用本
+    函数整目录删除，避免这些信息长期残留在系统临时目录。
+
+    约定：
+
+    - 传 ``None``（进程内模式）或目录不存在 → 返回 False，不做任何事。
+    - 只删传入目录自身，不触碰父级，避免误删共用的父目录。
+    - 删除失败（文件被占用等）不抛异常，返回 False；调用方不应据此中断流程。
+    """
+    if cfg_json_dir is None:
+        return False
+    try:
+        target = Path(cfg_json_dir)
+    except (TypeError, ValueError):
+        return False
+    if not target.exists():
+        return False
+    shutil.rmtree(str(target), ignore_errors=True)
+    return not target.exists()
+
+
 def _count_input_files(inputs: Sequence[str], recursive: bool) -> int:
     """分片前预估输入文件总数（用于驱动 GUI 进度条）。"""
     total = 0
