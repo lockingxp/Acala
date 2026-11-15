@@ -2171,7 +2171,9 @@ class MainWindow(QMainWindow):
         from pathlib import Path as _P
         import sys as _sys
         import tempfile as _tempfile
-        from .batch_runner import should_shard, run_sharded, ShardedReport
+        from .batch_runner import (
+            should_shard, run_sharded, ShardedReport, cleanup_batch_dir,
+        )
 
         use_shard = should_shard(inputs,
                                  getattr(cfg, "batch_shard_threshold", 100),
@@ -2188,18 +2190,28 @@ class MainWindow(QMainWindow):
                     # 看门狗失效导致卡死无反馈。
                     use_shard = False
             # 源码态：子进程走 -m redact.cli，stdout 正常，无需 override_exe。
-            cfg_json_dir = _P(_tempfile.gettempdir()) / "acala_batch"
+            # r265：批次目录按「进程号 + 毫秒时间戳」唯一化。原固定 acala_batch
+            # 目录会被多实例共用、状态文件互相覆盖；该目录下落的配置 JSON 含
+            # 输入输出路径与 officers 黑名单等配置，批次结束即整目录清理（见下面
+            # fn 的 finally），不在系统临时目录长期残留。
+            cfg_json_dir = (_P(_tempfile.gettempdir()) / "acala_batch"
+                            / f"run_{os.getpid()}_{int(time.time() * 1000)}")
         else:
             cfg_json_dir = None
 
         def fn(log, progress, cancel, page_progress=None):
             if use_shard:
-                summary = run_sharded(
-                    inputs, cfg, log=log, progress=progress, cancel=cancel,
-                    recursive=getattr(cfg, "recursive", True),
-                    override_exe=override_exe,
-                    cfg_json_dir=cfg_json_dir,
-                )
+                try:
+                    summary = run_sharded(
+                        inputs, cfg, log=log, progress=progress, cancel=cancel,
+                        recursive=getattr(cfg, "recursive", True),
+                        override_exe=override_exe,
+                        cfg_json_dir=cfg_json_dir,
+                    )
+                finally:
+                    # r265：子进程已全部结束（正常完成、取消或异常均会到这里），
+                    # 立即删除本批次临时目录，避免配置与路径信息残留。
+                    cleanup_batch_dir(cfg_json_dir)
                 return ShardedReport(
                     done=summary["done"], hold=summary["hold"],
                     skipped=summary["skipped"],
