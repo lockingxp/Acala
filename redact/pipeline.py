@@ -288,6 +288,9 @@ def _attach_output_audit(grp: "BatchReport", mapping,
                 grp.audit_structural_err += 1
             if sres is not None:
                 res.audit_structural = sres.summary()
+                if sres.status in ("warn", "error") or sres.has_residual:
+                    # r244：只计数条形（零原文），供报告「计数分布」子段一览。
+                    res.audit_structural_bars = sres.count_bars()
                 if sres.status == "error":
                     grp.audit_structural_err += 1
                 elif sres.has_residual:
@@ -508,6 +511,9 @@ class BatchReport:
                 if getattr(r, "audit_structural", ""):
                     lines.append(f"  {r.source}")
                     lines.append(f"    {r.audit_structural}")
+                    bars = getattr(r, "audit_structural_bars", "")
+                    if bars:
+                        lines.append(f"    计数分布：{bars}")
             lines.append("")
         else:
             lines.append("--- PDF 取证级结构残留自检（r156 / r161 深化）---")
