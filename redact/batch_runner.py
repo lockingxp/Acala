@@ -47,6 +47,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from .atomic import atomic_write
 from .config import OUT_DIR_SUFFIX
 
 # ---------- 常量（r171 实战标定）----------
@@ -648,6 +649,27 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
     summary = {"done": 0, "hold": 0, "skipped": 0, "chunks": 0,
                "replaced_total": 0, "ok_count": 0, "mapping_files": []}
     t_start = time.time()
+
+    # r269：进度状态字典被多个分片线程共享。此前读改写与落盘均无同步，且落盘
+    # 用固定临时名，两者叠加会互相破坏（详见 _save_state 与 Z-0023）。这里用
+    # 独立于 summary 的 state_lock：summary 只在汇总循环里短临界区内改，把两者
+    # 分开可避免长耗时的状态序列化阻塞汇总统计。
+    state_lock = threading.Lock()
+
+    def _state_mark(key: str, value: str) -> None:
+        """线程安全地写入单个源文件的处理结果。"""
+        with state_lock:
+            state["files"][key] = value
+
+    def _state_mark_dir(key: str) -> None:
+        """线程安全地标记某目录分片已完成。"""
+        with state_lock:
+            state["dirs"][key] = True
+
+    def _state_is_done(key: str) -> bool:
+        """线程安全地查询某源文件是否已处理完成（用于幂等跳过）。"""
+        with state_lock:
+            return state["files"].get(key) == "done"
     lock = threading.Lock()
 
     def _emit(name: str = "") -> None:
@@ -678,7 +700,7 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 cnt = 0
                 for f in sorted(d.rglob("*")):
                     if f.is_file() and find_output(f):
-                        state["files"][str(f)] = "done"
+                        _state_mark(str(f), "done")
                         cnt += 1
                 result["done"] += cnt
                 result["total"] += cnt
@@ -704,12 +726,12 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 cnt = 0
                 for f in sorted(d.rglob("*")):
                     if f.is_file() and find_output(f):
-                        state["files"][str(f)] = "done"
+                        _state_mark(str(f), "done")
                         cnt += 1
-                state["dirs"][ds] = True
+                _state_mark_dir(ds)
                 result["done"] += cnt
                 result["total"] += cnt
-                _save_state(state_path, state)
+                _save_state(state_path, state, state_lock, _log)
                 _emit(d.name)
                 _log(f"[CHUNK] 目录分片完成：{ds}  done={cnt}  rc={rc}")
                 continue
@@ -722,14 +744,14 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 if find_output(f):
                     result["done"] += 1
                     result["total"] += 1
-                    state["files"][str(f)] = "done"
+                    _state_mark(str(f), "done")
                     continue
                 if cancel and cancel():
                     _log(f"[CANCEL] 降级逐文件中止：{f.name}")
                     break
                 outcome, fscalars = _process_file(
                     f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe)
-                state["files"][str(f)] = outcome
+                _state_mark(str(f), outcome)
                 result["replaced_total"] += fscalars.get("replaced_total", 0)
                 result["ok_count"] += fscalars.get("ok_count", 0)
                 result["mapping_files"].extend(
@@ -741,10 +763,10 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 else:
                     result["skipped"] += 1
                 result["total"] += 1
-                _save_state(state_path, state)
+                _save_state(state_path, state, state_lock, _log)
                 _emit(f.name)
-            state["dirs"][ds] = True
-            _save_state(state_path, state)
+            _state_mark_dir(ds)
+            _save_state(state_path, state, state_lock, _log)
 
         # ---- 文件目标：逐文件模式 ----
         for f in file_targets:
@@ -753,14 +775,14 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 _log(f"[CANCEL] 跳过待处理文件：{f.name}")
                 break
             fs = str(f)
-            if state["files"].get(fs) == "done" and find_output(f):
+            if _state_is_done(fs) and find_output(f):
                 result["done"] += 1
                 result["total"] += 1
                 _emit(f.name)
                 continue
             outcome, fscalars = _process_file(
                 f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe)
-            state["files"][fs] = outcome
+            _state_mark(fs, outcome)
             result["replaced_total"] += fscalars.get("replaced_total", 0)
             result["ok_count"] += fscalars.get("ok_count", 0)
             result["mapping_files"].extend(fscalars.get("mapping_files", []) or [])
@@ -771,7 +793,7 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
             else:
                 result["skipped"] += 1
             result["total"] += 1
-            _save_state(state_path, state)
+            _save_state(state_path, state, state_lock, _log)
             _emit(f.name)
 
         _log(f"[CHUNK] 结束：{chunk}  done={result['done']} hold={result['hold']} "
@@ -830,10 +852,58 @@ def _load_state(state_path: Path) -> Dict:
     return {"files": {}, "dirs": {}, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
-def _save_state(state_path: Path, state: Dict) -> None:
-    tmp = state_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(state_path)
+def _save_state(state_path: Path, state: Dict,
+                lock: Optional[threading.Lock] = None,
+                log: Optional[Callable[[str], None]] = None) -> bool:
+    """把批次进度状态原子落盘（r269 重写，见 Z-0023）。
+
+    修复两处并发缺陷：
+
+    1. 旧实现用 ``state_path.with_suffix(".json.tmp")`` 这一**固定临时名**，
+       多个分片线程并发调用时争用同一临时文件，写一半被另一线程截断重写，
+       随后任一方的 ``replace`` 都可能把对方的半成品搬成正式状态文件。现改走
+       ``atomic.atomic_write``：同目录 ``mkstemp`` 唯一名 + 可选 fsync +
+       ``os.replace`` 原子替换，与 r133 建立的原子写统一信源收口。
+    2. 旧实现直接在锁外对共享 ``state`` 做 ``json.dumps``，期间其他线程插入
+       新条目会抛 ``RuntimeError: dictionary changed size during iteration``；
+       该异常从分片线程冒出后被汇总循环的 except 吞掉，导致该分片计数归零且
+       剩余文件不再处理（界面显示完成、实际漏脱敏）。现在「快照 + 写入 +
+       原子替换」整段在 ``lock`` 内串行化：既消除字典尺寸变化异常，也消除
+       Windows 上两线程同时对同一目标 replace 触发的 WinError 5。
+
+    状态文件只是进度辅助件：任何写入失败都只记一条日志并返回 False，绝不向
+    上抛异常，避免把「状态落盘失败」升级成「批次中断」。
+
+    Args:
+        state_path: 状态文件路径。
+        state: 共享进度状态字典。
+        lock: 保护 ``state`` 的互斥锁；为 None 时按单线程语义直接快照。
+        log: 可选日志回调，仅在失败时用于留痕（不提供则静默降级）。
+
+    Returns:
+        写入成功返回 True；失败返回 False。
+    """
+    def _snapshot() -> str:
+        return json.dumps(state, ensure_ascii=False, indent=2)
+
+    try:
+        if lock is None:
+            atomic_write(str(state_path), _snapshot(),
+                         prefix=".batch_state_", fsync=True)
+            return True
+        # 注意：整个「快照 + 写入 + 原子替换」必须在同一临界区内。仅把快照加锁
+        # 还不够——Windows 上两个线程同时对同一目标做 os.replace 会抛
+        # WinError 5（拒绝访问）：目标正被另一方的替换占用。串行化后既消除
+        # 字典尺寸变化异常，也消除替换冲突。
+        with lock:
+            atomic_write(str(state_path), _snapshot(),
+                         prefix=".batch_state_", fsync=True)
+        return True
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        if log is not None:
+            log(f"[WARN] 批次进度状态落盘跳过（不影响脱敏结果）："
+                f"{type(exc).__name__}: {exc}")
+        return False
 
 
 def _tally(state: Dict) -> Dict[str, int]:
