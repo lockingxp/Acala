@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import ensure_dest_dir, local_name
+from ._common import clean_docprops, ensure_dest_dir, local_name
 from typing import Callable, List
 
 from PIL import Image
@@ -107,24 +107,5 @@ def _looks_like_presentationml(data: bytes) -> bool:
 
 
 def _clean_docprops(data: bytes) -> bytes:
-    """清空 docProps 里的作者/公司等隐私属性。"""
-    from lxml import etree as _etree
-
-    try:
-        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
-        root = _etree.fromstring(data, parser)
-    except Exception:
-        return data
-
-    changed = False
-    for el in root.iter():
-        if not isinstance(el.tag, str):
-            continue
-        local = local_name(el.tag)
-        if local in _META_LOCAL and el.text:
-            el.text = ""
-            changed = True
-
-    if not changed:
-        return data
-    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    """清空 docProps 里的作者/公司等隐私属性（r248 转调 _common 共用实现）。"""
+    return clean_docprops(data, _META_LOCAL)

@@ -29,6 +29,35 @@ def local_name(tag) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+def clean_docprops(data: bytes, meta_local) -> bytes:
+    """清空 docProps 里与 meta_local 匹配元素的文本（作者 / 公司等隐私属性）。
+
+    r248：从 docx / pptx / xlsx 三个处理器提取的共用逻辑（原三份函数体完全
+    相同，仅各自 _META_LOCAL 集合不同，故把集合参数化）。lxml 解析失败时
+    原样返回，保证批处理不中断（沿用原行为）。全程只清空匹配元素文本，
+    不读取也不返回任何原文。
+    """
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败按契约原样返回，不中断批处理
+        return data
+
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        if local_name(el.tag) in meta_local and el.text:
+            el.text = ""
+            changed = True
+
+    if not changed:
+        return data
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
 class LengthMismatchError(ValueError):
     """替换串与原文不等长。
 
