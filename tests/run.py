@@ -1810,6 +1810,100 @@ def test_r265_batch_dir_cleanup():
           '/ "acala_batch"\n        else:' not in gsrc)
 
 
+def test_r269_state_write_concurrency():
+    """r269：分片进度状态并发写入加固（Z-0023）。
+
+    旧实现用固定临时名 ``.json.tmp`` 直接覆盖写，且对共享 state 在锁外做
+    json.dumps；多分片线程并发时既会争用同一临时文件，也会因字典在序列化
+    期间被修改而抛 RuntimeError，该异常被汇总循环吞掉后整片计数归零、剩余
+    文件不再处理（界面显示完成而实际漏脱敏）。本轮改为锁内快照 + 走
+    atomic.atomic_write（唯一临时名 + fsync + 原子替换），写失败只记日志。
+    """
+    print("\n=== r269. 分片进度状态并发写入 ===")
+    import json
+    import os
+    import threading
+    import tempfile as _tf
+
+    from redact import batch_runner as br
+
+    tmpdir = _tf.mkdtemp(prefix="r269_state_")
+    state_path = os.path.join(tmpdir, "_batch_state_test.json")
+
+    # ① 单线程（无锁）路径：写入合法 JSON 且内容为快照值
+    state = {"files": {"a.pdf": "done"}, "dirs": {}, "started": "2026-11-15"}
+    ok = br._save_state(state_path, state)
+    check("无锁路径写入成功", ok is True)
+    with open(state_path, encoding="utf-8") as fh:
+        loaded = json.load(fh)
+    check("状态文件内容与快照一致", loaded.get("files") == {"a.pdf": "done"})
+
+    # ② 并发压力：8 线程 × 40 次「改字典 + 落盘」，全程不得抛异常
+    shared = {"files": {}, "dirs": {}, "started": "2026-11-15"}
+    lock = threading.Lock()
+    errors = []
+    logs = []
+
+    def worker(idx: int) -> None:
+        try:
+            for i in range(40):
+                key = f"f{idx}_{i}.pdf"
+                with lock:
+                    shared["files"][key] = "done"
+                br._save_state(state_path, shared, lock, logs.append)
+        except BaseException as exc:  # noqa: BLE001 - 故意捕获以断言零异常
+            errors.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    check("并发写入零异常（含字典尺寸变化）", not errors, errors[:3])
+    check("并发写入零失败日志（无落盘降级）", not logs, logs[:3])
+    with open(state_path, encoding="utf-8") as fh:
+        final = json.load(fh)
+    check("并发后状态文件仍是合法 JSON 且条目完整",
+          len(final.get("files", {})) == 8 * 40)
+
+    # ③ 无残留临时文件（atomic 用完即清，不留 .batch_state_* 中间件）
+    leftovers = [n for n in os.listdir(tmpdir) if n.startswith(".batch_state_")]
+    check("目录内无临时文件残留", not leftovers, leftovers[:3])
+    check("不再产生旧的 .json.tmp 固定名中间件",
+          not os.path.exists(state_path + ".tmp")
+          and not any(n.endswith(".json.tmp") for n in os.listdir(tmpdir)))
+
+    # ④ 写失败只降级不抛：把目标路径指向已存在的目录，写入必然失败
+    bad_target = os.path.join(tmpdir, "is_a_dir")
+    os.makedirs(bad_target, exist_ok=True)
+    bad_logs = []
+    ok_bad = br._save_state(bad_target, shared, lock, bad_logs.append)
+    check("写入失败返回 False 而不抛异常", ok_bad is False)
+    check("写入失败留下可读日志（不静默吞）", len(bad_logs) == 1)
+
+    for n in os.listdir(tmpdir):
+        p = os.path.join(tmpdir, n)
+        if os.path.isfile(p):
+            os.remove(p)
+        else:
+            br.cleanup_batch_dir(p)
+    br.cleanup_batch_dir(tmpdir)
+
+    # ⑤ 源码断言：固定名中间件已移除，调用点全部带上锁
+    src_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "redact", "batch_runner.py")
+    with open(src_path, encoding="utf-8") as fh:
+        src = fh.read()
+    check("已改用 atomic_write 统一信源",
+          "atomic_write(str(state_path)" in src)
+    check("旧的 with_suffix 固定临时名已从代码移除",
+          "tmp = state_path.with_suffix" not in src)
+    check("四处状态落盘调用均传入 state_lock",
+          src.count("_save_state(state_path, state, state_lock, _log)") == 4)
+
+
 def test_r239_ner_degraded_notice():
     """r239：NER 后端运行时异常必须可观测，不得静默 fail-open。
 
@@ -10715,6 +10809,7 @@ def main() -> int:
     test_r259_pypdf_floor()
     test_r261_tmp_cleanup()
     test_r265_batch_dir_cleanup()
+    test_r269_state_write_concurrency()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
