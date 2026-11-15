@@ -18,11 +18,14 @@
 from __future__ import annotations
 
 import base64
+import functools
 import html
 import io
 import json
+import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 import webbrowser
@@ -1252,11 +1255,59 @@ def _process_local(path: str, opts: dict) -> dict:
             "download": f"/api/download?job={job_id}"}
 
 
-def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict) -> dict:
+# ---------------------------------------------------------------------------
+# r261：临时目录生命周期管理（Z-0019）
+#
+# 背景：webgui 的五个接口（上传脱敏、映射还原、复核台载入、复核台执行、复核
+# 进度载入）都把**未脱敏原件**与**含 original 明文的 .map 映射表**写进
+# tempfile.mkdtemp 建出的系统临时目录，此前从不清除，导致明文在系统临时目录
+# 永久残留且无界累积——脱敏工具自身成为泄漏面，并与「默认不落映射表」的隐私
+# 立场直接冲突。
+#
+# 方案：临时目录统一由 _tmp_cleanup 装饰器创建，并在函数退出时（含异常路径）
+# 统一删除。装饰器通过 tmp_dir 关键字参数注入目录路径，被装饰函数不再自行
+# mkdtemp，函数体缩进与业务行为保持不变。
+# ---------------------------------------------------------------------------
+
+
+def _cleanup_tmp_dir(tmp: str) -> None:
+    """删除临时目录及其内容。清理失败只记日志，绝不中断主流程。"""
+    if not tmp:
+        return
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+    except OSError as exc:  # pragma: no cover - 平台相关，极少发生
+        logging.getLogger(__name__).warning("临时目录清理失败 %s: %s", tmp, exc)
+
+
+def _tmp_cleanup(prefix: str):
+    """装饰器：函数退出时清理其使用的临时目录。
+
+    被装饰函数须通过 ``tmp_dir`` 关键字参数接收目录路径。目录在函数进入时
+    创建、函数退出时（正常返回或抛异常）删除，确保系统临时目录不残留明文。
+    """
+
+    def deco(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            tmp = tempfile.mkdtemp(prefix=prefix)
+            try:
+                return func(*args, tmp_dir=tmp, **kwargs)
+            finally:
+                _cleanup_tmp_dir(tmp)
+
+        return wrapper
+
+    return deco
+
+
+@_tmp_cleanup("redact_web_")
+def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict,
+                    *, tmp_dir: Optional[str] = None) -> dict:
     """处理通过网页上传的文件（写入临时目录后跑管线，再打包结果）。"""
     from . import pipeline
 
-    tmp = tempfile.mkdtemp(prefix="redact_web_")
+    tmp = tmp_dir or ""  # 由 _tmp_cleanup 装饰器创建并负责清理
     in_dir = os.path.join(tmp, "in")
     os.makedirs(in_dir, exist_ok=True)
     form: Dict[str, str] = {}
@@ -1298,11 +1349,13 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
             "download": f"/api/download?job={job_id}"}
 
 
-def _process_restore(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict) -> dict:
+@_tmp_cleanup("redact_web_restore_")
+def _process_restore(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict,
+                     *, tmp_dir: Optional[str] = None) -> dict:
     """按映射表还原上传的脱敏稿。返回可下载的还原结果 zip。"""
     from . import pipeline
 
-    tmp = tempfile.mkdtemp(prefix="redact_web_restore_")
+    tmp = tmp_dir or ""  # 由 _tmp_cleanup 装饰器创建并负责清理
     in_dir = os.path.join(tmp, "in")
     os.makedirs(in_dir, exist_ok=True)
     map_path = os.path.join(tmp, "redact_map.json")
@@ -1342,7 +1395,9 @@ def _process_restore(parts: List[Tuple[Optional[str], Optional[str], bytes]], op
             "download": f"/api/download?job={job_id}"}
 
 
-def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) -> dict:
+@_tmp_cleanup("redact_web_reviewmap_")
+def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]],
+                       *, tmp_dir: Optional[str] = None) -> dict:
     """复核台：载入 .map，返回可复核条目列表（r102）。
 
     路线 C（AI 辅助复核）：当表单含 ``ai_gen=true`` 时，对每条目离线生成
@@ -1352,7 +1407,7 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) 
     """
     from . import review as review_mod
 
-    tmp = tempfile.mkdtemp(prefix="redact_web_reviewmap_")
+    tmp = tmp_dir or ""  # 由 _tmp_cleanup 装饰器创建并负责清理
     map_path = os.path.join(tmp, "m.map")
     password = ""
     ai_gen = False
@@ -1432,7 +1487,9 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]]) 
     return {"ok": True, "pairs": out}
 
 
-def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict) -> dict:
+@_tmp_cleanup("redact_web_review_")
+def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opts: dict,
+                    *, tmp_dir: Optional[str] = None) -> dict:
     """复核台：载入 .map + 源路径 + 决策，从源重跑导出复核稿 zip（r102）。
 
     复用 apply_review：把决策改写为映射值后从源重跑，仅被改动的条目使用新值。
@@ -1440,7 +1497,7 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
     from . import pipeline, review as review_mod
     from .review import ReviewDecision
 
-    tmp = tempfile.mkdtemp(prefix="redact_web_review_")
+    tmp = tmp_dir or ""  # 由 _tmp_cleanup 装饰器创建并负责清理
     map_path = os.path.join(tmp, "review_map.map")
     source = ""
     decisions_raw = "[]"
@@ -1537,7 +1594,9 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
             "download": f"/api/download?job={job_id}"}
 
 
-def _review_progress_parts(parts: List[Tuple[Optional[str], Optional[str], bytes]]):
+@_tmp_cleanup("redact_web_reviewprog_")
+def _review_progress_parts(parts: List[Tuple[Optional[str], Optional[str], bytes]],
+                           *, tmp_dir: Optional[str] = None):
     """r131：从 multipart 提取映射表字节、口令、决策、进度文件与显式开关。"""
     from . import review as review_mod
 
@@ -1565,7 +1624,7 @@ def _review_progress_parts(parts: List[Tuple[Optional[str], Optional[str], bytes
             enabled = body.decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
     if not map_bytes:
         return None, {"ok": False, "error": "请上传映射表 .map"}
-    tmp = tempfile.mkdtemp(prefix="redact_web_reviewprog_")
+    tmp = tmp_dir or ""  # 由 _tmp_cleanup 装饰器创建并负责清理
     map_path = os.path.join(tmp, "m.map")
     with open(map_path, "wb") as fh:
         fh.write(map_bytes)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 
-__version__ = "1.0.123-20261115"
+__version__ = "1.0.124-20261115"
 
 
 def _preload_qt_before_onnxruntime() -> None:
