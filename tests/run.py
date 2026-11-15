@@ -1662,6 +1662,29 @@ def test_r244_residual_count_bars():
           "嵌入文件 " + "#" * 8 + " 2" in bars, bars)
 
 
+def test_r259_pypdf_floor():
+    """r259：pypdf 安全下限从 6.21.0 收紧到 6.21.3。
+
+    r258 情报发现 11 月 4 个 DoS CVE 修于 6.21.3，旧下限会对 6.21.0~6.21.2
+    误报安全。本机锁定 6.21.4 实际已含修复，改的是下限声明而非运行时。
+    """
+    print("\n=== r259. pypdf 安全下限 6.21.3 ===")
+    from redact.dep_audit import (
+        PYPDF_MIN_VERSION, PYPDF_MIN_VERSION_STR, PypdfStatus,
+    )
+
+    check("下限常量为 6.21.3",
+          PYPDF_MIN_VERSION == (6, 21, 3) and PYPDF_MIN_VERSION_STR == "6.21.3")
+    check("6.21.2 低于新下限（旧版会误报安全）",
+          PypdfStatus._parse("6.21.2") < PYPDF_MIN_VERSION)
+    check("6.21.3 恰达新下限",
+          PypdfStatus._parse("6.21.3") >= PYPDF_MIN_VERSION)
+    check("本机锁定 6.21.4 达新下限",
+          PypdfStatus._parse("6.21.4") >= PYPDF_MIN_VERSION)
+    check("版本比较不被字母后缀干扰",
+          PypdfStatus._parse("6.21.3rc1") == (6, 21, 3))
+
+
 def test_r239_ner_degraded_notice():
     """r239：NER 后端运行时异常必须可观测，不得静默 fail-open。
 
@@ -10564,6 +10587,7 @@ def main() -> int:
     test_r226_evidence_bundle()
     test_r239_ner_degraded_notice()
     test_r244_residual_count_bars()
+    test_r259_pypdf_floor()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
