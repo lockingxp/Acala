@@ -46,6 +46,20 @@ _LEAK_PRONE_INFO_FIELDS = ("/Title", "/Author", "/Subject", "/Keywords")
 _TEXT_ANNOT_SUBTYPES = frozenset({"/FreeText", "/Text", "/Stamp", "/Comment"})
 
 
+# 计数条形的展示项：(标签, 字段名, 最小触发阈值)。阈值过滤「常态值」——
+# 如增量段 >=2 才代表增量更新（单段是正常写入），避免 clean 场景误列。
+_BAR_ITEMS: tuple = (
+    ("注释", "annotation_count", 1),
+    ("超链接", "link_annotation_count", 1),
+    ("附件注释", "file_attachment_count", 1),
+    ("嵌入文件", "embedded_file_count", 1),
+    ("增量段", "incremental_sections", 2),
+    ("表单值", "acroform_fields", 1),
+    ("脚本", "javascript_actions", 1),
+    ("OCG图层", "ocg_layers", 1),
+)
+
+
 @dataclass(frozen=True)
 class ResidualScanResult:
     """一次 PDF 结构残留扫描的结论（只读，零原文内容）。
@@ -101,6 +115,27 @@ class ResidualScanResult:
             f" / ToUnicode字体{self.tounicode_fonts} / 子集字体{self.subset_fonts}"
             f" / MissingWidth字体{self.missing_width_fonts}"
         )
+
+    def count_bars(self, width: int = 12) -> str:
+        """把各类**非零**残留计数渲染成零原文的文本条形图，供报告一览分布。
+
+        只读取计数与固定标签，绝不涉及任何原文内容。条长按相对峰值等比缩放
+        （每项至少 1 格），便于一眼看出哪一类残留最突出。全为 0（含常态值被
+        阈值过滤后为空）时返回空串，不污染 clean 场景的报告。
+        """
+        items = []
+        for label, attr, threshold in _BAR_ITEMS:
+            val = int(getattr(self, attr, 0) or 0)
+            if val >= threshold:
+                items.append((label, val))
+        if not items:
+            return ""
+        peak = max(v for _label, v in items)
+        parts = []
+        for label, val in items:
+            n = max(1, round(val / peak * width))
+            parts.append(f"{label} {'#' * n} {val}")
+        return " / ".join(parts)
 
     def summary(self) -> str:
         """不含任何原文的人读摘要，用于报告 / 备注。"""

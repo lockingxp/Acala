@@ -1638,6 +1638,30 @@ def test_ocr_degraded_notice():
     check("提示含张数", "3 张图" in txt, txt[-200:])
 
 
+def test_r244_residual_count_bars():
+    """r244：残扫计数分布条形图（零原文、等比缩放、clean 返回空）。
+
+    只读计数与固定标签，绝不涉及原文；阈值过滤常态值（增量段单段不列），
+    保证 clean 场景不污染报告——这是默认链路产物逐字节不变的前提。
+    """
+    print("\n=== r244. 残扫计数分布条形图 ===")
+    from redact.formats.residual_scan import ResidualScanResult
+
+    check("clean 无条形", ResidualScanResult().count_bars() == "")
+    check("单段增量不列（阈值过滤）",
+          ResidualScanResult(incremental_sections=1).count_bars() == "")
+
+    r = ResidualScanResult(status="warn", annotation_count=3,
+                           embedded_file_count=2, acroform_fields=1)
+    bars = r.count_bars()
+    check("含注释标签与计数", "注释" in bars and "3" in bars, bars)
+    check("含嵌入文件标签与计数", "嵌入文件" in bars and "2" in bars, bars)
+    check("含条形字符", "#" in bars, bars)
+    check("峰值项占满 12 格", "注释 " + "#" * 12 + " 3" in bars, bars)
+    check("比例缩放正确（嵌入 2 应为 8 格）",
+          "嵌入文件 " + "#" * 8 + " 2" in bars, bars)
+
+
 def test_r239_ner_degraded_notice():
     """r239：NER 后端运行时异常必须可观测，不得静默 fail-open。
 
@@ -10539,6 +10563,7 @@ def main() -> int:
     test_r222_audit_ledger()
     test_r226_evidence_bundle()
     test_r239_ner_degraded_notice()
+    test_r244_residual_count_bars()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
