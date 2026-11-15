@@ -10694,6 +10694,84 @@ def test_r226_evidence_bundle() -> None:
         check("r226 缺失台账 rc=1", rc == 1, f"rc={rc}")
 
 
+def test_r273_overlap_trim() -> None:
+    """r273：仲裁败者裁剪——对齐 presidio REMOVE_INTERSECTIONS 的 under-mask 修法。
+
+    覆盖四面：① 默认关时行为与旧版逐字一致（重叠整条丢弃）；② 开启后 CJK 长文本
+    落败候选被裁剪保留（两方都不整条消失）；③ 号码类（含校验位）一律不裁，防止
+    制造过不了校验的破碎 span；④ 裁剪出的单字残片不留。
+    """
+    from redact.config import RedactConfig
+    from redact.engine import Candidate, RedactionEngine
+
+    print("\n=== r273. 仲裁败者裁剪（overlap_trim 开关）===")
+
+    cfg = RedactConfig()
+    cfg.use_ner = False
+    eng = RedactionEngine(cfg, ner=None, logger=lambda _m: None)
+
+    # 30 字中性文本：不命中白名单、不含分隔符，只用于给切片提供载体
+    text = "甲乙丙丁戊己庚辛" * 4          # 32 字
+
+    # --- ① 默认关：部分重叠 -> 落败者整条丢弃 ---
+    cands_default = [
+        Candidate("ORG", 10, 26, 0.90, "rule"),      # 分高、更长 -> 胜
+        Candidate("ADDRESS", 4, 18, 0.60, "ner"),    # 部分重叠 -> 败
+    ]
+    won_default = eng.arbitrate(cands_default, text)
+    check("默认关时重叠整条丢弃（只留胜者）",
+          len(won_default) == 1 and won_default[0].type == "ORG",
+          str([(c.type, c.start, c.end) for c in won_default]))
+
+    # 不传 text 也必须能跑（旧调用点兼容：arbitrate(cands) 单参数）
+    check("单参数调用兼容旧签名", len(eng.arbitrate(cands_default)) == 1,
+          str(eng.arbitrate(cands_default)))
+
+    # --- ② 开启：落败者被裁到不相交部分并保留 ---
+    won_trim = eng.arbitrate(cands_default, text, trim=True)
+    got = sorted(((c.type, c.start, c.end) for c in won_trim))
+    check("开启后败者裁剪保留（两方都在）",
+          got == [("ADDRESS", 4, 10), ("ORG", 10, 26)], str(got))
+
+    # --- ③ 号码类不裁：身份证被 ORG 压住时仍整条丢弃 ---
+    cands_id = [
+        Candidate("ORG", 10, 26, 0.95, "rule"),
+        Candidate("ID_CARD", 4, 18, 0.60, "ner"),
+    ]
+    won_id = eng.arbitrate(cands_id, text, trim=True)
+    check("号码类（ID_CARD）不参与裁剪",
+          len(won_id) == 1 and won_id[0].type == "ORG",
+          str([(c.type, c.start, c.end) for c in won_id]))
+
+    # --- ④ 单字残片不留 ---
+    cands_sliver = [
+        Candidate("ORG", 10, 26, 0.90, "rule"),
+        Candidate("ADDRESS", 9, 18, 0.60, "ner"),   # 裁剪后只剩 [9,10) 一个字
+    ]
+    won_sliver = eng.arbitrate(cands_sliver, text, trim=True)
+    check("裁剪出的单字残片被丢弃",
+          len(won_sliver) == 1 and won_sliver[0].type == "ORG",
+          str([(c.type, c.start, c.end) for c in won_sliver]))
+
+    # --- ⑤ 区间减法本身（纯函数）---
+    check("_subtract_span 挖洞",
+          RedactionEngine._subtract_span(5, 20, [8], [12]) == [(5, 8), (12, 20)],
+          str(RedactionEngine._subtract_span(5, 20, [8], [12])))
+    check("_subtract_span 无交集原样返回",
+          RedactionEngine._subtract_span(0, 5, [8], [12]) == [(0, 5)],
+          str(RedactionEngine._subtract_span(0, 5, [8], [12])))
+    check("_subtract_span 左端残留保留",
+          RedactionEngine._subtract_span(6, 11, [8], [12]) == [(6, 8)],
+          str(RedactionEngine._subtract_span(6, 11, [8], [12])))
+    check("_subtract_span 被完全覆盖返回空",
+          RedactionEngine._subtract_span(9, 11, [8], [12]) == [],
+          str(RedactionEngine._subtract_span(9, 11, [8], [12])))
+
+    # --- ⑥ 配置开关默认关（默认链路逐字节不变的前提）---
+    check("overlap_trim 默认 False", RedactConfig().overlap_trim is False,
+          str(RedactConfig().overlap_trim))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -10810,6 +10888,7 @@ def main() -> int:
     test_r261_tmp_cleanup()
     test_r265_batch_dir_cleanup()
     test_r269_state_write_concurrency()
+    test_r273_overlap_trim()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
