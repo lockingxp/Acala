@@ -2,27 +2,28 @@
 # 不装也能正常使用（自动回退到词典识别 + 跳过扫描件）。
 # 国内加速：pip install -r requirements-ai.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 #
-# ⚠️ 版本必须锁定：rapidocr-onnxruntime 与 numpy>=2 / opencv>=5 不兼容，
-# 会出现 `module 'ch_ppocr_v3_det' has no attribute 'TextDetector'` 等导入错误。
+# ⚠️ 版本已锁定（r250 修正）：下列版本与本机实测验证通过的环境逐项一致，
+#    可直接用于重建 AI 组件环境。权威=dist/_env_lock 环境锁 + 随包模型/离线 wheel；
+#    离线复现请用 dist/_env_lock/env/requirements.lock.txt（含全部传递依赖与 cp313 wheel）。
 #
 # ============================================================================
-# ⚠️ 本文件是「历史锁定组合」—— NOT 当前交付/验证通过的环境，请勿用来覆盖交付物
-#    当前工程实测验证通过的是：
-#      numpy 2.5.4 / onnxruntime 1.20.1 / rapidocr-onnxruntime 1.2.3 /
-#      opencv 5.0.0.93（模型 PP-OCRv3）
-#    明细见 dist/_env_lock/env/mismatch-report.md 与 dist/_env_lock/README.md。
-#    ⚠️ 直接照本文件 pip install 会得到【未经回归测试】的组合——
-#       曾在 r147 因此把交付树的 onnx 版本（1.23.2，已修复 CVE）误判为风险。
-#       离线交付一律以 dist/_env_lock 环境锁 + 随包模型为准。
+# 历史说明（勿回退）：本文件曾写 numpy<2 / pillow<11 / onnxruntime 1.19.2 /
+#    rapidocr-onnxruntime 1.3.1 / opencv 4.10，与实测环境严重偏差：
+#      numpy 1.x → 2.5.4 / pillow 10 → 13.0.0 / onnxruntime 1.19.2 → 1.20.1 /
+#      rapidocr 1.3.1 → 1.2.3 / opencv 4.10 → 5.0.0.93。
+#    按旧声明重建会得到【未经回归测试】的组合（曾在 r147 因此把交付树的 onnx
+#    版本误判为风险）。当前锁定组合经 r249 依赖影响面核查确认：OCR/NER 正常。
+#    注：旧注释「rapidocr 与 numpy>=2 / opencv>=5 不兼容」针对的是 rapidocr 1.3.1；
+#    锁定用 1.2.3 已与 numpy 2.5.4 / opencv 5.0.0.93 验证通过，勿回退旧版本。
 #    是否升级到 RapidOCR 3.9.2 / PP-OCRv5 仍为 P2 测评项（r91 报告第四节），
 #    结论未出之前不改下方版本号。
 # ============================================================================
 
-onnxruntime==1.19.2
-opencv-python-headless==4.10.0.84
-numpy<2
-pillow<11
-rapidocr-onnxruntime==1.3.1
+onnxruntime==1.20.1
+opencv-python-headless==5.0.0.93
+numpy==2.5.4
+pillow==13.0.0
+rapidocr-onnxruntime==1.2.3
 
 # 可选：thulac 模型 NER（首次运行联网下载约 60MB 模型，之后离线可用）。
 # 仅当用 --ner thulac 时才需要；默认仍是零下载的词典识别。
