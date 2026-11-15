@@ -10772,6 +10772,72 @@ def test_r273_overlap_trim() -> None:
           str(RedactConfig().overlap_trim))
 
 
+def test_r277_image_metadata_strip() -> None:
+    """r277：图片产物元数据显式剥离与自检。
+
+    构造带 ICC / EXIF / 注释的 JPEG 与 PNG，走完整脱敏链路后断言产物不再带
+    这些通道，且 scan_image_residual 返回空。前置断言保证「原图确实带元数据」，
+    否则本用例会退化成空转。
+    """
+    print("\n=== r277. 图片元数据剥离与自检 ===")
+    import os as _os
+    import shutil
+    import tempfile
+
+    from PIL import Image, ImageCms
+
+    from redact import pipeline as _pl
+    from redact.config import RedactConfig
+    from redact.formats.residual_scan import scan_image_residual
+
+    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+    tmp = tempfile.mkdtemp(prefix="redact_meta_")
+    try:
+        for name, is_jpeg in (("带元数据.jpg", True), ("带元数据.png", False)):
+            src = _os.path.join(tmp, name)
+            im = Image.new("RGB", (64, 40), (240, 240, 240))
+            ex = Image.Exif()
+            ex[0x010F] = "TestCam"
+            ex[0x0110] = "TestModel"
+            im.info["icc_profile"] = icc
+            im.info["comment"] = "meta-probe"
+            if is_jpeg:
+                im.save(src, exif=ex)
+            else:
+                im.save(src, exif=ex.tobytes())
+
+            with Image.open(src) as chk:
+                has_meta = bool(chk.info.get("icc_profile")) or bool(chk.getexif())
+            check(f"{name} 构造后确实带元数据", has_meta, "构造失败，用例无法验证剥离")
+
+            cfg = RedactConfig()
+            cfg.use_ner = "off"
+            cfg.use_ocr = False
+            rep = _pl.run([src], cfg, log=lambda _m: None)
+            out = rep.results[0].output if rep.results else None
+            check(f"{name} 脱敏产出成功", bool(out) and _os.path.exists(out), str(out))
+            if not out:
+                continue
+
+            found = scan_image_residual(out)
+            check(f"{name} 产物无 EXIF/ICC/XMP 残留", not found, str(found))
+            with Image.open(out) as o:
+                leaked = [k for k in ("icc_profile", "exif", "comment", "xmp")
+                          if o.info.get(k)]
+                check(f"{name} 产物 info 通道干净", not leaked, str(leaked))
+                try:
+                    tags = len(o.getexif())
+                except (OSError, ValueError):
+                    tags = -1
+                check(f"{name} 产物无 EXIF 标签", tags <= 0, f"tags={tags}")
+            check(f"{name} 自检结果写回结果对象",
+                  bool(getattr(rep.results[0], "audit_structural", "")),
+                  str(getattr(rep.results[0], "audit_structural", "")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -10889,6 +10955,7 @@ def main() -> int:
     test_r265_batch_dir_cleanup()
     test_r269_state_write_concurrency()
     test_r273_overlap_trim()
+    test_r277_image_metadata_strip()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

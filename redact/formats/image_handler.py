@@ -19,6 +19,30 @@ from typing import Callable, List, Optional, Tuple
 from ..config import RedactConfig
 from ..textnorm import FoldedText
 
+# r277：保存前必须显式剥掉的元数据通道。
+# PIL 的 save 不会主动写 exif，所以「图片产物无 EXIF 残留」在当前版本是
+# 偶然安全——它不是 API 保证，PIL 行为变化或将来改用 copy 式保存就会静默
+# 回归。而 JPEG 的 APP2 / PNG 的 iCCP 段是**确实会**从 im.info 里取
+# icc_profile 写入的，XMP、Photoshop 资源块、PNG 注释通道同理。故统一在此
+# 显式清空，把「依赖默认行为」改成「主动剥离」。
+_STRIP_META_KEYS = (
+    "exif", "icc_profile", "xmp", "XML:com.adobe.xmp",
+    "photoshop", "comment", "iptc", "adobe",
+)
+
+
+def _strip_metadata(im) -> None:
+    """保存前就地清空图像对象上的全部已知元数据通道。
+
+    只动 ``im.info`` 这一个字典：GIF 的 loop/duration、TIFF 的压缩参数等
+    保存参数都由调用方显式传入，不依赖 info，故清空不影响格式正确性。
+    """
+    info = getattr(im, "info", None)
+    if isinstance(info, dict):
+        for key in _STRIP_META_KEYS:
+            info.pop(key, None)
+
+
 
 def _find_spans(text: str, engine, mapping) -> List:
     folded = FoldedText(text)
@@ -202,6 +226,8 @@ def _redact_multipage(img, dst: str, engine, mapping, cfg: RedactConfig,
             f"多页图片已逐帧做像素级涂黑（共 {total_hits} 处，{n_frames} 页），不可还原")
 
     # 至少 2 帧（n_frames>1 才进此分支），frames[1:] 非空。
+    # r277：合帧对象承载的是第一帧的 info，保存前统一剥离元数据通道。
+    _strip_metadata(frames[0])
     if fmt == "GIF":
         frames[0].save(
             dst, save_all=True, append_images=frames[1:],
@@ -241,6 +267,10 @@ def redact_image(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     notes.extend(core_notes)
 
     out = obj if obj is not None else img
+    # r277：剥元数据必须在 save 之前——PIL 在 JPEG/PNG 保存时会从 im.info
+    # 里取 icc_profile 写入 APP2/iCCP 段，XMP 与注释通道同理；不显式清空
+    # 就等于把原件元数据原样带进脱敏产物。
+    _strip_metadata(out)
     if fmt in ("JPEG", "JPG"):
         out.save(dst, quality=95)
     else:
