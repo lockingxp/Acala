@@ -1012,16 +1012,29 @@ class RedactionEngine:
 
     # ------------------------------------------------------------ 仲裁
 
-    def arbitrate(self, cands: Sequence[Candidate]) -> List[Candidate]:
-        """
-        按「分数降序 -> 长度降序 -> 规则层优先 -> 位置升序」贪心，重叠的丢弃。
-        这样身份证/执法证号这类强类型自然压过手机号等弱类型；
-        同分同长时规则层（有校验位背书）优先于统计层（借鉴业界
-        双层识别器重叠消解的通行做法，见 pii.engineer 后处理管线）。
+    # r273（对齐 presidio 的 REMOVE_INTERSECTIONS 语义）：允许「裁剪后保留」的
+    # 实体类型。只收录 CJK 长文本实体——它们边界最模糊、跨类型重叠最高发
+    # （r89 实测的「地址 vs 机构名」即典型），裁剪后剩余部分仍是合法的同类实体。
+    # 编号/号码类（身份证/统一社会信用代码/银行卡/电话/案号等，含校验位或位数
+    # 语义）一律不裁：截断后既过不了校验位、语义也碎了，保留只会制造破碎 span。
+    _TRIM_ELIGIBLE = frozenset({"ADDRESS", "ORG", "PERSON", "OFFICER_NAME"})
 
-        性能：重叠判定利用「已选区间两两不重叠且按起点有序」的不变量，
-        用 bisect 做 O(log k) 前驱/后继检查，替代对整个 taken 列表的
-        O(k) 线性扫描（一篇文档候选数百个时，原实现是仲裁的次要热点）。
+    def arbitrate(self, cands: Sequence[Candidate], text: Optional[str] = None,
+                  trim: bool = False) -> List[Candidate]:
+        """按「分数降序 -> 长度降序 -> 规则层优先 -> 位置升序」贪心消解重叠。
+
+        默认（trim=False）重叠的**整条丢弃**，与历史行为逐字节一致。
+
+        trim=True 时（r273）改走「裁剪式消解」：落败候选不整条消失，而是先从
+        已选区间的并集里减掉相交部分，剩余子段通过类型资格门控（白名单 + 最小
+        长度）的才保留——胜者吃重叠区、败者只失去重叠那一段。这是 under-mask
+        的根因级修法：r89 只处理了「地址完全包含机构名」这一种情形（靠
+        _promote_containing_address 抬分），**跨类型部分重叠至今仍整段漏脱敏**。
+
+        性能：主循环仍用 bisect 做 O(log k) 相邻检查；裁剪分支只在 trim 开启且
+        确实出现落败候选时进入，默认关闭时多出的判断仅是 `if trim`。
+
+        :param text: 折叠后的全文，裁剪子段需要它做资格门控；trim=False 可省。
         """
         ordered = sorted(
             cands,
@@ -1031,18 +1044,68 @@ class RedactionEngine:
         taken: List[Candidate] = []
         starts: List[int] = []   # 与 taken 一一对应、按起点有序
         ends: List[int] = []
+        losers: List[Candidate] = []
         for c in ordered:
             cs, ce = c.start, c.end
             idx = bisect_right(starts, cs) - 1        # 前驱：start <= cs 的最大者
             if idx >= 0 and ends[idx] > cs:           # 前驱区间越过 cs -> 相交
+                if trim:
+                    losers.append(c)
                 continue
             nxt = idx + 1
             if nxt < len(starts) and starts[nxt] < ce:  # 后继起点落在 [cs, ce) -> 相交
+                if trim:
+                    losers.append(c)
                 continue
             starts.insert(idx + 1, cs)
             ends.insert(idx + 1, ce)
             taken.append(c)
-        return sorted(taken, key=lambda c: c.start)
+        taken.sort(key=lambda c: c.start)
+
+        if not (trim and losers and text is not None):
+            return taken
+
+        extra: List[Candidate] = []
+        for c in losers:
+            if c.type not in self._TRIM_ELIGIBLE:
+                continue
+            for s, e in self._subtract_span(c.start, c.end, starts, ends):
+                if e - s < 2:
+                    # 单字残片既无脱敏价值、又会在正文里留下突兀的遮罩
+                    continue
+                if not self._allowed(c.type, text[s:e]):
+                    continue
+                extra.append(Candidate(c.type, s, e, c.score, c.source))
+        if not extra:
+            return taken
+        # 二次仲裁：子段之间、子段与已胜出区间之间仍可能相交（两个落败候选
+        # 被裁进同一空隙），复用同一贪心再消解一次。此次必须 trim=False，
+        # 否则会在极小空隙上反复裁剪。
+        return self.arbitrate(taken + extra, text, trim=False)
+
+    @staticmethod
+    def _subtract_span(s: int, e: int, starts: Sequence[int],
+                       ends: Sequence[int]) -> List[Tuple[int, int]]:
+        """从区间 [s, e) 中减去已选区间的并集，返回剩余子段（按起点升序）。
+
+        依赖 arbitrate 主循环维持的不变量：starts/ends 与 taken 一一对应、
+        按起点有序、且区间两两不重叠。因此单次线性扫描即可，无需建区间树。
+        """
+        out: List[Tuple[int, int]] = []
+        cur = s
+        for ts, te in zip(starts, ends):
+            if te <= cur:          # 完全在游标左侧，无交集
+                continue
+            if ts >= e:            # 完全在目标右侧，后面的更靠右
+                break
+            if ts > cur:
+                out.append((cur, ts))
+            cur = te
+            if cur >= e:
+                break
+        if cur < e:
+            out.append((cur, e))
+        return out
 
     # ------------------------------------------------------------ 主识别
 
@@ -1090,7 +1153,9 @@ class RedactionEngine:
         # r89：地址完全包住高置信机构名时，让地址胜出（须在 arbitrate 之前）
         real_cands = [c for c in all_cands if c.type != "ID_CARD_SUSPECT"]
         real_cands = self._promote_containing_address(real_cands)
-        cands = self.arbitrate(real_cands)
+        cands = self.arbitrate(
+            real_cands, folded.folded,
+            trim=bool(getattr(_cfg, "overlap_trim", False)))
         # r119：预链接——解析循环前先登记本块全部身份证的真->假生日，
         # 使「出生日期...身份证号码...」这类日期在前的同段句式也对齐
         # （循环内先解析的日期拿到的才是已登记的假生日）。
