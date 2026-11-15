@@ -458,3 +458,41 @@ def scan_pdf_residual(path: str, cfg=None) -> ResidualScanResult:
     if result.has_residual:
         result = ResidualScanResult(status="warn", **common)
     return result
+
+
+# ---------------------------------------------------------------- 图片元数据残留
+# r277：PDF 侧的结构残留自检已有完整实现，图片侧此前完全没有自检口径——
+# 产物是否真的没带 EXIF/ICC/XMP 只能靠「相信 PIL 的默认行为」。这不是可靠
+# 保证：PIL 保存时不会主动写 exif，但 JPEG/PNG 会把 im.info 里的 icc_profile
+# 写进 APP2 / iCCP 段，XMP、Photoshop 资源块、PNG 注释通道同理。故补一条
+# 只读自检，把「偶然安全」变成「可断言」。
+
+_IMAGE_META_KEYS = (
+    "exif", "icc_profile", "xmp", "XML:com.adobe.xmp",
+    "photoshop", "comment", "iptc", "adobe",
+)
+
+
+def scan_image_residual(path: str) -> dict:
+    """图片产物的元数据自检（只读；只返回通道名与字节数，绝不含元数据内容）。
+
+    :return: 通道名 -> 该通道的字节长度（无残留时为空字典）。
+    """
+    from PIL import Image
+
+    found: dict = {}
+    with Image.open(path) as im:
+        info = getattr(im, "info", None) or {}
+        for key in _IMAGE_META_KEYS:
+            val = info.get(key)
+            if not val:
+                continue
+            found[key] = len(val) if isinstance(val, (bytes, str)) else 1
+        try:
+            exif = im.getexif()
+        except (OSError, ValueError):
+            exif = None
+        if exif:
+            found.setdefault("exif_tags", len(exif))
+    return found
+

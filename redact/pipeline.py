@@ -248,7 +248,7 @@ def _attach_output_audit(grp: "BatchReport", mapping,
     """
     from .formats.output_audit import (AuditResult, audit_output,
                                        build_audit_context)
-    from .formats.residual_scan import scan_pdf_residual
+    from .formats.residual_scan import scan_image_residual, scan_pdf_residual
 
     buckets = {
         "pass": "audit_pass",
@@ -299,6 +299,25 @@ def _attach_output_audit(grp: "BatchReport", mapping,
                     # 结构残留进备注，使其在「需人工复核项」可见；
                     # summary 只含计数与固定标识，绝不含原文。
                     res.notes.append(f"⚠ {sres.summary()}")
+
+        # r277：图片元数据自检（与 PDF 结构自检互补）。产物是否真没带
+        # EXIF/ICC/XMP，此前只能靠相信 PIL 的默认行为；这里做成可断言。
+        elif classify(res.source) == "image":
+            try:
+                ires = scan_image_residual(res.output)
+            except (OSError, ValueError, RuntimeError) as exc:
+                ires = None
+                res.audit_structural = f"元数据自检：error（{type(exc).__name__}）"
+                grp.audit_structural_err += 1
+            if ires is not None:
+                if ires:
+                    # 只列通道名与字节数，绝不含元数据内容。
+                    detail = "、".join(f"{k}({v})" for k, v in sorted(ires.items()))
+                    res.audit_structural = f"元数据自检：发现 {len(ires)} 项残留"
+                    res.notes.append(f"⚠ 图片元数据残留：{detail}")
+                    grp.audit_structural_warn += 1
+                else:
+                    res.audit_structural = "元数据自检：无 EXIF/ICC/XMP 残留"
 
 
 @dataclass
