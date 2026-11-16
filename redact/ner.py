@@ -839,6 +839,87 @@ def _segments_outside(total: int,
     return out
 
 
+_JIEBA_CACHE_CONFIGURED = False
+_JIEBA_CACHE_FILE = None
+
+
+def _configure_jieba_cache():
+    """把 jieba 前缀树缓存从系统 %TEMP% 重定向到应用专属文件并注册退出清理。
+
+    r331：jieba 首次 initialize() 会在 %TEMP%/jieba.cache 写约 9MB 前缀树——
+    虽是模型衍生、不含脱敏明文，但按「零明文落盘」精神，统一到应用名下并在
+    进程退出时删除。必须在首次分词（initialize）前设置 dt.cache_file 才生效。
+    """
+    global _JIEBA_CACHE_CONFIGURED, _JIEBA_CACHE_FILE
+    if _JIEBA_CACHE_CONFIGURED:
+        return
+    import atexit
+    import tempfile
+
+    try:
+        import jieba
+
+        _JIEBA_CACHE_FILE = os.path.join(
+            tempfile.gettempdir(), "acala_jieba_prefix.cache")
+        jieba.dt.cache_file = _JIEBA_CACHE_FILE
+
+        def _cleanup():
+            try:
+                if _JIEBA_CACHE_FILE and os.path.isfile(_JIEBA_CACHE_FILE):
+                    os.remove(_JIEBA_CACHE_FILE)
+            except OSError:
+                pass
+
+        atexit.register(_cleanup)
+    except Exception:
+        pass                      # 重定向失败不影响分词本身
+    finally:
+        _JIEBA_CACHE_CONFIGURED = True
+
+
+class _JiebaCutAdapter:
+    """把 jieba.cut 包装成 thulac.cut 的形态，复用 ThulacNER.predict 的映射逻辑。
+
+    r331 / 方案 A：THULAC 官方「研究免费、商用需洽谈、禁止扩散第三方」与本项目
+    随包分发冲突；jieba 为 MIT、可商用可分发，本机已装，且 r330 真实案卷实测
+    15/15 产物逐字节一致、分词快 7 倍。jieba.cut 返回词字符串，正好对应
+    ThulacNER 的 seg_only=True 分支，故只需一个 cut 适配器，坐标映射零重复。
+    """
+
+    def __init__(self, logger=None):
+        import jieba
+
+        # 必须在首次 initialize（cut 触发）前重定向缓存路径
+        _configure_jieba_cache()
+        # 关闭 jieba 的构建日志（默认会往 stderr 打 prefix dict 信息）
+        try:
+            jieba.setLogLevel(60)
+        except Exception:
+            pass
+        self._jieba = jieba
+        if logger:
+            logger("中文 NER：jieba 分词后端已加载（MIT，纯本地词典）")
+
+    def cut(self, text: str):
+        return list(self._jieba.cut(text))
+
+
+class JiebaNER(ThulacNER):
+    """jieba 分词 + 自有姓氏启发式的人名识别（r331 替代 THULAC 的默认档）。
+
+    继承 ThulacNER 只为复用 predict() 的「连续文本 + 坐标映射 + 分层跳过规则区」
+    逻辑——那段代码与分词器无关，且经过 r88/r307 多轮验证。差异只在构造：
+    用 _JiebaCutAdapter 提供 cut()，并固定 _seg_only=True（jieba 不返回词性）。
+    """
+
+    name = "jieba"
+
+    def __init__(self, logger=None, model_dir: Optional[str] = None):
+        self._logger = logger
+        self._thu = _JiebaCutAdapter(logger)
+        self._seg_only = True
+
+
 class CompositeNER:
     """组合多个 NER 后端，合并它们的候选实体。
 
@@ -865,10 +946,12 @@ class CompositeNER:
                 if name == "onnx" and exclude is not None:
                     # 重模型：排除全部规则命中区间（省算力）
                     out.extend(backend.predict(folded, exclude=exclude))
-                elif name == "thulac" and exclude_strong is not None:
-                    # 中文分词：只排除「强结构类型」的区间——身份证/电话/邮箱里
-                    # 不可能藏人名，跳过可省大部分算力；地址/机构/日期跨度长、
-                    # 可能把人名裹进去，排除它们会漏识，故不排除。
+                elif name in ("thulac", "jieba") and exclude_strong is not None:
+                    # 中文分词后端（thulac 与 r331 起的 jieba 同语义）：只排除
+                    # 「强结构类型」区间——身份证/电话/邮箱里不可能藏人名，跳过
+                    # 可省大部分算力；地址/机构/日期跨度长、可能把人名裹进去，
+                    # 排除它们会漏识，故不排除。两者必须走同一分支，否则新后端
+                    # 落到 else 不传 exclude，会在号码区误识别、改变产物（r331 踩过）。
                     out.extend(backend.predict(folded, exclude=exclude_strong))
                 else:
                     out.extend(backend.predict(folded))
@@ -916,6 +999,13 @@ def _build_single(mode: str, logger, model_dir: Optional[str]):
             if logger:
                 logger(f"中文 NER：thulac 不可用（{exc}）")
             raise
+    if mode == "jieba":
+        try:
+            return JiebaNER(logger=logger)
+        except Exception as exc:
+            if logger:
+                logger(f"中文 NER：jieba 不可用（{exc}）")
+            raise
     if mode == "off":
         return None
     raise ValueError(f"未知的 NER 模式：{mode}")
@@ -934,9 +1024,12 @@ def last_auto_info() -> dict:
 def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
     """
     mode 支持：
-      auto / fast       快速档：词典 + thulac（快速分词模式）。**默认**。
+      auto / fast       快速档：词典 + jieba 分词。**默认**（r331 起）。
+                        原用 thulac，因其商用许可冲突改为 MIT 的 jieba（r330 实测
+                        真实案卷 15/15 产物逐字节一致、分词快 7 倍、体积减约 460MB）。
                         不加载 389MB 的 ONNX 大模型，单文档通常几秒内完成，
                         已能覆盖绝大多数姓名/机构/地址（姓氏启发式 + 分词边界）。
+                        显式 --ner thulac 仍可用（用户自备模型、自担许可）。
       full              最高召回档：在快速档基础上再叠加 ONNX BERT 模型，
                         专门补捉「非姓氏开头」的人名与更难的结构。耗时明显更长
                         （ONNX 在 CPU 上约 6ms/token，整篇文档可能数十秒到数分钟，
@@ -964,7 +1057,10 @@ def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
             from .capability import probe_machine
             profile = probe_machine()
             combo, reason = profile.recommend()
-            parts = ["dict"] if combo == "dict" else ["thulac", "dict"]
+            # r331：档位名（capability 的 "thulac+dict"）保持不变以兼容报告与
+            # 外部解析，但该档的实际分词后端改为 jieba（MIT 可商用、r330 实测
+            # 与 thulac 逐字节等价且快 7 倍）。thulac 仅保留显式 --ner thulac。
+            parts = ["dict"] if combo == "dict" else ["jieba", "dict"]
             global _LAST_AUTO_INFO
             _LAST_AUTO_INFO = {
                 "combo": combo,
@@ -984,9 +1080,9 @@ def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
                 else:
                     logger("  （ONNX 最高召回档不适用：%s）" % why)
         elif mode == "fast":
-            parts = ["thulac", "dict"]
+            parts = ["jieba", "dict"]
         elif mode == "full":
-            parts = ["onnx", "thulac", "dict"]
+            parts = ["onnx", "jieba", "dict"]
         else:
             parts = _split_modes(mode)
 

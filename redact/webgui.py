@@ -190,7 +190,8 @@ PAGE = r"""<!DOCTYPE html>
             <option value="auto">自动（词典优先）</option>
             <option value="dict">仅词典</option>
             <option value="onnx">BERT 模型</option>
-            <option value="thulac">thulac 模型</option>
+            <option value="jieba">jieba 分词（MIT，推荐）</option>
+            <option value="thulac">thulac 模型（许可受限，不推荐）</option>
             <option value="off">关闭</option>
           </select></div>
         <div><label>PDF 模式</label><br>
