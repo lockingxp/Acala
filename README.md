@@ -37,7 +37,7 @@
 ### 脱敏对象（实体类型）
 
 `PERSON` 人名 · `OFFICER_NAME` 执法人员姓名 · `OFFICER_ID` 执法证号 ·
-`ID_CARD` 身份证号 · `PHONE` 电话/手机 · `ADDRESS` 地址 · `ORG` 单位/机构/合作社 ·
+`ID_CARD` 身份证号 · `PHONE` 电话/手机 · `ADDRESS` 地址 · `ORG` 单位/机构 ·
 `USCC` 统一社会信用代码 · `BANK_CARD` 银行卡号 · `CASE_NO` 案号 ·
 `PLATE` 车牌 · `EMAIL` 邮箱 · `ACCOUNT` 银行账号 · `DATE` 日期 · `AMOUNT` 金额 ·
 `PROPERTY_CERT` 权属证书编号 · `COORD` 经纬度坐标
