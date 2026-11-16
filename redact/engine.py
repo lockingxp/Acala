@@ -896,8 +896,16 @@ class RedactionEngine:
         # 只缓存「候选集合」，替换值仍由映射表逐次生成，保证映射表完整。
         self._cand_cache: "OrderedDict[str, List[Candidate]]" = OrderedDict()
         self._cand_cache_max = 32
-        # 白名单合并表（默认 + 用户自定义），构造时算一次
-        self._whitelist_all = tuple(DEFAULT_WHITELIST) + tuple(self.cfg.whitelist or ())
+        # 白名单合并表（默认 + 用户自定义），构造时算一次。
+        # r293 / Z-0034：匹配时 text 侧做 strip_separators，白名单词必须
+        # **同样归一**，否则用户词库里带分隔符的词（如「烟台市-蓬莱区」）
+        # 永远匹配不上被归一后的 plain，白名单静默失效、该保留的词被误脱。
+        # 构造时归一而非在 _allowed 热路径里逐词处理（该函数单篇调用上千次）。
+        self._whitelist_all = tuple(
+            strip_separators(w)
+            for w in (tuple(DEFAULT_WHITELIST) + tuple(self.cfg.whitelist or ()))
+            if w
+        )
         # r107：强制脱敏词库（黑名单）——清洗后的生效词表。默认空 tuple →
         # _allowed 中一次真值检查即返回，find() 中 if 直接短路，
         # 不进任何默认热路径（默认产物逐字节不变红线的延续）。
