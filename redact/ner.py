@@ -53,6 +53,45 @@ CLUENER_MAP = {
     "position": "OFFICER_NAME",
 }
 
+# ---------------------------------------------------------------- 标签映射可观测性
+# r284 / Z-0028：标签映射此前是**完全静默**的——
+#   · 建标签集时若 config.json 存在，用其 id2label 整体覆盖默认标签集，
+#     读取失败走 except Exception: pass 静默吞掉；
+#   · 解码时 CLUENER_MAP.get(ent) 映射不到就丢弃该 span，无任何告警。
+# 于是「模型标签体系一变」（例如上游换成 CoNLL 的 PER/LOC/ORG）会导致
+# **NER 层零产出而报告看不出任何异常**，用户只会以为「这台机器没识别出
+# 任何人名」——属静默质量退化（fail-open），与 r239 的推理异常降级同类。
+#
+# 此处只记**数量与固定文案**，绝不记录原文、假名、异常详情或模型标签原文。
+# 正常路径下两个计数恒为 0，报告与产物字节不变。
+_LABEL_MAP_DEGRADED = 0      # 标签体系不可用（建表时校验失败）的次数
+_LABEL_UNMAPPED_SPANS = 0    # 模型识别出但 CLUENER_MAP 无对应键、被丢弃的 span 数
+
+
+def label_map_degraded() -> int:
+    """NER 标签映射失效的降级次数（r284）。
+
+    >0 意味着模型标签体系与本工程的映射表对不上，NER 识别结果不可信，
+    报告须显式提示用户复核。
+    """
+    return _LABEL_MAP_DEGRADED
+
+
+def label_unmapped_spans() -> int:
+    """模型识别出但无对应实体类型、被丢弃的 span 总数（r284）。
+
+    >0 说明模型确实在输出实体，但标签名不在 CLUENER_MAP 里——
+    与「模型没识别出」是两回事，报告里分开呈现以便定位。
+    """
+    return _LABEL_UNMAPPED_SPANS
+
+
+def reset_label_map_stats() -> None:
+    """清零标签映射计数（每次批处理开始时调用）。"""
+    global _LABEL_MAP_DEGRADED, _LABEL_UNMAPPED_SPANS
+    _LABEL_MAP_DEGRADED = 0
+    _LABEL_UNMAPPED_SPANS = 0
+
 
 def default_model_dir() -> str:
     """模型落盘目录：优先 exe 同级 models/，其次 _internal/models，否则 %LOCALAPPDATA%。
@@ -389,13 +428,52 @@ class OnnxBertNER:
                 id2label = cfg.get("id2label")
                 if id2label:
                     labels = [id2label[str(i)] for i in range(len(id2label))]
-            except Exception:
-                pass
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # r284 / Z-0028：此前是 except Exception: pass 静默吞掉——
+                # config.json 损坏时悄悄退回默认标签集，用户与报告都无从察觉。
+                # 现记录原因并计入降级（只记类型，不记内容）。
+                global _LABEL_MAP_DEGRADED
+                _LABEL_MAP_DEGRADED += 1
+                self._log("NER config.json 读取失败，已退回默认标签集：%s"
+                          % type(exc).__name__)
         self.id2label = labels
+        # r284 / Z-0028：校验标签体系是否与 CLUENER_MAP 对得上。
+        # 模型标签体系一变（如上游换 CoNLL 的 PER/LOC/ORG），此前所有 span
+        # 会被 CLUENER_MAP.get 静默丢弃 → NER 层零产出而报告无任何异常。
+        # 此处提前发现并显式降级，绝不静默。
+        self._check_label_scheme(labels)
 
     def _log(self, msg: str) -> None:
         if self.logger:
             self.logger(msg)
+
+    @staticmethod
+    def _labels_are_mappable(labels: List[str]) -> bool:
+        """标签体系是否与 CLUENER_MAP 对得上（r284 / Z-0028）。
+
+        判定口径：**至少存在一个 CLUENER_MAP 可映射的标签**。
+        注意不是「全部可映射」——默认标签集里的 book / game / movie / scene
+        本就有意不映射（游戏影视不是案卷实体），它们被丢弃是设计而非故障。
+
+        若一个可映射标签都没有，说明模型标签体系与本工程完全不同
+        （例如上游换成 CoNLL 的 PER / LOC / ORG），此时所有 span 都会被
+        CLUENER_MAP.get 静默丢弃 → NER 层零产出而报告看不出异常。
+        做成静态方法以便脱离模型文件独立测试。
+        """
+        mapped = set()
+        for label in labels:
+            if label.startswith("B-"):
+                mapped.add(label[2:])
+        return bool(mapped & set(CLUENER_MAP))
+
+    def _check_label_scheme(self, labels: List[str]) -> None:
+        """校验标签体系；不匹配则显式降级并告警（r284 / Z-0028）。"""
+        global _LABEL_MAP_DEGRADED
+        if self._labels_are_mappable(labels):
+            return
+        _LABEL_MAP_DEGRADED += 1
+        self._log("NER 模型标签体系与本工程映射表不匹配（可映射标签为 0），"
+                  "本次识别结果将不可用，请检查模型来源或更新 CLUENER_MAP")
 
     def _download(self) -> None:
         os.makedirs(self.model_dir, exist_ok=True)
@@ -543,6 +621,12 @@ class OnnxBertNER:
                 mapped = CLUENER_MAP.get(ent)
                 if mapped and e > s:
                     out.append((mapped, offset + s, offset + e, 0.88))
+                elif not mapped:
+                    # r284 / Z-0028：模型识别出了实体，但标签名不在映射表里，
+                    # 此前直接丢弃且无任何痕迹。现计数上报，让用户能区分
+                    # 「模型没识别出」与「识别了但映射表对不上」。
+                    global _LABEL_UNMAPPED_SPANS
+                    _LABEL_UNMAPPED_SPANS += 1
                 i = j
             else:
                 i += 1

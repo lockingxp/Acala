@@ -103,6 +103,14 @@ def to_machine_dict(grp, version: str = "") -> dict:
         "watermark_dropped": int(getattr(grp, "watermark_dropped", 0) or 0),
         "files": files,
     }
+    # r284 / Z-0028：NER 标签映射失效的两个计数**只在真正降级时**才出现。
+    # 这样正常路径的 JSON 逐字节不变（默认链路 e2e digest 不受影响），
+    # 而一旦标签体系对不上，机器可读报告里就有明确字段可查。
+    label_degraded = int(getattr(grp, "degraded_ner_label", 0) or 0)
+    if label_degraded:
+        payload["degraded_ner_label"] = label_degraded
+        payload["ner_label_unmapped"] = int(
+            getattr(grp, "ner_label_unmapped", 0) or 0)
     return payload
 
 
