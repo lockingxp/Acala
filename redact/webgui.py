@@ -213,6 +213,16 @@ PAGE = r"""<!DOCTYPE html>
           <select id="ocr"><option value="on">开启</option><option value="off">关闭</option></select></div>
         <div><label>实体类型（不勾选即不脱敏该类信息）</label><br>
           <div class="types">__TYPE_CHECKBOXES__</div></div>
+        <details style="grid-column:1/-1;">
+          <summary style="cursor:pointer;color:#5b6b7f;font-size:12px;">高级选项（脱敏质量与安全，默认与本版一致）</summary>
+          <div class="hint" style="margin:4px 0 6px;">这些开关原本只能改 config.json。前三项直接关系漏脱与安全；未调整时产物逐字节不变。复核双阈值请在 config.json 调整。</div>
+          <label style="font-weight:normal;display:block"><input id="overlapTrim" type="checkbox"> 跨类型重叠裁剪（修漏脱，r273）</label>
+          <label style="font-weight:normal;display:block"><input id="mergeSameType" type="checkbox"> 同类型并集合并（修漏脱，r293）</label>
+          <label style="font-weight:normal;display:block"><input id="stripActive" type="checkbox"> 剥离 SVG/HTML 脚本与外链（安全硬化，r176）</label>
+          <label style="font-weight:normal;display:block"><input id="verifyOutput" type="checkbox" checked> 产物原文残留验证（默认开）</label>
+          <label style="font-weight:normal;display:block"><input id="contextEnhance" type="checkbox" checked> 上下文置信度增强（默认开）</label>
+          <label style="font-weight:normal;display:block"><input id="pdfRasterScan" type="checkbox" checked> 扫描页自动转图涂黑（默认开）</label>
+        </details>
       </div>
     </div>
 
@@ -426,6 +436,12 @@ function opts(){
     ocr_sidecar_images: document.getElementById('ocrSidecarImages').checked,
     material_profile: document.getElementById('materialProfile').value,
     formula_transform: document.getElementById('formulaTransform').checked,
+    overlap_trim: document.getElementById('overlapTrim').checked,
+    merge_same_type: document.getElementById('mergeSameType').checked,
+    strip_active_content: document.getElementById('stripActive').checked,
+    verify_output: document.getElementById('verifyOutput').checked,
+    context_enhance: document.getElementById('contextEnhance').checked,
+    pdf_rasterize_scan: document.getElementById('pdfRasterScan').checked,
     officers: document.getElementById('officers').value,
     blacklist: document.getElementById('blacklist').value,
     whitelist: document.getElementById('whitelist').value,
@@ -1114,6 +1130,15 @@ def _build_cfg(opts: dict) -> RedactConfig:
         cfg.material_profile = ""
     # r136：金额/日期公式变形（默认关，用户显式勾选才生效）
     cfg.formula_transform = _as_bool(opts.get("formula_transform", False))
+    # r328 / Z-0043：高级选项（脱敏质量与安全）。默认值严格取 RedactConfig，
+    # 前端缺字段（老客户端/直接调 API）时回退到默认值，产物逐字节不变。
+    _dc = RedactConfig()
+    cfg.overlap_trim = _as_bool(opts.get("overlap_trim", _dc.overlap_trim))
+    cfg.merge_same_type = _as_bool(opts.get("merge_same_type", _dc.merge_same_type))
+    cfg.strip_active_content = _as_bool(opts.get("strip_active_content", _dc.strip_active_content))
+    cfg.verify_output = _as_bool(opts.get("verify_output", _dc.verify_output))
+    cfg.context_enhance = _as_bool(opts.get("context_enhance", _dc.context_enhance))
+    cfg.pdf_rasterize_scan = _as_bool(opts.get("pdf_rasterize_scan", _dc.pdf_rasterize_scan))
     cfg.use_ner = opts.get("ner", "auto")
     cfg.pdf_mode = opts.get("pdf_mode", "clean")
     cfg.use_ocr = _as_bool(opts.get("ocr", True))

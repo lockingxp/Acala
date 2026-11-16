@@ -192,6 +192,21 @@ class MainWindow(QMainWindow):
         self.resize(1180, 800)
         self.setMinimumSize(1000, 700)
         self._worker: Optional[Worker] = None
+        # r328 / Z-0043：高级选项（脱敏质量/安全增强 + 复核双阈值）。
+        # 这些 config 字段原本只能改 config.json，界面无入口；用对话框承载，
+        # 不占主窗口常驻行，守住 r138 的零滚动布局。默认值全部取 RedactConfig，
+        # 故未打开对话框时产物逐字节不变。
+        _dc = RedactConfig()
+        self._advanced: dict = {
+            "overlap_trim": _dc.overlap_trim,
+            "merge_same_type": _dc.merge_same_type,
+            "strip_active_content": _dc.strip_active_content,
+            "verify_output": _dc.verify_output,
+            "context_enhance": _dc.context_enhance,
+            "pdf_rasterize_scan": _dc.pdf_rasterize_scan,
+            "low_conf_threshold": _dc.low_conf_threshold,
+            "drop_line": _dc.drop_line,
+        }
 
         tabs = QTabWidget()
         tabs.addTab(self._build_redact_tab(), "脱敏")
@@ -675,6 +690,14 @@ class MainWindow(QMainWindow):
             "默认只给注释示例，删掉行首 # 才生效。")
         self.btn_blacklist.clicked.connect(self._open_blacklist)
         row_ner.addWidget(self.btn_blacklist)
+        # r328 / Z-0043：高级选项入口塞进同一行（零新增常驻行），点开才弹
+        # 对话框承载 8 个原本只能改 config.json 的脱敏质量/安全开关。
+        self.btn_advanced = QPushButton("高级选项…")
+        self.btn_advanced.setToolTip(
+            "脱敏质量与安全增强开关，以及复核双阈值。默认与本版本默认值一致，"
+            "未调整时产物逐字节不变。")
+        self.btn_advanced.clicked.connect(self._open_advanced)
+        row_ner.addWidget(self.btn_advanced)
         f.addRow(row_ner)
         # r93：新开关塞进原本「映射表密码」那一行，表单行数不变，
         # r90 的零滚动布局（配置区 376px / 视口 389px）不受影响。
@@ -1901,6 +1924,87 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "词库保存失败",
                                     f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
 
+    def _open_advanced(self) -> None:
+        """r328 / Z-0043：高级选项对话框。
+
+        承载 8 个原本只能改 config.json 的开关：6 个 bool（脱敏质量/安全）
+        + 2 个复核双阈值。对话框不占主窗口布局，故 r138 零滚动条不受影响。
+        状态存 self._advanced，未打开或未调整时保持 RedactConfig 默认值，
+        默认链路产物逐字节不变。
+        """
+        dlg = QDialog(self)
+        dlg.setWindowTitle("高级选项（脱敏质量与安全）")
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "这些开关默认与本版本一致，未调整时脱敏结果逐字节不变。\n"
+            "前三项直接关系漏脱与安全，建议按需开启；阈值调整只影响报告的"
+            "复核分桶，不改变脱敏结果。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(hint)
+
+        f = QFormLayout()
+        cks: dict = {}
+        specs = (
+            ("overlap_trim", "跨类型重叠裁剪（修漏脱，r273）",
+             "重叠候选裁剪后保留剩余子段，减少跨类型部分重叠的漏脱。开启会改变产物，须重跑验证。"),
+            ("merge_same_type", "同类型并集合并（修漏脱，r293）",
+             "同类型相交或相邻的候选先并集合并再仲裁，避免同类型重叠时留明文。开启会改变产物。"),
+            ("strip_active_content", "剥离 SVG/HTML 脚本与外链（安全硬化，r176）",
+             "剥离 on* 事件、javascript:/data:text/html 伪协议与外链资源，降低脱敏稿打开时触发脚本或泄露 URL 的风险。"),
+            ("verify_output", "产物原文残留验证（默认开）",
+             "写盘后重抽文本比对本批原文是否残留，只记数量不记原文。关掉只少一层防线，不改变脱敏结果。"),
+            ("context_enhance", "上下文置信度增强（默认开，r58）",
+             "按实体类型的标签词提升置信度。关闭会改变部分低置信度命中的分桶。"),
+            ("pdf_rasterize_scan", "扫描页自动转图涂黑（默认开）",
+             "扫描型 PDF 页自动光栅化后像素级涂黑；关闭则按 PDF 方式设置处理。"),
+        )
+        for key, label, tip in specs:
+            ck = QCheckBox(label)
+            ck.setChecked(bool(self._advanced[key]))
+            ck.setToolTip(tip)
+            cks[key] = ck
+            f.addRow(ck)
+
+        sp_low = QDoubleSpinBox()
+        sp_low.setRange(0.0, 1.0)
+        sp_low.setSingleStep(0.05)
+        sp_low.setDecimals(2)
+        sp_low.setValue(float(self._advanced["low_conf_threshold"]))
+        sp_low.setToolTip("低于此值的命中进「建议人工复核」节。只影响报告分桶，不改脱敏结果。")
+        f.addRow("复核线（低置信阈值）：", sp_low)
+        sp_drop = QDoubleSpinBox()
+        sp_drop.setRange(0.0, 1.0)
+        sp_drop.setSingleStep(0.05)
+        sp_drop.setDecimals(2)
+        sp_drop.setValue(float(self._advanced["drop_line"]))
+        sp_drop.setToolTip("低于此值的候选直接丢弃、连复核都不进。须低于复核线。")
+        f.addRow("丢弃线：", sp_drop)
+        v.addLayout(f)
+
+        bb = QHBoxLayout()
+        save = QPushButton("保存并关闭")
+        cancel = QPushButton("取消")
+        bb.addStretch(1)
+        bb.addWidget(save)
+        bb.addWidget(cancel)
+        v.addLayout(bb)
+        save.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() == QDialog.Accepted:
+            low, drop = float(sp_low.value()), float(sp_drop.value())
+            # 双阈值约束：丢弃线必须低于复核线（config.py 语义），非法则回退默认值
+            if drop >= low:
+                QMessageBox.warning(
+                    self, "阈值不合法",
+                    f"丢弃线（{drop:.2f}）必须低于复核线（{low:.2f}），本次未保存，请重设。")
+                return
+            for key, ck in cks.items():
+                self._advanced[key] = ck.isChecked()
+            self._advanced["low_conf_threshold"] = low
+            self._advanced["drop_line"] = drop
+            self._log("高级选项已更新（保存后对本次及后续脱敏生效）")
+
     # ------------------------------------------------------------ 剪贴板脱敏
     # r158+：纯文本「剪贴板 → 脱敏 → 弹窗展示 + 自动回写剪贴板」闭环。
     # 与文件脱敏的区别（必须明确告知用户）：零落盘、不生成映射表 → 不可还原；
@@ -2110,6 +2214,15 @@ class MainWindow(QMainWindow):
         cfg.face_mode = self.cb_face_mode.currentData() or "off"
         cfg.write_mapping = self.ck_write_mapping.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"
+        # r328 / Z-0043：高级选项对话框状态（未调整时全部 = RedactConfig 默认值）
+        cfg.overlap_trim = bool(self._advanced["overlap_trim"])
+        cfg.merge_same_type = bool(self._advanced["merge_same_type"])
+        cfg.strip_active_content = bool(self._advanced["strip_active_content"])
+        cfg.verify_output = bool(self._advanced["verify_output"])
+        cfg.context_enhance = bool(self._advanced["context_enhance"])
+        cfg.pdf_rasterize_scan = bool(self._advanced["pdf_rasterize_scan"])
+        cfg.low_conf_threshold = float(self._advanced["low_conf_threshold"])
+        cfg.drop_line = float(self._advanced["drop_line"])
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）
         cfg.enabled = [t for t, ck in self.ck_types.items() if ck.isChecked()]
         cfg.officer_names = [x.strip() for x in self.ed_officers.text().split(",") if x.strip()]
