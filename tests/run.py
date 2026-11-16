@@ -11053,6 +11053,94 @@ def test_r279_adaptive_tier_refactor() -> None:
           str(_mk(4096, 32, "high").recommend_workers()))
 
 
+def test_r284_ner_label_map_guard() -> None:
+    """r284 / Z-0028：NER 标签映射静默失效的可观测性与防御。
+
+    背景：建标签集时若 config.json 的 id2label 覆盖了默认标签集，而模型标签
+    体系与 CLUENER_MAP 对不上（上游换 CoNLL 的 PER/LOC/ORG 是典型），则所有
+    span 会被静默丢弃 → NER 层零产出而报告看不出任何异常，用户只会以为
+    「这台机器没识别出任何人名」。此轮要求：显式告警 + 计数上报，且正常
+    路径产物字节不变。
+    """
+    print("\n=== r284. NER 标签映射失效防护 ===")
+    from redact import ner as _ner
+    from redact import engine as _engine
+
+    # 1) 默认标签集必须判定为「可映射」（正常路径不得误报降级）
+    default_labels = ["O"]
+    for ent in ["address", "book", "company", "game", "government",
+                "movie", "name", "organization", "position", "scene"]:
+        default_labels += ["B-" + ent, "I-" + ent]
+    check("默认 CLUENER 标签集判定为可映射",
+          _ner.OnnxBertNER._labels_are_mappable(default_labels) is True)
+
+    # 2) **CoNLL 标签体系必须判定为不可映射**（本轮验收核心构造用例）
+    connll = ["O", "B-PER", "I-PER", "B-LOC", "I-LOC", "B-ORG", "I-ORG"]
+    check("CoNLL 三类标签体系判定为不可映射",
+          _ner.OnnxBertNER._labels_are_mappable(connll) is False,
+          "PER/LOC/ORG 与 CLUENER_MAP 无交集，应判不可映射")
+
+    # 3) 仅含不可映射标签（book/game/movie/scene）也算不可映射——
+    #    这些本就有意不映射，全无交集即表示模型换了体系
+    only_unmapped = ["O", "B-book", "I-book", "B-game", "I-game"]
+    check("全为有意不映射标签时判不可映射",
+          _ner.OnnxBertNER._labels_are_mappable(only_unmapped) is False)
+
+    # 4) 混合体系（含一个可映射标签）判为可映射
+    mixed = ["O", "B-PER", "B-name", "I-name"]
+    check("混合体系含可映射标签时判可映射",
+          _ner.OnnxBertNER._labels_are_mappable(mixed) is True)
+
+    # 5) 降级计数：CoNLL 标签体系必须触发降级且计数递增
+    _ner.reset_label_map_stats()
+    check("初始降级计数为 0", _ner.label_map_degraded() == 0,
+          str(_ner.label_map_degraded()))
+    logs = []
+    backend = _ner.OnnxBertNER.__new__(_ner.OnnxBertNER)
+    backend.logger = logs.append
+    backend._check_label_scheme(connll)
+    check("CoNLL 标签体系触发降级计数", _ner.label_map_degraded() == 1,
+          str(_ner.label_map_degraded()))
+    check("降级有日志告警", any("标签" in m for m in logs), str(logs))
+    backend._check_label_scheme(default_labels)
+    check("正常标签集不触发降级", _ner.label_map_degraded() == 1,
+          str(_ner.label_map_degraded()))
+
+    # 6) engine 侧读取接口贯通
+    check("engine 透出标签降级计数",
+          _engine.ner_label_degraded() == 1, str(_engine.ner_label_degraded()))
+    check("engine 透出未映射 span 计数",
+          _engine.ner_label_unmapped_spans() == 0,
+          str(_engine.ner_label_unmapped_spans()))
+    _engine.reset_ner_label_stats()
+    check("重置后降级计数归零",
+          _engine.ner_label_degraded() == 0,
+          str(_engine.ner_label_degraded()))
+
+    # 7) 机器可读报告：正常路径不出现新字段（保 digest 不变），
+    #    降级时出现且带未映射计数
+    from redact import report_json as _rj
+
+    class _Grp:
+        degraded_ner = 0
+        degraded_ner_label = 0
+        ner_label_unmapped = 0
+
+    payload = _rj.to_machine_dict(_Grp(), "v-test")
+    check("正常路径 JSON 不含新字段（保 digest 不变）",
+          "degraded_ner_label" not in payload and "ner_label_unmapped" not in payload,
+          str(sorted(payload.keys())))
+
+    _Grp.degraded_ner_label = 1
+    _Grp.ner_label_unmapped = 42
+    payload2 = _rj.to_machine_dict(_Grp(), "v-test")
+    check("降级时 JSON 含标签降级字段",
+          payload2.get("degraded_ner_label") == 1, str(payload2.get("degraded_ner_label")))
+    check("降级时 JSON 含未映射 span 计数",
+          payload2.get("ner_label_unmapped") == 42,
+          str(payload2.get("ner_label_unmapped")))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -11173,6 +11261,7 @@ def main() -> int:
     test_r277_image_metadata_strip()
     test_r279_cpu_tier_arm()
     test_r279_adaptive_tier_refactor()
+    test_r284_ner_label_map_guard()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

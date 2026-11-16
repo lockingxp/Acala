@@ -67,6 +67,37 @@ def reset_ner_degraded() -> None:
     global _NER_DEGRADED_SEGMENTS
     _NER_DEGRADED_SEGMENTS = 0
 
+
+def ner_label_degraded() -> int:
+    """NER 标签映射失效的降级次数（r284 / Z-0028）。
+
+    >0 意味着模型标签体系与 CLUENER_MAP 对不上（可映射标签为 0），
+    NER 识别结果不可信，须在报告里显式提示复核。
+    """
+    try:
+        from . import ner as _ner
+        return int(_ner.label_map_degraded())
+    except Exception:  # noqa: BLE001 - 探针不可用时不得影响脱敏主流程
+        return 0
+
+
+def ner_label_unmapped_spans() -> int:
+    """模型识别出但无对应实体类型、被丢弃的 span 数（r284 / Z-0028）。"""
+    try:
+        from . import ner as _ner
+        return int(_ner.label_unmapped_spans())
+    except Exception:  # noqa: BLE001 - 探针不可用时不得影响脱敏主流程
+        return 0
+
+
+def reset_ner_label_stats() -> None:
+    """清零 NER 标签映射计数（每次批处理开始时调用）。"""
+    try:
+        from . import ner as _ner
+        _ner.reset_label_map_stats()
+    except Exception:  # noqa: BLE001 - 探针不可用时不得影响脱敏主流程
+        pass
+
 # 机构后缀按长度降序预排序（第54轮性能优化）：_org 假名生成每次调用都
 # sorted(ORG_SUFFIXES) 71 项（865 次/篇 ⇒ 865 次重复排序 + 逐后缀 endswith
 # 链）。模块级排序一次，调用处零排序开销，长后缀优先匹配的语义不变。
