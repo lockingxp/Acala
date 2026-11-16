@@ -11141,6 +11141,53 @@ def test_r284_ner_label_map_guard() -> None:
           str(payload2.get("ner_label_unmapped")))
 
 
+def test_r301_whitelist_separator_normalization() -> None:
+    """r301 / Z-0034：白名单词与待匹配文本必须走同一套分隔符归一。
+
+    _allowed 对 text 做 strip_separators，但词表构造时若不做同样处理，
+    用户词库里带连字符/空格的词永远匹配不上——白名单静默失效、该保留的
+    词被误脱。验收必须含带分隔符词库的正例，不得只测无分隔符默认词。
+    """
+    print("\n=== r301. 白名单分隔符归一 ===")
+    from redact.engine import RedactionEngine
+    from redact.config import RedactConfig
+    from redact.mapping import MappingStore
+
+    # 1) 带分隔符词库 + 同写法文本 → 必须豁免（本轮核心验收）
+    cfg1 = RedactConfig(use_ner="dict", whitelist=["烟台市-蓬莱区"])
+    eng1 = RedactionEngine(cfg1, logger=lambda m: None)
+    check("带连字符白名单词在构造时被归一",
+          "烟台市蓬莱区" in eng1._whitelist_all,
+          str(eng1._whitelist_all))
+    check("带分隔符词库对同写法文本生效（不误脱）",
+          eng1._allowed("ORG", "烟台市-蓬莱区") is False,
+          str(eng1._allowed("ORG", "烟台市-蓬莱区")))
+
+    # 2) 带空格词库同样生效
+    cfg2 = RedactConfig(use_ner="dict", whitelist=["某 局 办公室"])
+    eng2 = RedactionEngine(cfg2, logger=lambda m: None)
+    check("带空格白名单词对同写法文本生效",
+          eng2._allowed("ORG", "某 局 办公室") is False,
+          str(eng2._allowed("ORG", "某 局 办公室")))
+
+    # 3) 默认词表行为不变（都是无分隔符纯中文）
+    cfg3 = RedactConfig(use_ner="dict")
+    eng3 = RedactionEngine(cfg3, logger=lambda m: None)
+    check("默认白名单词归一后仍为原样",
+          "人民法院" in eng3._whitelist_all,
+          str(eng3._whitelist_all))
+    check("默认白名单仍生效",
+          eng3._allowed("ORG", "某某人民法院") is False, "")
+
+    # 4) 黑名单优先逻辑不回退：白名单词同时在黑名单里 → 不豁免
+    cfg4 = RedactConfig(use_ner="dict", whitelist=["测试公司"],
+                        blacklist=["测试公司"])
+    eng4 = RedactionEngine(cfg4, logger=lambda m: None)
+    check("黑名单优先于白名单仍成立",
+          eng4._allowed("ORG", "测试公司") is True,
+          str(eng4._allowed("ORG", "测试公司")))
+
+
 def test_r297_birth_date_validation() -> None:
     """r297 / Z-0029：身份证出生日期真实历法校验。
 
@@ -11481,6 +11528,7 @@ def main() -> int:
     test_r289_six_entity_assertions()
     test_r293_merge_same_type()
     test_r297_birth_date_validation()
+    test_r301_whitelist_separator_normalization()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
