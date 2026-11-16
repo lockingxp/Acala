@@ -117,6 +117,16 @@ def _augment_blank_set(base) -> "frozenset[str]":
              0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
              0x202F, 0x205F, 0x3000, 0x180E, 0x200B):
         ws.add(chr(c))
+    # r305 / Z-0038：不可见字符插入实体内部会导致规则与模型都看不见实体
+    # （Presidio FullWidthAndInvisibleCharsNormalizer 的同款处理）。
+    # U+200B 零宽空格与 U+FEFF BOM 已在上面/字面集合里，这里补余下三类：
+    #   U+00AD 软连字符、U+2060~2064 不可见运算符（word joiner / 不可见乘号等）。
+    # 按空白折叠后，号码/身份证里的这些字符会被删除，断点表天然正确。
+    # U+200C ZWNJ 与 U+200D ZWJ 保持原历史行为（已在字面集合里），中文案卷
+    # 基本不出现，不为此改动既有语义。
+    ws.add("\u00ad")
+    for c in range(0x2060, 0x2065):
+        ws.add(chr(c))
     return frozenset(ws)
 
 
@@ -272,8 +282,15 @@ def rebuild_with_blank_pattern(original: str, replacement: str, pad: str = "＊"
     return "".join(out)
 
 
-# 书写时常见的分隔符：折叠后的空白、半角连字符、各种破折号、全角连字符
-_SEPARATOR_RE = re.compile(r"[\x00\s\-‐-―－]")
+# 书写时常见的分隔符：折叠后的空白、半角连字符、各种破折号、全角连字符。
+# r305 / Z-0038：\s 不匹配零宽/不可见字符，而 U+00AD 与 U+2060~2064 会被
+# 插入实体内部造成漏检，故显式并入。U+200B/BOM 虽已被 \s 之外的空白集合
+# 覆盖，但 strip_separators 走独立正则，这里用 _BLANK_SET 动态构建以保持一致。
+_INVISIBLE_SRC = "".join(
+    re.escape(c) for c in sorted(_BLANK_SET)
+    if not c.isspace() and c not in "\r\n"
+)
+_SEPARATOR_RE = re.compile(r"[\x00\s\-‐-―－" + _INVISIBLE_SRC + r"]")
 
 
 def strip_blanks(text: str) -> str:
