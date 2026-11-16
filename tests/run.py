@@ -524,6 +524,23 @@ def test_webgui_pure():
           str(cfg.officer_names))
     check("webgui 解析 ocr 关闭", cfg.use_ocr is False)
 
+    # r328 / Z-0043：高级选项 6 开关——前端 HTML 控件存在 + 缺字段回默认 + 显式覆盖
+    _adv_fields = ("overlap_trim", "merge_same_type", "strip_active_content",
+                   "verify_output", "context_enhance", "pdf_rasterize_scan")
+    _dc = RedactConfig()
+    _c0 = webgui._build_cfg({})
+    check("webgui 高级开关缺字段回默认",
+          all(getattr(_c0, f) == getattr(_dc, f) for f in _adv_fields))
+    _opts = dict(overlap_trim=True, merge_same_type=True, strip_active_content=True,
+                 verify_output=False, context_enhance=False, pdf_rasterize_scan=False)
+    _c1 = webgui._build_cfg(_opts)
+    check("webgui 高级开关显式覆盖正确",
+          all(getattr(_c1, f) == _opts[f] for f in _adv_fields))
+    check("webgui 高级开关 HTML 控件齐全",
+          all('id="%s"' % i in webgui.PAGE for i in
+              ("overlapTrim", "mergeSameType", "stripActive", "verifyOutput",
+               "contextEnhance", "pdfRasterScan")))
+
     # 实体类型开关（r61）：前端勾选集合 -> cfg.enabled；未知类型过滤；缺省回默认
     import re as _re
 
@@ -7628,6 +7645,59 @@ def test_r137_formula_hardening() -> None:
     check("④ 日期病态输入零异常", date_ok)
 
 
+def test_r328_gui_advanced_switches() -> None:
+    """r328 / Z-0043：GUI 高级选项 8 开关默认值与映射守护。
+
+    验证：①未调整时 _config_from_ui 的 8 字段 == RedactConfig 默认（产物不变）；
+    ②入口与对话框承载齐全；③手工改状态后映射正确、不影响其他字段。
+    """
+    import os
+    from pathlib import Path
+
+    print("\n=== r328 GUI 高级选项开关映射（Z-0043）===")
+    fields = (
+        "overlap_trim", "merge_same_type", "strip_active_content",
+        "verify_output", "context_enhance", "pdf_rasterize_scan",
+        "low_conf_threshold", "drop_line",
+    )
+    gui_src = Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
+    check("① GUI 有高级入口按钮",
+          "self.btn_advanced = QPushButton" in gui_src and
+          "self.btn_advanced.clicked.connect(self._open_advanced)" in gui_src)
+    check("① 对话框承载 8 开关",
+          all("\"%s\"" % f in gui_src for f in fields))
+    check("① 配置映射齐全",
+          all("cfg.%s = " % f in gui_src for f in fields))
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        skip("① 离屏配置映射实测", "PySide6 不可用：%s" % exc)
+        return
+    from redact.gui import MainWindow
+    from redact.config import RedactConfig
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    check("① 状态字典键齐全", set(win._advanced) == set(fields))
+
+    cfg0 = win._config_from_ui()
+    dc = RedactConfig()
+    diffs = [f for f in fields if getattr(cfg0, f) != getattr(dc, f)]
+    check("① 未调整时 8 字段等于默认值（产物不变）", not diffs, repr(diffs))
+
+    for f in fields[:6]:
+        win._advanced[f] = not win._advanced[f]
+    win._advanced["low_conf_threshold"] = 0.9
+    win._advanced["drop_line"] = 0.3
+    cfg1 = win._config_from_ui()
+    mapped = all(getattr(cfg1, f) == win._advanced[f] for f in fields)
+    check("② 状态修改后 8 字段映射正确", mapped)
+    check("② 其他字段不受影响",
+          cfg1.strategy == cfg0.strategy and cfg1.mask_char == cfg0.mask_char)
+
+
 def test_r138_no_scrollbars_and_readme() -> None:
     """第 58 节（r138）：删掉 README 页眉页脚「不作脱敏」条目 + GUI 零滚动条。
 
@@ -7649,7 +7719,10 @@ def test_r138_no_scrollbars_and_readme() -> None:
     check("① README 不再出现旧句", old_phrase not in readme)
     check("① README 已知限制不再写页眉页脚不作脱敏",
           "打印页眉页脚" not in readme and "不作脱敏" not in readme)
-    section = readme.split("## 十二、已知限制", 1)[1].split("## 十三", 1)[0]
+    # r328：按标题文字定位而非硬编码编号——r301 新增「场景预设」章后
+    # 「已知限制」从十二顺延到十三，硬编码会让守护测试自身 IndexError。
+    m_sec = re.search(r"^## [^\n]*已知限制[^\n]*\n(.*?)(?=^## |\Z)", readme, re.M | re.S)
+    section = m_sec.group(1) if m_sec else ""
     nums = [int(n) for n in re.findall(r"^(\d+)\. ", section, re.M)]
     check("① 已知限制重编号为 1..5 连续", nums == [1, 2, 3, 4, 5], str(nums))
     check("① 关于页内嵌 README 同步删除",
@@ -11577,6 +11650,7 @@ def main() -> int:
     test_r133_atomic_and_progress_limits()
     test_r136_formula_transform()
     test_r137_formula_hardening()
+    test_r328_gui_advanced_switches()
     test_r138_no_scrollbars_and_readme()
     test_r139_cross_industry_materials()
     test_r140_material_profile_ui()
