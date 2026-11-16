@@ -7698,6 +7698,83 @@ def test_r328_gui_advanced_switches() -> None:
           cfg1.strategy == cfg0.strategy and cfg1.mask_char == cfg0.mask_char)
 
 
+def test_r330_overlaps_optimized_equivalence() -> None:
+    """r330：区间重叠查询优化（bisect + 前缀最大 end）与原线性实现等价性守护。
+
+    该优化把 _scan_persons 的热点 _overlaps_any 从每次 O(m) 降到 O(log m)，
+    但必须逐点等价——用随机区间 5000 组差分，任何不一致即判失败。
+    """
+    import random
+    from redact.rules import _PreparedRanges, _overlaps_any
+
+    print("\n=== r330 区间重叠优化等价性（吞吐，产物不变）===")
+    def linear(s, e, ranges):
+        return any(not (e <= rs or s >= re_) for rs, re_ in ranges)
+
+    random.seed(20261116)
+    mismatch = 0
+    for _ in range(5000):
+        ranges = []
+        for _ in range(random.randint(0, 12)):
+            a, b = random.randint(0, 100), random.randint(0, 100)
+            ranges.append((min(a, b), max(a, b)) if a != b else (a, a + 1))
+        s, e = random.randint(0, 100), random.randint(0, 100)
+        prep = _PreparedRanges(ranges)
+        if prep.overlaps(s, e) != linear(s, e, ranges):
+            mismatch += 1
+    check("① 随机 5000 组与线性实现完全一致", mismatch == 0, str(mismatch))
+
+    # 空集 / None 边界（prepare_ranges 对空返回 None）
+    from redact.rules import prepare_ranges
+    check("② 空区间集返回 None", prepare_ranges([]) is None)
+    check("③ None 视为不相交", _overlaps_any(1, 5, None) is False)
+    check("④ 相邻不算相交", _overlaps_any(5, 10, [(2, 5)]) is False)
+
+
+def test_r329_gui_theme() -> None:
+    """r329：现代化主题守护——全局 QSS 只调颜色/圆角/字体，不碰尺寸度量。
+
+    零滚动条是 r138 立下的硬约束，全局样式一旦加 padding/margin/min-height
+    就可能把内容撑出视口。本测试静态守护 + 离屏实测折叠/展开态均无滚动条。
+    """
+    import os
+    from pathlib import Path
+
+    print("\n=== r329 GUI 现代化主题（视觉 + 零滚动条守护）===")
+    gui = Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
+    check("① 全局主题常量存在", "_APP_QSS" in gui)
+    check("① MainWindow 应用了主题", "self.setStyleSheet(_APP_QSS)" in gui)
+    check("① 主题含现代配色（主色/圆角/控件态）",
+          "#2563eb" in gui and "border-radius" in gui and "QTabBar::tab:selected" in gui)
+    # 尺寸守护：QSS 片段里不得出现会撑大 minimumSizeHint 的全局尺寸属性
+    qss = gui.split("_APP_QSS = \"\"\"", 1)[1].split("\"\"\"", 1)[0] if "_APP_QSS = \"\"\"" in gui else ""
+    dangerous = [prop for prop in ("min-height", "min-width") if prop in qss]
+    check("① 主题未用全局 min-height/min-width 撑视口", not dangerous, repr(dangerous))
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        skip("② 离屏零滚动条实测", "PySide6 不可用：%s" % exc)
+        return
+    from redact.gui import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow(); win.show(); app.processEvents()
+    scroll = win._cfg_scroll
+
+    def _no_bars() -> bool:
+        app.processEvents()
+        vp = scroll.viewport(); hint = scroll.widget().minimumSizeHint()
+        return (not scroll.horizontalScrollBar().isVisible()
+                and not scroll.verticalScrollBar().isVisible()
+                and hint.width() <= vp.width() and hint.height() <= vp.height())
+
+    check("② 折叠态零滚动条且无裁切", _no_bars())
+    win._toggle_types_body()
+    check("② 展开态零滚动条且无裁切", _no_bars())
+
+
 def test_r138_no_scrollbars_and_readme() -> None:
     """第 58 节（r138）：删掉 README 页眉页脚「不作脱敏」条目 + GUI 零滚动条。
 
@@ -11651,6 +11728,8 @@ def main() -> int:
     test_r136_formula_transform()
     test_r137_formula_hardening()
     test_r328_gui_advanced_switches()
+    test_r329_gui_theme()
+    test_r330_overlaps_optimized_equivalence()
     test_r138_no_scrollbars_and_readme()
     test_r139_cross_industry_materials()
     test_r140_material_profile_ui()
