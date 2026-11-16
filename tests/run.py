@@ -11295,6 +11295,60 @@ def test_r293_merge_same_type() -> None:
           str(out))
 
 
+def test_r305_invisible_chars() -> None:
+    """r305 / Z-0038：不可见字符插入实体内部导致的漏检修复。
+
+    按 Presidio FullWidthAndInvisibleCharsNormalizer 的口径，U+00AD 软连字符
+    与 U+2060~2064 不可见运算符会被插入号码/证件号内部使模式失效。我方在
+    FoldedText 的空白集合与 strip_separators 的正则里统一处理。
+
+    验收须覆盖号码/身份证/邮箱三类，且按**真实链路**先折叠再匹配——
+    直接把原文传给 match_rules 会跳过折叠层，得到假阴性（r304 踩过）。
+    """
+    print("\n=== r305. 不可见字符漏检修复 ===")
+    from redact.rules import match_rules
+    from redact.config import RedactConfig
+    from redact.textnorm import FoldedText, strip_separators
+
+    cfg = RedactConfig()
+
+    def hit_types(text: str) -> List[str]:
+        ft = FoldedText(text)
+        return [h.type for h in match_rules(ft.folded, cfg)]
+
+    invisibles = ("\u00ad", "\u2060", "\u2061", "\u2062", "\u2063", "\u2064")
+    # 对照已覆盖的三类（确认未回退）
+    for ch, label in (("\u200b", "零宽空格"), ("\ufeff", "BOM")):
+        s = "138" + ch + "00138000"
+        check("%s插入号码仍命中 PHONE" % label,
+              "PHONE" in hit_types(s), str(hit_types(s)))
+
+    # 1) 号码：六类新增字符逐个插入
+    for ch in invisibles:
+        s = "138" + ch + "001" + ch + "38000"
+        check("号码插入 U+%04X 仍命中" % ord(ch),
+              "PHONE" in hit_types(s), str(hit_types(s)))
+        check("号码插入 U+%04X 归一后无残留" % ord(ch),
+              strip_separators(s) == "13800138000",
+              repr(strip_separators(s)))
+
+    # 2) 身份证：合法号码插入不可见字符后仍应命中
+    good_id = _valid_id_18("11010519900202231")
+    id_ins = good_id[:6] + "\u2060" + good_id[6:14] + "\u00ad" + good_id[14:]
+    check("身份证插入不可见字符仍命中",
+          "ID_CARD" in hit_types(id_ins), str(hit_types(id_ins)))
+    check("身份证归一后等于原合法号码",
+          strip_separators(id_ins) == good_id, repr(strip_separators(id_ins)))
+
+    # 3) 邮箱：插入不可见字符后仍应命中
+    mail = "zhang.wei@example.com"
+    mail_ins = "zhang" + "\u00ad" + ".wei@ex" + "\u2060" + "ample.com"
+    check("邮箱插入不可见字符仍命中",
+          "EMAIL" in hit_types(mail_ins), str(hit_types(mail_ins)))
+    check("邮箱归一后等于原地址",
+          strip_separators(mail_ins) == mail, repr(strip_separators(mail_ins)))
+
+
 def test_r289_six_entity_assertions() -> None:
     """r289 / Z-0025：六类结构化实体的零回归断言补齐。
 
@@ -11529,6 +11583,7 @@ def main() -> int:
     test_r293_merge_same_type()
     test_r297_birth_date_validation()
     test_r301_whitelist_separator_normalization()
+    test_r305_invisible_chars()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
