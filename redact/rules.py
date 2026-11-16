@@ -492,6 +492,11 @@ _RE_NON_DIGIT = re.compile(r"\D")
 
 # 姓氏快速判定集合（人名必以姓氏起头，用于 _scan_persons 的起跳预筛）
 _SURNAME_FROZEN = frozenset(SURNAMES)
+
+# r307 / Z-0040：地址门牌尾字守卫用集合。在简体地址尾字基础上补繁体
+# 「號/段/區/東」及常见门牌字，用于阻止「路五号」「路五段100號」里的
+# 「路五」被误切成 PERSON。只用于"尾字后紧跟数字"的形态，不误伤真人名。
+_ADDR_TAIL_EXTRA = frozenset(ADDR_TAIL_CHARS | {"號", "段", "區", "東", "巷", "弄"})
 _COMPOUND_FROZEN = frozenset(COMPOUND_SURNAMES)
 
 # 停用词占位符：非汉字，正则天然不会跨过它，因此能当成人名的硬边界
@@ -1542,7 +1547,11 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         # 机构区间整段已被 ORG 覆盖脱敏，其内部的人名片段（如「党山东」出自
         # 「中国共产党山东省委员会」）不再单独识别，避免把机构名误切成人名。
         org_ranges = [(h.start, h.end) for h in hits if h.type == "ORG"]
-        hits.extend(_scan_persons(folded, exclude=org_ranges))
+        # r307 / Z-0040：地址区间内的人名片段同样不该单独识别——
+        # 「北京市朝阳区建国路五号」的 ADDRESS 覆盖整串，其内部
+        # 「阳区建」「路五」会被误切成 PERSON。ORG 已如此处理，地址同理。
+        addr_ranges = [(h.start, h.end) for h in hits if h.type == "ADDRESS"]
+        hits.extend(_scan_persons(folded, exclude=org_ranges + addr_ranges))
 
     # --- 执法人员姓名（上下文；职务词缺失的块跳过 CTX 正则）
     if "OFFICER_NAME" in enabled:
@@ -1801,6 +1810,17 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
             # （「王阳明知…」）罕见，且退档后仍脱敏（过脱敏方向安全）。
             if i + length < n and name[-1] + masked[i + length] in COMMON_WORDS:
                 continue
+            # r307 / Z-0040：地址片段误切人名守卫。
+            # 「…路五号」「忠孝東路五段100號」里的「路五」会被当成
+            # 「路∈姓氏 + 五∈名字尾字」误切成人名。判据：候选右邻是地址
+            # 尾字（含繁体「號/段」），且该尾字后紧跟数字——这是门牌号形态，
+            # 真实人名后极少紧跟「路5」「号100」。繁体地址因 RE_ADDRESS
+            # 不识别繁体字形、没有 ADDRESS 区间可排除，必须靠本守卫。
+            if i + length < n:
+                nxt = masked[i + length]
+                if nxt in _ADDR_TAIL_EXTRA and i + length + 1 < n \
+                        and masked[i + length + 1].isdigit():
+                    continue
             hits.append(RuleHit("PERSON", i, i + length, name, 0.58))
             i += length
             matched = True

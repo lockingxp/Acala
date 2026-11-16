@@ -11295,6 +11295,50 @@ def test_r293_merge_same_type() -> None:
           str(out))
 
 
+def test_r307_address_person_false_positive() -> None:
+    """r307 / Z-0040：地址片段被误切成 PERSON 的误报修复。
+
+    「北京市朝阳区建国路五号」原会误报两处 PERSON（阳区建、路五），
+    繁体「忠孝東路五段100號」误报一处（路五）。修复两路：
+      1. ADDRESS 区间加入 _scan_persons 的 exclude（简体地址有 ADDRESS 命中）；
+      2. 候选右邻为地址尾字且尾字后紧跟数字时跳过（繁体地址无 ADDRESS 命中）。
+    验收须同时含繁简地址反例与正面人名样例，确认不回退。
+    """
+    print("\n=== r307. 地址片段误切人名修复 ===")
+    from redact.rules import match_rules
+    from redact.config import RedactConfig
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+
+    def person_hits(text: str):
+        ft = FoldedText(text)
+        return [(h.text, h.score) for h in match_rules(ft.folded, cfg)
+                if h.type == "PERSON"]
+
+    # 1) 简体地址：ADDRESS 区间内的两处误报须消失
+    check("简体地址建国路五号无误报 PERSON",
+          person_hits("北京市朝阳区建国路五号") == [],
+          str(person_hits("北京市朝阳区建国路五号")))
+    # 2) 繁体地址：无 ADDRESS 命中，靠右邻守卫
+    check("繁体地址忠孝東路五段无误报 PERSON",
+          person_hits("臺北市信義區忠孝東路五段100號") == [],
+          str(person_hits("臺北市信義區忠孝東路五段100號")))
+    # 3) 简体地址对照组（原本就不误报）不回退
+    check("简体地址中山大道不误报",
+          person_hits("广州市天河区中山大道100号") == [],
+          str(person_hits("广州市天河区中山大道100号")))
+
+    # 4) 正面人名样例必须保留（防过度抑制）
+    for label, text, expect in (
+            ("张伟", "当事人张伟到庭", "张伟"),
+            ("路五", "证人路五到庭", "路五"),
+            ("李强", "询问人李强签字", "李强")):
+        hits = person_hits(text)
+        check("真人名 %s 不被抑制" % label,
+              any(name == expect for name, _ in hits), str(hits))
+
+
 def test_r305_invisible_chars() -> None:
     """r305 / Z-0038：不可见字符插入实体内部导致的漏检修复。
 
@@ -11584,6 +11628,7 @@ def main() -> int:
     test_r297_birth_date_validation()
     test_r301_whitelist_separator_normalization()
     test_r305_invisible_chars()
+    test_r307_address_person_false_positive()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
