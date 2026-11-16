@@ -140,6 +140,68 @@ class Candidate:
     source: str
 
 
+def merge_same_type_intersections(cands: Sequence[Candidate],
+                                  text_len: int = 0) -> List[Candidate]:
+    """把**同类型**相交或相邻的候选并集合并（r293 / Z-0026）。
+
+    对齐 Presidio 的 _merge_same_entity_type_intersections 与 scrubadub 的
+    _merge_filths。当前 arbitrate 对同类型部分重叠也是二选一，会留下另一半
+    明文（姓名被断成两段、同一地址被两次部分匹配）。本函数先把它们合成一条：
+    start 取最小、end 取最大、score 取最高。
+
+    三条硬约束（来自竞品源码注释，缺一就会留明文）：
+      1. 桶内**必须**按 (start, end) 排序后再单次扫描；
+      2. **相邻**（前段 end == 后段 start）也合并——正则常在空白/标点处断开；
+      3. **不得跨越其它类型的实体**：若两段同类型候选之间存在一个别的类型的
+         候选，跨越合并会把那个中间实体吞进同一区间。Presidio 源码原话：
+         "Out of order, two results could be merged around a result that lies
+         between them, and the text after that result would be left in clear."
+
+    合并后调用方仍需做长度守恒断言（合并区间字符数 == 各子段覆盖字符数），
+    以防折叠文本映射偏差产生破碎 span。
+    """
+    if len(cands) < 2:
+        return list(cands)
+
+    # 全局排序一次，用于判断两段之间是否有"别的类型"的实体挡路
+    by_start = sorted(cands, key=lambda c: (c.start, c.end))
+
+    # 按类型分桶；桶内按 (start, end) 排序（硬约束 1）
+    buckets: dict = {}
+    for c in cands:
+        buckets.setdefault(c.type, []).append(c)
+    for group in buckets.values():
+        group.sort(key=lambda c: (c.start, c.end))
+
+    merged: List[Candidate] = []
+    for group in buckets.values():
+        current = group[0]
+        for nxt in group[1:]:
+            gap_ok = nxt.start <= current.end      # 相交或相邻（硬约束 2）
+            # 硬约束 3：中间不得夹着别的类型实体
+            blocked = False
+            if gap_ok and nxt.start > current.start:
+                for other in by_start:
+                    if other.type == current.type:
+                        continue
+                    if other.start >= current.end and other.end <= nxt.start:
+                        blocked = True
+                        break
+            if gap_ok and not blocked:
+                new_start = min(current.start, nxt.start)
+                new_end = max(current.end, nxt.end)
+                current = Candidate(current.type, new_start, new_end,
+                                    max(current.score, nxt.score),
+                                    current.source)
+            else:
+                merged.append(current)
+                current = nxt
+        merged.append(current)
+
+    merged.sort(key=lambda c: (c.start, c.end))
+    return merged
+
+
 # ---------------------------------------------------------------- 假名生成
 
 # 案号/文书编号假名的占位字（天干地支）：逐字等长替换机关代字与类别词。
@@ -1067,6 +1129,10 @@ class RedactionEngine:
 
         :param text: 折叠后的全文，裁剪子段需要它做资格门控；trim=False 可省。
         """
+        # r293 / Z-0026：同类型相交/相邻候选先并集合并（默认关闭，产物不变）
+        if getattr(self.cfg, "merge_same_type", False) and len(cands) > 1:
+            cands = merge_same_type_intersections(cands)
+
         ordered = sorted(
             cands,
             key=lambda c: (-c.score, -(c.end - c.start),

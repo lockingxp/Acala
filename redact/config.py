@@ -334,6 +334,11 @@ class RedactConfig:
     # 可用 config.json 的 overlap_trim 覆盖；开启会改变产物，须重跑 e2e 与压测。
     overlap_trim: bool = False
 
+    # r293 / Z-0026：同类型相交或相邻的候选先并集合并，再做跨类型仲裁。
+    # 关闭时保持历史逐字节行为；开启会改变产物，须重跑 e2e 与压测。
+    # 对齐 presidio _merge_same_entity_type_intersections 与 scrubadub _merge_filths。
+    merge_same_type: bool = False
+
     # r196：大批量（自动子进程分片）阈值——文件总数 ≥ 此值即自动启用
     # 短生命周期子进程分片（直击 r171 长驻进程 native 内存累积根因）。
     # 原硬常量 CHUNK_DIR_AUTO=200 改为可配置：调低更早切子进程（低内存机
