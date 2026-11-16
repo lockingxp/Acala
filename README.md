@@ -24,7 +24,7 @@
 |---|---|
 | 输入输出格式 | `.doc` `.wps` `.docx` `.pdf` `.xlsx/.xlsm` `.txt/.md/.csv` `jpg/jpeg/png/bmp/tif/tiff/webp` |
 | 扫描件 / 图片 | OCR 识别后词级像素涂黑；OCR 引擎为可选组件，含倾斜校正 / 对比度增强 / 去噪（按质量门控触发） |
-| 中文 NER | **三种后端全部内置、离线可用**：词典层（零依赖）+ **thulac**（清华分词标注）+ **ONNX BERT**（CLUENER2020），`auto` 模式自动融合 |
+| 中文 NER | **三种后端全部内置、离线可用**：词典层（零依赖）+ **jieba**（MIT 分词，r331 起为默认，取代 thulac）+ **ONNX BERT**（CLUENER2020，实验档），`auto` 模式自动融合；thulac 仅显式 `--ner thulac` 可用（许可受限） |
 | 脱敏策略 | **假名替换（pseudonym）/ 等长遮罩（mask）/ 按类型分别指定（per_type）**，可配 |
 | 跨文件一致性 | **同一文件夹（同一案件）内假名完全一致**，由映射表保障 |
 | 脱敏后审计 | `audit` 子命令 / GUI 审计标签页：原文残留扫描（真泄漏 / 白名单）+ 引擎重扫描 |
@@ -121,7 +121,7 @@ python main.py redact -i "D:\案卷\2026张三案" --strategy pseudonym --pdf-mo
 | `--mask-char` | 遮罩字符，默认 `＊`（全角星号） |
 | `--pdf-mode` | `clean`（真清洗，默认）/ `raster` / `overlay` |
 | `--pdf-dpi` | 光栅化分辨率，默认 200 |
-| `--ner` | `auto` / `dict` / `onnx` / `thulac` / `off` |
+| `--ner` | `auto` / `dict` / `jieba` / `onnx` / `thulac`（许可受限，不推荐） / `off` |
 | `--no-ocr` | 关闭 OCR |
 | `--officers` | 执法人员姓名，逗号分隔，任何位置强制脱敏 |
 | `--whitelist` | 白名单词，逗号分隔（命中即不脱敏） |
