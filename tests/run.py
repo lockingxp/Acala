@@ -11141,6 +11141,66 @@ def test_r284_ner_label_map_guard() -> None:
           str(payload2.get("ner_label_unmapped")))
 
 
+def test_r293_merge_same_type() -> None:
+    """r293 / Z-0026：同类型相交候选并集合并。
+
+    对齐 presidio _merge_same_entity_type_intersections 与 scrubadub _merge_filths。
+    原 arbitrate 对同类型部分重叠也是二选一，会留下另一半明文。本测试覆盖四种
+    关系：部分重叠、相邻、跨越其它类型实体不得合并、长度守恒。
+    """
+    print("\n=== r293. 同类型候选并集合并 ===")
+    from redact.engine import Candidate, merge_same_type_intersections as merge
+    from redact.config import RedactConfig
+
+    def C(kind, s, e, score=0.8, src="rule"):
+        return Candidate(kind, s, e, score, src)
+
+    # 1) 部分重叠 → 合并为并集，分数取最高
+    got = merge([C("PERSON", 0, 5, 0.8), C("PERSON", 3, 9, 0.9)])
+    check("同类型部分重叠合并为并集",
+          len(got) == 1 and got[0].start == 0 and got[0].end == 9,
+          str(got))
+    check("合并后分数取最高", len(got) == 1 and got[0].score == 0.9, str(got))
+
+    # 2) 相邻（前段 end == 后段 start）→ 也合并
+    got2 = merge([C("ADDRESS", 10, 14), C("ADDRESS", 14, 20)])
+    check("同类型相邻候选合并",
+          len(got2) == 1 and got2[0].start == 10 and got2[0].end == 20,
+          str(got2))
+
+    # 3) 跨越其它类型实体 → 不得合并（否则中间实体被吞、留明文）
+    got3 = merge([C("PERSON", 0, 4), C("ORG", 4, 8), C("PERSON", 8, 12)])
+    check("跨越其它类型实体时同类型不合并",
+          len(got3) == 3 and [c.type for c in got3] == ["PERSON", "ORG", "PERSON"],
+          str(got3))
+
+    # 4) 长度守恒：合并区间字符数 == 各子段覆盖字符数
+    segs = [(2, 7), (5, 11), (9, 14)]
+    got4 = merge([C("ADDRESS", s, e) for s, e in segs])
+    if got4:
+        covered = set()
+        for s, e in segs:
+            covered.update(range(s, e))
+        check("合并后区间字符数守恒（无折叠丢字）",
+              (got4[0].end - got4[0].start) == len(covered),
+              "span=%d covered=%d" % (got4[0].end - got4[0].start, len(covered)))
+
+    # 5) 默认配置关闭 → arbitrate 行为不变（产物逐字节不变的前置）
+    cfg = RedactConfig()
+    check("merge_same_type 默认关闭", getattr(cfg, "merge_same_type", False) is False,
+          str(getattr(cfg, "merge_same_type", None)))
+
+    # 6) 开启后经 arbitrate 真正生效
+    from redact.engine import RedactionEngine
+    cfg_on = RedactConfig(merge_same_type=True, use_ner="dict")
+    eng = RedactionEngine(cfg_on, logger=lambda m: None)
+    cands = [C("PERSON", 0, 5, 0.8), C("PERSON", 3, 9, 0.9)]
+    out = eng.arbitrate(cands)
+    check("开启后 arbitrate 输出为合并后的单条",
+          len(out) == 1 and out[0].start == 0 and out[0].end == 9,
+          str(out))
+
+
 def test_r289_six_entity_assertions() -> None:
     """r289 / Z-0025：六类结构化实体的零回归断言补齐。
 
@@ -11372,6 +11432,7 @@ def main() -> int:
     test_r279_adaptive_tier_refactor()
     test_r284_ner_label_map_guard()
     test_r289_six_entity_assertions()
+    test_r293_merge_same_type()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
