@@ -63,6 +63,54 @@ from . import __version__ as _PKG_VERSION
 # ---------------------------------------------------------------- 拖放列表
 
 
+# r329：现代化主题（浅色）。此前只有拖放列表有样式，其余为 Qt 默认灰白，
+# 观感停留在 Win95。全局 QSS 只改「颜色 / 圆角 / 控件态 / 字体」，不改
+# 尺寸类属性（padding / margin / min-height / min-width），以免撑破 r138 的零滚动布局。
+# 拖放列表的专属态仍在 DropListWidget 自身 setStyleSheet，此处定义基础态。
+_APP_QSS = """
+QWidget{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px;color:#1f2937;}
+QMainWindow,QDialog{background:#f4f6fa;}
+QTabWidget::pane{border:1px solid #dfe4ec;border-radius:8px;background:#ffffff;}
+QTabBar::tab{padding:8px 18px;color:#5b6b7f;background:transparent;border:1px solid transparent;
+  border-bottom:2px solid transparent;margin:0 2px;}
+QTabBar::tab:selected{color:#2563eb;border-bottom:2px solid #2563eb;font-weight:600;}
+QTabBar::tab:hover:!selected{color:#1f2937;background:#eef2f8;}
+QGroupBox{border:1px solid #dfe4ec;border-radius:8px;background:#ffffff;margin-top:10px;
+  font-weight:600;color:#374151;}
+QGroupBox::title{subcontrol-origin:margin;subcontrol-position:top left;left:12px;padding:0 4px;
+  color:#2563eb;}
+QPushButton{background:#ffffff;color:#1f2937;border:1px solid #cbd5e1;border-radius:6px;
+  padding:5px 14px;}
+QPushButton:hover{background:#eef2f8;border-color:#93b4f5;}
+QPushButton:pressed{background:#e0eaff;}
+QPushButton:disabled{color:#9aa5b1;background:#f4f6fa;border-color:#e5e9f0;}
+QLineEdit,QPlainTextEdit,QTextEdit,QSpinBox,QDoubleSpinBox{background:#ffffff;
+  border:1px solid #cbd5e1;border-radius:6px;padding:3px 7px;selection-background-color:#dbeafe;}
+QLineEdit:focus,QPlainTextEdit:focus,QTextEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus{
+  border-color:#2563eb;}
+QComboBox{background:#ffffff;border:1px solid #cbd5e1;border-radius:6px;padding:3px 8px;}
+QComboBox:hover{border-color:#93b4f5;}
+QComboBox QAbstractItemView{background:#ffffff;border:1px solid #cbd5e1;
+  selection-background-color:#dbeafe;}
+QCheckBox::indicator,QRadioButton::indicator{width:15px;height:15px;border-radius:4px;
+  border:1px solid #cbd5e1;background:#ffffff;}
+QCheckBox::indicator:checked,QRadioButton::indicator:checked{background:#2563eb;border-color:#2563eb;}
+QCheckBox::indicator:hover,QRadioButton::indicator:hover{border-color:#93b4f5;}
+QProgressBar{border:0;border-radius:6px;background:#e5e9f0;height:8px;text-align:center;}
+QProgressBar::chunk{border-radius:6px;background:#2563eb;}
+QScrollBar:vertical{width:10px;background:transparent;}
+QScrollBar::handle:vertical{background:#cbd5e1;border-radius:5px;}
+QScrollBar::handle:vertical:hover{background:#9aa5b1;}
+QScrollBar:horizontal{height:10px;background:transparent;}
+QScrollBar::handle:horizontal{background:#cbd5e1;border-radius:5px;}
+QToolTip{background:#1f2937;color:#ffffff;border:0;border-radius:4px;padding:4px 8px;}
+QSplitter::handle{background:#e5e9f0;}
+QListWidget{background:#ffffff;border:1px solid #dfe4ec;border-radius:6px;}
+QListWidget::item{padding:3px 6px;}
+QListWidget::item:selected{background:#dbeafe;color:#1f2937;}
+details,summary{color:#5b6b7f;}
+"""
+
 _STYLE_IDLE = (
     "DropListWidget{border:2px dashed #9aa5b1;border-radius:8px;"
     "background:#f7f9fb;}"
@@ -186,6 +234,8 @@ class Worker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        # r329：现代化主题——全局 QSS 只调颜色/圆角/字体，不动尺寸度量。
+        self.setStyleSheet(_APP_QSS)
         self.setWindowTitle(f"不动脱敏  v{_PKG_VERSION}")
         # r90：1040x720 在 1080p 屏上纵向只剩约 1/3 给配置区，
         # 改为 1180x800（1366x768 笔记本仍可用，滚动兜底）。

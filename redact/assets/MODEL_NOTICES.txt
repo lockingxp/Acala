@@ -1,0 +1,67 @@
+随包模型资产说明（r330 版权审计补齐）
+==========================================
+
+本文件随产品分发，用于履行第三方模型的署名与许可告知义务。
+产品运行时完全离线，本文件中的网址仅为出处署名，不构成任何联网调用。
+
+
+一、中文 NER 模型（CLUE2020 RoBERTa）
+------------------------------------------
+目录：models/cluener_onnx/
+文件：model.onnx / model_quant.onnx / vocab.txt / config.json 等
+
+模型名称：roberta-base-finetuned-cluener2020-chinese
+作者/发布者：UER 团队（Tencent AI Lab / UER-py 项目）
+训练数据：CLUENER2020（CLUE 中文语言理解评测基准的细粒度命名实体识别数据集）
+基础模型：chinese_roberta_L-12_H-768
+
+出处（署名用途）：
+  https://huggingface.co/uer/roberta-base-finetuned-cluener2020-chinese
+  https://github.com/dbiir/UER-py
+  https://github.com/CLUEbenchmark/CLUENER2020
+
+相关论文：
+  CLUENER2020: Fine-grained Named Entity Recognition Dataset for Chinese
+  UER-py: An Open Source Pre-training Framework (arXiv:1909.05658)
+
+许可状态：模型卡未标注限制性许可条款；UER-py 与 CLUENER2020 均以开放许可发布。
+如需对外分发，请以上游页面当时的许可声明为准。
+
+
+二、中文分词标注模型（THULAC）—— 请注意商用限制
+------------------------------------------
+目录：models/thulac_models/
+文件：cws_model.bin / cws_dat.bin / model_c_model.bin 等（约 500 MB）
+
+工具名称：THULAC（THU Lexical Analyzer for Chinese）
+研制单位：清华大学自然语言处理与社会人文计算实验室
+
+出处（署名用途）：
+  http://thulac.thunlp.org/
+  https://github.com/thunlp/THULAC
+
+引用格式（如在论文或成果中使用，请声明）：
+  孙茂松, 陈新雄, 张开旭, 郭志芃, 刘知远. THULAC: 一个高效的中文词法分析工具包. 2016.
+  Maosong Sun, Xinxiong Chen, Kaixu Zhang, Zhipeng Guo, Zhiyuan Liu.
+  THULAC: An Efficient Lexical Analyzer for Chinese. 2016.
+
+【重要许可提示】
+  THULAC 官方声明："面向国内外大学、研究所、企业以及个人用于研究目的
+  免费开放源代码。如有机构或个人拟将 THULAC 用于商业目的，请发邮件至
+  thunlp@gmail.com 洽谈技术许可协议。"
+  其共享资源协议另要求"不用于商业目的、不将资源或程序库扩散给第三方"。
+
+  因此：本产品的商业使用与分发，需由权利人自行取得清华 THUNLP 的商业授权。
+  技术替代路径：本产品 r88 实测「仅词典档」与「词典+THULAC 档」逐实体等价，
+  关闭 THULAC 不影响识别质量，仅处理速度略有差异（约慢 15%）。
+  此提示不构成法律意见，请咨询法务并与上游联系。
+
+
+三、其他第三方组件
+------------------------------------------
+Python 依赖（lxml / pypdfium2 / pypdf / reportlab / Pillow / cryptography /
+PySide6 / onnxruntime / opencv-python-headless / numpy / rapidocr-onnxruntime 等）
+的许可证文本随各包 dist-info 一同分发，均为宽松许可（BSD / MIT / Apache-2.0 /
+LGPL-3.0），与本项目 LICENSE（GPL-3.0）兼容。
+
+YuNet 人脸模型的许可证与说明见同目录 YUNET_LICENSE.txt / YUNET_NOTICE.txt。
