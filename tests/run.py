@@ -11141,6 +11141,53 @@ def test_r284_ner_label_map_guard() -> None:
           str(payload2.get("ner_label_unmapped")))
 
 
+def test_r297_birth_date_validation() -> None:
+    """r297 / Z-0029：身份证出生日期真实历法校验。
+
+    形态正则只约束月 1-12、日 1-31，此前 1990-02-30 这类日期带着正确校验位
+    也会被判合法。本测试全部用『校验位正确』的构造样例，确保拒绝的原因是日期
+    而非校验位——这正是验收硬约束：不得只测正例。
+    """
+    print("\n=== r297. 身份证出生日期历法校验 ===")
+    from redact.rules import (is_valid_id_card, is_valid_id_card_15,
+                              _valid_birth_date, _ID_WEIGHTS, _ID_CHECK)
+
+    def with_check(first17: str) -> str:
+        total = sum(int(first17[i]) * _ID_WEIGHTS[i] for i in range(17))
+        return first17 + _ID_CHECK[total % 11]
+
+    # 1) 校验位正确、日期非法 → 必须拒（本轮核心验收）
+    feb30 = with_check("11010519900230001")
+    check("1990-02-30 校验位正确但日期非法须拒",
+          not is_valid_id_card(feb30), feb30)
+    feb29_1900 = with_check("11010519000229001")
+    check("1900-02-29 非闰年校验位正确须拒",
+          not is_valid_id_card(feb29_1900), feb29_1900)
+    apr31 = with_check("11010519900431001")
+    check("1990-04-31 小月 31 日校验位正确须拒",
+          not is_valid_id_card(apr31), apr31)
+
+    # 2) 校验位正确、日期合法 → 必须收（防过度拒绝）
+    feb29_2000 = with_check("11010520000229001")
+    check("2000-02-29 闰年合法须收",
+          is_valid_id_card(feb29_2000), feb29_2000)
+    normal = with_check("11010519900202001")
+    check("普通合法日期须收", is_valid_id_card(normal), normal)
+
+    # 3) 边界：闰年规则四种情形
+    check("闰年判定 2000 为真、1900 为假、2004 为真、2100 为假",
+          _valid_birth_date(2000, 2, 29)
+          and not _valid_birth_date(1900, 2, 29)
+          and _valid_birth_date(2004, 2, 29)
+          and not _valid_birth_date(2100, 2, 29), "")
+
+    # 4) 15 位旧证：docstring 声称校验出生日期，补齐后须兑现
+    check("15 位旧证 1990-02-30 须拒",
+          not is_valid_id_card_15("110105900230001"), "")
+    check("15 位旧证合法日期须收",
+          is_valid_id_card_15("110105900201001"), "")
+
+
 def test_r293_merge_same_type() -> None:
     """r293 / Z-0026：同类型相交候选并集合并。
 
@@ -11433,6 +11480,7 @@ def main() -> int:
     test_r284_ner_label_map_guard()
     test_r289_six_entity_assertions()
     test_r293_merge_same_type()
+    test_r297_birth_date_validation()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

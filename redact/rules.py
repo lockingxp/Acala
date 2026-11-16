@@ -535,11 +535,30 @@ _PROVINCE_CODES = {
 }
 
 
+def _valid_birth_date(year: int, month: int, day: int) -> bool:
+    """出生日期是否为真实历法日期（r297 / Z-0029）。
+
+    形态正则只约束月 1-12、日 1-31，不校验当月实际天数：1990-02-30、
+    1900-02-29 这类日期此前会带着正确校验位通过。此处按 GB 11643 的
+    出生日期语义补真实历法校验，闰年规则为四年一闰、百年不闰、四百年再闰。
+    """
+    if not (1 <= month <= 12) or not (1 <= day <= 31):
+        return False
+    if month == 2:
+        leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+        return day <= (29 if leap else 28)
+    if month in (4, 6, 9, 11):
+        return day <= 30
+    return True
+
+
 def is_valid_id_card(text: str) -> bool:
-    """GB 11643 身份证校验码验证（18 位）+ 省级区划码合法性。
+    """GB 11643 身份证校验码验证（18 位）+ 省级区划码 + 出生日期合法性。
 
     r113：入口先把中文数字（若候选经中文数字路径送入）归一为 ASCII，
     校验按数字语义执行。
+    r297：补出生日期真实历法校验——校验位正确但日期不存在（如 1990-02-30）
+    此前会被判合法，现予以拒绝。
     """
     s = _RE_NON_ID.sub("", cn_digits_to_arabic(text)).upper()
     if len(s) != 18:
@@ -547,6 +566,10 @@ def is_valid_id_card(text: str) -> bool:
     if not _RE_ID_SHAPE.match(s):
         return False
     if s[:2] not in _PROVINCE_CODES:
+        return False
+    # 出生日期位于第 7-14 位：YYYYMMDD
+    year, month, day = int(s[6:10]), int(s[10:12]), int(s[12:14])
+    if not _valid_birth_date(year, month, day):
         return False
     total = sum(int(s[i]) * _ID_WEIGHTS[i] for i in range(17))
     return _ID_CHECK[total % 11] == s[17]
@@ -608,7 +631,10 @@ def is_valid_id_card_15(text: str) -> bool:
     s = re.sub(r"\D", "", cn_digits_to_arabic(text))
     if len(s) != 15 or not re.match(r"^[1-9]\d{5}\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}$", s):
         return False
-    return s[:2] in _PROVINCE_CODES
+    if s[:2] not in _PROVINCE_CODES:
+        return False
+    # r297：15 位年份为 YY，按 19YY 还原后校验真实历法（此前只查形态）
+    return _valid_birth_date(1900 + int(s[6:8]), int(s[8:10]), int(s[10:12]))
 
 RE_PHONE_MOBILE = re.compile(
     r"(?<!\d)[" + _D1 + r"][" + _D2 + r"][" + _DCN + r"]"
