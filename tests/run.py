@@ -10838,6 +10838,221 @@ def test_r277_image_metadata_strip() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_r279_cpu_tier_arm() -> None:
+    """r279 / Z-0022：信创 ARM 型号分级。x86 行为逐位不变，ARM 按型号定档。"""
+    print("\n=== r279. 信创 ARM CPU 分级 ===")
+    from redact import capability as cap
+
+    tier = cap._cpu_tier
+
+    # 1) x86 原有行为回归保护（改动不得影响这些既有判定）
+    for model, threads, expect in (
+        ("Intel Celeron N4020", 4, "low"),
+        ("Intel Core i3-10100", 8, "low"),
+        ("Intel Core i7-12700K", 20, "high"),
+        ("Intel Core i5-10400", 12, "mid"),
+        ("AMD Ryzen 5 5600X", 12, "high"),   # 原逻辑 ryzen 5 归 high
+        ("Apple M1", 8, "low"),               # 非 pro 归 low
+    ):
+        check("x86 分级不变 %s" % model, tier(model, threads, 2400) == expect,
+              "%s -> %s (期望 %s)" % (model, tier(model, threads, 2400), expect))
+
+    # 2) 信创 ARM 服务器级 -> high（型号证据优先于线程兜底）
+    # 中英文写法都覆盖：/proc/cpuinfo 常见「飞腾腾云S2500」这类中文 model name
+    for model in ("Kunpeng 920", "Kunpeng 920 V200", "Huawei TaiShan 200",
+                  "Phytium S2500", "Phytium S5000C", "FT-2000+/64",
+                  "Alibaba Yitian 710", "飞腾腾云S2500", "腾云 S5000C",
+                  "鲲鹏920", "倚天710"):
+        # 故意给低线程数，证明是型号而非线程数在起作用
+        got = tier(model, 4, 2000)
+        check("ARM 服务器级判 high %s" % model, got == "high",
+              "%s -> %s" % (model, got))
+
+    # 3) 飞腾桌面 D 系列 / 终端 SoC -> mid
+    for model in ("Phytium D2000", "Phytium D3000", "Kirin 9000C", "麒麟 9000C",
+                  "飞腾腾锐 D2000"):
+        got = tier(model, 8, 2400)
+        check("ARM 桌面级判 mid %s" % model, got == "mid",
+              "%s -> %s" % (model, got))
+
+    # 4) 飞腾腾珑嵌入式 -> low（即便线程数多也不该高估）
+    for model in ("Phytium E2000", "飞腾腾珑E2000"):
+        got = tier(model, 8, 1800)
+        check("ARM 嵌入式判 low %s" % model, got == "low",
+              "%s -> %s" % (model, got))
+
+    # 4b) 飞腾 FT 系列：按型号串里的核数后缀定档（官方白皮书口径）
+    for model, expect in (
+        ("FT-2000+/64", "high"),          # 64 核企业级服务器
+        ("Phytium FT-2000+/64 Processor", "high"),
+        ("FT-1500A/16", "mid"),           # 16 核中低端服务器
+        ("FT-2000/4", "mid"),             # 4 核高效能桌面
+        ("FT-1500A/4", "low"),            # 4 核办公桌面
+        ("FT-2000A/2", "low"),            # 2 核嵌入式
+    ):
+        got = tier(model, 4, 2000)
+        check("飞腾 FT 核数定档 %s" % model, got == expect,
+              "%s -> %s (期望 %s)" % (model, got, expect))
+
+    # 4c) 通用 ARM 服务器 CPU
+    for model in ("Ampere(R) Altra(R) Processor", "Neoverse-N1",
+                  "AWS Graviton3"):
+        got = tier(model, 4, 2000)
+        check("通用 ARM 服务器判 high %s" % model, got == "high",
+              "%s -> %s" % (model, got))
+
+    # 4d) 表驱动重构的等价性：x86 判定与重构前逐位一致
+    #     （重构前实现见 git HEAD redact/capability.py）
+    def _legacy_tier(model: str, threads: int) -> str:
+        mm = model.lower()
+        if any(k in mm for k in ("celeron", "pentium", "athlon", "sempron")):
+            return "low"
+        if "i3" in mm or "m1" in mm and "pro" not in mm:
+            return "low"
+        if any(k in mm for k in ("i7", "i9", "ryzen 7", "ryzen 9", "ryzen 5")):
+            return "high"
+        if any(k in mm for k in ("i5", "ryzen 3", "ryzen 5")):
+            return "mid"
+        if threads >= 8:
+            return "high"
+        if threads >= 5:
+            return "mid"
+        return "low"
+
+    x86_cases = (
+        "Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz",
+        "Intel(R) Core(TM) i7-12700K CPU @ 3.60GHz",
+        "Intel(R) Core(TM) i9-12900K CPU @ 3.20GHz",
+        "Intel(R) Core(TM) i3-10100 CPU @ 3.90GHz",
+        "Intel(R) Pentium(R) Gold G6400 CPU @ 4.00GHz",
+        "Intel(R) Celeron(R) N4020 CPU @ 1.10GHz",
+        "AMD Ryzen 3 3200G with Radeon Vega Graphics",
+        "AMD Ryzen 5 5600X 6-Core Processor",
+        "AMD Ryzen 7 5800X 8-Core Processor",
+        "AMD Ryzen 9 5900X 12-Core Processor",
+        "AMD Athlon(tm) II X2 250 Processor",
+        "AMD Sempron(tm) 3000+ Processor",
+        "Apple M1", "Apple M1 Pro", "Apple M2 Pro",
+        "Intel(R) Xeon(R) CPU E5-2680 v4",
+        "",
+    )
+    mismatch = []
+    for model in x86_cases:
+        for th in (1, 2, 4, 5, 8, 16, 64):
+            if tier(model, th, 2400) != _legacy_tier(model, th):
+                mismatch.append("%s@%d" % (model, th))
+    check("重构后 x86 判定与重构前逐位一致（%d 组）"
+          % (len(x86_cases) * 7), not mismatch,
+          "不一致：%s" % (mismatch[:3] if mismatch else "无"))
+
+    # 5) 词边界防误伤：数字型号不得命中长串中的子串
+    check("d2000 词边界防误伤", tier("XHD2000X", 8, 2400) == "high",
+          tier("XHD2000X", 8, 2400))  # 8 线程兜底 high，说明未误判 mid
+
+    # 6) 未知型号仍走线程兜底（原行为）
+    check("未知型号低线程兜底 low", tier("Generic ARMv8", 2, 1500) == "low",
+          tier("Generic ARMv8", 2, 1500))
+    check("未知型号高线程兜底 high", tier("Generic ARMv8", 16, 2400) == "high",
+          tier("Generic ARMv8", 16, 2400))
+
+
+def test_r279_adaptive_tier_refactor() -> None:
+    """r279：自适应档决策重构为表驱动，输出与重构前逐字一致。
+
+    涉及 GUI「模式：自适应」与 ner.py auto 分支的档位/并发/ONNX 提示，
+    三者必须与重构前完全一致（文案逐字、并发数逐个），否则会改变用户
+    看到的档位说明与实际并发行为。
+    """
+    print("\n=== r279. 自适应档决策重构等价性 ===")
+    from redact import capability as cap
+
+    def _mk(commit_mib, threads, tier):
+        return cap.MachineProfile(
+            avail_commit_bytes=commit_mib * 1024 * 1024,
+            avail_phys_bytes=commit_mib * 1024 * 1024,
+            cpu=cap.CpuInfo(logical_threads=threads,
+                            physical_cores=max(1, threads // 2),
+                            model_name="test", mhz=2400, tier=tier,
+                            source="test"),
+            source="test")
+
+    # 重构前的实现（git HEAD redact/capability.py 原文）
+    def _old_recommend(commit, label):
+        if commit >= cap.NEED_THULAC_MIB:
+            return ("thulac+dict",
+                    "可用提交额度 %dMB、CPU %s → 启用 thulac+词典"
+                    "（约 +740MB 常驻；实测与仅词典档逐实体等价，但更快）"
+                    % (commit, label))
+        if commit >= cap.NEED_DICT_MIB:
+            return ("dict",
+                    "可用提交额度 %dMB（thulac 需约 %dMB 余量）→ 用仅词典档；"
+                    "如需更快/更稳的召回，请调大 Windows 页文件（系统托管或 ≥16GB）"
+                    % (commit, cap.NEED_THULAC_MIB))
+        return ("dict",
+                "可用提交额度仅 %dMB（低于安全线 %dMB）→ 强制仅词典档；"
+                "并建议关闭页文件限制或调大页文件，否则 OCR 也可能失败"
+                % (commit, cap.NEED_DICT_MIB))
+
+    def _old_workers(commit, threads, tier, default=2):
+        workers = default
+        if tier == "low" or threads <= cap.CPU_LOW_THREADS:
+            workers = 1
+        elif threads >= cap.CPU_HIGH_THREADS:
+            workers = 3
+        if commit < cap.NEED_THULAC_MIB:
+            workers = min(workers, 1)
+        return max(1, workers)
+
+    def _old_onnx(commit, threads, tier, label):
+        if commit < cap.NEED_ONNX_MIB:
+            return (False, "可用提交额度 %dMB < ONNX 所需约 %dMB"
+                    % (commit, cap.NEED_ONNX_MIB))
+        if threads < 6 or tier == "low":
+            return (False, "CPU %s 算力偏弱，ONNX 推理会显著变慢" % label)
+        return (True, "CPU %s、额度 %dMB，机器够格跑 ONNX 档"
+                % (label, commit))
+
+    commits = (0, 599, 600, 900, 1799, 1800, 2500, 3199, 3200, 8000)
+    threads_set = (1, 4, 5, 6, 8, 16, 64)
+    tiers = ("low", "mid", "high")
+
+    diff_rec, diff_wk, diff_ox = [], [], []
+    for commit in commits:
+        for th in threads_set:
+            for tr in tiers:
+                p = _mk(commit, th, tr)
+                label = p.cpu.label
+                if p.recommend() != _old_recommend(commit, label):
+                    diff_rec.append("%d/%d/%s" % (commit, th, tr))
+                if p.recommend_workers() != _old_workers(commit, th, tr):
+                    diff_wk.append("%d/%d/%s" % (commit, th, tr))
+                if p.onnx_feasible() != _old_onnx(commit, th, tr, label):
+                    diff_ox.append("%d/%d/%s" % (commit, th, tr))
+
+    n = len(commits) * len(threads_set) * len(tiers)
+    check("自适应档位选择与重构前逐字一致（%d 组）" % n, not diff_rec,
+          "不一致：%s" % (diff_rec[:3] if diff_rec else "无"))
+    check("建议并发数与重构前逐个一致（%d 组）" % n, not diff_wk,
+          "不一致：%s" % (diff_wk[:3] if diff_wk else "无"))
+    check("ONNX 提示与重构前逐字一致（%d 组）" % n, not diff_ox,
+          "不一致：%s" % (diff_ox[:3] if diff_ox else "无"))
+
+    # 档位表结构：表序即优先级，且不含 onnx（实测人名零增益，永不自动启用）
+    names = [t.name for t in cap._ADAPTIVE_TIERS]
+    check("自适应档位表按额度降序", names == ["thulac+dict", "dict"], str(names))
+    check("自适应档位表不含 onnx", "onnx" not in names, str(names))
+    check("档位表并发上限已声明",
+          all(t.workers >= 1 for t in cap._ADAPTIVE_TIERS), str(names))
+
+    # 弱机判定统一：额度不足时并发强制为 1
+    check("低额度强制单并发",
+          _mk(200, 32, "high").recommend_workers() == 1,
+          str(_mk(200, 32, "high").recommend_workers()))
+    check("足额高线程给 3 并发",
+          _mk(4096, 32, "high").recommend_workers() == 3,
+          str(_mk(4096, 32, "high").recommend_workers()))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -10956,6 +11171,8 @@ def main() -> int:
     test_r269_state_write_concurrency()
     test_r273_overlap_trim()
     test_r277_image_metadata_strip()
+    test_r279_cpu_tier_arm()
+    test_r279_adaptive_tier_refactor()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
