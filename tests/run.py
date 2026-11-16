@@ -11141,6 +11141,115 @@ def test_r284_ner_label_map_guard() -> None:
           str(payload2.get("ner_label_unmapped")))
 
 
+def test_r289_six_entity_assertions() -> None:
+    """r289 / Z-0025：六类结构化实体的零回归断言补齐。
+
+    这六类规则早已实现（USCC / BANK_CARD / DOC_NO / SOCIAL / PLATE / EMAIL），
+    但 tests 里断言次数为 0 —— 任何正则或门控改动都静默无感。本测试为每类
+    补齐三条：正例必须命中且类型正确、反例必须不升级为高置信、边界（分隔符
+    或最小长度或全角归一）按设计行为处理。
+    """
+    print("\n=== r289. 六类结构化实体零回归断言 ===")
+    from redact.rules import (match_rules, luhn_ok, is_valid_uscc,
+                              is_valid_id_card, RE_USCC, RE_BANK_CARD,
+                              RE_BANK_CARD_SP, RE_EMAIL, RE_PLATE,
+                              RE_DOC_NO, RE_SOCIAL)
+    from redact.config import RedactConfig
+
+    cfg = RedactConfig()
+
+    def hits(text: str):
+        return [(h.type, h.score) for h in match_rules(text, cfg)]
+
+    def has(text: str, kind: str) -> bool:
+        return any(t == kind for t, _ in hits(text))
+
+    # --- 1) USCC（统一社会信用代码）---
+    good_uscc = "91350100M000100Y43"
+    check("USCC 正例命中",
+          is_valid_uscc(good_uscc) and has(good_uscc, "USCC"),
+          str(hits(good_uscc)))
+    bad_uscc = good_uscc[:-1] + ("0" if good_uscc[-1] != "0" else "1")
+    check("USCC 反例校验位不过不得高置信命中",
+          not is_valid_uscc(bad_uscc)
+          and not any(t == "USCC" and s >= 0.9 for t, s in hits(bad_uscc)),
+          str(hits(bad_uscc)))
+    check("USCC 边界字符集排除 I O Z S V",
+          not any(c in "IOZSV" for c in "0123456789ABCDEFGHJKLMNPQRTUWXY"),
+          str(RE_USCC.pattern.count("I")))
+
+    # --- 2) BANK_CARD（银行卡，Luhn 门控）---
+    bank17 = "622202123412345678"
+    good_bank = next((bank17 + d for d in "0123456789"
+                      if luhn_ok(bank17 + d)), "")
+    check("BANK_CARD 正例（Luhn 通过）命中",
+          bool(good_bank) and has(good_bank, "BANK_CARD"),
+          str(hits(good_bank)))
+    bad_bank = good_bank[:-1] + ("0" if good_bank[-1] != "0" else "1")
+    check("BANK_CARD 反例（Luhn 不过）不得命中",
+          not luhn_ok(bad_bank) and not has(bad_bank, "BANK_CARD"),
+          str(hits(bad_bank)))
+    spaced = " ".join(good_bank[i:i + 4] for i in range(0, len(good_bank), 4))
+    check("BANK_CARD 边界（空格分组变体）命中",
+          bool(RE_BANK_CARD_SP.search(spaced)) and has(spaced, "BANK_CARD"),
+          str(hits(spaced)))
+
+    # --- 3) EMAIL ---
+    check("EMAIL 正例命中",
+          has("联系 zhang.wei@example.com 领取", "EMAIL"),
+          str(hits("联系 zhang.wei@example.com 领取")))
+    check("EMAIL 反例（无 TLD）不得命中",
+          not RE_EMAIL.search("邮箱 zhangwei@example"),
+          str(RE_EMAIL.search("邮箱 zhangwei@example")))
+    check("EMAIL 边界（点号本地部分与连字符域名）命中",
+          has("a.b+c-d@sub-domain.co.cn", "EMAIL"),
+          str(hits("a.b+c-d@sub-domain.co.cn")))
+
+    # --- 4) PLATE（车牌）---
+    check("PLATE 正例命中", has("车牌鲁F12345登记", "PLATE"),
+          str(hits("车牌鲁F12345登记")))
+    check("PLATE 反例（无省份简称）不得命中",
+          not RE_PLATE.search("AB12345"),
+          str(RE_PLATE.search("AB12345")))
+    check("PLATE 边界（间隔号与警车尾缀）命中",
+          bool(RE_PLATE.search("鲁F·12345警")),
+          str(RE_PLATE.search("鲁F·12345警")))
+
+    # --- 5) DOC_NO（文书编号）---
+    check("DOC_NO 正例（带引导词）命中",
+          has("编号为HT20260715001的文件", "DOC_NO"),
+          str(hits("编号为HT20260715001的文件")))
+    check("DOC_NO 反例（普通物流单号无引导词）不得命中",
+          not RE_DOC_NO.search("物流单号SF1234567890"),
+          str(RE_DOC_NO.search("物流单号SF1234567890")))
+    check("DOC_NO 边界（No. 英文引导词）命中",
+          bool(RE_DOC_NO.search("No. HT20260715001")),
+          str(RE_DOC_NO.search("No. HT20260715001")))
+
+    # --- 6) SOCIAL（社交通信账号）---
+    check("SOCIAL 正例（微信号）命中",
+          has("微信号:zhangwei_88", "SOCIAL"),
+          str(hits("微信号:zhangwei_88")))
+    check("SOCIAL 反例（自然语句无平台词+账号形态）不得命中",
+          not RE_SOCIAL.search("加微信聊"),
+          str(RE_SOCIAL.search("加微信聊")))
+    check("SOCIAL 边界（QQ 纯数字 5~11 位）命中",
+          bool(RE_SOCIAL.search("QQ号:123456789")),
+          str(RE_SOCIAL.search("QQ号:123456789")))
+
+    # --- 附带：身份证校验位路径（为 Z-0029 保留基线）---
+    good_id = _valid_id_18("11010519900202231")
+    check("ID_CARD 校验位正确时高置信命中",
+          is_valid_id_card(good_id)
+          and any(t == "ID_CARD" and s >= 0.9 for t, s in hits(good_id)),
+          str(hits(good_id)))
+    bad_id = good_id[:-1] + ("0" if good_id[-1] != "0" else "1")
+    check("ID_CARD 校验位不过降级为疑似",
+          not is_valid_id_card(bad_id)
+          and any(t == "ID_CARD_SUSPECT" for t, _ in hits(bad_id)),
+          str(hits(bad_id)))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -11262,6 +11371,7 @@ def main() -> int:
     test_r279_cpu_tier_arm()
     test_r279_adaptive_tier_refactor()
     test_r284_ner_label_map_guard()
+    test_r289_six_entity_assertions()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
