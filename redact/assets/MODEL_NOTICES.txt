@@ -28,8 +28,12 @@
 如需对外分发，请以上游页面当时的许可声明为准。
 
 
-二、中文分词标注模型（THULAC）—— 请注意商用限制
+二、中文分词标注模型（THULAC）—— 非默认，仅显式启用
 ------------------------------------------
+r331 起：默认中文分词后端已改为 jieba（MIT，见文末第四节），thulac 仅当用户
+显式选择 --ner thulac 时加载；随包副本仅为兼容旧配置保留，正常路径不加载。
+下列许可提示仍然有效——若显式使用或对外分发含该模型的包，需自行处理授权。
+
 目录：models/thulac_models/
 文件：cws_model.bin / cws_dat.bin / model_c_model.bin 等（约 500 MB）
 
@@ -65,3 +69,18 @@ PySide6 / onnxruntime / opencv-python-headless / numpy / rapidocr-onnxruntime �
 LGPL-3.0），与本项目 LICENSE（GPL-3.0）兼容。
 
 YuNet 人脸模型的许可证与说明见同目录 YUNET_LICENSE.txt / YUNET_NOTICE.txt。
+
+
+四、中文分词（jieba）—— r331 起的默认后端
+------------------------------------------
+组件：jieba 0.42.1
+许可证：MIT，Copyright (c) 2015 Sun, Junyi（fxsjy）
+出处（署名用途）：https://github.com/fxsjy/jieba
+
+许可允许商用、修改与随包分发，须保留本许可与版权声明。
+随包资产：jieba/dict.txt 等词典文件（由 PyInstaller collect_data_files 收集），
+完全离线，无运行时联网。首次分词生成的前缀树缓存重定向到
+%TEMP%/acala_jieba_prefix.cache 并在进程退出时清理，不残留于系统临时目录。
+
+r330 实测：与 thulac 在真实案卷上识别结果逐项等价（15/15 产物语义一致、
+分词快 7 倍），r331 起取代 thulac 成为 auto/fast 默认档。

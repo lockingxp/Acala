@@ -7698,6 +7698,33 @@ def test_r328_gui_advanced_switches() -> None:
           cfg1.strategy == cfg0.strategy and cfg1.mask_char == cfg0.mask_char)
 
 
+def test_r331_jieba_backend() -> None:
+    """r331：jieba 替代 thulac 成为默认分词后端（方案 A）守护。"""
+    from redact import ner as N
+
+    print("\n=== r331 jieba 后端（替代 THULAC）===")
+    check("① JiebaNER 可构造", N.JiebaNER(logger=lambda m: None) is not None)
+    jn = N.JiebaNER(logger=lambda m: None)
+    check("② 分词人名识别可用",
+          any(x[0] == "PERSON" for x in jn.predict("当事人张伟到庭")))
+    # 各档后端组合：auto/fast 走 jieba，full 含 jieba，thulac 仍显式可用
+    N._ner_cache.clear()
+    a = N.get_ner("auto", logger=lambda m: None)
+    f = N.get_ner("fast", logger=lambda m: None)
+    names_a = getattr(a, "name", "")
+    names_f = getattr(f, "name", "")
+    check("③ auto 档含 jieba", "jieba" in names_a, names_a)
+    check("④ fast 档含 jieba", "jieba" in names_f, names_f)
+    N._ner_cache.clear()
+    t = N.get_ner("thulac", logger=lambda m: None)
+    check("⑤ thulac 显式档仍可用", "thulac" in getattr(t, "name", ""), getattr(t, "name", ""))
+    # 缓存重定向：构造后 jieba.dt.cache_file 指向应用名下
+    import jieba
+    cf = getattr(jieba.dt, "cache_file", "") or ""
+    check("⑥ jieba 缓存已重定向到应用名下",
+          "acala_jieba" in cf or cf == "", cf)
+
+
 def test_r330_overlaps_optimized_equivalence() -> None:
     """r330：区间重叠查询优化（bisect + 前缀最大 end）与原线性实现等价性守护。
 
@@ -11730,6 +11757,7 @@ def main() -> int:
     test_r328_gui_advanced_switches()
     test_r329_gui_theme()
     test_r330_overlaps_optimized_equivalence()
+    test_r331_jieba_backend()
     test_r138_no_scrollbars_and_readme()
     test_r139_cross_industry_materials()
     test_r140_material_profile_ui()

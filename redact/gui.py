@@ -711,7 +711,7 @@ class MainWindow(QMainWindow):
         #   仅规则    25.1s / 55.4s / 21.1s ← 零模型依赖，但比词典档慢
         self.cb_ner.addItem("自适应（按本机性能自动选，推荐）", "auto")
         self.cb_ner.addItem("仅内置词典（实测最快，约 200MB）", "dict")
-        self.cb_ner.addItem("词典+thulac（与仅词典等效，约 950MB）", "fast")
+        self.cb_ner.addItem("词典+jieba 分词（MIT，与仅词典等效，约 60MB）", "fast")
         self.cb_ner.addItem("最高召回 +ONNX（实验档：慢 4.6 倍，人名零增益）", "full")
         self.cb_ner.addItem("仅 ONNX+词典（实验档）", "onnx")
         self.cb_ner.addItem("仅规则层（零模型依赖，质量接近但更慢）", "off")
@@ -790,7 +790,7 @@ class MainWindow(QMainWindow):
             self.lb_ner_hint.setText(
                 "额度 %dMB ｜ CPU %s ｜ 自适应将选「%s」｜ 建议并发 %d ｜ ONNX %s"
                 % (p.avail_commit_mib, p.cpu.label,
-                   "仅词典" if combo == "dict" else "词典+thulac",
+                   "仅词典" if combo == "dict" else "词典+jieba 分词",
                    p.recommend_workers(), "可用" if ok else "不适用"))
             self.lb_ner_hint.setToolTip(reason + ("\nONNX：" + why))
         except Exception as exc:
@@ -1215,10 +1215,10 @@ class MainWindow(QMainWindow):
         row_ai = QHBoxLayout()
         self.cb_review_ai = QCheckBox("启用 AI 辅助建议")
         self.cb_review_ai.setToolTip(
-            "勾选后点击「生成 AI 建议」：基于本地规则 + 可选 thulac 分词，\n"
+            "勾选后点击「生成 AI 建议」：基于本地规则 + 可选 jieba 分词，\n"
             "对每条复核项给出提示/建议（如审判人员姓名通常应保留）。\n"
             "AI 仅标记，绝不自动套用决策；是否采纳由你在表格里点「采纳选中行建议」。")
-        self.cb_review_ai_thulac = QCheckBox("分词精检(thulac)")
+        self.cb_review_ai_thulac = QCheckBox("分词精检(jieba)")
         self.cb_review_ai_thulac.setToolTip(
             "启用 thulac 分词做二次提示（如人名里混入地名/机构片段）。\n"
             "首次会加载本地模型，稍慢；不勾则仅用纯规则。")

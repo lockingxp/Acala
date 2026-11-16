@@ -112,7 +112,9 @@ hiddenimports += [
 ]
 
 datas = []
-for _m in ("rapidocr_onnxruntime",):
+# r331：jieba 的 dict.txt 不会被 PyInstaller 自动收集，缺失会在首次分词时
+# FileNotFoundError。用官方 collect_data_files 收全（dict.txt / idf.txt 等）。
+for _m in ("rapidocr_onnxruntime", "jieba"):
     try:
         datas += collect_data_files(_m)
     except Exception:
