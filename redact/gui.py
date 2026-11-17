@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,   # r340：高级选项复核双阈值用到，此前漏导入致按钮点击 NameError
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -296,6 +297,7 @@ class MainWindow(QMainWindow):
             "verify_output": _dc.verify_output,
             "context_enhance": _dc.context_enhance,
             "pdf_rasterize_scan": _dc.pdf_rasterize_scan,
+            "pseudonym_randomize": _dc.pseudonym_randomize,
             "low_conf_threshold": _dc.low_conf_threshold,
             "drop_line": _dc.drop_line,
         }
@@ -2057,6 +2059,9 @@ class MainWindow(QMainWindow):
              "按实体类型的标签词提升置信度。关闭会改变部分低置信度命中的分桶。"),
             ("pdf_rasterize_scan", "扫描页自动转图涂黑（默认开）",
              "扫描型 PDF 页自动光栅化后像素级涂黑；关闭则按 PDF 方式设置处理。"),
+            ("pseudonym_randomize", "假名批次间随机化（默认开，r341）",
+             "开启：同原文每批假名不同，防映射表反推（r334）。关闭：退回确定性假名，"
+             "同原文任何批次都同假名，便于跨批对照/复现历史产物。关闭会改变产物，须重跑。"),
         )
         for key, label, tip in specs:
             ck = QCheckBox(label)
@@ -2320,6 +2325,7 @@ class MainWindow(QMainWindow):
         cfg.verify_output = bool(self._advanced["verify_output"])
         cfg.context_enhance = bool(self._advanced["context_enhance"])
         cfg.pdf_rasterize_scan = bool(self._advanced["pdf_rasterize_scan"])
+        cfg.pseudonym_randomize = bool(self._advanced["pseudonym_randomize"])
         cfg.low_conf_threshold = float(self._advanced["low_conf_threshold"])
         cfg.drop_line = float(self._advanced["drop_line"])
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）

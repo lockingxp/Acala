@@ -611,8 +611,12 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
     # 跨分片脱成不同假名（破坏批内一致性）。已带盐（子进程重入）则不覆盖。
     if not getattr(cfg, "session_salt", ""):
         import secrets as _secrets
-        # 与 pipeline.run 同口径：可选 ACALA_SESSION_SALT 供跨任务对照固定盐。
-        cfg.session_salt = os.environ.get("ACALA_SESSION_SALT") or _secrets.token_hex(16)
+        # 与 pipeline.run 同口径（r341）：关闭批次随机化 → 明确无盐 ""。
+        if getattr(cfg, "pseudonym_randomize", True):
+            cfg.session_salt = (os.environ.get("ACALA_SESSION_SALT")
+                                or _secrets.token_hex(16))
+        else:
+            cfg.session_salt = ""
 
     # r197：单分片预算（文件数 + 字节），来自 RedactConfig；超预算的目录/
     # 文件组被切分为多片文件模式分片，内存有界、失败隔离。
