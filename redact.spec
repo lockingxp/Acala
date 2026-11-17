@@ -120,7 +120,8 @@ if _os.path.isdir(_APP_SRC):
         for _f in _files:
             # r95：YuNet ONNX 与许可证/来源说明也是随包业务资产，
             # 不打进 datas 的话 exe 版会「代码在、模型不在」。
-            if _f.endswith(".py") or _f.endswith((".onnx", ".txt")):
+            # r338：.png 为复选框黑色对勾图标（选中态），须随包分发。
+            if _f.endswith(".py") or _f.endswith((".onnx", ".txt", ".png")):
                 datas.append((_os.path.join(_root, _f), _rel))
 
 # ---------------------------------------------------------------- 大文件策略
