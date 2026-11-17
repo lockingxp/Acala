@@ -339,6 +339,14 @@ class RedactConfig:
     # 对齐 presidio _merge_same_entity_type_intersections 与 scrubadub _merge_filths。
     merge_same_type: bool = False
 
+    # r334：任务级随机盐（假名批次间随机化）。空字符串 = 由 pipeline.run /
+    # 各入口在任务开始时生成一个随机盐并写回本字段，同一任务内所有文件、
+    # 所有子进程分片共用该盐 → 批内「同原文同假名」一致性不变；不同任务
+    # 盐不同 → 同原文假名不同，防攻击者用一次拿到的映射长期反推。
+    # 反序列化历史映射表时从表内读回盐，保证续处理/还原一致。
+    # 该字段经 --config-json 透传到子进程；不进 GUI 开关（内部机制）。
+    session_salt: str = ""
+
     # r196：大批量（自动子进程分片）阈值——文件总数 ≥ 此值即自动启用
     # 短生命周期子进程分片（直击 r171 长驻进程 native 内存累积根因）。
     # 原硬常量 CHUNK_DIR_AUTO=200 改为可配置：调低更早切子进程（低内存机

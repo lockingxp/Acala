@@ -1137,6 +1137,14 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         _engine_mod.reset_ner_label_stats()
     except Exception:
         pass
+    # r334：任务级随机盐——本任务首次进入时生成一个，写回 cfg 以便跨文件、
+    # 跨子进程分片共用（asdict(cfg) 经 --config-json 透传）。子进程已带盐则不覆盖。
+    # 这样批内「同原文同假名」不变，批间假名不同，防映射表被长期反推。
+    if not cfg.session_salt:
+        import secrets as _secrets
+        # 可选环境变量 ACALA_SESSION_SALT：给需要跨任务复现/对照的高级场景
+        # 显式固定盐；默认不设 → 每次任务新盐（防映射反推）。子进程继承父环境。
+        cfg.session_salt = os.environ.get("ACALA_SESSION_SALT") or _secrets.token_hex(16)
 
     def _log(msg: str) -> None:
         if log:
@@ -1212,9 +1220,9 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 _log(f"已载入历史映射表：{mapping_path}（{len(mapping)} 条）")
             except Exception as exc:
                 _log(f"映射表载入失败，改用新建：{exc}")
-                mapping = MappingStore(cfg.password)
+                mapping = MappingStore(cfg.password, cfg.session_salt)
         else:
-            mapping = MappingStore(cfg.password)
+            mapping = MappingStore(cfg.password, cfg.session_salt)
 
         ner = None
         if cfg.use_ner != "off":

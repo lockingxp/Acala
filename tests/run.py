@@ -9196,7 +9196,10 @@ def test_r174_shard_byte_equality() -> None:
             cmd = [str(py), *cli, "-i", str(src), "--no-ocr"]
             if shard:
                 cmd.append("--batch-shard")
-            env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1")
+            # r334：假名批次间随机化后，两次独立运行须显式固定同一盐，
+            # 才能继续验证「分片不改脱敏结果」这一原本的字节级承诺。
+            env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1",
+                       ACALA_SESSION_SALT="r174-r197-fixed-salt")
             r = subprocess.run(cmd, cwd=str(work), env=env,
                                capture_output=True, text=True, timeout=300)
             return r.returncode
@@ -9284,7 +9287,10 @@ def test_r197_shard_split_equality() -> None:
                 # 低阈值强制分片并触发预算切分（7 文件 / 阈值 2 → 4 片）
                 cmd += ["--batch-shard", "--batch-shard-threshold",
                         str(shard_threshold)]
-            env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1")
+            # r334：假名批次间随机化后，两次独立运行须显式固定同一盐，
+            # 才能继续验证「分片不改脱敏结果」这一原本的字节级承诺。
+            env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1",
+                       ACALA_SESSION_SALT="r174-r197-fixed-salt")
             r = subprocess.run(cmd, cwd=str(work), env=env,
                                capture_output=True, text=True, timeout=300)
             return r.returncode
@@ -11496,6 +11502,62 @@ def test_r289_six_entity_assertions() -> None:
           str(hits(bad_id)))
 
 
+def test_r334_pseudonym_randomization() -> None:
+    """第 79 节（r334）：假名「批内一致 + 批间随机」双承诺。
+
+    同一任务（同一 session_salt）内同原文必得同假名——跨文件/跨子进程对照不变；
+    不同任务（不同 salt）同原文假名不同——防攻击者用一次拿到的映射长期反推。
+    无盐时保持 r201 历史派生（老映射表/无盐场景逐字节不变）。
+    """
+    import hashlib
+    from redact.mapping import _stable_seq
+
+    print("\n=== 79. 假名批内一致 + 批间随机（r334）===")
+
+    def factory(etype: str, plain: str, seq: int) -> str:
+        return "%s%05d" % (etype[:1], seq % 100000)
+
+    # ① 无盐 = r201 历史派生（老测试断言依赖）
+    legacy = (int.from_bytes(
+        hashlib.sha256("PERSON\x00张三".encode("utf-8")).digest()[:8], "big")
+        % (2 ** 63 - 1)) + 1
+    check("无盐派生 = r201 历史值", _stable_seq("PERSON", "张三") == legacy)
+
+    # ② 批内一致：同一 salt 下同原文两次 get → 同假名
+    m1 = MappingStore("", session_salt="salt-A")
+    a = m1.get_or_create("PERSON", "张三", factory)
+    b = m1.get_or_create("PERSON", "张三", factory)
+    check("批内一致（同 salt 同原文同假名）", a == b, "%s vs %s" % (a, b))
+
+    # ③ 批间随机：不同 salt → 不同假名
+    m2 = MappingStore("", session_salt="salt-B")
+    c = m2.get_or_create("PERSON", "张三", factory)
+    check("批间随机（异 salt 异假名）", c != a, "%s vs %s" % (a, c))
+
+    # ④ 默认构造自动生成随机盐（每个新任务）
+    m3, m4 = MappingStore(""), MappingStore("")
+    check("默认构造生成不同盐", m3.session_salt != m4.session_salt)
+    check("默认构造批间假名不同",
+          m3.get_or_create("PERSON", "张三", factory)
+          != m4.get_or_create("PERSON", "张三", factory))
+
+    # ⑤ 序列化往返：盐与假名一致（还原/续处理不受影响）
+    m1.get_or_create("PERSON", "李四", factory)
+    loaded = MappingStore.loads(m1.dumps())
+    check("映射表序列化带盐往返一致",
+          loaded.session_salt == "salt-A"
+          and loaded.get("PERSON", "张三") == a
+          and loaded.get("PERSON", "李四") == m1.get("PERSON", "李四"))
+
+    # ⑥ 历史映射表（无 session_salt 字段）兼容：读回空盐 = 原派生
+    old_blob = ("REDACT-MAP-1\n" + json.dumps({
+        "magic": "REDACT-MAP-1", "encrypted": False,
+        "pairs": [{"type": "PERSON", "original": "张三", "pseudonym": "P00001"}],
+    }, ensure_ascii=False))
+    old = MappingStore.loads(old_blob)
+    check("历史映射表无盐字段兼容", old.get("PERSON", "张三") == "P00001")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -11623,6 +11685,7 @@ def main() -> int:
     test_r301_whitelist_separator_normalization()
     test_r305_invisible_chars()
     test_r307_address_person_false_positive()
+    test_r334_pseudonym_randomization()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

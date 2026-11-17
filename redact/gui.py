@@ -2069,7 +2069,7 @@ class MainWindow(QMainWindow):
                 cfg.blacklist = wordlist.load(wordlist.default_path())
             except OSError:
                 cfg.blacklist = []
-            mapping = MappingStore(cfg.password)
+            mapping = MappingStore(cfg.password, cfg.session_salt)
             ner_inst = _ner.get_ner(cfg.use_ner, logger=self._log)
             engine = RedactionEngine(cfg, ner=ner_inst, logger=self._log, formula_seed="")
         return redact_text_in_memory(raw, engine, mapping)
@@ -2137,7 +2137,7 @@ class MainWindow(QMainWindow):
             cfg.blacklist = wordlist.load(wordlist.default_path())
         except OSError:
             cfg.blacklist = []
-        mapping = MappingStore(cfg.password)
+        mapping = MappingStore(cfg.password, cfg.session_salt)
         ner_inst = _ner.get_ner(cfg.use_ner, logger=self._log)
         engine = RedactionEngine(cfg, ner=ner_inst, logger=self._log, formula_seed="")
 

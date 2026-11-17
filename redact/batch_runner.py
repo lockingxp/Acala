@@ -606,6 +606,14 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
         else:
             print(msg, flush=True)
 
+    # r334：任务级随机盐必须在父编排器生成一次，再经 asdict(cfg) → --config-json
+    # 透传给每个子进程，否则各子进程在 pipeline.run 里各自生成不同盐 → 同一实体
+    # 跨分片脱成不同假名（破坏批内一致性）。已带盐（子进程重入）则不覆盖。
+    if not getattr(cfg, "session_salt", ""):
+        import secrets as _secrets
+        # 与 pipeline.run 同口径：可选 ACALA_SESSION_SALT 供跨任务对照固定盐。
+        cfg.session_salt = os.environ.get("ACALA_SESSION_SALT") or _secrets.token_hex(16)
+
     # r197：单分片预算（文件数 + 字节），来自 RedactConfig；超预算的目录/
     # 文件组被切分为多片文件模式分片，内存有界、失败隔离。
     max_files = int(getattr(cfg, "batch_shard_threshold", CHUNK_DIR_AUTO)
