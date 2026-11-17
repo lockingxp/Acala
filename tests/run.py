@@ -132,7 +132,7 @@ def test_docx_e2e():
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True  # r93：本节验证「开启时生成映射表」的旧行为
-    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+    cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     report = pipeline.run([src], cfg, log=lambda m: None)
     res = report.results[0]
     check("docx 处理成功", res.ok, str(res.notes))
@@ -180,7 +180,7 @@ def test_docx_formula():
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
-    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+    cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     report = pipeline.run([src], cfg, log=lambda m: None)
     res = report.results[0]
     check("含公式 docx 处理成功", res.ok, str(res.notes))
@@ -318,7 +318,7 @@ def test_low_confidence_review_e2e():
     cfg = RedactConfig()
     cfg.use_ner = "dict"
     cfg.write_mapping = True  # r93：识别依据链属于报告原文节选，需显式开启
-    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+    cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     cfg.low_conf_threshold = 0.9
     report = pipeline.run([src], cfg, log=lambda m: None)
 
@@ -601,7 +601,7 @@ def test_webgui_review() -> None:
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
-    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+    cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     map_path = rep.mapping_files[0]
     check("r102 web 源脱敏已生成映射表", os.path.isfile(map_path), map_path)
@@ -1425,7 +1425,7 @@ def test_audit_e2e():
 
         cfg = RedactConfig()
         cfg.write_mapping = True  # r93：audit 需要映射表作原文清单
-        cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+        cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
         report = pipeline.run([tmp], cfg, log=lambda m: None)
         check("脱敏成功 3 文件", report.ok_count == 3,
               f"ok={report.ok_count} {report.results}")
@@ -1511,7 +1511,7 @@ def test_scan_pollution_skip() -> None:
         _write_test_docx(_os.path.join(tmp, "询问笔录05_脱敏.docx"),
                          "被调查人：尤金凤，身份证 24308246960。")
 
-        rep = _run([tmp], RedactConfig(write_mapping=True, password="test-pw"), log=None)
+        rep = _run([tmp], RedactConfig(write_mapping=True, password="test-pw123"), log=None)
         mp = rep.mapping_files[0]
         store = MappingStore.load(mp, "")
         pseudo_originals = [(t, o) for (t, o) in store.entries.keys() if "某" in o]
@@ -3842,7 +3842,7 @@ def test_review_workbench() -> None:
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
-    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+    cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     check("r102 源脱敏成功", rep.ok_count == 1, str(rep.results[0].notes))
     map_path = os.path.join(tmp, MAPPING_FILENAME)
@@ -4025,7 +4025,7 @@ def test_review_edge_cases() -> None:
     cfg = _RC()
     cfg.use_ner = "off"
     cfg.write_mapping = True
-    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+    cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     map_path = review_mod.find_mapping_for_output(
         os.path.dirname(os.path.abspath(rep.results[0].output)))
@@ -4146,7 +4146,7 @@ def test_manual_fill() -> None:
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
-    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+    cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     map_path = os.path.join(tmp, MAPPING_FILENAME)
     out_text = open(rep.results[0].output, encoding="utf-8").read()
@@ -4285,7 +4285,7 @@ def test_manual_suspect_no_contradiction() -> None:
         cfg = RedactConfig()
         cfg.use_ner = "off"
         cfg.write_mapping = True
-        cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+        cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
         rep = pipeline.run([src], cfg, log=lambda m: None)
         # 1) 无补录时疑似照常上报（r86 口径不变）
         sus_plain = [s[0] for s in rep.suspect.get("ID_CARD_SUSPECT", [])]
@@ -6386,7 +6386,7 @@ def test_r131_review_enhance() -> None:
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
-    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
+    cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     real_map = open(rep.mapping_files[0], "rb").read()
     loaded = webgui._review_load_pairs([("mapping", "m.map", real_map),
@@ -11606,7 +11606,7 @@ def test_r335_mapping_requires_password() -> None:
               and "密码" in r1, r1[:80])
 
         # ② 落盘 + 有密码 → 通过，且 .map 为密文（非明文 JSON）
-        r2 = attempt(True, "pw-r335")
+        r2 = attempt(True, "pw-r335abc")
         check("write_mapping=True 有密码通过", r2 == "ok", r2[:80])
         maps = list(work.rglob("*.map"))
         check("生成的映射表为密文（非明文 pairs）",
@@ -11694,6 +11694,45 @@ def test_r337_seal_grading_and_trad_dict() -> None:
         check("繁体词表不影响简体切分", "北京" in cut.cut("张三在北京工作"))
     except ImportError:
         skip("繁体词表（缺 jieba，跳过）", "可选依赖不可用")
+
+
+def test_r339_password_strength() -> None:
+    """第 83 节（r339）：映射表密码强度规则（≥8 位 + 字母数字混合）。
+
+    纯函数 validate_password 单测 + pipeline 落盘拦截（弱密码拒绝、强密码通过）。
+    不强制大写/特殊符号——中文用户全小写常见，强求徒增解不开的风险。
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+    from redact.mapping import validate_password
+
+    print("\n=== 83. 映射表密码强度（r339）===")
+    check("空密码由 r335 单独管（validate 只报长度）",
+          validate_password("") is not None)
+    check("7 位拒绝", validate_password("abc1234") is not None)
+    check("8 位纯字母拒绝", validate_password("abcdefgh") is not None)
+    check("8 位纯数字拒绝", validate_password("12345678") is not None)
+    check("8 位字母数字通过", validate_password("abc12345") is None)
+    check("纯小写+数字通过（不强求大写）", validate_password("pw123abc") is None)
+    check("含中文但够长且混合通过", validate_password("口令abc123") is None)
+
+    # pipeline 落盘拦截：弱密码写映射表被拒
+    work = _P(tempfile.mkdtemp(prefix="r339_pw_"))
+    try:
+        src = work / "c"; src.mkdir()
+        (src / "a.txt").write_text("张三 13812345678\n", encoding="utf-8")
+        weak = work / "weak"; shutil.copytree(src, weak)
+        cfg = RedactConfig(write_mapping=True, password="abc1234",
+                           use_ner="off", use_ocr=False)
+        try:
+            with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+                pipeline.run([str(weak)], cfg, log=lambda m: None)
+            check("弱密码写映射表被拒", False, "未抛异常")
+        except ValueError as exc:
+            check("弱密码写映射表被拒", "密码" in str(exc), str(exc)[:80])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def main() -> int:
@@ -11827,6 +11866,7 @@ def main() -> int:
     test_r335_mapping_requires_password()
     test_r336_ai_restoration()
     test_r337_seal_grading_and_trad_dict()
+    test_r339_password_strength()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

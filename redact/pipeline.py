@@ -1155,6 +1155,13 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         raise ValueError(
             "生成映射表必须设置密码：映射表含原文与假名的对应关系，"
             "无密码将以明文落盘。请填写映射表密码，或关闭「生成映射表」。")
+    # r339：设了密码还要满足强度规则（≥8 位、字母+数字），防止弱密码被离线爆破。
+    if (bool(getattr(cfg, "write_mapping", False)) or bool(mapping_path)
+            or bool(mapping_override)):
+        from .mapping import validate_password
+        _pw_err = validate_password(getattr(cfg, "password", ""))
+        if _pw_err:
+            raise ValueError("映射表密码不合格：%s。" % _pw_err)
 
     def _log(msg: str) -> None:
         if log:

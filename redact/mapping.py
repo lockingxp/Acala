@@ -27,6 +27,36 @@ from .textnorm import normalize_for_key, rebuild_with_blank_pattern
 MAGIC = "REDACT-MAP-1"
 SALT = b"redaction-tool-mapping-v1"
 
+# r339：映射表密码强度规则。映射表是可重识别的核心敏感资产，落盘 AES 加密
+# 的密钥由密码 scrypt 派生，弱密码可离线爆破。规则刻意克制：
+#   - 至少 8 位（短密码扛不住离线爆破）；
+#   - 必须同时含字母与数字（挡住纯数字生日/手机号、纯字母单词）；
+#   - 不强制大写、不强制特殊符号：中文用户全小写很常见，特殊符号受输入法/
+#     键盘布局影响大，徒增「密码设了却解不开」的风险（还原凭据只有这一份）。
+MIN_PASSWORD_LEN = 8
+
+
+def validate_password(password: str) -> Optional[str]:
+    """校验映射表密码强度，返回错误说明；None 表示合格（r339）。
+
+    空密码由调用方 r335 的「落盘必须设密码」规则处理，本函数只管强度。
+    纯函数、零依赖，GUI/CLI/webgui/复核台共用，避免各端口径漂移。
+
+    Args:
+        password: 待校验密码原文。
+
+    Returns:
+        None 合格；否则返回人可读的中文错误原因。
+    """
+    pwd = password or ""
+    if len(pwd) < MIN_PASSWORD_LEN:
+        return "密码至少 %d 位（当前 %d 位）" % (MIN_PASSWORD_LEN, len(pwd))
+    has_alpha = any(ch.isalpha() for ch in pwd)
+    has_digit = any(ch.isdigit() for ch in pwd)
+    if not (has_alpha and has_digit):
+        return "密码须同时包含字母和数字"
+    return None
+
 
 def _stable_seq(entity_type: str, plain: str, session_salt: str = "") -> int:
     """r198→r201：把假名派生用的 seq 从「进程本地发现顺序计数器」改为「按实体确定性派生」。
