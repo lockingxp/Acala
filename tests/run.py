@@ -11620,6 +11620,42 @@ def test_r335_mapping_requires_password() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_r336_ai_restoration() -> None:
+    """第 81 节（r336 / Z-0044）：AI 回稿回填纯函数。
+
+    把 AI 返回的含假名文本换回原文：直接用原文 key 替换（不带假名的空白/＊填充），
+    长串优先防子串误伤；跨批次错表原样返回；超长文本拦截。
+    """
+    from redact.mapping import MappingStore, restore_ai_text
+
+    print("\n=== 81. AI 回稿回填（r336）===")
+    m = MappingStore("pw", session_salt="batch-A")
+    m.entries[("PERSON", "张三")] = "李 洋"
+    m.entries[("ORG", "某某公司")] = "机构001"
+    raw = "当事人 李 洋 向 机构001 提交材料，机构001 已确认。"
+    out, n = restore_ai_text(raw, m)
+    check("AI 回稿回填为纯原文（无空白/＊残留）",
+          out == "当事人 张三 向 某某公司 提交材料，某某公司 已确认。", out)
+    check("回填处数统计正确", n == 3, str(n))
+
+    other = MappingStore("pw", session_salt="batch-B")
+    out2, n2 = restore_ai_text(raw, other)
+    check("跨批次错表原样返回、0 处", out2 == raw and n2 == 0)
+
+    try:
+        restore_ai_text("x" * 100, m, budget_chars=10)
+        check("超长文本拦截", False, "未抛异常")
+    except ValueError:
+        check("超长文本拦截", True)
+
+    # 子串防误伤：短假名是长假名前缀时，长假名优先整体替换
+    m2 = MappingStore("pw", session_salt="batch-C")
+    m2.entries[("ORG", "甲公司")] = "机构A"
+    m2.entries[("ORG", "甲公司分公司")] = "机构A分公司"
+    out3, _ = restore_ai_text("机构A分公司 已到场", m2)
+    check("长假名优先防子串误伤", out3 == "甲公司分公司 已到场", out3)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -11749,6 +11785,7 @@ def main() -> int:
     test_r307_address_person_false_positive()
     test_r334_pseudonym_randomization()
     test_r335_mapping_requires_password()
+    test_r336_ai_restoration()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

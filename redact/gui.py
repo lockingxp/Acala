@@ -928,10 +928,19 @@ class MainWindow(QMainWindow):
         f.addRow("密码：", self.ed_restore_pwd)
         v.addWidget(g)
 
+        row_actions = QHBoxLayout()
         self.btn_restore = QPushButton("开始还原")
         self.btn_restore.setMinimumWidth(120)
         self.btn_restore.clicked.connect(self._restore)
-        v.addWidget(self.btn_restore)
+        row_actions.addWidget(self.btn_restore)
+        # r336 / Z-0044：AI 回稿回填——把 AI 返回的含假名文本换回原文。
+        self.btn_ai_restore = QPushButton("AI 回稿回填…")
+        self.btn_ai_restore.setToolTip(
+            "粘贴 AI 返回的含假名文本，用产生该批假名的映射表换回原文；纯本地、不联网。")
+        self.btn_ai_restore.clicked.connect(self._open_ai_restore_dialog)
+        row_actions.addWidget(self.btn_ai_restore)
+        row_actions.addStretch(1)
+        v.addLayout(row_actions)
 
         self.restore_log = QTextEdit()
         self.restore_log.setReadOnly(True)
@@ -2517,6 +2526,87 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "出错", str(exc))
         finally:
             self.btn_restore.setEnabled(True)
+
+    def _open_ai_restore_dialog(self) -> None:
+        """r336 / Z-0044：AI 回稿回填对话框。
+
+        把 AI（Kimi/DeepSeek/ChatGPT 等）返回的含假名文本，用产生该批假名的
+        映射表换回原文。纯本地纯内存：不写盘、不联网、不改映射表。默认带出
+        还原页已填的映射表路径与密码，用户可独立修改。
+        r334 后假名批次间随机——必须用对的映射表，UI 明确告知此约束。
+        """
+        from .mapping import MappingStore, restore_ai_text
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("AI 回稿回填（本地 · 不联网）")
+        dlg.resize(680, 520)
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "把 AI 返回的含假名文本粘到下方，点「回填」换回原文。\n"
+            "· 必须用产生这批假名的同一张映射表（假名按批次随机，跨批次不通用）；\n"
+            "· 全程本地内存处理：不写盘、不联网、不改动映射表；\n"
+            "· 回填结果请人工复核后再使用。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
+        v.addWidget(hint)
+
+        f = QFormLayout()
+        ed_map = QLineEdit(self.ed_restore_map.text().strip())
+        ed_pwd = QLineEdit(self.ed_restore_pwd.text())
+        ed_pwd.setEchoMode(QLineEdit.Password)
+        row_map = QHBoxLayout()
+        b_pick = QPushButton("选择…")
+
+        def pick() -> None:
+            p, _ = QFileDialog.getOpenFileName(
+                dlg, "选择映射表", filter="映射表 (*.map);;所有文件 (*.*)")
+            if p:
+                ed_map.setText(p)
+        b_pick.clicked.connect(pick)
+        row_map.addWidget(ed_map, 1)
+        row_map.addWidget(b_pick)
+        f.addRow("映射表：", row_map)
+        f.addRow("密码：", ed_pwd)
+        v.addLayout(f)
+
+        v.addWidget(QLabel("AI 回稿文本（含假名）："))
+        te_in = QTextEdit()
+        te_in.setPlaceholderText("在此粘贴 AI 返回的文本，例如：当事人A 于 2026年…向 机构001 提交…")
+        v.addWidget(te_in, 1)
+        btn_run = QPushButton("回填为原文")
+        v.addWidget(btn_run)
+        v.addWidget(QLabel("回填结果："))
+        te_out = QTextEdit()
+        te_out.setReadOnly(True)
+        v.addWidget(te_out, 1)
+        status = QLabel("")
+        status.setWordWrap(True)
+        v.addWidget(status)
+
+        def do_restore() -> None:
+            map_path = ed_map.text().strip()
+            raw = te_in.toPlainText()
+            if not map_path or not os.path.isfile(map_path):
+                QMessageBox.information(dlg, "提示", "请先选择有效的映射表文件。")
+                return
+            if not raw.strip():
+                QMessageBox.information(dlg, "提示", "请先粘贴 AI 回稿文本。")
+                return
+            try:
+                store = MappingStore.load(map_path, ed_pwd.text())
+                result, count = restore_ai_text(raw, store)
+            except Exception as exc:
+                status.setText("回填失败：%s" % exc)
+                status.setStyleSheet("color:#ff7b7b;font-size:11px;")
+                self._log(f"AI 回稿回填失败：{exc!r}")
+                return
+            te_out.setPlainText(result)
+            status.setText("已回填 %d 处；结果仅在内存，未写盘、未联网，请人工复核。" % count)
+            status.setStyleSheet("color:#5fd49a;font-size:11px;")
+            self._log(f"AI 回稿回填：{count} 处（映射表 {os.path.basename(map_path)}）")
+
+        btn_run.clicked.connect(do_restore)
+        dlg.exec_()
 
 
 # ---------------------------------------------------------------- 入口

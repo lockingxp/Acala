@@ -90,6 +90,47 @@ def restore_text(text: str, mapping: "MappingStore") -> str:
     return text
 
 
+def restore_ai_text(text: str, mapping: "MappingStore",
+                    budget_chars: int = 2_000_000) -> "tuple[str, int]":
+    """AI 回稿回填（r336）：把 AI 返回文本里的假名换回原文（纯本地、零联网）。
+
+    与文件还原 `restore_text` 的区别：这是**用户在文本框里粘贴 AI 回稿**，
+    不是处理文件；因此只返回字符串，不写盘，映射表由调用方载入并传入。
+
+    Args:
+        text: 含假名的 AI 回稿文本。
+        mapping: 产生该批假名的同一张 MappingStore（r334 后批次间随机，
+            必须用对的映射表，否则换不回或换错）。
+        budget_chars: 文本长度上限，防误粘贴整本案卷触发超大正则扫描（默认 200 万字符）。
+
+    Returns:
+        (回填后文本, 回填处数)。回填处数按每条映射的宽松匹配命中数累计，
+        仅作用户提示，不保证与替换顺序完全等价（长串优先避免子串误伤）。
+
+    Raises:
+        ValueError: 文本超过 budget_chars。
+    """
+    if len(text) > budget_chars:
+        raise ValueError("文本过长（%d 字符，上限 %d）；请分段回填或改用文件还原。"
+                         % (len(text), budget_chars))
+    # 与文件还原 restore_text 的差异：这里**直接用原文 key 替换**假名，
+    # 不按假名的空白模式重建。理由：AI 回稿是给人看的纯文本，要的是「张三」，
+    # 不是把假名里的空格/等长填充符（＊）一起带出来的「张 三」「机构001＊」。
+    # 长串优先替换，避免短假名是长假名子串时先被换掉。
+    result = text
+    count = 0
+    seen = set()
+    for (_etype, key), value in sorted(mapping.entries.items(),
+                                       key=lambda kv: -len(kv[1])):
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        pat = _loose_pattern_cached(value)
+        result = pat.sub(lambda _m, k=key: k, result)
+        count += len(pat.findall(text))
+    return result, count
+
+
 def _derive_key(password: str, salt: bytes,
                 kdf: str = KDF_SCRYPT) -> bytes:
     """按**指定** KDF 派生 32 字节密钥（r94：写路径禁止隐式降级）。
