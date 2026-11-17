@@ -63,6 +63,7 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 if (low.startswith("word/media/")
                         and not low.endswith(".xml")
                         and not getattr(cfg, "skip_images", False)):
+                    orig_fmt = "PNG"
                     try:
                         im = Image.open(io.BytesIO(data))
                         orig_fmt = (im.format or "PNG").upper()
@@ -83,6 +84,9 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     except Exception as exc:
                         if log:
                             log(f"图片脱敏跳过 {name}：{type(exc).__name__}: {exc}")
+                        # r357 fail-closed：绝不把原始图片字节写回产物。
+                        data = image_handler.fail_closed_image_bytes(
+                            data, orig_fmt, log, name=name)
                     zout.writestr(info, data)
                     continue
 

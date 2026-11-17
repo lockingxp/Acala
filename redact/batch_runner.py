@@ -83,9 +83,19 @@ def _suspend_process(proc: subprocess.Popen) -> bool:
         return False
     try:
         import ctypes
+        from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32")
         nt = ctypes.WinDLL("ntdll")
         PROCESS_SUSPEND_RESUME = 0x0800
+        # r357：必须显式声明签名——WinDLL 默认 restype=c_int（32 位），
+        # 而 OpenProcess 返回 64 位 HANDLE，截断后 NtSuspendProcess 收到坏句柄
+        # 会静默失败，表现为「以为暂停了其实没暂停」。
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        nt.NtSuspendProcess.argtypes = [wintypes.HANDLE]
+        nt.NtSuspendProcess.restype = ctypes.c_long
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         h = k32.OpenProcess(PROCESS_SUSPEND_RESUME, False, proc.pid)
         if not h:
             return False
@@ -103,9 +113,16 @@ def _resume_process(proc: subprocess.Popen) -> bool:
         return False
     try:
         import ctypes
+        from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32")
         nt = ctypes.WinDLL("ntdll")
         PROCESS_SUSPEND_RESUME = 0x0800
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        nt.NtResumeProcess.restype = ctypes.c_long
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         h = k32.OpenProcess(PROCESS_SUSPEND_RESUME, False, proc.pid)
         if not h:
             return False
@@ -512,53 +529,80 @@ def _run_chunk_with_watchdog(chunk: Sequence[str], cfg_json: Path, cwd: Path,
     last_change = time.time()
     killed = False
     suspended = False   # r352：暂停状态（挂起子进程 + 看门狗停表）
-    while True:
-        rc = proc.poll()
-        if rc is not None:
-            break
-        # 取消：尽快杀掉运行中的子进程（不产出当前未完成文件），主流程随后停止。
-        # 挂起态的进程同样可被 TerminateProcess 杀掉，取消语义不受暂停影响。
-        if cancel and cancel():
-            print(f"[CANCEL] 收到取消，杀掉分片子进程 {chunk}", flush=True)
+
+    def _kill_child() -> None:
+        """统一 kill+wait 回收，避免残留僵尸/孤儿。"""
+        try:
             proc.kill()
-            try:
-                proc.wait(timeout=10)
-            except Exception:
-                pass
-            killed = True
-            break
-        # r352：暂停——挂起运行中子进程，看门狗停表；恢复时继续计时。
-        want_pause = bool(pause_cb()) if pause_cb else False
-        if want_pause and not suspended:
-            _suspend_process(proc)
-            suspended = True
-            last_change = time.time()
-            print(f"[PAUSE] 分片 {chunk} 已挂起（临时让出电脑）", flush=True)
-        elif not want_pause and suspended:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            # 取消：尽快杀掉运行中的子进程（不产出当前未完成文件），主流程随后停止。
+            # 挂起态的进程同样可被 TerminateProcess 杀掉，取消语义不受暂停影响。
+            if cancel and cancel():
+                print(f"[CANCEL] 收到取消，杀掉分片子进程 {chunk}", flush=True)
+                _kill_child()
+                killed = True
+                break
+            # r352：暂停——挂起运行中子进程，看门狗停表；恢复时继续计时。
+            # r357：pause_cb 可能抛异常（GUI 线程提前销毁 pause_flag），故整段
+            # 由外层 try/finally 兜底，异常穿出时保证恢复或终止挂起子进程。
+            want_pause = bool(pause_cb()) if pause_cb else False
+            if want_pause and not suspended:
+                if _suspend_process(proc):
+                    suspended = True
+                    last_change = time.time()
+                    print(f"[PAUSE] 分片 {chunk} 已挂起（临时让出电脑）", flush=True)
+                else:
+                    # 挂起失败：不置 suspended（否则看门狗停表 + 子进程其实在跑，
+                    # 会掩盖真实进度）。打印警告后按正常流程继续轮询。
+                    print(f"[PAUSE] 分片 {chunk} 挂起失败，保持运行", flush=True)
+            elif not want_pause and suspended:
+                # r357：恢复失败就升级为 kill——绝不带着「以为恢复了」的假状态
+                # 继续跑（子进程仍挂起 + 看门狗恢复计时 = 误杀/孤儿）。
+                if _resume_process(proc):
+                    suspended = False
+                    last_change = time.time()
+                    print(f"[PAUSE] 分片 {chunk} 已恢复", flush=True)
+                else:
+                    print(f"[PAUSE] 分片 {chunk} 恢复失败，终止子进程", flush=True)
+                    _kill_child()
+                    killed = True
+                    break
+            if suspended:
+                time.sleep(2)
+                continue
+            cur, last = _read_progress_state(logfile)
+            if cur != last_count:
+                last_count = cur
+                last_change = time.time()
+            if last is not None and progress_cb:
+                progress_cb(last[0], last[1], last[2])
+            if time.time() - last_change > WATCHDOG_STALL:
+                print(f"[WATCHDOG] 分片 {chunk} 超过 {WATCHDOG_STALL}s 无进度，判定卡死，杀进程",
+                      flush=True)
+                _kill_child()
+                killed = True
+                break
+            time.sleep(5)
+    finally:
+        # r357 核心兜底：任何路径退出（正常/取消/异常/恢复失败）都不允许留下
+        # 挂起的子进程。若仍在挂起态且未 kill：先恢复，再终止并回收。
+        try:
+            still_alive = proc.poll() is None
+        except Exception:
+            still_alive = False
+        if suspended and still_alive:
             _resume_process(proc)
-            suspended = False
-            last_change = time.time()
-            print(f"[PAUSE] 分片 {chunk} 已恢复", flush=True)
-        if suspended:
-            time.sleep(2)
-            continue
-        cur, last = _read_progress_state(logfile)
-        if cur != last_count:
-            last_count = cur
-            last_change = time.time()
-        if last is not None and progress_cb:
-            progress_cb(last[0], last[1], last[2])
-        if time.time() - last_change > WATCHDOG_STALL:
-            print(f"[WATCHDOG] 分片 {chunk} 超过 {WATCHDOG_STALL}s 无进度，判定卡死，杀进程",
-                  flush=True)
-            proc.kill()
-            try:
-                proc.wait(timeout=10)
-            except Exception:
-                pass
-            killed = True
-            break
-        time.sleep(5)
+            if not killed:
+                _kill_child()
+                killed = True
     rc = rc if rc is not None else (proc.poll() or -1)
     scalars = _read_child_report(report_path_for_inputs(chunk, cfg_json))
     return rc, killed, scalars

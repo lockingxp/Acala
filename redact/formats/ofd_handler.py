@@ -193,12 +193,14 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                         # r175：OFD 内嵌栅格图片（印章/证件照/扫描页）。复用与
                         # docx 内嵌图片完全相同的 OCR 像素级涂黑核心；不改动
                         # 图片时保留原始字节（避免无谓重编码与 digest 漂移）。
+                        fmt_hint = "PNG"
                         try:
                             from PIL import Image
 
                             from . import image_handler
 
                             im = Image.open(io.BytesIO(data))
+                            fmt_hint = (im.format or "PNG").upper()
                             if im.mode not in ("RGB", "L"):
                                 im = im.convert("RGB")
                             obj, hits, im_notes, _ = image_handler._redact_image_obj(
@@ -220,6 +222,10 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                             if log:
                                 log(f"OFD 图片脱敏跳过 {name}："
                                     f"{type(exc).__name__}: {exc}")
+                            # r357 fail-closed：原始图片字节绝不进产物。
+                            from . import image_handler as _ih
+                            data = _ih.fail_closed_image_bytes(
+                                data, fmt_hint, log, name=name)
                     zout.writestr(info, data)
     except (OFDFormatError, LengthMismatchError) as exc:
         # 结构校验失败时 zip 已经开了个头，必须删掉半成品，避免输出目录里
