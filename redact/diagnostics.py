@@ -209,9 +209,14 @@ def start() -> bool:
                 faulthandler.dump_traceback_later(
                     interval, repeat=True, file=_STACK_FILE
                 )
-            atexit.register(_shutdown)
         except (OSError, ValueError, RuntimeError):
             # 某些嵌入环境禁止注册信号处理器；此时仍有心跳与 stderr 兜底。
+            pass
+        # r358：atexit 注册必须独立——若与上同处一个 try，faulthandler 任一
+        # 步骤抛错就会跳过注册，导致退出期 stderr tee 永久不恢复。
+        try:
+            atexit.register(_shutdown)
+        except (RuntimeError, ValueError):
             pass
 
         beat(0, 0, "start")
@@ -230,7 +235,10 @@ def beat(done: int, total: int, phase: str = "progress") -> None:
         return
     safe_phase = phase if phase in _ALLOWED_PHASES else "progress"
     line = "%.3f|%d|%d|%s\n" % (time.time(), int(done), int(total), safe_phase)
-    tmp = "%s.%d.tmp" % (_HEARTBEAT_PATH, os.getpid())
+    # r358：tmp 名带线程 ident——同进程内多个 worker 线程若并发 beat，
+    # 各写各的临时文件就不会互相覆盖（此前共用 pid 名会争用，os.replace
+    # 失败被吞，丢心跳）。读方仍只看最终路径，os.replace 原子性不变。
+    tmp = "%s.%d.%d.tmp" % (_HEARTBEAT_PATH, os.getpid(), threading.get_ident())
     try:
         with open(tmp, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(line)
@@ -261,8 +269,15 @@ def status() -> dict:
 
 
 def _shutdown() -> None:
-    """进程退出时取消定时转储、恢复 stderr、关闭 sink。"""
-    global _TEE, _ORIG_STDERR, _STACK_FILE
+    """进程退出时取消定时转储、恢复 stderr；栈文件交给 OS 回收。
+
+    r358：不在这里 close _STACK_FILE——cancel_dump_traceback_later() 只取消
+    后续调度，不保证正在进行的 dump 线程已写完。若在 cancel 后立刻 close，
+    会与 dump 线程的写竞态，丢掉最后一次栈（而最后一次栈恰恰最可能记录了
+    退出前的异常）。faulthandler 要求转储目标全程保持打开，模块级引用持有到
+    进程结束即可，OS 会在进程退出时回收所有 fd。
+    """
+    global _TEE, _ORIG_STDERR
     try:
         faulthandler.cancel_dump_traceback_later()
     except (RuntimeError, ValueError):
@@ -274,9 +289,4 @@ def _shutdown() -> None:
             _TEE.close_sink()
             _TEE = None
             _ORIG_STDERR = None
-        if _STACK_FILE is not None:
-            try:
-                _STACK_FILE.close()
-            except (OSError, ValueError):
-                pass
-            _STACK_FILE = None
+    # 刻意不 close _STACK_FILE：保留模块级引用直到进程退出。

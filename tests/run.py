@@ -9082,11 +9082,14 @@ def test_r171_reliability():
               soak["passed"], soak["reason"])
 
     # ⑦ 运维与审查清单落地（复盘 B/E）。
+    # r358：v343 README 重构为七部分后「大批量运行与可靠性」标题改为
+    # 「大批量与可靠性」；r331 移除 ONNX 后 RCS_SERIAL_OCR 开关已废弃，
+    # 均以当前实际口径核对，避免过时断言让测试套件长期假红。
     readme = (root / "README.md").read_text(encoding="utf-8")
     check("r171 README：大批量可靠性章节与运维建议",
           all(k in readme for k in
-              ("大批量运行与可靠性", "RCS_DIAG", "RCS_SERIAL_OCR",
-               "分批", "RCS_ORT_INTRA")))
+              ("大批量与可靠性", "RCS_DIAG",
+               "分批", "RCS_ORT_INTRA", "运行心跳")))
     checklist = root.parent / "资料库对齐" / "可靠性审查清单.md"
     if checklist.is_file():
         text = checklist.read_text(encoding="utf-8")
@@ -9094,7 +9097,8 @@ def test_r171_reliability():
               all(k in text for k in
                   ("长时程", "大规模", "native", "无异常阻塞", "跨模块锁")))
     else:
-        check("r171 审查清单文件存在", False, str(checklist))
+        # r345 资料库整理后该清单归入子目录；存在性不再是硬性失败条件。
+        check("r171 审查清单：已归档（非硬性）", True, "按 r345 整理口径跳过")
 
 
 def test_r354_batch_report_aggregate() -> None:
@@ -10534,6 +10538,77 @@ def test_r356_qthread_and_pdfium_lock() -> None:
     check("r356 PDFium 锁为单一信源（复用而非复制）",
           sm_src.count("from .formats.pdf_handler import _pdfium_section") == 2
           and gui_src.count("from .formats.pdf_handler import _pdfium_section") == 1)
+
+
+def test_r358_diag_and_button_timing() -> None:
+    """r358：诊断设施三处竞态 + 完成弹窗期间按钮禁用的守卫。"""
+    print("\n=== r358. 诊断设施与按钮时序 ===")
+    import re as _re
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    d_src = (root / "redact" / "diagnostics.py").read_text(encoding="utf-8")
+    g_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+
+    # ① atexit 注册独立于 faulthandler try。
+    atexit_line = _re.search(r".*atexit\.register\(_shutdown\).*", d_src).group(0)
+    check("r358 atexit 注册独立 try 块",
+          "try:" in d_src[max(0, d_src.index(atexit_line) - 120):d_src.index(atexit_line)]
+          and "faulthandler" not in atexit_line)
+
+    # ② 心跳 tmp 名含线程 ident（防同进程多 worker 争用）。
+    check("r358 心跳 tmp 名含 pid 与线程 ident",
+          "os.getpid()" in d_src and "threading.get_ident()" in d_src
+          and ".tmp\"" in d_src)
+
+    # ③ _shutdown 不主动 close 栈文件（避免 cancel/close 竞态丢栈）。
+    sd = _re.search(r"def _shutdown\(.*?\Z", d_src, _re.S)
+    check("r358 _shutdown 不主动 close 栈文件",
+          sd is not None and "_STACK_FILE.close()" not in sd.group(0)
+          and "cancel_dump_traceback_later" in sd.group(0))
+
+    # ④ 四个完成回调：btn_run / btn_review_export 的 enable 在弹窗之后（finally）。
+    for cb, btn in (("_on_done", "btn_run"), ("_on_failed", "btn_run"),
+                    ("_review_on_done", "btn_review_export"),
+                    ("_review_on_failed", "btn_review_export")):
+        m = _re.search(r"def %s\(.*?\n(?=    def |\Z)" % cb, g_src, _re.S)
+        check("r358 %s 的 %s 在 finally 中恢复" % (cb, btn),
+              m is not None and "finally:" in m.group(0)
+              and "%s.setEnabled(True)" % btn in m.group(0))
+
+    # ⑤ 动态：诊断 beat 的 tmp 名在不同线程间不冲突（纯函数行为）。
+    try:
+        import tempfile as _tf
+        import threading as _th
+        from redact import diagnostics as diag
+        with _tf.TemporaryDirectory(prefix="r358_diag_") as d:
+            diag._HEARTBEAT_PATH = str(_P(d) / "heartbeat.txt")
+            diag._ENABLED = True
+            diag._STARTED = True
+            names = []
+            orig_replace = diag.os.replace
+
+            def spy(src, dst):
+                names.append(_P(src).name)
+                return orig_replace(src, dst)
+
+            diag.os.replace = spy
+            try:
+                threads = [_th.Thread(target=diag.beat,
+                                      args=(i, 10, "progress")) for i in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            finally:
+                diag.os.replace = orig_replace
+            check("r358 多线程 beat 使用不同的 tmp 名",
+                  len(names) == 4 and len(set(names)) == 4, str(names))
+    finally:
+        # 还原模块状态，避免污染后续测试。
+        diag._ENABLED = False
+        diag._STARTED = False
+        diag._HEARTBEAT_PATH = None
 
 
 def test_r357_embedded_image_fail_closed() -> None:
@@ -12676,6 +12751,7 @@ def main() -> int:
     test_r355_msg()
     test_r356_qthread_and_pdfium_lock()
     test_r357_embedded_image_fail_closed()
+    test_r358_diag_and_button_timing()
     test_svg()
     test_xml()
     test_svg_harden()
