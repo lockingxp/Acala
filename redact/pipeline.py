@@ -32,6 +32,7 @@ from .config import (
     MAPPING_FILENAME,
     OUT_DIR_SUFFIX,
     OUT_FILE_SUFFIX,
+    OUTPUT_EXT_MAP,
     REPORT_FILENAME,
     RedactConfig,
     SUPPORTED_EXT,
@@ -695,9 +696,13 @@ def _norm(value: str) -> str:
 
 
 def out_name_for(filename: str, suffix: str = OUT_FILE_SUFFIX) -> str:
-    """文件名加后缀：询问笔录.docx -> 询问笔录_脱敏.docx"""
+    """文件名加后缀：询问笔录.docx -> 询问笔录_脱敏.docx。
+
+    r355：产物扩展名按 OUTPUT_EXT_MAP 映射（.msg -> .eml，重建为标准
+    RFC822；查 batch_runner.find_output 同步识别该映射）。
+    """
     stem, ext = os.path.splitext(filename)
-    return stem + suffix + ext
+    return stem + suffix + OUTPUT_EXT_MAP.get(ext.lower(), ext)
 
 
 def collect_files(root: str, recursive: bool, exclude_dirs: Optional[Sequence[str]] = None):
@@ -793,7 +798,8 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             不计为失败。
     """
     from .formats import docx_handler, image_handler, ole_handler
-    from .formats import (eml_handler, html_handler, odf_handler, ofd_handler,
+    from .formats import (eml_handler, html_handler, msg_handler,
+                          odf_handler, ofd_handler,
                           pdf_handler, pptx_handler, rtf_handler, txt_handler,
                           xlsx_handler, xml_handler)
 
@@ -915,6 +921,12 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             # r176：EML 邮件（RFC822+MIME）——标准库 email 解析，正文 text/plain +
             # text/html 跑引擎，附件原样保留，邮件头显示名与地址本地名一并脱敏。
             res.replaced = eml_handler.redact_eml(
+                src, dst, engine, mapping, cfg, log)
+            res.ok = True
+        elif kind == "msg":
+            # r355（Z-0048）：MSG（Outlook OLE 邮件）—— 只读 CFB 解析抽属性流，
+            # 重建标准 MIME 复用 eml 管道；产物为 .eml（dst 已按映射改名）。
+            res.replaced = msg_handler.redact_msg(
                 src, dst, engine, mapping, cfg, log)
             res.ok = True
         elif kind == "svg":
