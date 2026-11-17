@@ -149,6 +149,28 @@ PAGE = r"""<!DOCTYPE html>
       <div id="clipWarn" class="hint bad" style="margin-top:6px; display:none;"></div>
     </div>
 
+    <!-- r336 / Z-0044：AI 回稿回填 -->
+    <details class="card">
+      <summary class="sec-title" style="cursor:pointer;">AI 回稿回填（把 AI 返回文本里的假名换回原文 · 本地不联网）</summary>
+      <div class="hint" style="margin:8px 0;">
+        必须用<b>产生这批假名的同一张映射表</b>（假名按批次随机，跨批次不通用）；
+        全程本地内存处理，不写盘、不联网、不改动映射表；结果请人工复核。
+      </div>
+      <div class="row">
+        <input id="aiMapPath" type="text" placeholder="映射表 .map 的本机路径">
+        <input id="aiMapPwd" type="password" placeholder="映射表密码" style="width:160px;">
+      </div>
+      <textarea id="aiIn" rows="5" style="width:100%; font:inherit; padding:8px;
+                border:1px solid #d1d5db; border-radius:8px; margin-top:8px;"
+        placeholder="在此粘贴 AI 返回的含假名文本"></textarea>
+      <div class="row" style="margin-top:8px;">
+        <button id="aiRestoreRun" class="primary" type="button">回填为原文</button>
+        <span id="aiRestoreStatus" style="font-size:13px;"></span>
+      </div>
+      <textarea id="aiOut" rows="5" readonly style="width:100%; font:inherit; padding:8px;
+                border:1px solid #d1d5db; border-radius:8px; margin-top:8px;"></textarea>
+    </details>
+
     <div class="card">
       <div class="sec-title">本机路径（直接处理，输出 _脱敏 落在源路径旁）</div>
       <div class="row">
@@ -563,6 +585,29 @@ clipRun.addEventListener('click', async () => {
     clipStatus.innerHTML = '<span class="bad">请求出错：' + htmlEscape(String(err)) + '</span>';
   }
   clipRun.disabled = false;
+});
+
+// ---------------- AI 回稿回填（r336 / Z-0044） ----------------
+const aiRestoreRun = document.getElementById('aiRestoreRun');
+aiRestoreRun.addEventListener('click', async () => {
+  const mapPath = document.getElementById('aiMapPath').value.trim();
+  const pwd = document.getElementById('aiMapPwd').value;
+  const text = document.getElementById('aiIn').value;
+  const status = document.getElementById('aiRestoreStatus');
+  if (!mapPath) { status.innerHTML = '<span class="bad">请填写映射表路径。</span>'; return; }
+  if (!text.trim()) { status.innerHTML = '<span class="bad">请粘贴 AI 回稿文本。</span>'; return; }
+  aiRestoreRun.disabled = true; status.textContent = '回填中…';
+  try {
+    const r = await fetch('/api/ai-restore', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({map_path: mapPath, password: pwd, text: text})});
+    const data = await r.json();
+    if (!data.ok) { status.innerHTML = '<span class="bad">失败：' + htmlEscape(data.error||'未知错误') + '</span>'; return; }
+    document.getElementById('aiOut').value = data.text;
+    status.innerHTML = '<span class="ok">已回填 ' + (data.count||0) + ' 处；本地内存处理，未写盘未联网，请人工复核。</span>';
+  } catch (err) {
+    status.innerHTML = '<span class="bad">请求出错：' + htmlEscape(String(err)) + '</span>';
+  }
+  aiRestoreRun.disabled = false;
 });
 
 // ---------------- 还原 ----------------
@@ -1098,6 +1143,31 @@ def _clipboard_action(opts: dict) -> dict:
     except (RuntimeError, ValueError, MemoryError) as exc:
         return {"ok": False, "text": "", "html": "", "count": 0,
                 "error": f"脱敏失败：{type(exc).__name__}: {exc}"}
+
+
+def _ai_restore_action(opts: dict) -> dict:
+    """AI 回稿回填（r336 / Z-0044，网页端）：含假名文本 → 原文。
+
+    纯本地内存：不写盘、不联网、不改映射表。map_path 为本地映射表路径
+    （本工具本就是本地单机，restore 接口同样按本地路径读）。返回
+    {"ok","text","count","error"}。r334 后假名批次间随机，必须用对的映射表。
+    """
+    from .mapping import MappingStore, restore_ai_text
+
+    text = opts.get("text")
+    map_path = str(opts.get("map_path") or "")
+    password = str(opts.get("password") or "")
+    if not isinstance(text, str) or not text.strip():
+        return {"ok": False, "text": "", "count": 0, "error": "请输入 AI 回稿文本"}
+    if not map_path or not os.path.isfile(map_path):
+        return {"ok": False, "text": "", "count": 0, "error": "映射表文件不存在"}
+    try:
+        store = MappingStore.load(map_path, password)
+        result, count = restore_ai_text(text, store)
+        return {"ok": True, "text": result, "count": count, "error": ""}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "text": "", "count": 0,
+                "error": "回填失败：%s: %s" % (type(exc).__name__, exc)}
 
 
 def _build_cfg(opts: dict) -> RedactConfig:
@@ -1813,6 +1883,10 @@ class _Handler(BaseHTTPRequestHandler):
                 # 零落盘、不生成映射表（不可还原）、保版式。返回 {"ok","text","count","error"}。
                 opts = json.loads(raw.decode("utf-8", "ignore") or "{}")
                 data = _clipboard_action(opts)
+            elif parsed.path == "/api/ai-restore":
+                # r336 / Z-0044：AI 回稿回填，纯本地内存、不写盘不联网。
+                opts = json.loads(raw.decode("utf-8", "ignore") or "{}")
+                data = _ai_restore_action(opts)
             elif parsed.path == "/api/review_map":
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)
