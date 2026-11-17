@@ -62,6 +62,68 @@ PROGRESS_PREFIX = "  进度 "   # 来自 cli._run_redact 的 progress 回调
 SKIP_NAMES = {"脱敏报告.txt", "脱敏映射表.map"}
 OUT_FILE_SUFFIX = "_脱敏"
 
+# r352：GUI（windowed exe）批量会反复启动 console 兄弟 exe，Windows 下每次
+# Popen 都弹一个黑窗并抢占焦点（批次越大弹得越多，用户几乎无法操作电脑）。
+# 子进程 stdout/stderr 均已重定向到日志文件，控制台无实际用途；
+# CREATE_NO_WINDOW 创建隐藏控制台，日志照常可读（看门狗不受影响）。
+# 非 Windows 平台为 0（无此 flag，保持原语义）。
+_PROC_CREATIONFLAGS = (subprocess.CREATE_NO_WINDOW
+                       if sys.platform == "win32" else 0)
+
+
+# ---------- r352：暂停（挂起子进程，方便用户临时用电脑） ----------
+
+def _suspend_process(proc: subprocess.Popen) -> bool:
+    """Windows：挂起子进程（ntdll NtSuspendProcess）。失败/非 Windows 返回 False。
+
+    不引入 psutil（供应链锁定，不新增依赖）；ctypes 直调 ntdll 即可。
+    仅挂起主子进程本身——CLI 子进程内模型/OCR/PDFium 均在进程内，无孙进程。
+    """
+    if sys.platform != "win32" or proc is None:
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32")
+        nt = ctypes.WinDLL("ntdll")
+        PROCESS_SUSPEND_RESUME = 0x0800
+        h = k32.OpenProcess(PROCESS_SUSPEND_RESUME, False, proc.pid)
+        if not h:
+            return False
+        try:
+            return int(nt.NtSuspendProcess(h)) == 0
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _resume_process(proc: subprocess.Popen) -> bool:
+    """Windows：恢复子进程（ntdll NtResumeProcess）。失败/非 Windows 返回 False。"""
+    if sys.platform != "win32" or proc is None:
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32")
+        nt = ctypes.WinDLL("ntdll")
+        PROCESS_SUSPEND_RESUME = 0x0800
+        h = k32.OpenProcess(PROCESS_SUSPEND_RESUME, False, proc.pid)
+        if not h:
+            return False
+        try:
+            return int(nt.NtResumeProcess(h)) == 0
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _wait_unpaused(pause_cb: Optional[Callable[[], bool]],
+                   cancel: Optional[Callable[[], bool]],
+                   tag: str) -> None:
+    """启动前等待：暂停期间不启动新子进程，直到恢复或取消。"""
+    while pause_cb and pause_cb() and not (cancel and cancel()):
+        time.sleep(2)
+
 PathLike = str
 
 
@@ -270,14 +332,19 @@ def _count_progress(logfile: Path) -> int:
 
 
 def _run_child(cmd: List[str], cwd: Path, logfile: Path,
-               timeout: Optional[float] = None) -> int:
+               timeout: Optional[float] = None,
+               pause_cb: Optional[Callable[[], bool]] = None,
+               cancel: Optional[Callable[[], bool]] = None) -> int:
     """启动一次子进程；超时则杀掉并返回 -9。"""
+    # r352：暂停期间不启动新子进程（文件边界粒度等待）。
+    _wait_unpaused(pause_cb, cancel, "file")
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     try:
         with open(logfile, "w", encoding="utf-8", errors="ignore") as lf:
             proc = subprocess.Popen(
-                cmd, cwd=str(cwd), stdout=lf, stderr=subprocess.STDOUT, env=env
+                cmd, cwd=str(cwd), stdout=lf, stderr=subprocess.STDOUT, env=env,
+                creationflags=_PROC_CREATIONFLAGS,
             )
     except OSError as exc:
         print(f"[CHILD] 启动失败：{exc}", flush=True)
@@ -298,20 +365,24 @@ def _run_chunk_with_watchdog(chunk: Sequence[str], cfg_json: Path, cwd: Path,
                              logfile: Path,
                              progress_cb: Optional[Callable] = None,
                              cancel: Optional[Callable[[], bool]] = None,
-                             override_exe: Optional[str] = None
+                             override_exe: Optional[str] = None,
+                             pause_cb: Optional[Callable[[], bool]] = None
                              ) -> Tuple[int, bool, Dict[str, object]]:
     """目录分片处理 + 看门狗（监控进度心跳）。
 
     返回 (exit_code, killed_by_watchdog, child_scalars)。child_scalars 为子进程
     写回的标量汇总（replaced_total/ok_count/mapping_files），缺失时为空字典。
     """
+    # r352：暂停期间不启动新分片子进程。
+    _wait_unpaused(pause_cb, cancel, "chunk")
     cmd = build_child_cmd(cfg_json, chunk, override_exe=override_exe)
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     try:
         with open(logfile, "w", encoding="utf-8", errors="ignore") as lf:
             proc = subprocess.Popen(
-                cmd, cwd=str(cwd), stdout=lf, stderr=subprocess.STDOUT, env=env
+                cmd, cwd=str(cwd), stdout=lf, stderr=subprocess.STDOUT, env=env,
+                creationflags=_PROC_CREATIONFLAGS,
             )
     except OSError as exc:
         print(f"[CHUNK] 启动失败 {chunk}: {exc}", flush=True)
@@ -320,11 +391,13 @@ def _run_chunk_with_watchdog(chunk: Sequence[str], cfg_json: Path, cwd: Path,
     last_count = 0
     last_change = time.time()
     killed = False
+    suspended = False   # r352：暂停状态（挂起子进程 + 看门狗停表）
     while True:
         rc = proc.poll()
         if rc is not None:
             break
         # 取消：尽快杀掉运行中的子进程（不产出当前未完成文件），主流程随后停止。
+        # 挂起态的进程同样可被 TerminateProcess 杀掉，取消语义不受暂停影响。
         if cancel and cancel():
             print(f"[CANCEL] 收到取消，杀掉分片子进程 {chunk}", flush=True)
             proc.kill()
@@ -334,6 +407,21 @@ def _run_chunk_with_watchdog(chunk: Sequence[str], cfg_json: Path, cwd: Path,
                 pass
             killed = True
             break
+        # r352：暂停——挂起运行中子进程，看门狗停表；恢复时继续计时。
+        want_pause = bool(pause_cb()) if pause_cb else False
+        if want_pause and not suspended:
+            _suspend_process(proc)
+            suspended = True
+            last_change = time.time()
+            print(f"[PAUSE] 分片 {chunk} 已挂起（临时让出电脑）", flush=True)
+        elif not want_pause and suspended:
+            _resume_process(proc)
+            suspended = False
+            last_change = time.time()
+            print(f"[PAUSE] 分片 {chunk} 已恢复", flush=True)
+        if suspended:
+            time.sleep(2)
+            continue
         cur, last = _read_progress_state(logfile)
         if cur != last_count:
             last_count = cur
@@ -529,7 +617,8 @@ def _total_files(chunks: Sequence[Sequence[str]]) -> int:
 
 def _process_file(src: Path, cfg_json: Path, logs_dir: Path,
                   cancel: Optional[Callable[[], bool]] = None,
-                  override_exe: Optional[str] = None
+                  override_exe: Optional[str] = None,
+                  pause_cb: Optional[Callable[[], bool]] = None
                   ) -> Tuple[str, Dict[str, object]]:
     """逐文件处理（文件模式 + 硬超时与 --no-ocr 重试）。
 
@@ -552,7 +641,8 @@ def _process_file(src: Path, cfg_json: Path, logs_dir: Path,
         t0 = time.time()
         rc = _run_child(build_child_cmd(cfg_json, [str(src)], extra=extra,
                                         override_exe=override_exe),
-                        cwd, logfile, timeout=FILE_TIMEOUT)
+                        cwd, logfile, timeout=FILE_TIMEOUT,
+                        pause_cb=pause_cb, cancel=cancel)
         dt = time.time() - t0
         if find_output(src):
             unify_move(src)
@@ -579,7 +669,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 cancel: Optional[Callable[[], bool]] = None,
                 recursive: bool = True, workers: int = 1,
                 cfg_json_dir: Optional[Path] = None,
-                override_exe: Optional[str] = None) -> Dict[str, object]:
+                override_exe: Optional[str] = None,
+                pause_cb: Optional[Callable[[], bool]] = None) -> Dict[str, object]:
     """大批量短生命周期子进程编排主入口（直击 r171 根因）。
 
     Args:
@@ -596,6 +687,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
             （文件模式），每片内存有界、失败隔离。
         cfg_json_dir: 配置 JSON 与状态文件落盘目录（默认临时目录）。
         override_exe: GUI 分片专用，强制子进程走同目录 console 兄弟 exe。
+        pause_cb: r352 暂停回调（返回 True=暂停）。运行中子进程被挂起
+            （Windows NtSuspendProcess）、看门狗停表；启动前等待恢复。
 
     Returns:
         dict：done / hold / skipped / chunks 计数（状态文件为权威值）+ 跨进程
@@ -731,7 +824,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
 
             rc, killed, scalars = _run_chunk_with_watchdog(
                 [ds], cfg_json, cwd, logfile,
-                progress_cb=_chunk_prog, cancel=cancel, override_exe=override_exe)
+                progress_cb=_chunk_prog, cancel=cancel, override_exe=override_exe,
+                pause_cb=pause_cb)
             result["replaced_total"] += scalars.get("replaced_total", 0)
             result["ok_count"] += scalars.get("ok_count", 0)
             result["mapping_files"].extend(scalars.get("mapping_files", []) or [])
@@ -763,7 +857,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                     _log(f"[CANCEL] 降级逐文件中止：{f.name}")
                     break
                 outcome, fscalars = _process_file(
-                    f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe)
+                    f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe,
+                    pause_cb=pause_cb)
                 _state_mark(str(f), outcome)
                 result["replaced_total"] += fscalars.get("replaced_total", 0)
                 result["ok_count"] += fscalars.get("ok_count", 0)
@@ -794,7 +889,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 _emit(f.name)
                 continue
             outcome, fscalars = _process_file(
-                f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe)
+                f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe,
+                pause_cb=pause_cb)
             _state_mark(fs, outcome)
             result["replaced_total"] += fscalars.get("replaced_total", 0)
             result["ok_count"] += fscalars.get("ok_count", 0)

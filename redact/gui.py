@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import traceback
 from typing import Callable, List, Optional
@@ -289,6 +290,9 @@ class MainWindow(QMainWindow):
         self.resize(1180, 800)
         self.setMinimumSize(1000, 700)
         self._worker: Optional[Worker] = None
+        # r352：暂停/恢复——批次运行中临时让出电脑。Event 被工作线程（
+        # batch_runner 轮询）与主线程（按钮切换）共享，threading.Event 线程安全。
+        self._pause_flag: Optional[threading.Event] = None
         # r328 / Z-0043：高级选项（脱敏质量/安全增强 + 复核双阈值）。
         # 这些 config 字段原本只能改 config.json，界面无入口；用对话框承载，
         # 不占主窗口常驻行，守住 r138 的零滚动布局。默认值全部取 RedactConfig，
@@ -331,6 +335,9 @@ class MainWindow(QMainWindow):
             "清空": "清空待处理队列（不删除磁盘文件）。",
             "打开剪贴板脱敏": "打开剪贴板工具：对剪贴板文本就地脱敏，不落盘、不联网。",
             "开始脱敏": "按当前策略与实体类型处理队列全部文件，产物写到源文件夹同级。",
+            # r352：暂停/恢复按钮（文本随状态切换，两个态都注册）。
+            "暂停": "挂起运行中的脱敏子进程，电脑可临时他用；大批量分片模式可用。",
+            "恢复": "恢复已暂停的脱敏，子进程从挂起点继续。",
             "全选": "勾选全部实体类型（包括日期/金额等默认关闭项）。",
             "全不选": "取消勾选全部实体类型。",
             "仅默认启用": "恢复为产品默认启用项，符合执法案卷流转口径。",
@@ -568,13 +575,19 @@ class MainWindow(QMainWindow):
         # 执行栏
         self.btn_run = QPushButton("开始脱敏")
         self.btn_run.setMinimumWidth(120)
+        # r352：暂停/恢复——大批量分片运行中临时挂起子进程，让出电脑。
+        self.btn_pause = QPushButton("暂停")
+        self.btn_pause.setMinimumWidth(90)
+        self.btn_pause.setEnabled(False)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setMinimumWidth(90)
         self.btn_cancel.setEnabled(False)
         self.btn_run.clicked.connect(self._run)
+        self.btn_pause.clicked.connect(self._toggle_pause)
         self.btn_cancel.clicked.connect(self._cancel)
         hb = QHBoxLayout()
         hb.addWidget(self.btn_run)
+        hb.addWidget(self.btn_pause)
         hb.addWidget(self.btn_cancel)
         hb.addStretch(1)
         root.addLayout(hb)
@@ -2545,6 +2558,8 @@ class MainWindow(QMainWindow):
             self._log(f"强制脱敏词库读取失败，已按空词库继续：{exc}")
         self.btn_run.setEnabled(False)
         self.btn_cancel.setEnabled(True)
+        self._pause_flag = threading.Event()
+        self.btn_pause.setText("暂停")
         self.log.clear()
         self.progress.setValue(0)
         self.page_progress.setValue(0)
@@ -2585,6 +2600,10 @@ class MainWindow(QMainWindow):
         else:
             cfg_json_dir = None
 
+        # r352：暂停按钮仅分片模式（大批量）可用——含 exe 缺失降级后的最终判定；
+        # 小批量进程内 pipeline.run 不支持挂起，保持禁用。
+        self.btn_pause.setEnabled(bool(use_shard))
+
         def fn(log, progress, cancel, page_progress=None):
             if use_shard:
                 try:
@@ -2593,6 +2612,10 @@ class MainWindow(QMainWindow):
                         recursive=getattr(cfg, "recursive", True),
                         override_exe=override_exe,
                         cfg_json_dir=cfg_json_dir,
+                        # r352：暂停/恢复——轮询本 Event，挂起运行中子进程。
+                        pause_cb=lambda: (
+                            self._pause_flag.is_set()
+                            if self._pause_flag is not None else False),
                     )
                 finally:
                     # r265：子进程已全部结束（正常完成、取消或异常均会到这里），
@@ -2619,9 +2642,28 @@ class MainWindow(QMainWindow):
         self._run_start = time.time()
         self._worker.start()
 
+    def _toggle_pause(self) -> None:
+        """r352：切换暂停/恢复。挂起运行中子进程，方便临时用电脑。"""
+        if self._pause_flag is None or self._worker is None:
+            return
+        if self._pause_flag.is_set():
+            self._pause_flag.clear()
+            self.btn_pause.setText("暂停")
+            self.btn_pause.setToolTip("挂起运行中的脱敏子进程，电脑可临时他用；大批量分片模式可用。")
+            self._log("已恢复脱敏。")
+        else:
+            self._pause_flag.set()
+            self.btn_pause.setText("恢复")
+            self.btn_pause.setToolTip("恢复已暂停的脱敏，子进程从挂起点继续。")
+            self._log("已暂停：脱敏子进程已挂起，电脑可临时他用；再点「恢复」继续。")
+
     def _cancel(self) -> None:
         if self._worker is not None:
             self._worker.cancel()
+            # r352：若正处于暂停态，先解除，避免取消请求被暂停等待阻塞。
+            if self._pause_flag is not None:
+                self._pause_flag.clear()
+                self.btn_pause.setText("暂停")
             self.btn_cancel.setEnabled(False)
             # r111：取消语义升级为「撤回未开始 + 尽快中断运行中」。
             # 未开始的文件直接撤回；运行中的 PDF 会在**当前页 OCR 完成后**
@@ -2667,8 +2709,11 @@ class MainWindow(QMainWindow):
 
     def _on_done(self, report) -> None:
         self._worker = None
+        self._pause_flag = None
         self.btn_run.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setText("暂停")
         self.progress.setValue(100)
         self.progress.setFormat("%p%")
         self.page_progress.setValue(self.page_progress.maximum())
@@ -2711,8 +2756,11 @@ class MainWindow(QMainWindow):
 
     def _on_failed(self, tb: str) -> None:
         self._worker = None
+        self._pause_flag = None
         self.btn_run.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setText("暂停")
         self._log(tb)
         QMessageBox.critical(self, "出错", "处理过程中出现异常，详见日志。")
 
