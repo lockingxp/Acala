@@ -1771,6 +1771,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "需要密码",
                 "导出复核稿会生成映射表，必须填写复核密码，否则映射表将明文落盘。")
             return
+        from .mapping import validate_password
+        _pw_err = validate_password(cfg.password)
+        if _pw_err:
+            QMessageBox.warning(self, "密码太弱",
+                "复核密码不合格：%s。规则：至少 8 位，且同时包含字母和数字。" % _pw_err)
+            return
         out_root_override = os.path.dirname(os.path.abspath(map_path)) + "_复核"
         if self._worker is not None:
             return
@@ -2364,6 +2370,15 @@ class MainWindow(QMainWindow):
                 "映射表含原文与假名的对应关系，无密码将明文落盘，存在反推风险。\n"
                 "请填写密码，或取消勾选「生成映射表」。")
             return
+        # r339：密码强度规则（≥8 位、字母+数字），前端先拦给即时提示。
+        if cfg.write_mapping:
+            from .mapping import validate_password
+            _pw_err = validate_password(cfg.password)
+            if _pw_err:
+                QMessageBox.warning(self, "密码太弱",
+                    "映射表密码不合格：%s。\n"
+                    "规则：至少 8 位，且同时包含字母和数字（不区分大小写）。" % _pw_err)
+                return
         # r107：从词库文件加载强制脱敏词（对话框维护的持久文件；默认无文件=空）。
         try:
             from . import wordlist

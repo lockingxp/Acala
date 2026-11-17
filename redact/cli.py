@@ -546,6 +546,15 @@ def _run_redact(args) -> int:
               "       映射表含原文与假名对应关系，无密码将明文落盘。\n"
               "       请用 --password 提供密码，或去掉 --write-mapping。", flush=True)
         return 2
+    # r339：密码强度规则（≥8 位、字母+数字），前端拦截给清晰错误。
+    if cfg.write_mapping:
+        from .mapping import validate_password
+        _pw_err = validate_password(cfg.password)
+        if _pw_err:
+            print("[错误] 映射表密码不合格：%s。\n"
+                  "       规则：至少 8 位，且同时包含字母和数字（不区分大小写）。"
+                  % _pw_err, flush=True)
+            return 2
     # r173/r196：大批量短生命周期子进程分片（直击 r171 根因）。
     # 小批量（<阈值）仍走下方原进程内 pipeline.run，字节级产物逐字节不变。
     auto_shard = (not getattr(args, "no_batch_shard", False)) and \
