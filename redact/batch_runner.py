@@ -216,8 +216,9 @@ def cleanup_batch_dir(cfg_json_dir: Optional[Path]) -> bool:
         return False
     if not target.exists():
         return False
-    shutil.rmtree(str(target), ignore_errors=True)
-    return not target.exists()
+    # r350：删除前对小文件单遍零字节覆写（反恢复纵深防御），语义与返回值不变。
+    from .secure_cleanup import secure_rmtree
+    return secure_rmtree(target)
 
 
 def _count_input_files(inputs: Sequence[str], recursive: bool) -> int:

@@ -1371,10 +1371,10 @@ def _cleanup_tmp_dir(tmp: str) -> None:
     """删除临时目录及其内容。清理失败只记日志，绝不中断主流程。"""
     if not tmp:
         return
-    try:
-        shutil.rmtree(tmp, ignore_errors=True)
-    except OSError as exc:  # pragma: no cover - 平台相关，极少发生
-        logging.getLogger(__name__).warning("临时目录清理失败 %s: %s", tmp, exc)
+    # r350：删除前对小文件单遍零字节覆写（反恢复纵深防御），不中断主流程。
+    from .secure_cleanup import secure_rmtree
+    if not secure_rmtree(tmp):
+        logging.getLogger(__name__).warning("临时目录清理未完成：%s", tmp)
 
 
 def _tmp_cleanup(prefix: str):
