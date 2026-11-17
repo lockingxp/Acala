@@ -468,6 +468,8 @@ def _run_redact(args) -> int:
                 "ok_count": report.ok_count,
                 "mapping_files": report.mapping_files,
                 "elapsed": getattr(report, "elapsed", 0.0) or 0.0,
+                # r354：各输出根计数 → 父编排器聚合批次报告（零原文内容）。
+                "root_stats": dict(getattr(report, "root_stats", {}) or {}),
             }, ensure_ascii=False), encoding="utf-8")
         except (OSError, ValueError) as exc:
             print(f"[BATCH-REPORT] 写出失败：{type(exc).__name__}", flush=True)

@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .atomic import atomic_write
-from .config import OUT_DIR_SUFFIX
+from .config import IMAGE_EXT, OUT_DIR_SUFFIX, REPORT_FILENAME
 
 # ---------- 常量（r171 实战标定）----------
 WATCHDOG_STALL = 600          # 目录子进程多久无新进度行视为挂死（秒）
@@ -208,7 +208,127 @@ def _read_child_report(path: Path) -> Dict[str, object]:
         "replaced_total": int(data.get("replaced_total", 0) or 0),
         "ok_count": int(data.get("ok_count", 0) or 0),
         "mapping_files": list(data.get("mapping_files", []) or []),
+        # r354：各输出根计数（只含路径与整数，零原文），供父侧聚合批次报告。
+        "root_stats": dict(data.get("root_stats", {}) or {}),
     }
+
+
+def _merge_root_stats(dst: Dict[str, Dict[str, object]],
+                      root_stats: Optional[Dict[str, object]], mode: str
+                      ) -> None:
+    """r354：把子进程上报的各输出根计数累进父侧聚合表（线程不安全，调用方持锁）。"""
+    for root, st in (root_stats or {}).items():
+        agg = dst.setdefault(root, {
+            "files": 0, "ok": 0, "skipped": 0, "replaced": 0,
+            "audit_pass": 0, "audit_residual": 0, "audit_suspect": 0,
+            "audit_skipped": 0, "audit_errors": 0, "audit_no_text": 0,
+            "modes": set(), "contribs": 0,
+        })
+        for k in ("files", "ok", "skipped", "replaced", "audit_pass",
+                  "audit_residual", "audit_suspect", "audit_skipped",
+                  "audit_errors", "audit_no_text"):
+            try:
+                agg[k] += int((st or {}).get(k, 0) or 0)
+            except (TypeError, ValueError):
+                pass
+        if mode:
+            agg["modes"].add(mode)
+        agg["contribs"] += 1
+
+
+def _snapshot_dir_report(root_stats: Dict[str, object], logs_dir: Path) -> None:
+    """r354：目录分片子进程的报告是完整覆盖该目录的，立即快照到 logs_dir，
+    防止同输出根后续文件分片子进程覆盖它（聚合时按需恢复）。"""
+    for root in (root_stats or {}):
+        try:
+            rp = Path(root) / REPORT_FILENAME
+            if rp.is_file():
+                dst = logs_dir / (
+                    "dir_report_" + hashlib.md5(root.encode("utf-8")).hexdigest()[:10]
+                    + ".txt")
+                shutil.copyfile(rp, dst)
+        except OSError:
+            continue
+
+
+def _write_batch_reports(summary: Dict[str, object], logs_dir: Path,
+                         log: Callable[[str], None]) -> None:
+    """r354 核心修复：批次结束后按输出根写聚合版脱敏报告。
+
+    根因：文件模式下每个文件是独立子进程，每个子进程都会在输出根写一份
+    ``脱敏报告.txt``——几千个文件互相覆盖，最终报告只剩**最后一个文件**的
+    统计（用户实测：报告统计数远小于文件夹实际文件数）。
+
+    规则：
+    - 输出根只被 1 个目录分片子进程贡献 → 子报告天然完整，保留不动；
+    - 其余情况（文件分片、混合、多贡献）→ 父侧写聚合报告覆盖，逐文件明细
+      来自父侧状态与子进程标量；目录分片子报告若有快照则以
+      ``脱敏报告_目录明细.txt`` 保留。
+    """
+    from . import __version__
+    roots: Dict[str, Dict[str, object]] = summary.get("root_stats") or {}
+    if not roots:
+        return
+    lines_by_root: Dict[str, List[Tuple[str, str, int]]] = {}
+    for root, rel, outcome, replaced in summary.get("file_lines") or []:
+        lines_by_root.setdefault(root, []).append((rel, outcome, replaced))
+    written = 0
+    for root, agg in roots.items():
+        modes = agg.get("modes") or set()
+        if modes == {"dir"} and int(agg.get("contribs", 0)) == 1:
+            continue                       # 单目录分片贡献：子报告完整，保留
+        rootp = Path(root)
+        if not rootp.is_dir():
+            continue
+        if "dir" in modes:
+            snap = logs_dir / (
+                "dir_report_" + hashlib.md5(root.encode("utf-8")).hexdigest()[:10]
+                + ".txt")
+            if snap.is_file():
+                try:
+                    shutil.copyfile(snap, rootp / "脱敏报告_目录明细.txt")
+                except OSError:
+                    pass
+        files = int(agg.get("files", 0))
+        ok = int(agg.get("ok", 0))
+        replaced = int(agg.get("replaced", 0))
+        out: List[str] = [
+            f"不动脱敏 批次汇总报告（v{__version__}）",
+            f"生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}    输出根：{root}",
+            f"本报告由批次编排器汇总 {int(agg.get('contribs', 0))} 个子进程分片生成，"
+            "覆盖本输出根全部已处理文件（r354 修复前仅保留最后一个分片的统计）。",
+            "",
+            f"处理文件：{files} 个（成功 {ok}，其余为跳过/隔离/失败）",
+            f"替换实体：{replaced} 处",
+        ]
+        audits = [("通过", "audit_pass"), ("残留", "audit_residual"),
+                  ("疑似", "audit_suspect"), ("自检跳过", "audit_skipped"),
+                  ("错误", "audit_errors"), ("无文本", "audit_no_text")]
+        audit_sums = [(name, int(agg.get(key, 0))) for name, key in audits]
+        if any(v for _, v in audit_sums):
+            out.append("产物残留自检：" + " / ".join(
+                f"{n} {v}" for n, v in audit_sums if v))
+        out.append("")
+        flines = lines_by_root.get(root) or []
+        if flines:
+            out.append(f"逐文件明细（{len(flines)} 项）：")
+            for rel, outcome, rep in flines:
+                if outcome == "done":
+                    mark = f"完成（替换 {rep} 处）" if rep else "完成"
+                elif outcome == "hold":
+                    mark = "隔离"
+                else:
+                    mark = "跳过"
+                out.append(f"  {rel} —— {mark}")
+            out.append("")
+        try:
+            (rootp / REPORT_FILENAME).write_text(
+                "\n".join(out) + "\n", encoding="utf-8")
+            written += 1
+        except OSError as exc:
+            log(f"[RPT] 聚合报告写入失败 {rootp}: {exc}")
+    if written:
+        log(f"[RPT] 已写 {written} 份批次汇总报告（覆盖各输出根的脱敏报告.txt）")
 
 
 def should_shard(inputs: Sequence[str],
@@ -449,6 +569,17 @@ def _dir_mode_root(src_dir: Path) -> Path:
     return src_dir.parent / (src_dir.name + OUT_FILE_SUFFIX)
 
 
+def _find_output_root(src: Path) -> Optional[Path]:
+    """沿 src 祖先向上找最近的已存在 ``<父>_脱敏`` 输出根（r354 聚合报告用）。"""
+    p = src
+    while p.parent != p:                       # 直到文件系统根
+        froot = _dir_mode_root(p.parent)
+        if froot.is_dir():
+            return froot
+        p = p.parent
+    return None
+
+
 def _canonical_dir_output(src: Path) -> Optional[Path]:
     """文件夹模式下 src 的规范产物路径（不检查存在）。
 
@@ -458,21 +589,17 @@ def _canonical_dir_output(src: Path) -> Optional[Path]:
 
     找不到任何已存在的输出根（纯文件模式、无文件夹输入）时返回 None。
     """
-    p = src
-    while p.parent != p:                       # 直到文件系统根
-        parent_dir = p.parent
-        froot = _dir_mode_root(parent_dir)
-        if froot.is_dir():
-            rel = src.relative_to(parent_dir)   # 形如 dir1/dir2/file.ext
-            parts = list(rel.parts)
-            name = f"{src.stem}{OUT_FILE_SUFFIX}{src.suffix}"
-            transformed = [
-                (part + OUT_DIR_SUFFIX) if i < len(parts) - 1 else name
-                for i, part in enumerate(parts)
-            ]
-            return froot / Path(*transformed)
-        p = parent_dir
-    return None
+    froot = _find_output_root(src)
+    if froot is None:
+        return None
+    rel = src.relative_to(froot.parent)   # 形如 dir1/dir2/file.ext
+    parts = list(rel.parts)
+    name = f"{src.stem}{OUT_FILE_SUFFIX}{src.suffix}"
+    transformed = [
+        (part + OUT_DIR_SUFFIX) if i < len(parts) - 1 else name
+        for i, part in enumerate(parts)
+    ]
+    return froot / Path(*transformed)
 
 
 def find_output(src: Path) -> Optional[Path]:
@@ -618,13 +745,18 @@ def _total_files(chunks: Sequence[Sequence[str]]) -> int:
 def _process_file(src: Path, cfg_json: Path, logs_dir: Path,
                   cancel: Optional[Callable[[], bool]] = None,
                   override_exe: Optional[str] = None,
-                  pause_cb: Optional[Callable[[], bool]] = None
+                  pause_cb: Optional[Callable[[], bool]] = None,
+                  skip_images: bool = False
                   ) -> Tuple[str, Dict[str, object]]:
     """逐文件处理（文件模式 + 硬超时与 --no-ocr 重试）。
 
     返回 (outcome, child_scalars)。outcome ∈ done/hold/skipped。
     child_scalars 为子进程写回的标量汇总（缺失时为空字典）。
     """
+    # r354：图片开关关闭时父侧直接跳过——否则每张图仍要启动一个完整子进程
+    # （模型加载耗时，逐图卡顿几秒）。判定口径与子进程 classify 一致。
+    if skip_images and src.suffix.lower() in IMAGE_EXT:
+        return "skipped", {}
     # 跨进程稳定命名：用 md5 而非 hash()（后者进程间不稳定，父编排器读不到）。
     logfile = logs_dir / f"file_{_input_key([str(src)])}.log"
     attempts = 0
@@ -662,6 +794,33 @@ def _process_file(src: Path, cfg_json: Path, logs_dir: Path,
         return "skipped", {}
     print(f"[FILE] 隔离（多次尝试失败）：{src.name}", flush=True)
     return "hold", {}
+
+
+def _file_line(src: Path, fscalars: Dict[str, object],
+               outcome: str) -> List[Tuple[str, str, str, int]]:
+    """r354：构造聚合报告的逐文件明细行 (root, 相对路径, 结果, 替换数)。
+
+    root 优先取子进程上报的输出根；子进程失败无上报时回退到
+    _find_output_root 找到的最近已存在输出根；都拿不到则不归属（该文件
+    仍会体现在状态文件的权威合计里）。
+    """
+    roots = list((fscalars.get("root_stats") or {}).keys())
+    root = roots[0] if roots else None
+    if not root:
+        froot = _find_output_root(src)
+        root = str(froot) if froot else None
+    if not root:
+        return []
+    try:
+        prod = _canonical_dir_output(src)
+        rel = str(prod.relative_to(root)) if prod else src.name
+    except (ValueError, OSError):
+        rel = src.name
+    try:
+        rep = int(fscalars.get("replaced_total", 0) or 0)
+    except (TypeError, ValueError):
+        rep = 0
+    return [(root, rel, outcome, rep)]
 
 
 def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]] = None,
@@ -752,8 +911,12 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
     state = _load_state(state_path)
     cwd = Path.cwd()
     total = _count_input_files(inputs, recursive)
+    # r354：图片开关关闭 → 父侧预跳过（不启动子进程）；root_stats/file_lines
+    # 为聚合报告的数据源。
+    skip_images = bool(getattr(cfg, "skip_images", False))
     summary = {"done": 0, "hold": 0, "skipped": 0, "chunks": 0,
-               "replaced_total": 0, "ok_count": 0, "mapping_files": []}
+               "replaced_total": 0, "ok_count": 0, "mapping_files": [],
+               "root_stats": {}, "file_lines": []}
     t_start = time.time()
 
     # r269：进度状态字典被多个分片线程共享。此前读改写与落盘均无同步，且落盘
@@ -785,7 +948,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
 
     def process_chunk(chunk: List[str]) -> Dict[str, object]:
         result = {"done": 0, "hold": 0, "skipped": 0, "total": 0,
-                  "replaced_total": 0, "ok_count": 0, "mapping_files": []}
+                  "replaced_total": 0, "ok_count": 0, "mapping_files": [],
+                  "root_stats": {}, "file_lines": []}
         # 拆分目录目标与文件目标（_enumerate_chunks 已保证二者在输入上不重叠：
         # 目录输入各成一目录分片，文件输入按父目录聚成文件分片）。
         dir_targets = [Path(c) for c in chunk if Path(c).is_dir()]
@@ -828,6 +992,11 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 pause_cb=pause_cb)
             result["replaced_total"] += scalars.get("replaced_total", 0)
             result["ok_count"] += scalars.get("ok_count", 0)
+            # r354：目录分片子报告完整覆盖本目录——快照防后续文件分片覆盖；
+            # root_stats 以目录模式并入聚合表。
+            _merge_root_stats(result["root_stats"], scalars.get("root_stats"),
+                              "dir")
+            _snapshot_dir_report(scalars.get("root_stats") or {}, logs_dir)
             result["mapping_files"].extend(scalars.get("mapping_files", []) or [])
             if prod.is_dir() and _count_dir_files(prod) > 0:
                 cnt = 0
@@ -858,12 +1027,15 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                     break
                 outcome, fscalars = _process_file(
                     f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe,
-                    pause_cb=pause_cb)
+                    pause_cb=pause_cb, skip_images=skip_images)
                 _state_mark(str(f), outcome)
                 result["replaced_total"] += fscalars.get("replaced_total", 0)
                 result["ok_count"] += fscalars.get("ok_count", 0)
                 result["mapping_files"].extend(
                     fscalars.get("mapping_files", []) or [])
+                _merge_root_stats(result["root_stats"], fscalars.get("root_stats"),
+                                  "file")
+                result["file_lines"].extend(_file_line(f, fscalars, outcome))
                 if outcome == "done":
                     result["done"] += 1
                 elif outcome == "hold":
@@ -890,11 +1062,14 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 continue
             outcome, fscalars = _process_file(
                 f, cfg_json, logs_dir, cancel=cancel, override_exe=override_exe,
-                pause_cb=pause_cb)
+                pause_cb=pause_cb, skip_images=skip_images)
             _state_mark(fs, outcome)
             result["replaced_total"] += fscalars.get("replaced_total", 0)
             result["ok_count"] += fscalars.get("ok_count", 0)
             result["mapping_files"].extend(fscalars.get("mapping_files", []) or [])
+            _merge_root_stats(result["root_stats"], fscalars.get("root_stats"),
+                              "file")
+            result["file_lines"].extend(_file_line(f, fscalars, outcome))
             if outcome == "done":
                 result["done"] += 1
             elif outcome == "hold":
@@ -926,6 +1101,10 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 summary["replaced_total"] += r.get("replaced_total", 0)
                 summary["ok_count"] += r.get("ok_count", 0)
                 summary["mapping_files"].extend(r.get("mapping_files", []) or [])
+                # r354：聚合报告数据（root_stats 累计 + 逐文件明细）。
+                _merge_root_stats(summary["root_stats"],
+                                  r.get("root_stats") or {}, "")
+                summary["file_lines"].extend(r.get("file_lines", []) or [])
                 summary["chunks"] += 1
             elapsed = time.time() - t_start
             _log(f"[PROGRESS] 已完成分片 {summary['chunks']}/{len(chunks)}  "
@@ -944,6 +1123,12 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
     summary.update(cnt)
     summary["chunks"] = len(chunks)
     summary["elapsed"] = elapsed
+    # r354 核心修复：按输出根写聚合版脱敏报告（否则文件模式下报告互相
+    # 覆盖，只剩最后一个文件的统计）。异常不阻断主流程。
+    try:
+        _write_batch_reports(summary, logs_dir, _log)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"[RPT] 批次聚合报告异常：{type(exc).__name__}: {exc}")
     return summary
 
 
