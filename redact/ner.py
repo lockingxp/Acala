@@ -282,9 +282,20 @@ class _JiebaCutAdapter:
             jieba.setLogLevel(60)
         except Exception:
             pass
+        # r337：加载随包繁体高频繁体词表（默认 dict.txt 对繁体部分词切碎，
+        # 如「臺/北市」「買/賣契約」）。词表只增词、不改默认词典，不影响简体
+        # 默认链路；加载失败静默跳过（可选增强绝不阻断脱敏）。
+        # 注意：这是分词词表，不是繁体 NER 模型——分词更完整≠已支持繁体识别。
+        try:
+            _assets = os.path.join(os.path.dirname(__file__), "assets",
+                                   "jieba_traditional.txt")
+            if os.path.isfile(_assets):
+                jieba.load_userdict(_assets)
+        except Exception:
+            pass
         self._jieba = jieba
         if logger:
-            logger("中文 NER：jieba 分词后端已加载（MIT，纯本地词典）")
+            logger("中文 NER：jieba 分词后端已加载（MIT，纯本地词典 + 繁体词表）")
 
     def cut(self, text: str):
         return list(self._jieba.cut(text))
