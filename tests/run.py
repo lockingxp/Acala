@@ -132,6 +132,7 @@ def test_docx_e2e():
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True  # r93：本节验证「开启时生成映射表」的旧行为
+    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
     report = pipeline.run([src], cfg, log=lambda m: None)
     res = report.results[0]
     check("docx 处理成功", res.ok, str(res.notes))
@@ -179,6 +180,7 @@ def test_docx_formula():
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
+    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
     report = pipeline.run([src], cfg, log=lambda m: None)
     res = report.results[0]
     check("含公式 docx 处理成功", res.ok, str(res.notes))
@@ -316,6 +318,7 @@ def test_low_confidence_review_e2e():
     cfg = RedactConfig()
     cfg.use_ner = "dict"
     cfg.write_mapping = True  # r93：识别依据链属于报告原文节选，需显式开启
+    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
     cfg.low_conf_threshold = 0.9
     report = pipeline.run([src], cfg, log=lambda m: None)
 
@@ -598,6 +601,7 @@ def test_webgui_review() -> None:
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
+    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     map_path = rep.mapping_files[0]
     check("r102 web 源脱敏已生成映射表", os.path.isfile(map_path), map_path)
@@ -1421,6 +1425,7 @@ def test_audit_e2e():
 
         cfg = RedactConfig()
         cfg.write_mapping = True  # r93：audit 需要映射表作原文清单
+        cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
         report = pipeline.run([tmp], cfg, log=lambda m: None)
         check("脱敏成功 3 文件", report.ok_count == 3,
               f"ok={report.ok_count} {report.results}")
@@ -1506,7 +1511,7 @@ def test_scan_pollution_skip() -> None:
         _write_test_docx(_os.path.join(tmp, "询问笔录05_脱敏.docx"),
                          "被调查人：尤金凤，身份证 24308246960。")
 
-        rep = _run([tmp], RedactConfig(write_mapping=True), log=None)
+        rep = _run([tmp], RedactConfig(write_mapping=True, password="test-pw"), log=None)
         mp = rep.mapping_files[0]
         store = MappingStore.load(mp, "")
         pseudo_originals = [(t, o) for (t, o) in store.entries.keys() if "某" in o]
@@ -3837,6 +3842,7 @@ def test_review_workbench() -> None:
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
+    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     check("r102 源脱敏成功", rep.ok_count == 1, str(rep.results[0].notes))
     map_path = os.path.join(tmp, MAPPING_FILENAME)
@@ -4019,6 +4025,7 @@ def test_review_edge_cases() -> None:
     cfg = _RC()
     cfg.use_ner = "off"
     cfg.write_mapping = True
+    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     map_path = review_mod.find_mapping_for_output(
         os.path.dirname(os.path.abspath(rep.results[0].output)))
@@ -4139,6 +4146,7 @@ def test_manual_fill() -> None:
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
+    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     map_path = os.path.join(tmp, MAPPING_FILENAME)
     out_text = open(rep.results[0].output, encoding="utf-8").read()
@@ -4277,6 +4285,7 @@ def test_manual_suspect_no_contradiction() -> None:
         cfg = RedactConfig()
         cfg.use_ner = "off"
         cfg.write_mapping = True
+        cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
         rep = pipeline.run([src], cfg, log=lambda m: None)
         # 1) 无补录时疑似照常上报（r86 口径不变）
         sus_plain = [s[0] for s in rep.suspect.get("ID_CARD_SUSPECT", [])]
@@ -6377,6 +6386,7 @@ def test_r131_review_enhance() -> None:
     cfg = RedactConfig()
     cfg.use_ner = "off"
     cfg.write_mapping = True
+    cfg.password = cfg.password or "test-pw"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
     real_map = open(rep.mapping_files[0], "rb").read()
     loaded = webgui._review_load_pairs([("mapping", "m.map", real_map),
@@ -11558,6 +11568,58 @@ def test_r334_pseudonym_randomization() -> None:
     check("历史映射表无盐字段兼容", old.get("PERSON", "张三") == "P00001")
 
 
+def test_r335_mapping_requires_password() -> None:
+    """第 80 节（r335）：映射表落盘必须设密码，空则拒绝。
+
+    pipeline.run 入口统一校验（GUI/CLI/webgui/分片同口径）：
+    write_mapping=True 但 password 为空 → ValueError；给密码 → 通过；
+    默认 write_mapping=False 不落盘 → 不受影响。
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+
+    print("\n=== 80. 映射表落盘强制密码（r335）===")
+    work = _P(tempfile.mkdtemp(prefix="r335_pwd_"))
+    try:
+        src = work / "case"
+        src.mkdir()
+        (src / "a.txt").write_text("联系人张三 电话13812345678\n", encoding="utf-8")
+        from redact.pipeline import plan
+
+        def attempt(write: bool, password: str) -> str:
+            # 每次用独立源，避免输出根同名干扰
+            case = work / ("c_%d_%s" % (write, len(password)))
+            shutil.copytree(src, case)
+            cfg = RedactConfig(write_mapping=write, password=password,
+                               use_ner="off", use_ocr=False)
+            try:
+                with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+                    pipeline.run([str(case)], cfg, log=lambda m: None)
+                return "ok"
+            except ValueError as exc:
+                return "refused:" + str(exc)
+
+        # ① 落盘 + 空密码 → 拒绝
+        r1 = attempt(True, "")
+        check("write_mapping=True 空密码被拒绝", r1.startswith("refused:")
+              and "密码" in r1, r1[:80])
+
+        # ② 落盘 + 有密码 → 通过，且 .map 为密文（非明文 JSON）
+        r2 = attempt(True, "pw-r335")
+        check("write_mapping=True 有密码通过", r2 == "ok", r2[:80])
+        maps = list(work.rglob("*.map"))
+        check("生成的映射表为密文（非明文 pairs）",
+              bool(maps) and b'"pairs"' not in maps[0].read_bytes()[:200],
+              str([str(m) for m in maps]))
+
+        # ③ 默认不落盘 + 空密码 → 不受影响
+        r3 = attempt(False, "")
+        check("默认不落盘空密码不受影响", r3 == "ok", r3[:80])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -11686,6 +11748,7 @@ def main() -> int:
     test_r305_invisible_chars()
     test_r307_address_person_false_positive()
     test_r334_pseudonym_randomization()
+    test_r335_mapping_requires_password()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

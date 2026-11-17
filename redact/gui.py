@@ -1719,6 +1719,10 @@ class MainWindow(QMainWindow):
         cfg = self._config_from_ui()
         cfg.write_mapping = True
         cfg.password = self.ed_review_pwd.text()
+        if not cfg.password:
+            QMessageBox.warning(self, "需要密码",
+                "导出复核稿会生成映射表，必须填写复核密码，否则映射表将明文落盘。")
+            return
         out_root_override = os.path.dirname(os.path.abspath(map_path)) + "_复核"
         if self._worker is not None:
             return
@@ -2304,6 +2308,14 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "请先拖入或选择要脱敏的文件/文件夹")
             return
         cfg = self._config_from_ui()
+        # r335：映射表落盘必须设密码（空则拒绝）——前端先拦，给明确提示，
+        # 后端 pipeline.run 还有同一条校验兜底（CLI/webgui/分片同口径）。
+        if cfg.write_mapping and not cfg.password:
+            QMessageBox.warning(self, "需要密码",
+                "已勾选「生成映射表」，但未填写映射表密码。\n"
+                "映射表含原文与假名的对应关系，无密码将明文落盘，存在反推风险。\n"
+                "请填写密码，或取消勾选「生成映射表」。")
+            return
         # r107：从词库文件加载强制脱敏词（对话框维护的持久文件；默认无文件=空）。
         try:
             from . import wordlist
