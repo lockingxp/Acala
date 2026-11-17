@@ -2196,26 +2196,32 @@ class MainWindow(QMainWindow):
 
     def _review_on_done(self, report) -> None:
         self._release_worker()
-        self.btn_review_export.setEnabled(True)
-        self.btn_run.setEnabled(True)
         self.review_progress.setValue(100)
         self.review_log.append("")
         self.review_log.append(report.render())
         out_dir = os.path.dirname(os.path.abspath(
             self.ed_review_map.text().strip())) + "_复核"
-        QMessageBox.information(
-            self, "复核稿完成",
-            f"处理文件：{len(report.results)}（成功 {report.ok_count}）\n"
-            f"替换实体：{report.replaced_total} 处\n"
-            f"复核稿已写入：{out_dir}\n"
-            f"（含改写后的映射表；敏感信息须本机保管、不得随脱敏稿外发）")
+        try:
+            QMessageBox.information(
+                self, "复核稿完成",
+                f"处理文件：{len(report.results)}（成功 {report.ok_count}）\n"
+                f"替换实体：{report.replaced_total} 处\n"
+                f"复核稿已写入：{out_dir}\n"
+                f"（含改写后的映射表；敏感信息须本机保管、不得随脱敏稿外发）")
+        finally:
+            # r358：弹窗关闭后才恢复按钮——模态期间保持禁用，杜绝将来
+            # 弹窗改非模态时被再次点击触发第二个任务。finally 保证异常也恢复。
+            self.btn_review_export.setEnabled(True)
+            self.btn_run.setEnabled(True)
 
     def _review_on_failed(self, tb: str) -> None:
         self._release_worker()
-        self.btn_review_export.setEnabled(True)
-        self.btn_run.setEnabled(True)
         self.review_log.append(tb)
-        QMessageBox.critical(self, "出错", "导出复核稿异常，详见日志。")
+        try:
+            QMessageBox.critical(self, "出错", "导出复核稿异常，详见日志。")
+        finally:
+            self.btn_review_export.setEnabled(True)
+            self.btn_run.setEnabled(True)
 
     # ------------------------------------------------------------ 关于页（r107）
 
@@ -2953,7 +2959,6 @@ class MainWindow(QMainWindow):
 
     def _on_done(self, report) -> None:
         self._release_worker()
-        self.btn_run.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.btn_pause.setEnabled(False)
         self.btn_pause.setText("暂停")
@@ -2964,7 +2969,11 @@ class MainWindow(QMainWindow):
         self._log("")
         self._log(report.render())
         # r354：完成后弹窗展示完整统计（原底部「处理小结」面板已取消）。
-        QMessageBox.information(self, "脱敏完成", self._summary_text(report))
+        try:
+            QMessageBox.information(self, "脱敏完成", self._summary_text(report))
+        finally:
+            # r358：btn_run 在弹窗关闭后才恢复，模态期间保持禁用防重入。
+            self.btn_run.setEnabled(True)
 
     def _summary_text(self, report) -> str:
         """构建完成弹窗的统计文本（原 _show_summary，r354 改为弹窗内容）。"""
@@ -2992,12 +3001,14 @@ class MainWindow(QMainWindow):
 
     def _on_failed(self, tb: str) -> None:
         self._release_worker()
-        self.btn_run.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.btn_pause.setEnabled(False)
         self.btn_pause.setText("暂停")
         self._log(tb)
-        QMessageBox.critical(self, "出错", "处理过程中出现异常，详见日志。")
+        try:
+            QMessageBox.critical(self, "出错", "处理过程中出现异常，详见日志。")
+        finally:
+            self.btn_run.setEnabled(True)
 
     # ------------------------------------------------------------ r356：线程安全回收
 
