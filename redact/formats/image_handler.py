@@ -49,6 +49,62 @@ def _find_spans(text: str, engine, mapping) -> List:
     return engine.find(folded, mapping)
 
 
+def fail_closed_image_bytes(original: bytes, fmt_hint: str,
+                            log: Optional[Callable[[str], None]] = None,
+                            *, name: str = "") -> bytes:
+    """r357：内嵌图片脱敏失败时的 fail-closed 兜底——返回同格式纯黑图字节。
+
+    为什么不能原样写回：docx/pptx/xlsx/odf/ofd 的嵌入图片若脱敏抛异常被吞，
+    原始图片字节会直接进产物，等于把含原文的照片原封不动交给接收方，破
+    「零明文落盘」红线。这里统一产出无信息的黑图：包结构、部件名、图片格式
+    全部保持不变（不破坏文档引用与版式），但像素内容全黑，绝无原文残留。
+
+    策略：优先按原图尺寸建黑图，尽量维持页面观感；任何一步失败都退到 1x1
+    黑图（仍比原图安全）。调用方拿到的永远是黑图或抛异常，绝不可能是原图。
+
+    Args:
+        original: 原始图片字节（仅用于尽力推断尺寸，不写回）。
+        fmt_hint: PIL 格式名，如 PNG / JPEG / GIF。
+        log: 可选日志回调（记录兜底动作，便于人工复核）。
+        name: 部件名，仅用于日志。
+
+    Returns:
+        同格式的纯黑图字节。
+
+    Raises:
+        OSError: 连 1x1 黑图都无法生成（极端环境），调用方应让整文件隔离。
+    """
+    from PIL import Image as _Image
+
+    fmt = (fmt_hint or "PNG").upper()
+    if fmt == "JPG":
+        fmt = "JPEG"
+    # 先尝试保留原尺寸：重开原图只为读 size，不复用任何像素数据。
+    size = (1, 1)
+    try:
+        with _Image.open(io.BytesIO(original)) as probe:
+            size = probe.size or (1, 1)
+    except Exception:
+        pass
+    # JPEG 不支持 RGBA/P；统一用 RGB 或 L，兼容所有常见嵌入格式。
+    mode = "L" if fmt in ("JPEG", "JPG") else "RGB"
+    black = _Image.new(mode, size, 0)
+    _strip_metadata(black)
+    try:
+        buf = io.BytesIO()
+        save_kwargs = {"quality": 95} if fmt == "JPEG" else {}
+        black.save(buf, format=fmt, **save_kwargs)
+        out = buf.getvalue()
+    except Exception:
+        # 原格式保存失败（如 GIF 尺寸/模式限制）→ 退 PNG 黑图，仍无明文。
+        buf = io.BytesIO()
+        black.convert("RGB").save(buf, format="PNG")
+        out = buf.getvalue()
+    if log:
+        log(f"图片脱敏失败已兜底涂黑：{name or 'embedded'}（脱敏异常，产物为纯黑图，需人工复核）")
+    return out
+
+
 def _ocr_low_quality(boxes: List) -> bool:
     """r73：图片 OCR 词级框数是否低到「基本没读出来」的程度。"""
     from . import ocr

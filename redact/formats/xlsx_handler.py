@@ -61,12 +61,14 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     # r175：xlsx 内嵌图片（证件照 / 截图 / 扫描件）像素级脱敏，
                     # 与 docx 的 word/media/*、OFD 的 Res/ 图片同口径，复用同一
                     # OCR 涂黑核心；不改动时保留原始字节。
+                    fmt_hint = "PNG"
                     try:
                         from PIL import Image
 
                         from . import image_handler
 
                         im = Image.open(io.BytesIO(data))
+                        fmt_hint = (im.format or "PNG").upper()
                         if im.mode not in ("RGB", "L"):
                             im = im.convert("RGB")
                         obj, hits, im_notes, _ = image_handler._redact_image_obj(
@@ -88,6 +90,10 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         if log:
                             log(f"XLSX 内嵌图片脱敏跳过 {name}："
                                 f"{type(exc).__name__}: {exc}")
+                        # r357 fail-closed：原始图片字节绝不进产物。
+                        from . import image_handler as _ih
+                        data = _ih.fail_closed_image_bytes(
+                            data, fmt_hint, log, name=name)
 
                 zout.writestr(info, data)
     return total

@@ -10536,6 +10536,121 @@ def test_r356_qthread_and_pdfium_lock() -> None:
           and gui_src.count("from .formats.pdf_handler import _pdfium_section") == 1)
 
 
+def test_r357_embedded_image_fail_closed() -> None:
+    """r357：内嵌图片脱敏异常时绝不把原图写回产物（零明文红线）。
+
+    五处 handler 的 except 曾吞掉异常后原样 writestr(data)，等于把含原文的
+    图片完整交付。修法：统一 fail_closed_image_bytes 产出同格式纯黑图。
+    """
+    print("\n=== r357. 内嵌图片 fail-closed ===")
+    import io as _io
+    import re as _re
+    import tempfile as _tf
+    import zipfile as _zf
+    from pathlib import Path as _P
+    from PIL import Image as _Image
+
+    root = _P(__file__).resolve().parents[1]
+    ih_src = (root / "redact" / "formats" / "image_handler.py").read_text(encoding="utf-8")
+    check("r357 fail_closed helper 存在", "def fail_closed_image_bytes(" in ih_src)
+
+    from redact.formats import image_handler as ih
+
+    # ① helper 单元：同格式、同尺寸、全黑、无原始像素。
+    raw = _Image.new("RGB", (24, 16), (220, 30, 60))  # 高饱和红，非黑
+    bio = _io.BytesIO()
+    raw.save(bio, format="PNG")
+    original = bio.getvalue()
+    logs = []
+    black_bytes = ih.fail_closed_image_bytes(original, "PNG", logs.append, name="x.png")
+    out_im = _Image.open(_io.BytesIO(black_bytes))
+    check("r357 黑图格式保持 PNG", out_im.format == "PNG", str(out_im.format))
+    check("r357 黑图尺寸与原图一致", out_im.size == (24, 16), str(out_im.size))
+    colors = set(out_im.convert("RGB").getdata())
+    check("r357 黑图像素全黑（无原始红色）", colors == {(0, 0, 0)}, str(colors)[:60])
+    check("r357 黑图字节与原图不同", black_bytes != original)
+    check("r357 兜底动作有日志留痕", any("兜底涂黑" in m for m in logs), str(logs))
+
+    # JPEG 路径：RGB 不支持需转 L，验证不抛且全黑。
+    jbio = _io.BytesIO()
+    raw.save(jbio, format="JPEG")
+    jpeg_black = ih.fail_closed_image_bytes(jbio.getvalue(), "JPEG")
+    jim = _Image.open(_io.BytesIO(jpeg_black))
+    check("r357 JPEG 黑图可解码且全黑",
+          jim.format == "JPEG" and set(jim.convert("RGB").getdata()) == {(0, 0, 0)})
+
+    # 坏图兜底：无效字节 → 1x1 黑图，绝不抛、绝不返回原字节。
+    bad = ih.fail_closed_image_bytes(b"not an image at all", "PNG")
+    bim = _Image.open(_io.BytesIO(bad))
+    check("r357 坏图兜底为 1x1 黑图", bim.size == (1, 1)
+          and set(bim.convert("RGB").getdata()) == {(0, 0, 0)})
+
+    # ② 五处 except 静态守卫：每个 handler 的 except 块都必须调用 fail_closed。
+    handlers = {
+        "docx_handler.py": ("word/media/", "fail_closed_image_bytes"),
+        "pptx_handler.py": ("ppt/media/", "fail_closed_image_bytes"),
+        "xlsx_handler.py": ("xl/media/", "fail_closed_image_bytes"),
+        "odf_handler.py": ("pictures/", "fail_closed_image_bytes"),
+        "ofd_handler.py": ("_is_ofd_image", "fail_closed_image_bytes"),
+    }
+    for fname, (marker, call) in handlers.items():
+        src = (root / "redact" / "formats" / fname).read_text(encoding="utf-8")
+        check("r357 %s 图片段存在" % fname, marker in src)
+        check("r357 %s 异常路径调用 fail_closed" % fname, call in src)
+
+    # ③ 端到端：docx 内嵌图片，强制 _redact_image_obj 抛异常，验证产物图片全黑。
+    from redact.config import RedactConfig
+    from redact.formats import docx_handler
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+
+    engine = RedactionEngine(RedactConfig())
+    mapping = MappingStore()
+    orig_fn = ih._redact_image_obj
+
+    tmp = _tf.mkdtemp(prefix="r357_failclosed_")
+    try:
+        src = _P(tmp) / "in.docx"
+        dst = _P(tmp) / "out.docx"
+        # 最小 docx：只需 word/media/foo.png 被处理，其余部件原样搬运。
+        with _zf.ZipFile(str(src), "w", _zf.ZIP_DEFLATED) as z:
+            z.writestr("word/media/foo.png", original)
+            z.writestr("word/document.xml",
+                       '<?xml version="1.0"?><w:document xmlns:w="x"><w:body/></w:document>')
+
+        def boom(*a, **k):
+            raise RuntimeError("模拟脱敏失败")
+
+        ih._redact_image_obj = boom
+        try:
+            docx_handler.redact_docx(str(src), str(dst), engine, mapping, RedactConfig())
+        finally:
+            ih._redact_image_obj = orig_fn
+        with _zf.ZipFile(str(dst), "r") as z:
+            out_png = z.read("word/media/foo.png")
+        out_im = _Image.open(_io.BytesIO(out_png))
+        check("r357 端到端：异常后产物图片为纯黑",
+              set(out_im.convert("RGB").getdata()) == {(0, 0, 0)},
+              str(set(out_im.convert("RGB").getdata()))[:60])
+        check("r357 端到端：原图字节未写回产物", out_png != original)
+    finally:
+        import shutil as _sh
+        _sh.rmtree(tmp, ignore_errors=True)
+
+    # ④ batch_runner 暂停孤儿 + ctypes 签名守卫（静态，Windows 真挂起不可单测）。
+    br_src = (root / "redact" / "batch_runner.py").read_text(encoding="utf-8")
+    check("r357 OpenProcess 句柄签名修复（两处）",
+          br_src.count("k32.OpenProcess.argtypes =") == 2
+          and br_src.count("k32.OpenProcess.restype = wintypes.HANDLE") == 2)
+    check("r357 NtSuspend/NtResume argtypes 声明",
+          "nt.NtSuspendProcess.argtypes =" in br_src
+          and "nt.NtResumeProcess.argtypes =" in br_src)
+    check("r357 挂起循环有 try/finally 兜底",
+          "finally:" in br_src and "suspended and still_alive" in br_src)
+    check("r357 恢复失败升级为 kill",
+          "恢复失败，终止子进程" in br_src and "_kill_child()" in br_src)
+
+
 def _struct_pack_filetime():
     """2026-01-01T00:00:00Z 的 FILETIME（1601 纪元 100ns）。"""
     import struct as _struct
@@ -12560,6 +12675,7 @@ def main() -> int:
     test_eml()
     test_r355_msg()
     test_r356_qthread_and_pdfium_lock()
+    test_r357_embedded_image_fail_closed()
     test_svg()
     test_xml()
     test_svg_harden()
