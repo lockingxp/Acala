@@ -20,7 +20,7 @@ import traceback
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -95,10 +95,14 @@ QComboBox{background:#ffffff;border:1px solid #c9cdd4;border-radius:6px;padding:
 QComboBox:hover{border-color:#3370ff;}
 QComboBox QAbstractItemView{background:#ffffff;border:1px solid #c9cdd4;
   selection-background-color:#e8efff;}
-QCheckBox::indicator,QRadioButton::indicator{width:15px;height:15px;border-radius:4px;
+QCheckBox::indicator{width:15px;height:15px;border-radius:4px;
   border:1px solid #c9cdd4;background:#ffffff;}
-QCheckBox::indicator:checked,QRadioButton::indicator:checked{
-  background:#ffffff;border-color:#c9cdd4;image:url(__CHECK_ICON__);}
+QCheckBox::indicator:checked{background:#ffffff;border-color:#c9cdd4;
+  image:url(__CHECK_ICON__);}                 /* 开关：黑色对勾 */
+QRadioButton::indicator{width:15px;height:15px;border-radius:8px;
+  border:1px solid #c9cdd4;background:#ffffff;}
+QRadioButton::indicator:checked{background:#ffffff;border-color:#c9cdd4;
+  image:url(__RADIO_ICON__);}                 /* 多选一：黑色实心圆点 */
 QCheckBox::indicator:hover,QRadioButton::indicator:hover{border-color:#8b98ab;}
 QProgressBar{border:0;border-radius:6px;background:#dee0e3;height:8px;text-align:center;}
 QProgressBar::chunk{border-radius:6px;background:#3370ff;}
@@ -127,22 +131,33 @@ _STYLE_HOT = (
 )
 
 
+def _asset_path(name: str) -> Optional[str]:
+    """返回随包 assets 文件的绝对路径（源码态/PyInstaller 解包态通用）。"""
+    try:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "assets", name)
+        return p if os.path.isfile(p) else None
+    except Exception:
+        return None
+
+
 def _resolved_qss() -> str:
-    """把 QSS 里的对勾图标占位符替换为随包图标的绝对路径（r338）。
+    """把 QSS 里的图标占位符替换为随包图标绝对路径（r338）。
 
     Qt 样式表 `image:url()` 相对路径在打包/多工作目录下不稳定，故填绝对路径；
     `__file__` 在源码态与 PyInstaller 解包态都指向 app/redact/gui.py，assets 同目录。
-    图标缺失时退化为「无对勾的空心框」，绝不因可选装饰导致界面起不来。
+    对勾 / 圆点分别用于复选框（开关）/ 单选框（多选一）；图标缺失时退化为
+    空心框，绝不因可选装饰导致界面起不来。
     """
-    try:
-        icon = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "assets", "check_black.png")
-        if os.path.isfile(icon):
-            return _APP_QSS.replace("__CHECK_ICON__",
-                                    icon.replace("\\", "/"))
-    except Exception:
-        pass
-    return _APP_QSS.replace("image:url(__CHECK_ICON__);", "")
+    out = _APP_QSS
+    for ph, name in (("__CHECK_ICON__", "check_black.png"),
+                     ("__RADIO_ICON__", "radio_black.png")):
+        icon = _asset_path(name)
+        if icon:
+            out = out.replace(ph, icon.replace("\\", "/"))
+        else:
+            out = out.replace("image:url(%s);" % ph, "")
+    return out
 
 
 class DropListWidget(QListWidget):
@@ -257,8 +272,12 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         # r329：现代化浅色主题——全局 QSS 只调颜色/圆角/字体，不动尺寸度量。
-        # r338：选中态为黑色对勾（图标绝对路径运行时注入），非蓝色实心块。
+        # r338：选中态为黑色对勾/圆点（图标绝对路径运行时注入），非蓝色实心块。
         self.setStyleSheet(_resolved_qss())
+        # r338：应用图标（文档脱敏 + 盾牌，随包 assets），窗口与任务栏一致。
+        _ico = _asset_path("app_icon.png")
+        if _ico:
+            self.setWindowIcon(QIcon(_ico))
         self.setWindowTitle(f"不动脱敏  v{_PKG_VERSION}")
         # r90：1040x720 在 1080p 屏上纵向只剩约 1/3 给配置区，
         # 改为 1180x800（1366x768 笔记本仍可用，滚动兜底）。
