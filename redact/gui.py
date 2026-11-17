@@ -417,6 +417,33 @@ class MainWindow(QMainWindow):
                 obj.setToolTip("映射表加密密码，至少 8 位且含字母与数字。")
             elif isinstance(obj, QComboBox):
                 obj.setToolTip("选择处理模式；具体选项含义见各项文字。")
+        # r349：统一折行后处理——中文无空格，Qt 无法在 QSS max-width 内自动断行，
+        # 长单行会把 tooltip 撑宽、在窗口右缘被裁（截图证实）。按 24 字宽在标点处
+        # 优先断行，保证任意 tooltip 都不会长出屏幕。已有 \n 的段落分别处理。
+        for obj in self.findChildren(QObject):
+            tip = getattr(obj, "toolTip", lambda: "")()
+            if not tip:
+                continue
+            lines = []
+            for para in tip.split("\n"):
+                while len(para) > 24:
+                    cut = self._tip_break_at(para, 24)
+                    lines.append(para[:cut])
+                    para = para[cut:].lstrip()
+                if para:
+                    lines.append(para)
+            folded = "\n".join(lines)
+            if folded != tip:
+                obj.setToolTip(folded)
+
+    @staticmethod
+    def _tip_break_at(text: str, width: int) -> int:
+        """返回 tooltip 折行断点：优先最后一个标点/空格，否则硬切 width。"""
+        for punct in ("；", "，", "。", "、", "：", "；", " "):
+            pos = text.rfind(punct, 0, width + 1)
+            if pos >= width // 2:  # 断点不能太靠前，否则出现极短行
+                return pos + 1
+        return width
 
     # ------------------------------------------------------------ 脱敏页
 
@@ -860,8 +887,10 @@ class MainWindow(QMainWindow):
         # 缩短为最短提示，完整用途与分隔规则移到 tooltip（悬浮可读）。
         self.ed_officers.setPlaceholderText("逗号分隔，例：张伟,李明")
         self.ed_officers.setToolTip(
-            "填写本案必须脱敏的执法人员姓名，逗号分隔（中英文逗号均可）。\n"
-            "命中的姓名在任意位置强制脱敏，优先于白名单豁免；留空则只按内置实体类型识别。\n"
+            "填写本案必须脱敏的执法人员姓名，逗号分隔。\n"
+            "命中在任意位置强制脱敏，按「执法人员」类型进报告与复核台。\n"
+            "仅本批生效、不跨批次持久；不能压过白名单豁免。\n"
+            "与「强制脱敏词库」不同：词库跨批持久、优先于白名单、兜底识别器漏掉的词。\n"
             "例：张伟,李 明,库尔班·买买提")
         # r109：白名单由逗号文本框改为「豁免词库…」按钮 + 对话框，
         # 与黑名单（强制脱敏词库）风格统一；词库文件豁免词库.txt。
@@ -879,8 +908,10 @@ class MainWindow(QMainWindow):
         row_ner.addWidget(self.btn_whitelist)
         self.btn_blacklist = QPushButton("强制脱敏词库…")
         self.btn_blacklist.setToolTip(
-            "维护「必须脱敏」的词（本地纯文本文件，离线）。\n"
-            "识别器漏掉的词会被强制遮罩；命中优先于白名单豁免。\n"
+            "维护「必须脱敏」的词（本地纯文本文件，跨批次持久）。\n"
+            "兜底识别器漏掉的词：项目代号、单位简称等；只补不抢，\n"
+            "与已识别区间重叠则跳过；命中优先于白名单豁免。\n"
+            "与「执法人员」栏不同：后者仅本批生效、按人名类型进报告。\n"
             "默认只给注释示例，删掉行首 # 才生效。")
         self.btn_blacklist.clicked.connect(self._open_blacklist)
         row_ner.addWidget(self.btn_blacklist)
