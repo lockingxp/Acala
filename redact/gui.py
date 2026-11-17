@@ -20,8 +20,8 @@ import time
 import traceback
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer, QObject
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter
+from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer, QObject, QPoint, QRect
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QRubberBand,
     QScrollArea,
     QSpinBox,
     QSplitter,
@@ -274,6 +275,216 @@ class Worker(QThread):
 # ---------------------------------------------------------------- 主窗口
 
 
+class _PageCanvas(QLabel):
+    """r353：划词补标的页面画布——支持鼠标拖选矩形（橡皮筋）。"""
+
+    def __init__(self, scale: float, on_select, parent=None):
+        super().__init__(parent)
+        self._scale = scale
+        self._on_select = on_select      # 回调：拖选结束（widget 矩形）
+        self._origin: Optional[QPoint] = None
+        self._rubber: Optional[QRubberBand] = None
+        self.setMouseTracking(False)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.LeftButton:
+            self._origin = ev.position().toPoint()
+            if self._rubber is None:
+                self._rubber = QRubberBand(QRubberBand.Rectangle, self)
+            self._rubber.setGeometry(QRect(self._origin, QRect()))
+            self._rubber.show()
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev) -> None:
+        if self._rubber is not None and self._origin is not None:
+            self._rubber.setGeometry(
+                QRect(self._origin, ev.position().toPoint()).normalized())
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if self._rubber is not None and self._origin is not None:
+            r = QRect(self._origin, ev.position().toPoint()).normalized()
+            self._rubber.hide()
+            self._origin = None
+            # 有效拖选：面积过小（<6x6）视为误触，忽略。
+            if r.width() >= 6 and r.height() >= 6:
+                self._on_select(r)
+        super().mouseReleaseEvent(ev)
+
+
+class SelectionMarkDialog(QDialog):
+    """r353（Z-0045）：版式划词补标对话框。
+
+    PDF 渲染成图（pypdfium2，离线），用户在版式上拖选矩形，按字符坐标反查
+    抽出文本，一键并入强制脱敏词库（黑名单）。与现有黑名单对话框同一落盘
+    文件与口径（prepare 清洗、去重保序）；扫描件无文字层时明确提示。
+
+    注意：本对话框内所有控件均持实例属性——局部变量作父容器会被 GC 级联
+    销毁子 widget（项目实证坑）。
+    """
+
+    def __init__(self, parent=None, default_dir: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("划词补标（PDF）— 拖选取词进强制脱敏词库")
+        self.setMinimumWidth(760)
+        self.setMinimumHeight(560)
+        self._pdf_path: str = ""
+        self._page_index: int = 0
+        self._page_count: int = 0
+        self._page_w: float = 0.0
+        self._page_h: float = 0.0
+        self._default_dir = default_dir or os.getcwd()
+        self._scale = 2.0
+
+        v = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        self.btn_open = QPushButton("打开 PDF…")
+        self.btn_prev = QPushButton("上一页")
+        self.btn_next = QPushButton("下一页")
+        self.lbl_page = QLabel("未打开文件")
+        top.addWidget(self.btn_open)
+        top.addWidget(self.btn_prev)
+        top.addWidget(self.lbl_page)
+        top.addWidget(self.btn_next)
+        top.addStretch(1)
+        v.addLayout(top)
+
+        # 页面画布（滚动区兜底大页）
+        self.scroll = QScrollArea()
+        self.canvas = _PageCanvas(self._scale, self._on_rect_selected)
+        self.scroll.setWidget(self.canvas)
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setMinimumHeight(300)
+        v.addWidget(self.scroll, 1)
+
+        v.addWidget(QLabel("拖选抽到的文本（可手工微调后再加入词库）："))
+        self.ed_text = QPlainTextEdit()
+        self.ed_text.setMinimumHeight(90)
+        self.ed_text.setPlaceholderText(
+            "先打开 PDF，再在页面图上按住左键拖选；扫描件无文字层会提示。")
+        v.addWidget(self.ed_text, 0)
+
+        bb = QHBoxLayout()
+        self.btn_add = QPushButton("加入强制脱敏词库")
+        self.btn_add.setEnabled(False)
+        self.btn_close = QPushButton("关闭")
+        bb.addStretch(1)
+        bb.addWidget(self.btn_add)
+        bb.addWidget(self.btn_close)
+        v.addLayout(bb)
+
+        self.btn_open.clicked.connect(self._pick_pdf)
+        self.btn_prev.clicked.connect(lambda: self._goto(self._page_index - 1))
+        self.btn_next.clicked.connect(lambda: self._goto(self._page_index + 1))
+        self.btn_add.clicked.connect(self._add_to_wordlist)
+        self.btn_close.clicked.connect(self.reject)
+
+    # ---- 文件与翻页 ----
+
+    def _pick_pdf(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 PDF", self._default_dir, "PDF 文件 (*.pdf)")
+        if not path:
+            return
+        try:
+            import pypdfium2 as pdfium
+            doc = pdfium.PdfDocument(path)
+            n = len(doc)
+            doc.close()
+        except Exception as exc:
+            QMessageBox.warning(self, "无法打开", f"PDF 打开失败：{exc}")
+            return
+        self._pdf_path = path
+        self._page_count = n
+        self._goto(0)
+
+    def _goto(self, index: int) -> None:
+        if not self._pdf_path:
+            return
+        index = max(0, min(index, self._page_count - 1))
+        self._page_index = index
+        img = self._render_current()
+        if img is None:
+            QMessageBox.warning(self, "渲染失败", "该页渲染失败（可能损坏或加密）。")
+            return
+        self._show_image(img)
+        self.lbl_page.setText(f"第 {index + 1}/{self._page_count} 页 · 拖选取词")
+
+    def _render_current(self):
+        from .selection_mark import render_page_image, DEFAULT_SCALE
+        img = render_page_image(self._pdf_path, self._page_index,
+                                scale=self._scale)
+        if img is None:
+            return None
+        # 记录页面尺寸（点），供坐标换算（渲染像素 / scale = 页面点数）。
+        self._page_w = img.width() / self._scale
+        self._page_h = img.height() / self._scale
+        return img
+
+    def _show_image(self, pil_img) -> None:
+        data = pil_img.tobytes()
+        qimg = QImage(data, pil_img.width(), pil_img.height(),
+                      pil_img.width() * 3, QImage.Format_RGB888)
+        self.canvas.setPixmap(QPixmap.fromImage(qimg))
+        self.canvas.setFixedSize(pil_img.width(), pil_img.height())
+        self.scroll.verticalScrollBar().setValue(0)
+        self.scroll.horizontalScrollBar().setValue(0)
+
+    # ---- 划选取词 ----
+
+    def _on_rect_selected(self, widget_rect: QRect) -> None:
+        from .selection_mark import widget_rect_to_pdf, extract_text_in_rect
+        rect_pdf = widget_rect_to_pdf(
+            (float(widget_rect.x()), float(widget_rect.y()),
+             float(widget_rect.x() + widget_rect.width()),
+             float(widget_rect.y() + widget_rect.height())),
+            self._page_w, self._page_h, scale=self._scale)
+        text = extract_text_in_rect(self._pdf_path, self._page_index, rect_pdf)
+        if text is None:
+            QMessageBox.information(
+                self, "未抽到文本",
+                "该矩形内没有文字层文本（扫描件？）。\n"
+                "扫描件请改用「强制脱敏词库」对话框手工录入。")
+            return
+        cur = self.ed_text.toPlainText().strip()
+        self.ed_text.setPlainText((cur + "\n" + text).strip() if cur else text)
+        self.btn_add.setEnabled(True)
+
+    # ---- 入词库 ----
+
+    def _add_to_wordlist(self) -> None:
+        from . import wordlist
+        from .selection_mark import merge_into_wordlist
+
+        path = wordlist.default_path()
+        try:
+            existing = ""
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    existing = fh.read()
+        except OSError as exc:
+            QMessageBox.warning(self, "词库读取失败", f"无法读取词库文件：{exc}")
+            return
+        new_words = [ln.strip() for ln in
+                     self.ed_text.toPlainText().splitlines() if ln.strip()]
+        body, added = merge_into_wordlist(existing, new_words)
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(body)
+        except OSError as exc:
+            QMessageBox.warning(self, "词库保存失败",
+                                f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
+            return
+        QMessageBox.information(
+            self, "已加入词库",
+            f"提交 {len(new_words)} 个词，新增 {added} 个（重复已去重）：\n{path}\n\n"
+            "跨批次持久生效，将作用于后续脱敏。")
+        self.ed_text.clear()
+        self.btn_add.setEnabled(False)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -333,6 +544,8 @@ class MainWindow(QMainWindow):
             "添加文件夹": "选择文件夹加入队列，自动递归子目录。",
             "移除选中": "从队列移除当前选中的文件，不删除磁盘原文件。",
             "清空": "清空待处理队列（不删除磁盘文件）。",
+            # r353（Z-0045）：划词补标。
+            "划词补标（PDF）": "打开 PDF 版式渲染图，按住左键拖选取词，一键并入强制脱敏词库；扫描件无文字层请手工录入。",
             "打开剪贴板脱敏": "打开剪贴板工具：对剪贴板文本就地脱敏，不落盘、不联网。",
             "开始脱敏": "按当前策略与实体类型处理队列全部文件，产物写到源文件夹同级。",
             # r352：暂停/恢复按钮（文本随状态切换，两个态都注册）。
@@ -494,6 +707,11 @@ class MainWindow(QMainWindow):
         grid.addWidget(b_dir, 0, 1)
         grid.addWidget(b_del, 1, 0)
         grid.addWidget(b_clear, 1, 1)
+        # r353（Z-0045）：版式划词补标——PDF 渲染图上拖选取词，一键进强制词库。
+        b_mark = QPushButton("划词补标（PDF）")
+        b_mark.clicked.connect(self._open_selection_mark)
+        self.btn_selection_mark = b_mark   # 持实例属性，防 GC 级联销毁
+        grid.addWidget(b_mark, 2, 0, 1, 2)
         gv.addLayout(grid)
         lv.addWidget(g_files, 1)
 
@@ -2082,6 +2300,18 @@ class MainWindow(QMainWindow):
         p, _ = QFileDialog.getOpenFileName(self, "选择映射表", filter="映射表 (*.map);;所有文件 (*.*)")
         if p:
             self.ed_restore_map.setText(p)
+
+    def _open_selection_mark(self) -> None:
+        """r353（Z-0045）：版式划词补标——PDF 渲染图上拖选取词进强制词库。"""
+        default_dir = ""
+        for i in range(self.list_widget.count()):
+            it = self.list_widget.item(i)
+            p = os.path.dirname(it.text()) if it else ""
+            if p and os.path.isdir(p):
+                default_dir = p
+                break
+        dlg = SelectionMarkDialog(self, default_dir=default_dir)
+        dlg.exec_()
 
     def _open_blacklist(self) -> None:
         """r107：强制脱敏词库（黑名单）维护对话框。

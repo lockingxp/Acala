@@ -9097,6 +9097,124 @@ def test_r171_reliability():
         check("r171 审查清单文件存在", False, str(checklist))
 
 
+def test_r353_selection_mark() -> None:
+    """第 74 节（r353 / Z-0045）：版式划词补标——坐标换算 / 矩形取词 / 词库合并。
+
+    直击新模块的真实风险：
+      * widget/PDF 坐标 y 轴翻转错向 → 划上半页取到下半页文本；
+      * get_text_bounded 边界语义（矩形内字符级精度）；
+      * 词库合并去重、注释行保留。
+    """
+    import os as _os
+    import tempfile as _tempfile
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    sm_src = (root / "redact" / "selection_mark.py").read_text(encoding="utf-8")
+
+    # ① 完全离线红线（与 r171/r173 同口径）。
+    check("r353 离线：selection_mark 零联网依赖",
+          not any(k in sm_src for k in
+                  ("import requests", "import urllib", "import socket",
+                   "import httpx", "http.client", "urlopen")))
+
+    from redact.selection_mark import (
+        widget_rect_to_pdf, extract_text_in_rect, merge_into_wordlist,
+        render_page_image,
+    )
+
+    # ② 坐标换算：全页往返 + y 翻转 + 越界夹取。
+    r = widget_rect_to_pdf((0, 0, 600, 240), 300.0, 120.0, scale=2.0)
+    check("r353 坐标：全页矩形换算为整页 PDF 矩形",
+          abs(r[0] - 0.0) < 1e-6 and abs(r[2] - 300.0) < 1e-6
+          and abs(r[1] - 0.0) < 1e-6 and abs(r[3] - 120.0) < 1e-6, str(r))
+    # y 翻转：widget 上半（y 0~120）→ PDF 上半（y 60~120）。
+    r2 = widget_rect_to_pdf((0, 0, 600, 120), 300.0, 120.0, scale=2.0)
+    check("r353 坐标：y 轴翻转（widget 上半 = PDF 上半）",
+          abs(r2[1] - 60.0) < 1e-6 and abs(r2[3] - 120.0) < 1e-6, str(r2))
+    # 越界夹取：拖出页面 → 夹到页面边界。
+    r3 = widget_rect_to_pdf((-50, -50, 900, 500), 300.0, 120.0, scale=2.0)
+    check("r353 坐标：越界夹取到页面边界",
+          r3[0] == 0.0 and r3[1] == 0.0 and r3[2] == 300.0 and r3[3] == 120.0,
+          str(r3))
+
+    # ③ 构造最小合法 PDF（手工 xref，确定性），验证渲染与矩形取词。
+    def _make_pdf(path: str) -> None:
+        stream = b"BT /F1 18 Tf 20 80 Td (Alpha Beta Gamma) Tj ET"
+        objs = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] "
+            b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            b"<< /Length %d >>\nstream\n%s\nendstream"
+            % (len(stream), stream),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ]
+        out = bytearray(b"%PDF-1.4\n")
+        offs = []
+        for i, body in enumerate(objs, start=1):
+            offs.append(len(out))
+            out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+        xref_pos = len(out)
+        out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+        for off in offs:
+            out += b"%010d 00000 n \n" % off
+        out += (b"trailer << /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+                % (len(objs) + 1, xref_pos))
+        with open(path, "wb") as fh:
+            fh.write(bytes(out))
+
+    work = _P(_tempfile.mkdtemp(prefix="r353_smoke_"))
+    pdf_path = str(work / "mini.pdf")
+    _make_pdf(pdf_path)
+    try:
+        img = render_page_image(pdf_path, 0, scale=2.0)
+        check("r353 渲染：页面渲染出 RGB 图（600x240）",
+              img is not None and img.width == 600 and img.height == 240,
+              str(None if img is None else (img.width, img.height)))
+
+        full = extract_text_in_rect(pdf_path, 0, (0.0, 0.0, 300.0, 120.0))
+        check("r353 取词：整页矩形含 Alpha Beta Gamma",
+              full is not None and "Alpha Beta Gamma" in full,
+              repr(full))
+
+        # 文字基线 y=80、字号 18 → 字形盒大致 y 80~98；取下半（top=40）应无文本。
+        lower = extract_text_in_rect(pdf_path, 0, (0.0, 0.0, 300.0, 40.0))
+        check("r353 取词：不含文字的矩形返回 None",
+              lower is None, repr(lower))
+
+        check("r353 取词：页码越界返回 None",
+              extract_text_in_rect(pdf_path, 5, (0, 0, 300, 120)) is None)
+        check("r353 取词：文件不存在返回 None",
+              extract_text_in_rect(str(work / "nope.pdf"), 0,
+                                   (0, 0, 300, 120)) is None)
+    finally:
+        try:
+            _os.remove(pdf_path)
+            _os.rmdir(work)
+        except OSError:
+            pass
+
+    # ④ 词库合并：去重保序、注释行保留、空词清洗。
+    body, added = merge_into_wordlist("# 手工说明\n张三\n李四\n",
+                                      ["张三", " 王五 ", "#", ""])
+    check("r353 词库合并：新增 1（张三重复、空词清洗）",
+          added == 1, f"added={added} body={body!r}")
+    check("r353 词库合并：注释行保留在头部",
+          body.splitlines()[0] == "# 手工说明", repr(body))
+    check("r353 词库合并：结果含全部有效词",
+          "张三" in body and "李四" in body and "王五" in body, repr(body))
+    body2, added2 = merge_into_wordlist("", ["甲乙"])
+    check("r353 词库合并：空词库起始正常",
+          added2 == 1 and body2.strip() == "甲乙", repr(body2))
+
+    # ⑤ GUI 集成点：入口按钮 / 对话框类 / 回调接线存在。
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    check("r353 GUI：划词补标入口与对话框接线存在",
+          "SelectionMarkDialog" in gui_src and "_open_selection_mark" in gui_src
+          and "btn_selection_mark" in gui_src)
+
+
 def test_r173_sharded_batch() -> None:
     """第 69 节（r173）：大批量短生命周期子进程分片 —— 离线红线 / CLI 开关 /
     build_child_cmd 入参与重试标志分离 / 配置 JSON 往返 / 目录降级枚举文件。
@@ -11919,6 +12037,7 @@ def main() -> int:
     test_r164_presets()
     test_r171_reliability()
     test_r173_sharded_batch()
+    test_r353_selection_mark()
     test_r174_shard_byte_equality()
     test_r197_shard_split_equality()
     test_r199_shard_crossproc()
