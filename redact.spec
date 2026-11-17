@@ -4,8 +4,7 @@
 产出 dist\\不动脱敏\\ 文件夹，里面有：
     不动脱敏.exe      薄启动器
     app\\redact\\*.py          业务源码（补丁更新时直接覆盖这里）
-    models\\cluener_onnx\\     ONNX NER 模型（397MB）
-    _internal\\                第三方依赖（含 thulac 模型约 510MB）
+    _internal\\                第三方依赖（OCR 模型等）
 
 与「单文件 exe」的区别：这里不把所有东西压进一个巨大 exe，而是
 按正常目录结构摆放，启动快、文件可单独查看、便于排查问题。
@@ -86,31 +85,6 @@ hiddenimports += [
     "numpy._core._multiarray_umath",
 ]
 
-# thulac：模型 NER 后端。包结构不大，但 collect_submodules 会真的导入
-# 模块（连带加载 510MB 模型），这里直接列出确切模块名。
-hiddenimports += [
-    "thulac",
-    "thulac.base",
-    "thulac.base.AlphaBeta",
-    "thulac.base.Dat",
-    "thulac.base.Node",
-    "thulac.base.WordWithTag",
-    "thulac.base.compatibility",
-    "thulac.character",
-    "thulac.character.CBModel",
-    "thulac.character.CBNGramFeature",
-    "thulac.character.CBTaggingDecoder",
-    "thulac.manage",
-    "thulac.manage.Filter",
-    "thulac.manage.Postprocesser",
-    "thulac.manage.Preprocesser",
-    "thulac.manage.Punctuation",
-    "thulac.manage.SoExtention",
-    "thulac.manage.TimeWord",
-    "thulac.manage.verbword",
-    "thulac.models",
-]
-
 datas = []
 # r331：jieba 的 dict.txt 不会被 PyInstaller 自动收集，缺失会在首次分词时
 # FileNotFoundError。用官方 collect_data_files 收全（dict.txt / idf.txt 等）。
@@ -133,9 +107,6 @@ try:
 except Exception:
     pass
 
-# thulac 的模型数据（.bin/.dat/.txt 共约 510MB）同样**不**走 datas，
-# 改由 _copy_payload.py 在构建后直接复制到 _internal/thulac/models/
-# （thulac 用 os.path.dirname(__file__)+"/models/" 定位，必须放这个位置）。
 
 # 业务源码（app/redact）——补丁更新的载体。
 # 以源码形式随包分发，运行时优先于 exe 内嵌的 pyc。
@@ -153,14 +124,9 @@ if _os.path.isdir(_APP_SRC):
                 datas.append((_os.path.join(_root, _f), _rel))
 
 # ---------------------------------------------------------------- 大文件策略
-# ONNX NER 模型（397MB）与 thulac 模型（510MB）**不**作为 datas 交给
-# PyInstaller：那样会让 PyInstaller 对每个文件做二进制依赖探测，
-# 实测单次构建要 30 分钟以上（CPU 持续满载却无产出）。
-#
-# 改为：构建完成后由 _copy_payload.py 直接复制到产物目录：
-#   models/cluener_onnx/          ONNX 模型（exe 同级，ner.py 优先在此查找）
-#   _internal/thulac/models/      thulac 模型（thulac 用 __file__ 相对定位）
-# 这样构建回到 5-8 分钟，且大文件路径完全可控。
+# r332：ONNX NER 模型与 thulac 模型已彻底移除（授权风险 + 零增益），
+# 共释放约 2.4GB 随包体积。OCR 所需的 rapidocr 模型仍由上方 datas 收集。
+# 随包模型说明见 redact/assets/MODEL_NOTICES.txt。
 
 # 随包分发缺失的 VC++ 运行库（onnxruntime 原生扩展需要 msvcp140_atomic_wait.dll 等）。
 # 这些 DLL 在部分干净 Windows 上缺失，会导致 onnxruntime 加载失败、OCR 整体不可用。

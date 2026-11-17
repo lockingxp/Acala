@@ -647,24 +647,6 @@ def test_webgui_review() -> None:
     check("r102 web 改假名留空被拒", res_bad.get("ok") is False, str(res_bad))
 
 
-# ---------------------------------------------------------------- 测试 4：thulac 优雅回退
-
-def test_thulac_fallback():
-    print("\n=== 4. thulac 未安装时优雅回退 ===")
-    try:
-        import thulac  # noqa: F401
-        installed = True
-    except Exception:
-        installed = False
-    ner = ner_mod.get_ner("thulac", logger=lambda m: None)
-    if installed:
-        check("thulac 已安装则可用", ner is not None)
-    else:
-        # 未安装应回退到词典 NER（非 None，可工作），而不是抛错
-        check("thulac 未安装回退到词典 NER（不崩溃）",
-              ner is not None and ner.name == "dict", str(ner))
-
-
 # ---------------------------------------------------------------- 测试 9：OCR 图像增强
 
 
@@ -1983,77 +1965,10 @@ def test_r239_ner_degraded_notice():
     check("批次清零后计数归 0", eng.ner_degraded_segments() == 0)
 
 
-def test_ner_model_dir_resolution():
-    """r87：源码模式下 ONNX 模型路径必须解析到**工程根 models/**。
-
-    此前 default_model_dir() 在非打包模式只认 %LOCALAPPDATA%/RedactionTool/models，
-    工程里明明带着 models/cluener_onnx/（含 model.onnx + model_quant.onnx），
-    ONNX 后端却报「本地未找到 ONNX 模型」并**静默降级到词典**——用户以为在用
-    最高召回档（--ner full / onnx），实际根本没加载 ONNX 模型。
-    """
-    print("\n=== 19. ONNX 模型目录解析（源码模式）===")
-    import os
-    from redact import ner
-
-    proj_models = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
-    if not os.path.isdir(proj_models):
-        print("  [INFO] 工程根无 models/ 目录（本机未部署 ONNX 模型），跳过")
-        return
-    resolved = ner._resolve_model_dir(proj_models)
-    check("工程根 models/ 可解析到含 model.onnx 的目录",
-          os.path.isfile(os.path.join(resolved, "model.onnx")), resolved)
-    d = ner.default_model_dir()
-    check("default_model_dir 指向含模型的目录",
-          os.path.isfile(os.path.join(d, "model.onnx")), d)
-    if os.path.isfile(os.path.join(d, "model.onnx")):
-        check("词表存在", os.path.isfile(os.path.join(d, "vocab.txt")), d)
-        check("config 存在", os.path.isfile(os.path.join(d, "config.json")), d)
-
-
-def test_r231_thulac_override_path():
-    """r231（ISSUE-2026-11-14-01）：thulac 本地模型包路径解析必须命中工程自带副本。
-
-    default_model_dir 已解析到 ONNX 子目录（models/cluener_onnx），thulac 模型包
-    却在 models 根下的 thulac_models/。修复前只查 ``model_dir/thulac_models``，
-    导致工程自带副本永远是死路径。本测试纯路径逻辑、无需 thulac 安装、离线可跑。
-    """
-    print("\n=== 78. thulac 本地模型包路径解析（ISSUE-2026-11-14-01）===")
-    from redact import ner
-
-    proj_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    proj_models = os.path.join(proj_root, "models")
-    onnx_sub = ner._resolve_model_dir(proj_models) if os.path.isdir(proj_models) else ""
-
-    # 1) 给定已解析的 ONNX 子目录，必须向上回退到 models 根命中 thulac_models
-    if onnx_sub and os.path.isdir(onnx_sub):
-        got = ner.ThulacNER._resolve_thulac_path(onnx_sub)
-        expect = os.path.join(proj_models, "thulac_models")
-        check("ONNX 子目录可向上命中 thulac_models（死路径修复）",
-              got == expect and os.path.isdir(got), f"got={got}")
-    else:
-        print("  [INFO] 本机工程根无 ONNX 模型目录，跳过回退层断言")
-
-    # 2) 给定 models 根本身，应直接命中 thulac_models（兼容旧约定）
-    if os.path.isdir(proj_models):
-        got2 = ner.ThulacNER._resolve_thulac_path(proj_models)
-        check("models 根直接命中 thulac_models",
-              got2 == os.path.join(proj_models, "thulac_models"), f"got={got2}")
-
-    # 3) None 与不存在目录必须返回 None（退回 bundled，不误用不存在路径）
-    check("model_dir=None 返回 None", ner.ThulacNER._resolve_thulac_path(None) is None)
-    check("不存在目录返回 None",
-          ner.ThulacNER._resolve_thulac_path(os.path.join(proj_root, "no_such_models"))
-          is None)
-
-
 def test_adaptive_ner_tier():
-    """r88：自适应 NER 分档 —— auto 必须**真按机器性能**选组合。
+    """r332：自适应 NER 分档 —— auto 按机器额度在 dict 与 jieba+dict 间选。
 
-    分档口径来自 r87/r88 真实案卷实测：
-      · 档位由**可用提交额度**决定（装不下 thulac 就退仅词典）；
-      · 并发度由 **CPU 档次/线程数**决定（算力弱就少并发）；
-      · ONNX **不进自动选择**（实测人名零增益、慢 4.6 倍、且有边界残留）。
+    ONNX 与 THULAC 已移除；分档只由可用提交额度决定，并发由 CPU 档次决定。
     """
     print("\n=== 20. 自适应 NER 分档（auto 按机器性能选）===")
     from redact import capability as cap
@@ -2072,32 +1987,28 @@ def test_adaptive_ner_tier():
                             model_name="test", mhz=2400, tier=tier, source="test"),
             source="test")
 
-    # 额度充足 → thulac+词典
+    # 额度充足 → jieba+词典
     combo, why = mk(4096, 8, "high").recommend()
-    check("额度充足 → 选 thulac+词典", combo == "thulac+dict", "%s | %s" % (combo, why))
-    # 额度紧张 → 仅词典
-    combo2, why2 = mk(900, 8, "high").recommend()
+    check("额度充足 → 选 jieba+词典", combo == "jieba+dict", "%s | %s" % (combo, why))
+    # 额度紧张（不足以容纳 jieba 词典+运行余量）→ 仅词典
+    combo2, why2 = mk(400, 8, "high").recommend()
     check("额度紧张 → 选仅词典", combo2 == "dict", "%s | %s" % (combo2, why2))
     # 额度极低 → 强制仅词典且理由含页文件建议
     combo3, why3 = mk(200, 2, "low").recommend()
     check("额度极低 → 仍为仅词典", combo3 == "dict", combo3)
     check("极低额度理由含页文件建议", "页文件" in why3, why3[:80])
-    # auto 永不含 onnx
-    check("auto 决策不含 ONNX", "onnx" not in combo and "onnx" not in combo2)
+    # auto 只返回两档之一
+    check("auto 仅返回 dict 或 jieba+dict", combo in ("dict","jieba+dict") and combo2 in ("dict","jieba+dict"))
 
     # 并发度：弱 CPU → 1；额度紧张 → 1
     check("弱 CPU 建议单并发", mk(4096, 2, "low").recommend_workers() == 1,
           str(mk(4096, 2, "low").recommend_workers()))
     check("高 CPU 建议多并发", mk(4096, 16, "high").recommend_workers() >= 3,
           str(mk(4096, 16, "high").recommend_workers()))
-    check("额度紧张收敛到单并发", mk(700, 16, "high").recommend_workers() == 1,
-          str(mk(700, 16, "high").recommend_workers()))
+    check("额度紧张收敛到单并发", mk(300, 16, "high").recommend_workers() == 1,
+          str(mk(300, 16, "high").recommend_workers()))
 
-    # ONNX 可行性：低配机应判定不适用
-    ok, why4 = mk(1024, 2, "low").onnx_feasible()
-    check("低配机 ONNX 判定不适用", not ok, why4)
-    ok2, why5 = mk(8192, 16, "high").onnx_feasible()
-    check("高配机 ONNX 判定可行", ok2, why5)
+    # r332：ONNX 已移除，不再有可行性判定。
 
     # auto 实际加载后应有决策记录
     from redact import ner
@@ -7716,8 +7627,11 @@ def test_r331_jieba_backend() -> None:
     check("③ auto 档含 jieba", "jieba" in names_a, names_a)
     check("④ fast 档含 jieba", "jieba" in names_f, names_f)
     N._ner_cache.clear()
-    t = N.get_ner("thulac", logger=lambda m: None)
-    check("⑤ thulac 显式档仍可用", "thulac" in getattr(t, "name", ""), getattr(t, "name", ""))
+    logs = []
+    t = N.get_ner("thulac", logger=logs.append)
+    check("⑤ 旧 thulac 档已映射到 jieba（不报错）",
+          "jieba" in getattr(t, "name", "") and any("映射" in x for x in logs),
+          getattr(t, "name", ""))
     # 缓存重定向：构造后 jieba.dt.cache_file 指向应用名下
     import jieba
     cf = getattr(jieba.dt, "cache_file", "") or ""
@@ -11133,103 +11047,6 @@ def test_r279_cpu_tier_arm() -> None:
           tier("Generic ARMv8", 16, 2400))
 
 
-def test_r279_adaptive_tier_refactor() -> None:
-    """r279：自适应档决策重构为表驱动，输出与重构前逐字一致。
-
-    涉及 GUI「模式：自适应」与 ner.py auto 分支的档位/并发/ONNX 提示，
-    三者必须与重构前完全一致（文案逐字、并发数逐个），否则会改变用户
-    看到的档位说明与实际并发行为。
-    """
-    print("\n=== r279. 自适应档决策重构等价性 ===")
-    from redact import capability as cap
-
-    def _mk(commit_mib, threads, tier):
-        return cap.MachineProfile(
-            avail_commit_bytes=commit_mib * 1024 * 1024,
-            avail_phys_bytes=commit_mib * 1024 * 1024,
-            cpu=cap.CpuInfo(logical_threads=threads,
-                            physical_cores=max(1, threads // 2),
-                            model_name="test", mhz=2400, tier=tier,
-                            source="test"),
-            source="test")
-
-    # 重构前的实现（git HEAD redact/capability.py 原文）
-    def _old_recommend(commit, label):
-        if commit >= cap.NEED_THULAC_MIB:
-            return ("thulac+dict",
-                    "可用提交额度 %dMB、CPU %s → 启用 thulac+词典"
-                    "（约 +740MB 常驻；实测与仅词典档逐实体等价，但更快）"
-                    % (commit, label))
-        if commit >= cap.NEED_DICT_MIB:
-            return ("dict",
-                    "可用提交额度 %dMB（thulac 需约 %dMB 余量）→ 用仅词典档；"
-                    "如需更快/更稳的召回，请调大 Windows 页文件（系统托管或 ≥16GB）"
-                    % (commit, cap.NEED_THULAC_MIB))
-        return ("dict",
-                "可用提交额度仅 %dMB（低于安全线 %dMB）→ 强制仅词典档；"
-                "并建议关闭页文件限制或调大页文件，否则 OCR 也可能失败"
-                % (commit, cap.NEED_DICT_MIB))
-
-    def _old_workers(commit, threads, tier, default=2):
-        workers = default
-        if tier == "low" or threads <= cap.CPU_LOW_THREADS:
-            workers = 1
-        elif threads >= cap.CPU_HIGH_THREADS:
-            workers = 3
-        if commit < cap.NEED_THULAC_MIB:
-            workers = min(workers, 1)
-        return max(1, workers)
-
-    def _old_onnx(commit, threads, tier, label):
-        if commit < cap.NEED_ONNX_MIB:
-            return (False, "可用提交额度 %dMB < ONNX 所需约 %dMB"
-                    % (commit, cap.NEED_ONNX_MIB))
-        if threads < 6 or tier == "low":
-            return (False, "CPU %s 算力偏弱，ONNX 推理会显著变慢" % label)
-        return (True, "CPU %s、额度 %dMB，机器够格跑 ONNX 档"
-                % (label, commit))
-
-    commits = (0, 599, 600, 900, 1799, 1800, 2500, 3199, 3200, 8000)
-    threads_set = (1, 4, 5, 6, 8, 16, 64)
-    tiers = ("low", "mid", "high")
-
-    diff_rec, diff_wk, diff_ox = [], [], []
-    for commit in commits:
-        for th in threads_set:
-            for tr in tiers:
-                p = _mk(commit, th, tr)
-                label = p.cpu.label
-                if p.recommend() != _old_recommend(commit, label):
-                    diff_rec.append("%d/%d/%s" % (commit, th, tr))
-                if p.recommend_workers() != _old_workers(commit, th, tr):
-                    diff_wk.append("%d/%d/%s" % (commit, th, tr))
-                if p.onnx_feasible() != _old_onnx(commit, th, tr, label):
-                    diff_ox.append("%d/%d/%s" % (commit, th, tr))
-
-    n = len(commits) * len(threads_set) * len(tiers)
-    check("自适应档位选择与重构前逐字一致（%d 组）" % n, not diff_rec,
-          "不一致：%s" % (diff_rec[:3] if diff_rec else "无"))
-    check("建议并发数与重构前逐个一致（%d 组）" % n, not diff_wk,
-          "不一致：%s" % (diff_wk[:3] if diff_wk else "无"))
-    check("ONNX 提示与重构前逐字一致（%d 组）" % n, not diff_ox,
-          "不一致：%s" % (diff_ox[:3] if diff_ox else "无"))
-
-    # 档位表结构：表序即优先级，且不含 onnx（实测人名零增益，永不自动启用）
-    names = [t.name for t in cap._ADAPTIVE_TIERS]
-    check("自适应档位表按额度降序", names == ["thulac+dict", "dict"], str(names))
-    check("自适应档位表不含 onnx", "onnx" not in names, str(names))
-    check("档位表并发上限已声明",
-          all(t.workers >= 1 for t in cap._ADAPTIVE_TIERS), str(names))
-
-    # 弱机判定统一：额度不足时并发强制为 1
-    check("低额度强制单并发",
-          _mk(200, 32, "high").recommend_workers() == 1,
-          str(_mk(200, 32, "high").recommend_workers()))
-    check("足额高线程给 3 并发",
-          _mk(4096, 32, "high").recommend_workers() == 3,
-          str(_mk(4096, 32, "high").recommend_workers()))
-
-
 def test_r284_ner_label_map_guard() -> None:
     """r284 / Z-0028：NER 标签映射静默失效的可观测性与防御。
 
@@ -11689,7 +11506,6 @@ def main() -> int:
     test_ner_layering_and_offsets()
     test_reclassify_and_tiebreak()
     test_webgui_pure()
-    test_thulac_fallback()
     test_neg_fuzz()
     test_neg_fuzz_ner()
     test_fake_audit()
@@ -11706,8 +11522,6 @@ def main() -> int:
     test_audit_e2e()
     test_id_card_suspect()
     test_ocr_degraded_notice()
-    test_ner_model_dir_resolution()
-    test_r231_thulac_override_path()
     test_adaptive_ner_tier()
     test_ofd_support()
     test_ofd_image()
@@ -11802,7 +11616,6 @@ def main() -> int:
     test_r273_overlap_trim()
     test_r277_image_metadata_strip()
     test_r279_cpu_tier_arm()
-    test_r279_adaptive_tier_refactor()
     test_r284_ner_label_map_guard()
     test_r289_six_entity_assertions()
     test_r293_merge_same_type()
