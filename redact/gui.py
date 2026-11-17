@@ -19,7 +19,7 @@ import time
 import traceback
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer
+from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer, QObject
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -314,6 +314,109 @@ class MainWindow(QMainWindow):
         # r107：关于页（作者 / 版权 / README / 更新记录），放最后。
         tabs.addTab(self._build_about_tab(), "关于")
         self.setCentralWidget(tabs)
+        self._install_tooltips()
+
+    def _install_tooltips(self) -> None:
+        """集中式悬浮说明（r348）：为所有功能控件补齐 tooltip。
+
+        背景：逐个控件 setToolTip 分散在 5 个 tab 的构建函数里，既易漏又难审计；
+        这里按控件文本一次覆盖全部功能位，新增控件若漏配可由 tooltip 审计脚本发现。
+        只处理有可见文本的功能控件，跳过 Qt 内部滚动条/表格角按钮。
+        """
+        tips = {
+            # —— 脱敏页：文件与按钮 ——
+            "添加文件": "选择单个文件加入待处理队列；支持批量多选。",
+            "添加文件夹": "选择文件夹加入队列，自动递归子目录。",
+            "移除选中": "从队列移除当前选中的文件，不删除磁盘原文件。",
+            "清空": "清空待处理队列（不删除磁盘文件）。",
+            "打开剪贴板脱敏": "打开剪贴板工具：对剪贴板文本就地脱敏，不落盘、不联网。",
+            "开始脱敏": "按当前策略与实体类型处理队列全部文件，产物写到源文件夹同级。",
+            "全选": "勾选全部实体类型（包括日期/金额等默认关闭项）。",
+            "全不选": "取消勾选全部实体类型。",
+            "仅默认启用": "恢复为产品默认启用项，符合执法案卷流转口径。",
+            "展开调整 ▸": "展开实体类型的逐项细调（按类型分别指定策略）。",
+            # —— 脱敏页：策略单选 ——
+            "假名替换（全案一致，可还原）": "用假名替换实体，同批同原文同假名；凭加密映射表可还原，供内部核对。",
+            "等长遮罩（保留版式，不可还原）": "用等长遮罩字符替换，保留原版式；底层原文已删除，不可还原。",
+            "混合脱敏（姓名假名 / 证件号遮罩）": "按类型分别处理：姓名用假名、证件号等用等长遮罩（per_type 策略）。",
+            "公示隐名（保留姓氏＋某，不可还原）": "上网文书公开口径：当事人保留姓氏、名字以某替代，不可还原；对应 public_doc 预设。",
+            # —— 脱敏页：NER 与选项 ——
+            "递归子目录": "处理文件夹时是否递归其子目录，默认开启。",
+            "启用 OCR（扫描件/图片）": "对扫描 PDF 与图片启用 OCR 识别后再脱敏；较慢但可处理无文本层文件。",
+            "清理文档属性（作者等）": "删除文档元数据中的作者/单位等属性，防止批量替换残留的敏感信息泄漏。",
+            "doc 走本机 WPS/Word 转换": "调用本机 Office 转换 doc 格式；核心功能不依赖此项，默认关闭。",
+            "生成映射表（可还原）": "开启后落盘加密映射表，凭密码可还原原文；默认关闭，产物不可还原。",
+            # —— 还原页 ——
+            "浏览文件夹…": "选择待还原的文件夹（还原页）。",
+            "浏览文件…": "选择待还原的单个文件（还原页）。",
+            "载入映射表": "选择脱敏时生成的加密映射表 .map，供还原使用。",
+            "开始还原": "凭映射表与密码把脱敏稿还原为原文；仅供内部核对，产物即原文不可外发。",
+            # —— 审计页 ——
+            "开始审计": "扫描脱敏产物中的原文残留与漏网实体，确认脱敏稿真的干净。",
+            "生成完整性清单": "为产物生成文件哈希清单，便于交付后核验文件未被改动。",
+            "校验完整性清单": "按已有清单复算哈希，检查产物是否被改动。",
+            # —— 复核页 ——
+            "全部设为保留": "把当前复核列表中的候选全部标记为保留（不脱敏）。",
+            "导出复核记录": "导出人工复核决策为 JSON，供留痕或后续统计。",
+            "导出复核稿": "导出复核稿并生成加密映射表，须填写复核密码。",
+            "生成 AI 建议": "用本地规则与可选 jieba 分词为候选生成假名建议，全程离线。",
+            "批量设为同一代号": "选中多行后统一指定假名代号，批量裁决同类实体。",
+            "撤销": "撤销上一步复核裁决（仅本会话内有效）。",
+            "重做": "重做已撤销的复核裁决。",
+            "添加补录": "把手动填写的漏识别实体补录进复核清单。",
+            "删除选中": "从复核清单删除选中的补录条目。",
+            # 通用文件选择按钮（同一按钮在多处复用，具体用途看相邻标签）
+            "选择…": "打开文件选择对话框，选取对应的文件或映射表。",
+            "浏览…": "打开文件/文件夹选择对话框，选取对应路径。",
+            "保存进度": "把当前复核决策保存到本机文件（只记决策，绝不含原文）。",
+            "恢复进度": "从本机进度文件恢复上次的复核决策。",
+        }
+        # 输入框按其 placeholder 给悬浮说明（placeholder 被挤窄时 tooltip 仍可读）
+        field_tips = {
+            "待还原的文件或文件夹路径，多个用分号隔开": "填写脱敏稿路径，多个用英文分号分隔；或用「浏览…」选择。",
+            "选择脱敏输出的 脱敏映射表.map": "选择脱敏时生成的加密映射表，用于复核与导出复核稿。",
+            "原始待脱敏源（文件夹或文件），用于重跑生成复核稿": "指向脱敏前的原始文件，用于导出复核稿时重建映射关系；须与脱敏稿对应。",
+            "选中多行后填写统一代号，如「某某甲」": "给复核列表中选中的多行统一指定假名代号，再点「批量设为同一代号」。",
+            "源文件中真实存在的文本（如漏识别的人名 / 地址片段）": "手动补录引擎漏识别的实体原文；仅存在于本批复核，不改动源文件。",
+            "留空 = 按类型自动生成假名；填写 = 自定义替换值": "留空由引擎按实体类型生成假名；填写则使用你指定的替换值。",
+        }
+        from PySide6.QtWidgets import QAbstractButton, QLineEdit
+        for obj in self.findChildren(QObject):
+            if not isinstance(obj, (QAbstractButton, QLineEdit)):
+                continue  # 跳过 QLayout 等无 toolTip 方法的对象
+            if not obj.isEnabled() or obj.toolTip().strip():
+                continue
+            if isinstance(obj, QAbstractButton):
+                text = obj.text().strip()
+                if text in tips:
+                    obj.setToolTip(tips[text])
+            elif isinstance(obj, QLineEdit):
+                ph = obj.placeholderText().strip()
+                if ph in field_tips:
+                    obj.setToolTip(field_tips[ph])
+        # 明确语义的少数控件用实例属性精准补（避免同名按钮误伤）
+        for attr, tip in (
+            ("cb_pdf_mode", "PDF 处理模式：真清洗删除底层文本（默认）；光栅化整页转图最彻底；覆盖层只叠白块、底层原文仍在，勿用于敏感分发。"),
+            ("sp_pdf_dpi", "光栅化分辨率；自动按内存选择，一般无需调整，调高会显著增大体积。"),
+            ("cb_manual_type", "选择要补录的实体类型，配合下方原文与替换值添加补录项。"),
+            ("cb_review_progress", "勾选后允许保存/恢复复核进度；文件只记决策、绝不含原文或默认假名。"),
+            ("ed_restore_map", "选择脱敏时生成的加密映射表 .map 文件；与密码配套使用。"),
+            ("ed_restore_pwd", "映射表加密密码，至少 8 位且含字母与数字。"),
+            ("ed_audit_password", "映射表加密密码，用于审计时载入映射表扫描原文残留。"),
+        ):
+            obj = getattr(self, attr, None)
+            if obj is not None and not obj.toolTip().strip():
+                obj.setToolTip(tip)
+        # 剩余的密码框（复核页）与「模式：」下拉：按类型 + 相邻语义兜底
+        for obj in self.findChildren(QObject):
+            if not isinstance(obj, (QLineEdit, QComboBox)) or obj.toolTip().strip():
+                continue
+            if type(obj).__name__ == "qt_spinbox_lineedit":
+                continue
+            if isinstance(obj, QLineEdit) and obj.echoMode() == QLineEdit.Password:
+                obj.setToolTip("映射表加密密码，至少 8 位且含字母与数字。")
+            elif isinstance(obj, QComboBox):
+                obj.setToolTip("选择处理模式；具体选项含义见各项文字。")
 
     # ------------------------------------------------------------ 脱敏页
 
