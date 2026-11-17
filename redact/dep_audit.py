@@ -272,8 +272,12 @@ class OnnxStatus:
 
 def _onnx_note(version: str, available: bool) -> str:
     if not available:
-        return ("onnxruntime 未安装（中文 NER / OCR 可选组件缺失），"
-                "不存在 ONNX 攻击面")
+        # r347：原文案「中文 NER / OCR 可选组件缺失」已过时且误导——r332 已移除
+        # ONNX 中文 NER（现为词典+jieba），OCR 用随包 onnxruntime+rapidocr；
+        # 打包环境 importlib.metadata 常读不到内置依赖的元数据，并非组件缺失。
+        return ("onnxruntime 版本元数据不可读（打包环境常见，非组件缺失）："
+                "ONNX 中文 NER 已于 r332 移除，OCR 使用随包受信组件；"
+                "按本产品威胁模型不存在 ONNX 攻击面")
     head = (f"onnxruntime {version}（随包受信模型，完全离线）："
             "ONNX 生态已知 CVE 按本产品威胁模型均判定不受影响")
     parts = [f"{n.cve_id}（{n.severity}）{n.product_verdict}" for n in ONNX_CVE_NOTES]
@@ -289,13 +293,10 @@ def read_onnx_status() -> OnnxStatus:
     try:
         import importlib.metadata as _m
         ver = _m.version("onnxruntime")
-    except Exception as exc:
-        return OnnxStatus(
-            False, "",
-            f"onnxruntime 未安装或版本不可读（{type(exc).__name__}），"
-            "不存在 ONNX 攻击面",
-            (),
-        )
+    except Exception:
+        # r347：不再拼接异常类型误导为「未安装」——PyInstaller 打包环境读不到
+        # 内置依赖元数据是常态，OCR 随包组件仍在。统一走 _onnx_note 的准确措辞。
+        return OnnxStatus(False, "", _onnx_note("", False), ())
     return OnnxStatus(
         True, ver, _onnx_note(ver, True),
         tuple((n.cve_id, n.product_verdict) for n in ONNX_CVE_NOTES),

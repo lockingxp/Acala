@@ -753,8 +753,13 @@ class MainWindow(QMainWindow):
         self.cb_ner.addItem("关闭 NER（只跑规则层）", "off")
         f.addRow("模式：", self.cb_ner)
         self.ed_officers = QLineEdit()
-        # r109：写明多个名字的连接方式（英文逗号分隔），消除歧义。
-        self.ed_officers.setPlaceholderText("多个名字用英文逗号分隔，例：张伟，李 明")
+        # r347：框被两个词库按钮挤窄，长 placeholder 显示不全（截图证实）→
+        # 缩短为最短提示，完整用途与分隔规则移到 tooltip（悬浮可读）。
+        self.ed_officers.setPlaceholderText("逗号分隔，例：张伟,李明")
+        self.ed_officers.setToolTip(
+            "填写本案必须脱敏的执法人员姓名，逗号分隔（中英文逗号均可）。\n"
+            "命中的姓名在任意位置强制脱敏，优先于白名单豁免；留空则只按内置实体类型识别。\n"
+            "例：张伟,李 明,库尔班·买买提")
         # r109：白名单由逗号文本框改为「豁免词库…」按钮 + 对话框，
         # 与黑名单（强制脱敏词库）风格统一；词库文件豁免词库.txt。
         self.btn_whitelist = QPushButton("豁免词库…")
@@ -797,6 +802,14 @@ class MainWindow(QMainWindow):
         self.ed_password.setEchoMode(QLineEdit.Password)
         self.ed_password.setMaximumWidth(160)
         self.ed_password.setEnabled(False)
+        # r347：密码框第一屏无说明，用户不知道强度规则 → placeholder + tooltip 双提示。
+        # 规则权威源 redact/mapping.py validate_password：≥8 位且同时含字母与数字
+        # （不强制大写/特殊符号）。
+        self.ed_password.setPlaceholderText("≥8位，含字母和数字")
+        self.ed_password.setToolTip(
+            "映射表加密密码：至少 8 位，且同时包含字母和数字。\n"
+            "不强制大写与特殊符号；密码是还原原文的唯一凭据，请务必记牢。"
+            "映射表含真实敏感信息，不得随脱敏稿外发。")
         row_map = QHBoxLayout()
         row_map.addWidget(self.ck_write_mapping)
         row_map.addWidget(QLabel("密码："))
