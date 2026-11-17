@@ -19,7 +19,7 @@ import time
 import traceback
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QSettings, QTimer
+from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -63,99 +63,67 @@ from . import __version__ as _PKG_VERSION
 # ---------------------------------------------------------------- 拖放列表
 
 
-# r329 现代化主题（r334 重构为 WorkBuddy 风格双主题：浅色 / 深色可切换）。
-# 参照 WorkBuddy 外观：浅色=干净白底 + 蓝灰点缀；深色=深灰蓝底 + 亮蓝点缀，
-# 不做黑绿/米黄等主观配色。两套主题由同一模板填色板生成，确保控件覆盖一致。
-# 全局 QSS 只改「颜色 / 圆角 / 控件态 / 字体」，不改尺寸类属性
+# r329 现代化主题（r334 应用户要求删除深色主题，固定单一浅色 WorkBuddy 风格）。
+# 白底 + 蓝灰点缀；全局 QSS 只改「颜色 / 圆角 / 控件态 / 字体」，不改尺寸类属性
 #（padding / margin / min-height / min-width），以免撑破 r138 的零滚动布局。
-# r334：显式覆盖 QScrollArea 内容 widget 背景，杜绝深色轮次残留的白块。
+# 显式覆盖 QScrollArea 内容 widget 背景，杜绝白块残留。
 # 拖放列表的专属态仍在 DropListWidget 自身 setStyleSheet，此处定义基础态。
-
-# 主题色板：键为 QSS 模板占位符，值为各主题的实际颜色。
-_THEMES: Dict[str, Dict[str, str]] = {
-    "light": {
-        "window": "#ffffff", "base": "#f7f8fa", "panel": "#ffffff",
-        "text": "#1f2329", "text2": "#646a73", "border": "#dee0e3",
-        "border2": "#c9cdd4", "accent": "#3370ff", "accent_hover": "#245bdb",
-        "accent_soft": "#e8efff", "field": "#ffffff", "hover": "#f2f3f5",
-        "disabled": "#a8abb2", "tooltip": "#1f2329", "on_accent": "#ffffff",
-        "idle_bg": "#fafbfc", "idle_border": "#c9cdd4",
-        "hot_bg": "#e8efff", "hot_border": "#3370ff",
-    },
-    "dark": {
-        "window": "#1e1f22", "base": "#25262a", "panel": "#2b2d31",
-        "text": "#d8dce3", "text2": "#8f959e", "border": "#3a3d44",
-        "border2": "#4a4e57", "accent": "#4080ff", "accent_hover": "#5b93ff",
-        "accent_soft": "#24324d", "field": "#202125", "hover": "#33363c",
-        "disabled": "#6b7079", "tooltip": "#0f1012", "on_accent": "#ffffff",
-        "idle_bg": "#232529", "idle_border": "#4a4e57",
-        "hot_bg": "#24324d", "hot_border": "#4080ff",
-    },
-}
-
-_QSS_TEMPLATE = """
-QWidget{{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px;color:{text};}}
-QMainWindow,QDialog{{background:{base};}}
-QScrollArea{{background:{base};border:0;}}
-QScrollArea > QWidget > QWidget{{background:{base};}}
-QTabWidget::pane{{border:1px solid {border};border-radius:8px;background:{panel};}}
-QTabBar::tab{{padding:8px 18px;color:{text2};background:transparent;border:1px solid transparent;
-  border-bottom:2px solid transparent;margin:0 2px;}}
-QTabBar::tab:selected{{color:{accent};border-bottom:2px solid {accent};font-weight:600;}}
-QTabBar::tab:hover:!selected{{color:{text};background:{hover};}}
-QGroupBox{{border:1px solid {border};border-radius:8px;background:{panel};margin-top:10px;
-  font-weight:600;color:{text};}}
-QGroupBox::title{{subcontrol-origin:margin;subcontrol-position:top left;left:12px;padding:0 4px;
-  color:{accent};}}
-QPushButton{{background:{panel};color:{text};border:1px solid {border2};border-radius:6px;
-  padding:5px 14px;}}
-QPushButton:hover{{background:{hover};border-color:{accent};}}
-QPushButton:pressed{{background:{accent_soft};}}
-QPushButton:disabled{{color:{disabled};background:{base};border-color:{border};}}
-QLineEdit,QPlainTextEdit,QTextEdit,QSpinBox,QDoubleSpinBox{{background:{field};
-  border:1px solid {border2};border-radius:6px;padding:3px 7px;selection-background-color:{accent_soft};}}
-QLineEdit:focus,QPlainTextEdit:focus,QTextEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus{{
-  border-color:{accent};}}
-QComboBox{{background:{field};border:1px solid {border2};border-radius:6px;padding:3px 8px;}}
-QComboBox:hover{{border-color:{accent};}}
-QComboBox QAbstractItemView{{background:{panel};border:1px solid {border2};
-  selection-background-color:{accent_soft};}}
-QCheckBox::indicator,QRadioButton::indicator{{width:15px;height:15px;border-radius:4px;
-  border:1px solid {border2};background:{field};}}
-QCheckBox::indicator:checked,QRadioButton::indicator:checked{{background:{accent};border-color:{accent};}}
-QCheckBox::indicator:hover,QRadioButton::indicator:hover{{border-color:{accent};}}
-QProgressBar{{border:0;border-radius:6px;background:{border};height:8px;text-align:center;}}
-QProgressBar::chunk{{border-radius:6px;background:{accent};}}
-QScrollBar:vertical{{width:10px;background:transparent;}}
-QScrollBar::handle:vertical{{background:{border2};border-radius:5px;}}
-QScrollBar::handle:vertical:hover{{background:{accent};}}
-QScrollBar:horizontal{{height:10px;background:transparent;}}
-QScrollBar::handle:horizontal{{background:{border2};border-radius:5px;}}
-QToolTip{{background:{tooltip};color:{text};border:0;border-radius:4px;padding:4px 8px;}}
-QSplitter::handle{{background:{border};}}
-QListWidget{{background:{field};border:1px solid {border};border-radius:6px;}}
-QListWidget::item{{padding:3px 6px;}}
-QListWidget::item:selected{{background:{accent_soft};color:{text};}}
-details,summary{{color:{text2};}}
+_APP_QSS = """
+QWidget{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px;color:#1f2329;}
+QMainWindow,QDialog{background:#f7f8fa;}
+QScrollArea{background:#f7f8fa;border:0;}
+QScrollArea > QWidget > QWidget{background:#f7f8fa;}
+QTabWidget::pane{border:1px solid #dee0e3;border-radius:8px;background:#ffffff;}
+QTabBar::tab{padding:8px 18px;color:#646a73;background:transparent;border:1px solid transparent;
+  border-bottom:2px solid transparent;margin:0 2px;}
+QTabBar::tab:selected{color:#3370ff;border-bottom:2px solid #3370ff;font-weight:600;}
+QTabBar::tab:hover:!selected{color:#1f2329;background:#f2f3f5;}
+QGroupBox{border:1px solid #dee0e3;border-radius:8px;background:#ffffff;margin-top:10px;
+  font-weight:600;color:#1f2329;}
+QGroupBox::title{subcontrol-origin:margin;subcontrol-position:top left;left:12px;padding:0 4px;
+  color:#3370ff;}
+QPushButton{background:#ffffff;color:#1f2329;border:1px solid #c9cdd4;border-radius:6px;
+  padding:5px 14px;}
+QPushButton:hover{background:#f2f3f5;border-color:#3370ff;}
+QPushButton:pressed{background:#e8efff;}
+QPushButton:disabled{color:#a8abb2;background:#f7f8fa;border-color:#dee0e3;}
+QLineEdit,QPlainTextEdit,QTextEdit,QSpinBox,QDoubleSpinBox{background:#ffffff;
+  border:1px solid #c9cdd4;border-radius:6px;padding:3px 7px;selection-background-color:#e8efff;}
+QLineEdit:focus,QPlainTextEdit:focus,QTextEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus{
+  border-color:#3370ff;}
+QComboBox{background:#ffffff;border:1px solid #c9cdd4;border-radius:6px;padding:3px 8px;}
+QComboBox:hover{border-color:#3370ff;}
+QComboBox QAbstractItemView{background:#ffffff;border:1px solid #c9cdd4;
+  selection-background-color:#e8efff;}
+QCheckBox::indicator,QRadioButton::indicator{width:15px;height:15px;border-radius:4px;
+  border:1px solid #c9cdd4;background:#ffffff;}
+QCheckBox::indicator:checked,QRadioButton::indicator:checked{background:#3370ff;border-color:#3370ff;}
+QCheckBox::indicator:hover,QRadioButton::indicator:hover{border-color:#3370ff;}
+QProgressBar{border:0;border-radius:6px;background:#dee0e3;height:8px;text-align:center;}
+QProgressBar::chunk{border-radius:6px;background:#3370ff;}
+QScrollBar:vertical{width:10px;background:transparent;}
+QScrollBar::handle:vertical{background:#c9cdd4;border-radius:5px;}
+QScrollBar::handle:vertical:hover{background:#3370ff;}
+QScrollBar:horizontal{height:10px;background:transparent;}
+QScrollBar::handle:horizontal{background:#c9cdd4;border-radius:5px;}
+QToolTip{background:#1f2329;color:#1f2329;border:0;border-radius:4px;padding:4px 8px;}
+QSplitter::handle{background:#dee0e3;}
+QListWidget{background:#ffffff;border:1px solid #dee0e3;border-radius:6px;}
+QListWidget::item{padding:3px 6px;}
+QListWidget::item:selected{background:#e8efff;color:#1f2329;}
+details,summary{color:#646a73;}
 """
 
-def app_qss(theme: str) -> str:
-    """按主题名返回全局 QSS（Args: theme=light/dark；Returns: 样式串）。"""
-    palette = _THEMES.get(theme, _THEMES["light"])
-    return _QSS_TEMPLATE.format(**palette)
-
-def drop_styles(theme: str) -> Tuple[str, str]:
-    """按主题返回拖放区 (常态, 高亮态) 样式（Returns: 两个样式串）。"""
-    c = _THEMES.get(theme, _THEMES["light"])
-    idle = ("DropListWidget{border:2px dashed %s;border-radius:8px;background:%s;}"
-            "DropListWidget::item{padding:3px 6px;}" % (c["idle_border"], c["idle_bg"]))
-    hot = ("DropListWidget{border:2px solid %s;border-radius:8px;background:%s;}"
-           "DropListWidget::item{padding:3px 6px;}" % (c["hot_border"], c["hot_bg"]))
-    return idle, hot
-
-# 兼容旧引用：默认浅色（MainWindow 启动时会按持久化设置覆盖）
-_APP_QSS = app_qss("light")
-_STYLE_IDLE, _STYLE_HOT = drop_styles("light")
+_STYLE_IDLE = (
+    "DropListWidget{border:2px dashed #c9cdd4;border-radius:8px;"
+    "background:#fafbfc;}"
+    "DropListWidget::item{padding:3px 6px;}"
+)
+_STYLE_HOT = (
+    "DropListWidget{border:2px solid #3370ff;border-radius:8px;"
+    "background:#e8efff;}"
+    "DropListWidget::item{padding:3px 6px;}"
+)
 
 
 class DropListWidget(QListWidget):
@@ -269,12 +237,8 @@ class Worker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        # r334：WorkBuddy 风格双主题。QSettings 持久化用户选择，默认浅色。
-        self._settings = QSettings("Acala", "BuDongTuoMin")
-        self._theme = self._settings.value("theme", "light")
-        if self._theme not in _THEMES:
-            self._theme = "light"
-        self._apply_theme(self._theme)
+        # r329：现代化浅色主题——全局 QSS 只调颜色/圆角/字体，不动尺寸度量。
+        self.setStyleSheet(_APP_QSS)
         self.setWindowTitle(f"不动脱敏  v{_PKG_VERSION}")
         # r90：1040x720 在 1080p 屏上纵向只剩约 1/3 给配置区，
         # 改为 1180x800（1366x768 笔记本仍可用，滚动兜底）。
@@ -304,40 +268,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._build_review_tab(), "复核（r102）")
         # r107：关于页（作者 / 版权 / README / 更新记录），放最后。
         tabs.addTab(self._build_about_tab(), "关于")
-        # r334：右上角主题切换按钮（浅色/深色），用角控件不占标签栏宽度。
-        self._btn_theme = QPushButton(self._theme_label())
-        self._btn_theme.setToolTip("切换浅色 / 深色主题（重启后保留）")
-        self._btn_theme.clicked.connect(self._toggle_theme)
-        tabs.setCornerWidget(self._btn_theme, Qt.TopRightCorner)
         self.setCentralWidget(tabs)
-
-    # ------------------------------------------------------------ 主题切换
-
-    def _theme_label(self) -> str:
-        """当前主题对应的切换按钮文字（点击切到另一套）。"""
-        return "☾ 深色" if self._theme == "light" else "☀ 浅色"
-
-    def _apply_theme(self, theme: str) -> None:
-        """应用主题：全局 QSS + 拖放区样式，并刷新按钮文字。"""
-        self._theme = theme
-        self.setStyleSheet(app_qss(theme))
-        idle, hot = drop_styles(theme)
-        global _STYLE_IDLE, _STYLE_HOT
-        _STYLE_IDLE, _STYLE_HOT = idle, hot
-        # 已存在的拖放区立即换肤（切换发生在运行期，控件已构造）
-        lw = getattr(self, "list_widget", None)
-        if lw is not None:
-            lw.setStyleSheet(_STYLE_IDLE)
-        btn = getattr(self, "_btn_theme", None)
-        if btn is not None:
-            btn.setText(self._theme_label())
-
-    def _toggle_theme(self) -> None:
-        """切换浅/深主题并持久化到 QSettings。"""
-        new = "dark" if self._theme == "light" else "light"
-        self._settings.setValue("theme", new)
-        self._settings.sync()
-        self._apply_theme(new)
 
     # ------------------------------------------------------------ 脱敏页
 
