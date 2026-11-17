@@ -1146,6 +1146,16 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         # 显式固定盐；默认不设 → 每次任务新盐（防映射反推）。子进程继承父环境。
         cfg.session_salt = os.environ.get("ACALA_SESSION_SALT") or _secrets.token_hex(16)
 
+    # r335：映射表含「原文→假名」全量对应，是可重识别的核心敏感资产。
+    # 用户拍板：落盘必须设密码，空则拒绝——杜绝无密码明文 .map 与报告原文节选。
+    # 默认 write_mapping=False 不受影响；复核台强制 True，同样须提供密码。
+    if ((bool(getattr(cfg, "write_mapping", False)) or bool(mapping_path)
+         or bool(mapping_override))
+            and not getattr(cfg, "password", "")):
+        raise ValueError(
+            "生成映射表必须设置密码：映射表含原文与假名的对应关系，"
+            "无密码将以明文落盘。请填写映射表密码，或关闭「生成映射表」。")
+
     def _log(msg: str) -> None:
         if log:
             # 每条脱敏进度/日志都带「自批处理开始的耗时」，便于逐条追溯时间线
