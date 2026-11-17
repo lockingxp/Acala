@@ -19,7 +19,7 @@ import time
 import traceback
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer
+from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QSettings, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -63,64 +63,99 @@ from . import __version__ as _PKG_VERSION
 # ---------------------------------------------------------------- 拖放列表
 
 
-# r329：现代化主题（浅色）。此前只有拖放列表有样式，其余为 Qt 默认灰白，
-# 观感停留在 Win95。全局 QSS 只改「颜色 / 圆角 / 控件态 / 字体」，不改
-# 尺寸类属性（padding / margin / min-height / min-width），以免撑破 r138 的零滚动布局。
+# r329 现代化主题（r334 重构为 WorkBuddy 风格双主题：浅色 / 深色可切换）。
+# 参照 WorkBuddy 外观：浅色=干净白底 + 蓝灰点缀；深色=深灰蓝底 + 亮蓝点缀，
+# 不做黑绿/米黄等主观配色。两套主题由同一模板填色板生成，确保控件覆盖一致。
+# 全局 QSS 只改「颜色 / 圆角 / 控件态 / 字体」，不改尺寸类属性
+#（padding / margin / min-height / min-width），以免撑破 r138 的零滚动布局。
+# r334：显式覆盖 QScrollArea 内容 widget 背景，杜绝深色轮次残留的白块。
 # 拖放列表的专属态仍在 DropListWidget 自身 setStyleSheet，此处定义基础态。
-_APP_QSS = """
-QWidget{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px;color:#1f2937;}
-QMainWindow,QDialog{background:#f4f6fa;}
-QTabWidget::pane{border:1px solid #dfe4ec;border-radius:8px;background:#ffffff;}
-QTabBar::tab{padding:8px 18px;color:#5b6b7f;background:transparent;border:1px solid transparent;
-  border-bottom:2px solid transparent;margin:0 2px;}
-QTabBar::tab:selected{color:#2563eb;border-bottom:2px solid #2563eb;font-weight:600;}
-QTabBar::tab:hover:!selected{color:#1f2937;background:#eef2f8;}
-QGroupBox{border:1px solid #dfe4ec;border-radius:8px;background:#ffffff;margin-top:10px;
-  font-weight:600;color:#374151;}
-QGroupBox::title{subcontrol-origin:margin;subcontrol-position:top left;left:12px;padding:0 4px;
-  color:#2563eb;}
-QPushButton{background:#ffffff;color:#1f2937;border:1px solid #cbd5e1;border-radius:6px;
-  padding:5px 14px;}
-QPushButton:hover{background:#eef2f8;border-color:#93b4f5;}
-QPushButton:pressed{background:#e0eaff;}
-QPushButton:disabled{color:#9aa5b1;background:#f4f6fa;border-color:#e5e9f0;}
-QLineEdit,QPlainTextEdit,QTextEdit,QSpinBox,QDoubleSpinBox{background:#ffffff;
-  border:1px solid #cbd5e1;border-radius:6px;padding:3px 7px;selection-background-color:#dbeafe;}
-QLineEdit:focus,QPlainTextEdit:focus,QTextEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus{
-  border-color:#2563eb;}
-QComboBox{background:#ffffff;border:1px solid #cbd5e1;border-radius:6px;padding:3px 8px;}
-QComboBox:hover{border-color:#93b4f5;}
-QComboBox QAbstractItemView{background:#ffffff;border:1px solid #cbd5e1;
-  selection-background-color:#dbeafe;}
-QCheckBox::indicator,QRadioButton::indicator{width:15px;height:15px;border-radius:4px;
-  border:1px solid #cbd5e1;background:#ffffff;}
-QCheckBox::indicator:checked,QRadioButton::indicator:checked{background:#2563eb;border-color:#2563eb;}
-QCheckBox::indicator:hover,QRadioButton::indicator:hover{border-color:#93b4f5;}
-QProgressBar{border:0;border-radius:6px;background:#e5e9f0;height:8px;text-align:center;}
-QProgressBar::chunk{border-radius:6px;background:#2563eb;}
-QScrollBar:vertical{width:10px;background:transparent;}
-QScrollBar::handle:vertical{background:#cbd5e1;border-radius:5px;}
-QScrollBar::handle:vertical:hover{background:#9aa5b1;}
-QScrollBar:horizontal{height:10px;background:transparent;}
-QScrollBar::handle:horizontal{background:#cbd5e1;border-radius:5px;}
-QToolTip{background:#1f2937;color:#ffffff;border:0;border-radius:4px;padding:4px 8px;}
-QSplitter::handle{background:#e5e9f0;}
-QListWidget{background:#ffffff;border:1px solid #dfe4ec;border-radius:6px;}
-QListWidget::item{padding:3px 6px;}
-QListWidget::item:selected{background:#dbeafe;color:#1f2937;}
-details,summary{color:#5b6b7f;}
+
+# 主题色板：键为 QSS 模板占位符，值为各主题的实际颜色。
+_THEMES: Dict[str, Dict[str, str]] = {
+    "light": {
+        "window": "#ffffff", "base": "#f7f8fa", "panel": "#ffffff",
+        "text": "#1f2329", "text2": "#646a73", "border": "#dee0e3",
+        "border2": "#c9cdd4", "accent": "#3370ff", "accent_hover": "#245bdb",
+        "accent_soft": "#e8efff", "field": "#ffffff", "hover": "#f2f3f5",
+        "disabled": "#a8abb2", "tooltip": "#1f2329", "on_accent": "#ffffff",
+        "idle_bg": "#fafbfc", "idle_border": "#c9cdd4",
+        "hot_bg": "#e8efff", "hot_border": "#3370ff",
+    },
+    "dark": {
+        "window": "#1e1f22", "base": "#25262a", "panel": "#2b2d31",
+        "text": "#d8dce3", "text2": "#8f959e", "border": "#3a3d44",
+        "border2": "#4a4e57", "accent": "#4080ff", "accent_hover": "#5b93ff",
+        "accent_soft": "#24324d", "field": "#202125", "hover": "#33363c",
+        "disabled": "#6b7079", "tooltip": "#0f1012", "on_accent": "#ffffff",
+        "idle_bg": "#232529", "idle_border": "#4a4e57",
+        "hot_bg": "#24324d", "hot_border": "#4080ff",
+    },
+}
+
+_QSS_TEMPLATE = """
+QWidget{{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px;color:{text};}}
+QMainWindow,QDialog{{background:{base};}}
+QScrollArea{{background:{base};border:0;}}
+QScrollArea > QWidget > QWidget{{background:{base};}}
+QTabWidget::pane{{border:1px solid {border};border-radius:8px;background:{panel};}}
+QTabBar::tab{{padding:8px 18px;color:{text2};background:transparent;border:1px solid transparent;
+  border-bottom:2px solid transparent;margin:0 2px;}}
+QTabBar::tab:selected{{color:{accent};border-bottom:2px solid {accent};font-weight:600;}}
+QTabBar::tab:hover:!selected{{color:{text};background:{hover};}}
+QGroupBox{{border:1px solid {border};border-radius:8px;background:{panel};margin-top:10px;
+  font-weight:600;color:{text};}}
+QGroupBox::title{{subcontrol-origin:margin;subcontrol-position:top left;left:12px;padding:0 4px;
+  color:{accent};}}
+QPushButton{{background:{panel};color:{text};border:1px solid {border2};border-radius:6px;
+  padding:5px 14px;}}
+QPushButton:hover{{background:{hover};border-color:{accent};}}
+QPushButton:pressed{{background:{accent_soft};}}
+QPushButton:disabled{{color:{disabled};background:{base};border-color:{border};}}
+QLineEdit,QPlainTextEdit,QTextEdit,QSpinBox,QDoubleSpinBox{{background:{field};
+  border:1px solid {border2};border-radius:6px;padding:3px 7px;selection-background-color:{accent_soft};}}
+QLineEdit:focus,QPlainTextEdit:focus,QTextEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus{{
+  border-color:{accent};}}
+QComboBox{{background:{field};border:1px solid {border2};border-radius:6px;padding:3px 8px;}}
+QComboBox:hover{{border-color:{accent};}}
+QComboBox QAbstractItemView{{background:{panel};border:1px solid {border2};
+  selection-background-color:{accent_soft};}}
+QCheckBox::indicator,QRadioButton::indicator{{width:15px;height:15px;border-radius:4px;
+  border:1px solid {border2};background:{field};}}
+QCheckBox::indicator:checked,QRadioButton::indicator:checked{{background:{accent};border-color:{accent};}}
+QCheckBox::indicator:hover,QRadioButton::indicator:hover{{border-color:{accent};}}
+QProgressBar{{border:0;border-radius:6px;background:{border};height:8px;text-align:center;}}
+QProgressBar::chunk{{border-radius:6px;background:{accent};}}
+QScrollBar:vertical{{width:10px;background:transparent;}}
+QScrollBar::handle:vertical{{background:{border2};border-radius:5px;}}
+QScrollBar::handle:vertical:hover{{background:{accent};}}
+QScrollBar:horizontal{{height:10px;background:transparent;}}
+QScrollBar::handle:horizontal{{background:{border2};border-radius:5px;}}
+QToolTip{{background:{tooltip};color:{text};border:0;border-radius:4px;padding:4px 8px;}}
+QSplitter::handle{{background:{border};}}
+QListWidget{{background:{field};border:1px solid {border};border-radius:6px;}}
+QListWidget::item{{padding:3px 6px;}}
+QListWidget::item:selected{{background:{accent_soft};color:{text};}}
+details,summary{{color:{text2};}}
 """
 
-_STYLE_IDLE = (
-    "DropListWidget{border:2px dashed #9aa5b1;border-radius:8px;"
-    "background:#f7f9fb;}"
-    "DropListWidget::item{padding:3px 6px;}"
-)
-_STYLE_HOT = (
-    "DropListWidget{border:2px solid #2f7de1;border-radius:8px;"
-    "background:#eaf3ff;}"
-    "DropListWidget::item{padding:3px 6px;}"
-)
+def app_qss(theme: str) -> str:
+    """按主题名返回全局 QSS（Args: theme=light/dark；Returns: 样式串）。"""
+    palette = _THEMES.get(theme, _THEMES["light"])
+    return _QSS_TEMPLATE.format(**palette)
+
+def drop_styles(theme: str) -> Tuple[str, str]:
+    """按主题返回拖放区 (常态, 高亮态) 样式（Returns: 两个样式串）。"""
+    c = _THEMES.get(theme, _THEMES["light"])
+    idle = ("DropListWidget{border:2px dashed %s;border-radius:8px;background:%s;}"
+            "DropListWidget::item{padding:3px 6px;}" % (c["idle_border"], c["idle_bg"]))
+    hot = ("DropListWidget{border:2px solid %s;border-radius:8px;background:%s;}"
+           "DropListWidget::item{padding:3px 6px;}" % (c["hot_border"], c["hot_bg"]))
+    return idle, hot
+
+# 兼容旧引用：默认浅色（MainWindow 启动时会按持久化设置覆盖）
+_APP_QSS = app_qss("light")
+_STYLE_IDLE, _STYLE_HOT = drop_styles("light")
 
 
 class DropListWidget(QListWidget):
@@ -155,7 +190,7 @@ class DropListWidget(QListWidget):
         super().paintEvent(event)
         if self.count() == 0:
             painter = QPainter(self.viewport())
-            painter.setPen(QColor("#41546b"))
+            painter.setPen(QColor("#8b98ab"))
             font = QFont()
             font.setPointSize(10)
             painter.setFont(font)
@@ -234,8 +269,12 @@ class Worker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        # r329：现代化主题——全局 QSS 只调颜色/圆角/字体，不动尺寸度量。
-        self.setStyleSheet(_APP_QSS)
+        # r334：WorkBuddy 风格双主题。QSettings 持久化用户选择，默认浅色。
+        self._settings = QSettings("Acala", "BuDongTuoMin")
+        self._theme = self._settings.value("theme", "light")
+        if self._theme not in _THEMES:
+            self._theme = "light"
+        self._apply_theme(self._theme)
         self.setWindowTitle(f"不动脱敏  v{_PKG_VERSION}")
         # r90：1040x720 在 1080p 屏上纵向只剩约 1/3 给配置区，
         # 改为 1180x800（1366x768 笔记本仍可用，滚动兜底）。
@@ -265,7 +304,40 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._build_review_tab(), "复核（r102）")
         # r107：关于页（作者 / 版权 / README / 更新记录），放最后。
         tabs.addTab(self._build_about_tab(), "关于")
+        # r334：右上角主题切换按钮（浅色/深色），用角控件不占标签栏宽度。
+        self._btn_theme = QPushButton(self._theme_label())
+        self._btn_theme.setToolTip("切换浅色 / 深色主题（重启后保留）")
+        self._btn_theme.clicked.connect(self._toggle_theme)
+        tabs.setCornerWidget(self._btn_theme, Qt.TopRightCorner)
         self.setCentralWidget(tabs)
+
+    # ------------------------------------------------------------ 主题切换
+
+    def _theme_label(self) -> str:
+        """当前主题对应的切换按钮文字（点击切到另一套）。"""
+        return "☾ 深色" if self._theme == "light" else "☀ 浅色"
+
+    def _apply_theme(self, theme: str) -> None:
+        """应用主题：全局 QSS + 拖放区样式，并刷新按钮文字。"""
+        self._theme = theme
+        self.setStyleSheet(app_qss(theme))
+        idle, hot = drop_styles(theme)
+        global _STYLE_IDLE, _STYLE_HOT
+        _STYLE_IDLE, _STYLE_HOT = idle, hot
+        # 已存在的拖放区立即换肤（切换发生在运行期，控件已构造）
+        lw = getattr(self, "list_widget", None)
+        if lw is not None:
+            lw.setStyleSheet(_STYLE_IDLE)
+        btn = getattr(self, "_btn_theme", None)
+        if btn is not None:
+            btn.setText(self._theme_label())
+
+    def _toggle_theme(self) -> None:
+        """切换浅/深主题并持久化到 QSettings。"""
+        new = "dark" if self._theme == "light" else "light"
+        self._settings.setValue("theme", new)
+        self._settings.sync()
+        self._apply_theme(new)
 
     # ------------------------------------------------------------ 脱敏页
 
@@ -278,7 +350,7 @@ class MainWindow(QMainWindow):
 
         # 一句话提示
         header = QLabel("拖入文件/文件夹即可批量脱敏；完成后可在「还原」页凭映射表还原出原文。")
-        header.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        header.setStyleSheet("color:#8b98ab;font-size:11px;")
         header.setWordWrap(True)
         root.addWidget(header)
 
@@ -322,7 +394,7 @@ class MainWindow(QMainWindow):
             "不生成映射表，因此脱敏稿不可还原——请先确认再粘贴敏感内容。\n"
             "限制：无硬性字数上限（受内存限制）；启用「中文 NER」时超长文本会变慢，单次建议 ≤ 200 KB。")
         clip_hint.setWordWrap(True)
-        clip_hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        clip_hint.setStyleSheet("color:#8b98ab;font-size:11px;")
         cv.addWidget(clip_hint)
         b_clip = QPushButton("打开剪贴板脱敏")
         b_clip.clicked.connect(self._open_clipboard_dialog)
@@ -421,7 +493,7 @@ class MainWindow(QMainWindow):
         sv = QVBoxLayout(self.summary_box)
         self.summary = QLabel("尚未处理。完成后这里显示本次脱敏的汇总与映射表位置。")
         self.summary.setWordWrap(True)
-        self.summary.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        self.summary.setStyleSheet("color:#8b98ab;font-size:11px;")
         sv.addWidget(self.summary)
         self.summary_box.setFixedHeight(82)
         root.addWidget(self.summary_box)
@@ -677,7 +749,7 @@ class MainWindow(QMainWindow):
         # r90：模式与 DPI 同一行横排（原先上下两行 → 多占一行高度）
         row_pdf = QHBoxLayout()
         lb_pdf = QLabel("PDF 方式：")
-        lb_pdf.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        lb_pdf.setStyleSheet("color:#8b98ab;font-size:11px;")
         row_pdf.addWidget(lb_pdf)
         row_pdf.addWidget(self.cb_pdf_mode, 1)
         row_pdf.addWidget(QLabel("DPI："))
@@ -759,7 +831,7 @@ class MainWindow(QMainWindow):
         # 长文本会把表单撑高并挤压右侧控件宽度）。
         self.lb_ner_hint = QLabel("")
         self.lb_ner_hint.setWordWrap(True)
-        self.lb_ner_hint.setStyleSheet("color:#555;font-size:11px;")
+        self.lb_ner_hint.setStyleSheet("color:#8b98ab;font-size:11px;")
         self.lb_ner_hint.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         hint_box = QVBoxLayout()
         hint_box.setContentsMargins(0, 4, 0, 0)
@@ -844,7 +916,7 @@ class MainWindow(QMainWindow):
         b_fold.clicked.connect(self._toggle_types_body)
         self._btn_types_fold = b_fold
         self.lb_types_count = QLabel("")
-        self.lb_types_count.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        self.lb_types_count.setStyleSheet("color:#8b98ab;font-size:11px;")
         fold_row.addWidget(self.lb_types_count)
         fold_row.addStretch(1)
         fold_row.addWidget(b_fold)
@@ -897,7 +969,7 @@ class MainWindow(QMainWindow):
                      "凭「脱敏稿 + 映射表 + 密码」还原出原文（仅假名替换模式可还原）；"
                      "还原产物仅限内部核对，切勿直接外发。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        tip.setStyleSheet("color:#8b98ab;font-size:11px;")
         v.addWidget(tip)
 
         g = QGroupBox("还原设置")
@@ -948,7 +1020,7 @@ class MainWindow(QMainWindow):
                      "① 原文敏感串有没有残留在 `*_脱敏` 输出里；\n"
                      "② 假名之外的原文有没有被漏脱（引擎重扫描，已知假名会先-token化-，不误报）。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        tip.setStyleSheet("color:#8b98ab;font-size:11px;")
         v.addWidget(tip)
 
         # r152 修复（真实功能 bug，r77 遗留）：g / f 原为局部父容器，构造
@@ -1150,7 +1222,7 @@ class MainWindow(QMainWindow):
             "r131：可多选行批量设同一代号、撤销/重做决策；复核进度默认关，"
             "勾选后保存的文件只记决策（不含任何原文或默认假名），补录项需重新录入。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        tip.setStyleSheet("color:#8b98ab;font-size:11px;")
         v.addWidget(tip)
 
         g = QGroupBox("复核设置")
@@ -1875,7 +1947,7 @@ class MainWindow(QMainWindow):
             "去分隔符后不足 2 字符的词自动忽略。识别器漏掉的命中会被强制\n"
             "遮罩，且优先于白名单豁免；与已识别区间重叠的出现按已替换处理。" % path)
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
         v.addWidget(hint)
         te = QPlainTextEdit()
         te.setMinimumWidth(420)
@@ -1928,7 +2000,7 @@ class MainWindow(QMainWindow):
             "这些词整体不脱敏（如需要保留的机关全称）；空白按子串匹配。\n"
             "注意：强制脱敏词库的命中优先于白名单——必脱的词填黑名单。" % path)
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
         v.addWidget(hint)
         te = QPlainTextEdit()
         te.setMinimumWidth(420)
@@ -1978,7 +2050,7 @@ class MainWindow(QMainWindow):
             "前三项直接关系漏脱与安全，建议按需开启；阈值调整只影响报告的"
             "复核分桶，不改变脱敏结果。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
         v.addWidget(hint)
 
         f = QFormLayout()
@@ -2096,7 +2168,7 @@ class MainWindow(QMainWindow):
             "· 限制：无硬性字数上限（受内存限制）；启用「中文 NER」时超长文本会变慢，单次建议 ≤ 200 KB。\n"
             "· 富格式来源以剪贴板原始内容为准；如需手改文字，请先清空后粘贴为纯文本。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
         v.addWidget(hint)
 
         src_lbl = QLabel("来源：纯文本")
@@ -2122,7 +2194,7 @@ class MainWindow(QMainWindow):
         v.addWidget(te_out, 1)
 
         status = QLabel("")
-        status.setStyleSheet("color:#2e7d32;font-size:11px;")
+        status.setStyleSheet("color:#5fd49a;font-size:11px;")
         v.addWidget(status)
 
         # 当前剪贴板富格式来源（读取时设置；None 表示走纯文本）
@@ -2184,7 +2256,7 @@ class MainWindow(QMainWindow):
                     raw = te_in.toPlainText()
                     if not raw.strip():
                         status.setText("输入为空，无需脱敏。")
-                        status.setStyleSheet("color:#b26a00;font-size:11px;")
+                        status.setStyleSheet("color:#f0b45b;font-size:11px;")
                         return
                     result, count = self._redact_clipboard_text(raw, engine, mapping)
                     QApplication.clipboard().setText(result)
@@ -2192,14 +2264,14 @@ class MainWindow(QMainWindow):
                     kind = "纯文本"
             except (RuntimeError, ValueError, MemoryError) as exc:
                 status.setText(f"脱敏失败：{exc}")
-                status.setStyleSheet("color:#c62828;font-size:11px;")
+                status.setStyleSheet("color:#ff7b7b;font-size:11px;")
                 self._log(f"剪贴板脱敏失败：{exc!r}")
                 return
             size_kb = len(result.encode("utf-8", "ignore")) / 1024.0
             status.setText(
                 f"已脱敏并复制到剪贴板（{kind}）：替换 {count} 处，结果约 {size_kb:.1f} KB。"
                 f"注意：本次未生成映射表，脱敏稿不可还原。")
-            status.setStyleSheet("color:#2e7d32;font-size:11px;")
+            status.setStyleSheet("color:#5fd49a;font-size:11px;")
 
         b_read.clicked.connect(read_clipboard)
         b_redact.clicked.connect(do_redact)
