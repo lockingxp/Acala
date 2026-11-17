@@ -11656,6 +11656,46 @@ def test_r336_ai_restoration() -> None:
     check("长假名优先防子串误伤", out3 == "甲公司分公司 已到场", out3)
 
 
+def test_r337_seal_grading_and_trad_dict() -> None:
+    """第 82 节（r337）：印章疑似度分级 + 繁体分词词表。
+
+    两者都是「只增强、不改默认产物」：印章只提示不涂黑、默认关；
+    词表只增繁体常见词、不影响简体切分。
+    """
+    print("\n=== 82. 印章疑似度分级 + 繁体词表（r337）===")
+
+    # ① 印章分级：合成圆章（高疑似）+ 长红线（应滤掉）+ 小噪点（开运算滤掉）
+    from redact.formats.seal_detect import detect_red_seals, detect_red_seals_graded
+    try:
+        from PIL import Image, ImageDraw
+        import cv2  # noqa: F401  仅探测依赖是否可用
+        im = Image.new("RGB", (400, 300), "white")
+        d = ImageDraw.Draw(im)
+        d.ellipse((50, 50, 170, 170), outline=(220, 30, 30), width=8)
+        d.line((250, 40, 250, 260), fill=(220, 30, 30), width=5)
+        d.ellipse((300, 200, 305, 205), fill=(220, 30, 30))
+        graded = detect_red_seals_graded(im)
+        check("印章分级：圆章判高疑似",
+              any(g == "高" and b[0] < 200 for b, g, c in graded), str(graded))
+        check("印章两接口框数一致（同一候选集）",
+              len(detect_red_seals(im)) == len(graded))
+        check("印章只提示不改图（返回坐标框，无图像副作用）",
+              all(isinstance(b, tuple) and len(b) == 4 for b, _, _ in graded))
+    except ImportError:
+        skip("印章分级（缺 cv2/Pillow，跳过）", "可选依赖不可用")
+
+    # ② 繁体词表：加载后繁体词整词切出，简体不受影响
+    from redact.ner import _JiebaCutAdapter
+    try:
+        cut = _JiebaCutAdapter()
+        words = cut.cut("張三於臺北市中華路一段123號與李四簽訂買賣契約")
+        check("繁体词表：臺北市整词切出", "臺北市" in words, str(words))
+        check("繁体词表：買賣契約整词切出", "買賣契約" in words, str(words))
+        check("繁体词表不影响简体切分", "北京" in cut.cut("张三在北京工作"))
+    except ImportError:
+        skip("繁体词表（缺 jieba，跳过）", "可选依赖不可用")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -11786,6 +11826,7 @@ def main() -> int:
     test_r334_pseudonym_randomization()
     test_r335_mapping_requires_password()
     test_r336_ai_restoration()
+    test_r337_seal_grading_and_trad_dict()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

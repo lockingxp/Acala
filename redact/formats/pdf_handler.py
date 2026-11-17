@@ -577,10 +577,13 @@ def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None,
     note = ""
     if getattr(cfg, "detect_seals", False):
         try:
-            from .seal_detect import detect_red_seals
+            from .seal_detect import detect_red_seals_graded
 
-            n = len(detect_red_seals(img))
-            note = f"疑似印章区域：{n} 处（仅计数提示，未做印章遮挡）"
+            graded = detect_red_seals_graded(img)
+            high = sum(1 for _, g, _ in graded if g == "高")
+            mid = sum(1 for _, g, _ in graded if g == "中")
+            note = (f"疑似印章区域：{len(graded)} 处（高疑似 {high} / 中疑似 {mid}；"
+                    "仅计数提示，未做印章遮挡，请人工核对）")
         except Exception as exc:  # 可选增强失败不阻断脱敏，显式写进备注
             note = f"印章检测跳过：{type(exc).__name__}: {exc}"
 
