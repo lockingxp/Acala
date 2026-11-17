@@ -4,10 +4,10 @@ AI 辅助复核建议（r149 路线 C）。
 设计口径（与 r93 / 复核台信封一致）：
   * 纯增量、默认关。仅在用户显式勾选「AI 辅助建议」并点击「生成 AI 建议」时，
     对每条 ReviewPair 生成一条**纯文本建议**；AI 绝不自动套用任何决策。
-  * 完全离线：仅用本地规则 + 可选 thulac 分词（已捆绑）；绝不联网、绝不调用云端 LLM。
-  * 不引入任何新依赖；thulac 懒加载，缺失时自动降级为纯规则模式并提示。
+  * 完全离线：仅用本地规则 + 可选 jieba 分词（MIT，已内置）；绝不联网、绝不调用云端 LLM。
+  * 不引入在线依赖；jieba 懒加载，缺失时自动降级为纯规则模式并提示。
   * 建议只做「标记 / 提示 / 推荐决策」，最终决策权在人（复核台 combo）。
-  * 任何异常（含 thulac 加载失败）都 fail-soft：返回 None 或降级建议，
+  * 任何异常（含 jieba 加载失败）都 fail-soft：返回 None 或降级建议，
     绝不把非预期异常抛到主链路。
 
 与 B 路线（无密钥 AI 反推）的边界：本模块**只读** ReviewPair 的
@@ -62,29 +62,31 @@ class ReviewSuggestion:
         return f"[{tag}] {self.title}{rec}\n{self.detail}"
 
 
-# 极小本地词表（机构 / 地名片段），仅用于 thulac 路径的二次提示。
+# 极小本地词表（机构 / 地名片段），仅用于分词路径的二次提示。
 _PLACE_ORG_HINTS = (
     "省", "市", "县", "区", "镇", "乡", "村", "路", "街", "号", "公司", "集团",
     "法院", "检察院", "公安", "局", "所", "院", "银行", "支行", "街道", "社区",
 )
 
-# thulac 懒加载缓存（全局只初始化一次）。
-_thulac_seg = None
-_thulac_loaded = False
+# jieba 分词懒加载缓存（全局只初始化一次）。r332 起取代 thulac。
+_seg_words = None
 
 
 def _get_segmenter():
-    """懒加载 thulac；仅第一次调用时初始化，失败返回 None（降级纯规则）。"""
-    global _thulac_seg, _thulac_loaded
-    if _thulac_loaded:
-        return _thulac_seg
-    _thulac_loaded = True
+    """懒加载 jieba；仅第一次调用时初始化，失败返回 None（降级纯规则）。"""
+    global _seg_words
+    if _seg_words is not None:
+        return _seg_words
     try:
-        import thulac  # 本地已捆绑，离线可用
-        _thulac_seg = thulac.thulac(seg_only=True)
+        import jieba
+        try:
+            jieba.setLogLevel(60)
+        except Exception:
+            pass
+        _seg_words = jieba
     except Exception:
-        _thulac_seg = None
-    return _thulac_seg
+        _seg_words = None
+    return _seg_words
 
 
 def _segment(text: str) -> List[str]:
@@ -92,19 +94,21 @@ def _segment(text: str) -> List[str]:
     if seg is None:
         return []
     try:
-        return [w for w, _ in seg.cut(text)]
+        # jieba.cut 返回词字符串；thulac 旧版返回的 (词,词性) 元组已随 r332 移除。
+        return [w for w in seg.cut(text) if isinstance(w, str) and w]
     except Exception:
         return []
 
 
 def suggest(pair: ReviewPair, *, enabled: bool = False,
-            use_thulac: bool = False) -> Optional[ReviewSuggestion]:
+            use_segment: bool = False, use_thulac: bool = False) -> Optional[ReviewSuggestion]:
     """对单条 ReviewPair 生成 AI 辅助建议；默认关，未启用抛 ReviewAiDisabled。
 
     Args:
         pair: 复核条目（只读，绝不修改）。
         enabled: 是否启用（对应 GUI 勾选框）；False 直接拒绝。
-        use_thulac: 是否启用 thulac 分词二次提示（默认关，纯规则已覆盖多数场景）。
+        use_segment: 是否启用 jieba 分词二次提示（默认关，纯规则已覆盖多数场景）。
+        use_thulac: 旧参数名兼容别名（r332 起等同 use_segment）。
 
     Returns:
         建议对象，或 None（无特别提示）。绝不抛非预期异常到主链路。
@@ -150,8 +154,8 @@ def suggest(pair: ReviewPair, *, enabled: bool = False,
                 "归一化后 %d 字，疑似多实体粘连，建议人工拆分复核。" % len(orig),
                 recommended=None)
 
-    # 4) thulac 二次提示：人名中出现地名 / 机构片段。
-    if use_thulac and t in NAME_ENTITY_TYPES:
+    # 4) jieba 分词二次提示：人名中出现地名 / 机构片段。
+    if (use_segment or use_thulac) and t in NAME_ENTITY_TYPES:
         toks = _segment(orig)
         if toks:
             hits = [w for w in toks if any(h in w for h in _PLACE_ORG_HINTS)]
@@ -166,7 +170,7 @@ def suggest(pair: ReviewPair, *, enabled: bool = False,
     return None
 
 
-def suggest_all(pairs: List[ReviewPair], *, use_thulac: bool = False
+def suggest_all(pairs: List[ReviewPair], *, use_segment: bool = False, use_thulac: bool = False
                 ) -> Dict[int, ReviewSuggestion]:
     """批量生成建议（enabled 恒为 True），返回 {行号: 建议}。
 
@@ -175,7 +179,7 @@ def suggest_all(pairs: List[ReviewPair], *, use_thulac: bool = False
     out: Dict[int, ReviewSuggestion] = {}
     for i, p in enumerate(pairs):
         try:
-            s = suggest(p, enabled=True, use_thulac=use_thulac)
+            s = suggest(p, enabled=True, use_segment=use_segment, use_thulac=use_thulac)
         except Exception:
             continue
         if s is not None:

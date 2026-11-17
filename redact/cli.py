@@ -98,13 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--skip-ofd", action="store_true",
                    help="跳过 OFD 文件（版式文档/电子公文；默认处理）")
     r.add_argument("--ner", default="auto",
-                   help="中文 NER 档位（括号内为 r88 三案卷实测值）："
-                        "auto（自适应：按本机可用提交额度与 CPU 档次自动选，默认）/ "
-                        "dict（仅内置词典，实测最快，约 200MB）/ "
-                        "fast（固定词典+thulac，约 950MB，与仅词典逐实体等效）/ "
-                        "full（最高召回 +ONNX，实验档：慢 4.6 倍、人名零增益）/ "
-                        "onnx / thulac / off（仅规则层，零模型依赖但更慢），"
-                        "或组合写法如 dict+onnx+thulac（缺失后端自动跳过）")
+                   help="中文 NER 档位（r332 起只有两级后端）："
+                        "auto（自适应：按本机可用提交额度与 CPU 档次在两级间选择，默认）/ "
+                        "dict（仅内置词典，零依赖、常驻最小）/ "
+                        "jieba（词典+jieba 分词，MIT 纯本地，识别更稳）/ "
+                        "off（关闭 NER，只跑规则层）。"
+                        "旧值 fast/full/onnx/thulac 自动映射到 jieba，不报错")
     r.add_argument("--use-com", action="store_true",
                    help="doc 走本机已装的 WPS/Word 转换（更干净，但较慢）")
     r.add_argument("--pdf-mode", default="clean", choices=["clean", "raster", "overlay"],

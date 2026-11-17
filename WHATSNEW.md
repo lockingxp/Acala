@@ -5,6 +5,13 @@
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
 
+## v1.0.140-20261117（r332 · 2026-11-17 07:50:00）
+
+- **彻底移除 ONNX 与 THULAC 两个 NER 后端**：删除 OnnxBertNER/ThulacNER 类、模型路径函数、相关打包 hiddenimports 与 5 个模型目录（约 2.4GB，已送回收站可恢复）。JiebaNER 改为独立类（不再继承 ThulacNER）；复核台 AI 建议的 thulac 分词也换为 jieba。onnxruntime 保留——OCR 依赖它。
+- **模式选择重构为四档**：`auto` / `dict` / `jieba` / `off`。桌面 GUI、网页端、CLI 下拉与文案全部同步；旧值 `fast/full/onnx/thulac` 及组合写法由 get_ner 自动映射到 jieba 并记录降级日志，老配置不报错。
+- **描述文字全面修正**：README、MODEL_NOTICES（只留 jieba/OCR/YuNet/依赖）、capability 档位表（NEED_JIEBA_MIB=512，移除 onnx_feasible）、GUI 档位说明、CLI help。删除 3 个过时的模型路径/重构等价性测试，更新分档测试阈值。
+- **验证**：默认链路 digest 31122b27 逐字节不变；聚焦回归 111 条零失败；压测峰值 235MB、水位 +1.1%、无死锁、全门禁通过。能力档位表按新阈值工作（900MB 额度即可启用 jieba）。
+
 ## v1.0.139-20261117（r331 · 2026-11-17 00:15:00）
 
 - **中文 NER 默认后端从 THULAC 换为 jieba（MIT，可商用）**：消除 r329 审计发现的 THULAC 商用授权风险（官方「研究免费、商用需洽谈、禁止扩散第三方」）。r330 实测真实案卷识别逐项等价、分词快 7 倍、体积 41MB 对 500MB；jieba 已内置本机环境，零新增模型下载。`auto`/`fast` 默认走 jieba，`--ner thulac` 仍显式可用（自担许可）。
