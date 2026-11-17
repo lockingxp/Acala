@@ -783,6 +783,1266 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.lb_ner_hint.setText("（能力探测失败：%s）" % str(exc)[:60])
 
+
+    def _build_types_box(self) -> QGroupBox:
+        """实体类型开关：默认启用项勾选，可选项（日期/金额/权属证书/坐标）不勾。
+
+        复选框按 ENTITY_LABELS 声明顺序排列（默认项在前、可选项在后），
+        tooltip 显示类型英文键（配合 CLI --entities 使用）。
+        """
+        from .config import DEFAULT_ENABLED
+
+        g = QGroupBox("实体类型（不勾选即不脱敏该类信息）")
+        self.ck_types = {}
+        # r90：**只设一次布局**。此前先 setLayout(grid) 后又 QVBoxLayout(g)，
+        # Qt 只保留最后一次 → 网格被丢弃、只剩按钮行（截图证实）。
+        outer = QVBoxLayout()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        # r138：4 行复选框各让 1px，给展开态多留约 3px 纵向余量。
+        grid.setVerticalSpacing(1)
+        # r90：6 列（整行宽度下 22 项 = 4 行；半栏 3 列需 8 行会被裁）
+        # r107：CUSTOM（强制脱敏词）不进类型开关——它由词库驱动而非识别器，
+        # 勾选/取消都不影响词库命中，放这里会误导用户。
+        cols = 6
+        for i, (type_key, label) in enumerate(ENTITY_LABELS.items()):
+            if type_key == "CUSTOM":
+                continue
+            ck = QCheckBox(label)
+            ck.setChecked(type_key in DEFAULT_ENABLED)
+            ck.setToolTip(type_key)
+            self.ck_types[type_key] = ck
+            grid.addWidget(ck, i // cols, i % cols)
+        outer.addLayout(grid)
+        # 底部一行：全选 / 全不选 / 仅默认（22 个复选框逐个点很费事）
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 4, 0, 0)
+        b_all = QPushButton("全选")
+        b_none = QPushButton("全不选")
+        b_def = QPushButton("仅默认启用")
+        b_all.clicked.connect(lambda: self._set_all_types(True))
+        b_none.clicked.connect(lambda: self._set_all_types(False))
+        b_def.clicked.connect(self._set_default_types)
+        for b in (b_all, b_none, b_def):
+            row.addWidget(b)
+        row.addStretch(1)
+        outer.addLayout(row)
+
+        # r90：默认**折叠**——22 项复选框占 146px，是配置区高度的主要来源，
+        # 而 95% 的用户用默认启用集即可。折叠后标题显示「已启用 N/22」，
+        # 需要调整时才展开。勾选状态在折叠期间完整保留。
+        self.types_body = QWidget()
+        self.types_body.setLayout(outer)
+        self.types_body.setVisible(False)
+        fold_row = QHBoxLayout()
+        fold_row.setContentsMargins(0, 0, 0, 0)
+        b_fold = QPushButton("展开调整 ▸")
+        b_fold.setFlat(True)
+        b_fold.setCursor(Qt.PointingHandCursor)
+        b_fold.clicked.connect(self._toggle_types_body)
+        self._btn_types_fold = b_fold
+        self.lb_types_count = QLabel("")
+        self.lb_types_count.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        fold_row.addWidget(self.lb_types_count)
+        fold_row.addStretch(1)
+        fold_row.addWidget(b_fold)
+
+        root_layout = QVBoxLayout(g)
+        root_layout.setContentsMargins(8, 8, 8, 8)
+        root_layout.setSpacing(1)
+        root_layout.addLayout(fold_row)
+        root_layout.addWidget(self.types_body)
+        # 复选框状态变化时更新计数
+        for ck in self.ck_types.values():
+            ck.stateChanged.connect(self._update_types_count)
+        self._update_types_count()
+        return g
+
+    def _toggle_types_body(self) -> None:
+        """展开/折叠实体类型列表（r90）。"""
+        show = not self.types_body.isVisible()
+        self.types_body.setVisible(show)
+        self._btn_types_fold.setText("收起 ▾" if show else "展开调整 ▸")
+
+    def _update_types_count(self) -> None:
+        """更新「已启用 N/22」摘要（r90）。"""
+        from .config import DEFAULT_ENABLED
+        n = sum(1 for ck in self.ck_types.values() if ck.isChecked())
+        self.lb_types_count.setText("已启用 %d / %d 类（默认 %d 类）"
+                                    % (n, len(self.ck_types), len(DEFAULT_ENABLED)))
+
+    def _set_all_types(self, checked: bool) -> None:
+        """批量勾选/取消全部实体类型（r90）。"""
+        for ck in self.ck_types.values():
+            ck.setChecked(checked)
+
+    def _set_default_types(self) -> None:
+        """恢复为「仅默认启用项勾选」（r90）。"""
+        from .config import DEFAULT_ENABLED
+        for key, ck in self.ck_types.items():
+            ck.setChecked(key in DEFAULT_ENABLED)
+
+    # ------------------------------------------------------------ 还原页
+
+    def _build_restore_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(10)
+
+        tip = QLabel("本工具默认不生成映射表；如需还原，请先在「脱敏」页勾选"
+                     "「生成映射表（可还原）」并重新处理。\n"
+                     "凭「脱敏稿 + 映射表 + 密码」还原出原文（仅假名替换模式可还原）；"
+                     "还原产物仅限内部核对，切勿直接外发。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(tip)
+
+        g = QGroupBox("还原设置")
+        f = QFormLayout(g)
+
+        self.ed_restore_inputs = QLineEdit()
+        self.ed_restore_inputs.setPlaceholderText("待还原的文件或文件夹路径，多个用分号隔开")
+        b_in = QPushButton("浏览…")
+        b_in.clicked.connect(self._pick_restore)
+        row_in = QHBoxLayout()
+        row_in.addWidget(self.ed_restore_inputs, 1)
+        row_in.addWidget(b_in)
+        f.addRow("待还原：", row_in)
+
+        self.ed_restore_map = QLineEdit()
+        b_map = QPushButton("选择…")
+        b_map.clicked.connect(self._pick_map)
+        row_map = QHBoxLayout()
+        row_map.addWidget(self.ed_restore_map, 1)
+        row_map.addWidget(b_map)
+        f.addRow("映射表：", row_map)
+
+        self.ed_restore_pwd = QLineEdit()
+        self.ed_restore_pwd.setEchoMode(QLineEdit.Password)
+        f.addRow("密码：", self.ed_restore_pwd)
+        v.addWidget(g)
+
+        self.btn_restore = QPushButton("开始还原")
+        self.btn_restore.setMinimumWidth(120)
+        self.btn_restore.clicked.connect(self._restore)
+        v.addWidget(self.btn_restore)
+
+        self.restore_log = QTextEdit()
+        self.restore_log.setReadOnly(True)
+        self.restore_log.setFont(QFont("Consolas", 9))
+        v.addWidget(self.restore_log, 1)
+        return w
+
+    # ------------------------------------------------------------ 审计页
+
+    def _build_audit_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(10)
+
+        tip = QLabel("审计上一次（或某次）脱敏批处理的输出目录：\n"
+                     "① 原文敏感串有没有残留在 `*_脱敏` 输出里；\n"
+                     "② 假名之外的原文有没有被漏脱（引擎重扫描，已知假名会先-token化-，不误报）。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(tip)
+
+        # r152 修复（真实功能 bug，r77 遗留）：g / f 原为局部父容器，构造
+        # 函数返回后 Python wrapper 被 GC，shiboken 级联销毁 QFormLayout
+        # 管理的全部 widget —— 实测 ed_audit_inputs / password / whitelist
+        # 的 C++ 对象均 isValid()==False，审计页输入框与「浏览…」按钮在
+        # 真实 GUI 里不可用。提升为实例属性保住引用即可，布局结构不变。
+        self._audit_group = QGroupBox("审计设置")
+        self._audit_form = QFormLayout(self._audit_group)
+        g = self._audit_group
+        f = self._audit_form
+
+        # r152 修复：row_aud 原为局部 QHBoxLayout，函数返回后 Python 引用消失
+        # 被 GC，Qt 级联销毁其管理的 ed_audit_inputs（C++ 对象失效），导致
+        # 「浏览…」与审计输入框在离屏/真实运行中都不可用。把 layout 与按钮
+        # 提升为实例属性保住引用，这是「父 QFormLayout 未正确接管所有权」的
+        # 最小修复，不改布局结构（审计页不属于 r138 的 _cfg_scroll）。
+        self.ed_audit_inputs = QLineEdit()
+        self.ed_audit_inputs.setPlaceholderText("脱敏输出所在的根目录（含 *_脱敏 文件 + 脱敏映射表.map）")
+        self._btn_audit_pick = QPushButton("浏览…")
+        self._btn_audit_pick.clicked.connect(self._pick_audit_dir)
+        self._audit_row = QHBoxLayout()
+        self._audit_row.addWidget(self.ed_audit_inputs, 1)
+        self._audit_row.addWidget(self._btn_audit_pick)
+        f.addRow("输出目录：", self._audit_row)
+
+        self.ed_audit_password = QLineEdit()
+        self.ed_audit_password.setEchoMode(QLineEdit.Password)
+        f.addRow("映射表密码：", self.ed_audit_password)
+
+        self.ed_audit_whitelist = QLineEdit()
+        self.ed_audit_whitelist.setPlaceholderText("例：县人民法院（额外白名单词）")
+        f.addRow("额外白名单：", self.ed_audit_whitelist)
+
+        self.btn_audit = QPushButton("开始审计")
+        self.btn_audit.setMinimumWidth(120)
+        self.btn_audit.clicked.connect(self._audit)
+        v.addWidget(self.btn_audit)
+
+        # r152：离线完整性清单入口。放在「审计」标签页内部（该页不属于
+        # r138 测量的 _cfg_scroll 配置区，也不新增标签页），复用上面的
+        # 输出目录输入框与下面的日志区，仅新增 2 个按钮 + 1 个 GroupBox，
+        # 不触碰零滚动条布局。默认不点击即零行为、零联网、零原文落盘。
+        self._integrity_group = QGroupBox(
+            "离线完整性清单（r151 · 独立工具，不影响脱敏链路）")
+        self._integrity_layout = QVBoxLayout(self._integrity_group)
+        self._integrity_layout.setSpacing(6)
+        self._integrity_tip = QLabel(
+            "对上方「输出目录」生成 SHA256 哈希链清单 / 复算校验产物是否被改动。"
+            "清单与报告可复算、零原文；不是电子签章或可信时间戳。")
+        self._integrity_layout.addWidget(self._integrity_tip)
+        self._integrity_row = QHBoxLayout()
+        self.btn_integrity_create = QPushButton("生成完整性清单")
+        self.btn_integrity_create.clicked.connect(self._integrity_create)
+        self.btn_integrity_verify = QPushButton("校验完整性清单")
+        self.btn_integrity_verify.clicked.connect(self._integrity_verify)
+        self._integrity_row.addWidget(self.btn_integrity_create)
+        self._integrity_row.addWidget(self.btn_integrity_verify)
+        self._integrity_row.addStretch(1)
+        self._integrity_layout.addLayout(self._integrity_row)
+        v.addWidget(self._integrity_group)
+
+        self.audit_log = QTextEdit()
+        self.audit_log.setReadOnly(True)
+        self.audit_log.setFont(QFont("Consolas", 9))
+        v.addWidget(self.audit_log, 1)
+        return w
+
+    def _pick_audit_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择脱敏输出根目录")
+        if d:
+            self.ed_audit_inputs.setText(d)
+
+    def _audit(self) -> None:
+        from .audit import audit_verify
+
+        d = self.ed_audit_inputs.text().strip()
+        if not d or not os.path.isdir(d):
+            QMessageBox.information(self, "提示", "请填写脱敏输出的根目录")
+            return
+        self.btn_audit.setEnabled(False)
+        self.audit_log.clear()
+        self.audit_log.append(f"[audit] 审计目录：{d}")
+
+        def log(msg):
+            self.audit_log.append(msg)
+
+        try:
+            report = audit_verify(
+                d,
+                password=self.ed_audit_password.text(),
+                whitelist_words=[w.strip() for w in self.ed_audit_whitelist.text().split(",")
+                                 if w.strip()],
+                no_run=True,
+                log=log,
+            )
+        except Exception as exc:
+            self.audit_log.append(traceback.format_exc())
+            QMessageBox.critical(self, "审计出错", str(exc))
+            self.btn_audit.setEnabled(True)
+            return
+
+        self.audit_log.append("")
+        self.audit_log.append(report.render())
+        QMessageBox.information(self, "审计完成",
+                                f"通过={report.passed}，真泄漏={report.total_true}，"
+                                f"重扫描遗漏={report.re_scan_hits}")
+        self.btn_audit.setEnabled(True)
+
+    # -------------------------------------------------- 离线完整性清单（r152）
+
+    def _integrity_dir(self) -> str:
+        """取审计页的输出目录并校验；无效时提示并返回空串。"""
+        d = self.ed_audit_inputs.text().strip()
+        if not d or not os.path.isdir(d):
+            QMessageBox.information(self, "提示", "请先在上方填写脱敏输出的根目录")
+            return ""
+        return d
+
+    def _integrity_create(self) -> None:
+        """生成离线完整性清单（显式点击才执行，默认零行为）。"""
+        from . import integrity
+
+        d = self._integrity_dir()
+        if not d:
+            return
+        try:
+            target, manifest = integrity.create_manifest(d)
+        except (OSError, ValueError, TypeError) as exc:
+            self.audit_log.append(f"[integrity] 生成失败：{type(exc).__name__}: {exc}")
+            QMessageBox.critical(self, "生成失败", str(exc))
+            return
+        s = manifest["summary"]  # type: ignore[index]
+        self.audit_log.append("")
+        self.audit_log.append("[integrity] 完整性清单已生成")
+        self.audit_log.append(f"  路径：{target}")
+        self.audit_log.append(f"  纳入文件数：{s['file_count']}")    # type: ignore[index]
+        self.audit_log.append(f"  总字节数：{s['total_bytes']}")     # type: ignore[index]
+        self.audit_log.append(f"  批次聚合哈希：{s['batch_digest']}")  # type: ignore[index]
+        self.audit_log.append("  建议：把批次聚合哈希抄录到与产物分开保管的介质作外部信任锚点。")
+        self.audit_log.append("  边界：" + integrity.DISCLAIMER)
+        QMessageBox.information(
+            self, "生成完成",
+            f"已生成 {integrity.MANIFEST_FILENAME}\n"
+            f"纳入 {s['file_count']} 个文件"  # type: ignore[index]
+        )
+
+    def _integrity_verify(self) -> None:
+        """复算校验完整性清单（显式点击才执行）。"""
+        from . import integrity
+
+        d = self._integrity_dir()
+        if not d:
+            return
+        try:
+            report = integrity.verify_manifest(d)
+        except FileNotFoundError:
+            self.audit_log.append("[integrity] 清单文件不存在，请先点「生成完整性清单」。")
+            QMessageBox.information(self, "提示", "清单文件不存在，请先生成。")
+            return
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.audit_log.append(f"[integrity] 校验失败：{type(exc).__name__}: {exc}")
+            QMessageBox.critical(self, "校验失败", str(exc))
+            return
+        self.audit_log.append("")
+        self.audit_log.append(report.render())
+        QMessageBox.information(
+            self, "校验完成",
+            "一致（产物未被改动）" if report.passed else
+            f"发现差异：改动 {len(report.changed)} / 新增 {len(report.added)}"
+            f" / 缺失 {len(report.missing)}"
+        )
+
+    # ------------------------------------------------------------ 复核页（r102）
+
+    def _build_review_tab(self) -> QWidget:
+        """交互式人工复核工作台（r102）。
+
+        仅当「脱敏」页勾选「生成映射表」并跑出 .map 后可载入条目复核；
+        默认不生成映射表时此处无数据可载，与 r93「默认不可还原」口径一致。
+        复核稿从【源文件】重跑生成，仅被改动的条目使用新值，其余与正常脱敏一致。
+        """
+        # r177：用 QScrollArea 包裹整个内容。复核页控件较多（设置 / 表格 /
+        # 批量 / 进度 / 补录 / 日志 / 进度条），窗口较矮时底部会被截断且无滚动；
+        # 包裹后内容超高可滚动，与「脱敏」页（r90 已用 QScrollArea）保持一致。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
+
+        tip = QLabel(
+            "复核台依赖落盘映射表：仅当「脱敏」页勾选「生成映射表」并跑出 .map 后，"
+            "这里才能载入条目复核。\n"
+            "默认不生成映射表时此处无数据可载（与「默认不可还原」口径一致）。\n"
+            "复核稿从【源文件】重跑生成，仅被改动的条目使用新值，其余与正常脱敏一致；"
+            "含敏感信息的复核记录/产物须本机保管、不得随脱敏稿外发。\n"
+            "r131：可多选行批量设同一代号、撤销/重做决策；复核进度默认关，"
+            "勾选后保存的文件只记决策（不含任何原文或默认假名），补录项需重新录入。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(tip)
+
+        g = QGroupBox("复核设置")
+        f = QFormLayout(g)
+        self.ed_review_map = QLineEdit()
+        self.ed_review_map.setPlaceholderText("选择脱敏输出的 脱敏映射表.map")
+        b_map = QPushButton("选择…")
+        b_map.clicked.connect(self._pick_review_map)
+        row_map = QHBoxLayout()
+        row_map.addWidget(self.ed_review_map, 1)
+        row_map.addWidget(b_map)
+        f.addRow("映射表：", row_map)
+
+        self.ed_review_pwd = QLineEdit()
+        self.ed_review_pwd.setEchoMode(QLineEdit.Password)
+        f.addRow("映射表密码：", self.ed_review_pwd)
+
+        self.ed_review_source = QLineEdit()
+        self.ed_review_source.setPlaceholderText("原始待脱敏源（文件夹或文件），用于重跑生成复核稿")
+        b_src = QPushButton("浏览文件夹…")
+        b_src.clicked.connect(self._pick_review_source_dir)
+        b_src_file = QPushButton("浏览文件…")
+        b_src_file.clicked.connect(self._pick_review_source_file)
+        row_src = QHBoxLayout()
+        row_src.addWidget(self.ed_review_source, 1)
+        row_src.addWidget(b_src)
+        row_src.addWidget(b_src_file)
+        f.addRow("源文件：", row_src)
+        v.addWidget(g)
+
+        hb = QHBoxLayout()
+        self.btn_review_load = QPushButton("载入映射表")
+        self.btn_review_load.clicked.connect(self._review_load)
+        self.btn_review_all_keep = QPushButton("全部设为保留")
+        self.btn_review_all_keep.clicked.connect(self._review_all_keep)
+        self.btn_review_record = QPushButton("导出复核记录")
+        self.btn_review_record.clicked.connect(self._review_export_record)
+        self.btn_review_export = QPushButton("导出复核稿")
+        self.btn_review_export.clicked.connect(self._review_export)
+        hb.addWidget(self.btn_review_load)
+        hb.addWidget(self.btn_review_all_keep)
+        hb.addStretch(1)
+        hb.addWidget(self.btn_review_record)
+        hb.addWidget(self.btn_review_export)
+        v.addLayout(hb)
+
+        # r149 路线 C：AI 辅助复核（本地模型，离线）。默认关、绝不自动套用决策。
+        ga = QGroupBox("AI 辅助复核（路线 C，本地模型，离线）")
+        fa = QFormLayout(ga)
+        row_ai = QHBoxLayout()
+        self.cb_review_ai = QCheckBox("启用 AI 辅助建议")
+        self.cb_review_ai.setToolTip(
+            "勾选后点击「生成 AI 建议」：基于本地规则 + 可选 jieba 分词，\n"
+            "对每条复核项给出提示/建议（如审判人员姓名通常应保留）。\n"
+            "AI 仅标记，绝不自动套用决策；是否采纳由你在表格里点「采纳选中行建议」。")
+        self.cb_review_ai_thulac = QCheckBox("分词精检(jieba)")
+        self.cb_review_ai_thulac.setToolTip(
+            "启用 jieba 分词做二次提示（如人名里混入地名/机构片段）。\n"
+            "首次会加载本地模型，稍慢；不勾则仅用纯规则。")
+        self.btn_review_ai_gen = QPushButton("生成 AI 建议")
+        self.btn_review_ai_gen.clicked.connect(self._review_ai_gen)
+        self.btn_review_ai_apply = QPushButton("采纳选中行建议")
+        self.btn_review_ai_apply.clicked.connect(self._review_ai_apply)
+        self.btn_review_ai_apply.setEnabled(False)
+        row_ai.addWidget(self.cb_review_ai)
+        row_ai.addWidget(self.cb_review_ai_thulac)
+        row_ai.addWidget(self.btn_review_ai_gen)
+        row_ai.addWidget(self.btn_review_ai_apply)
+        row_ai.addStretch(1)
+        fa.addRow(row_ai)
+        v.addWidget(ga)
+
+        # r149 路线 C：第 6 列「AI 建议」（默认关，绝不自动套用决策）。
+        self.review_table = QTableWidget(0, 6)
+        self.review_table.setHorizontalHeaderLabels(
+            ["类型", "原文（归一化）", "默认假名", "决策", "自定义值", "AI 建议"])
+        self.review_table.horizontalHeader().setStretchLastSection(True)
+        self.review_table.setColumnWidth(0, 90)
+        self.review_table.setColumnWidth(1, 200)
+        self.review_table.setColumnWidth(2, 160)
+        self.review_table.setColumnWidth(3, 120)
+        self.review_table.setColumnWidth(4, 160)
+        # r131：支持多行选中，供「批量同代号」使用（按行选，不含表头）。
+        self.review_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.review_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        v.addWidget(self.review_table, 1)
+
+        # r131：批量同代号 + 撤销栈（纯内存，不落盘）。
+        gb = QGroupBox("批量与撤销（r131）")
+        fb = QFormLayout(gb)
+        row_batch = QHBoxLayout()
+        self.ed_batch_alias = QLineEdit()
+        self.ed_batch_alias.setPlaceholderText("选中多行后填写统一代号，如「某某甲」")
+        self.btn_review_batch = QPushButton("批量设为同一代号")
+        self.btn_review_batch.clicked.connect(self._review_batch_apply)
+        row_batch.addWidget(self.ed_batch_alias, 1)
+        row_batch.addWidget(self.btn_review_batch)
+        fb.addRow("批量代号：", row_batch)
+        row_undo = QHBoxLayout()
+        self.btn_review_undo = QPushButton("撤销")
+        self.btn_review_redo = QPushButton("重做")
+        self.btn_review_undo.clicked.connect(self._review_undo)
+        self.btn_review_redo.clicked.connect(self._review_redo)
+        row_undo.addWidget(self.btn_review_undo)
+        row_undo.addWidget(self.btn_review_redo)
+        row_undo.addStretch(1)
+        fb.addRow("决策历史：", row_undo)
+        v.addWidget(gb)
+
+        # r131：复核进度显式开关。默认关时按钮禁用、不写盘、不读盘。
+        gp = QGroupBox("复核进度（r131）")
+        fp = QFormLayout(gp)
+        self.cb_review_progress = QCheckBox(
+            "允许保存 / 恢复复核进度（只记录决策，绝不含原文）")
+        self.cb_review_progress.setChecked(False)
+        self.cb_review_progress.toggled.connect(self._review_progress_toggled)
+        fp.addRow(self.cb_review_progress)
+        row_prog = QHBoxLayout()
+        self.btn_review_progress_save = QPushButton("保存进度")
+        self.btn_review_progress_restore = QPushButton("恢复进度")
+        self.btn_review_progress_save.clicked.connect(self._review_progress_save)
+        self.btn_review_progress_restore.clicked.connect(self._review_progress_restore)
+        self.btn_review_progress_save.setEnabled(False)
+        self.btn_review_progress_restore.setEnabled(False)
+        row_prog.addWidget(self.btn_review_progress_save)
+        row_prog.addWidget(self.btn_review_progress_restore)
+        row_prog.addStretch(1)
+        fp.addRow(row_prog)
+        v.addWidget(gp)
+
+        # r104：人工补录漏项——复核人指出识别器漏掉的实体，
+        # 重跑时引擎对漏检的出现位置主动补缺（填补缝隙，不碰已脱敏区间）。
+        gm = QGroupBox("人工补录漏项（r104）")
+        fm = QFormLayout(gm)
+        self.cb_manual_type = QComboBox()
+        for t, lab in ENTITY_LABELS.items():
+            self.cb_manual_type.addItem(lab, t)
+        self.ed_manual_text = QLineEdit()
+        self.ed_manual_text.setPlaceholderText("源文件中真实存在的文本（如漏识别的人名 / 地址片段）")
+        self.ed_manual_pseudo = QLineEdit()
+        self.ed_manual_pseudo.setPlaceholderText("留空 = 按类型自动生成假名；填写 = 自定义替换值")
+        fm.addRow("实体类型：", self.cb_manual_type)
+        fm.addRow("原文：", self.ed_manual_text)
+        fm.addRow("替换值：", self.ed_manual_pseudo)
+        hm = QHBoxLayout()
+        self.btn_manual_add = QPushButton("添加补录")
+        self.btn_manual_add.clicked.connect(self._review_manual_add)
+        self.btn_manual_del = QPushButton("删除选中")
+        self.btn_manual_del.clicked.connect(self._review_manual_del)
+        hm.addWidget(self.btn_manual_add)
+        hm.addWidget(self.btn_manual_del)
+        hm.addStretch(1)
+        fm.addRow(hm)
+        self.manual_list = QListWidget()
+        self.manual_list.setMaximumHeight(96)
+        fm.addRow(self.manual_list)
+        v.addWidget(gm)
+
+        self.review_log = QTextEdit()
+        self.review_log.setReadOnly(True)
+        self.review_log.setFont(QFont("Consolas", 9))
+        self.review_log.setMaximumHeight(140)
+        v.addWidget(self.review_log)
+
+        self.review_progress = QProgressBar()
+        self.review_progress.setTextVisible(True)
+        self.review_progress.setFormat("%p%")
+        v.addWidget(self.review_progress)
+
+        self.review_pairs: list = []      # 当前载入的原始 ReviewPair 列表
+        self.review_rows: list = []       # 每行控件：(combo, custom_edit)
+        self.review_manuals: list = []    # r104：人工补录条目 ManualEntry 列表
+        self.review_history = None        # r131：撤销栈，载入映射表时初始化
+        self._review_guard = False        # r131：程序化改控件时抑制信号重复入栈
+        scroll.setWidget(w)
+        return scroll
+
+    def _pick_review_map(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(
+            self, "选择脱敏映射表", filter="映射表 (*.map);;所有文件 (*.*)")
+        if p:
+            self.ed_review_map.setText(p)
+
+    def _pick_review_source_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择源文件夹")
+        if d:
+            self.ed_review_source.setText(d)
+
+    def _pick_review_source_file(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(
+            self, "选择源文件",
+            filter=("文档 (*.doc *.docx *.wps *.pdf *.xlsx *.xlsm *.txt *.md *.csv "
+                    "*.ofd *.rtf *.pptx *.odt *.ods *.odp *.html *.htm *.eml "
+                    "*.svg *.xml *.gif);;所有文件 (*.*)"))
+        if p:
+            self.ed_review_source.setText(p)
+
+    def _review_log(self, msg: str) -> None:
+        self.review_log.append(msg)
+
+    def _review_load(self) -> None:
+        from . import review as review_mod
+        from .review import ReviewDecision
+
+        map_path = self.ed_review_map.text().strip()
+        if not map_path or not os.path.isfile(map_path):
+            QMessageBox.information(self, "提示", "请先选择有效的脱敏映射表 .map")
+            return
+        try:
+            pairs = review_mod.load_review_pairs(map_path, self.ed_review_pwd.text())
+        except Exception as exc:
+            QMessageBox.critical(self, "载入失败", str(exc))
+            return
+        if not pairs:
+            QMessageBox.information(self, "提示", "该映射表没有可复核条目。")
+            return
+        from . import review_enhance
+
+        self.review_pairs = pairs
+        self.review_manuals = []
+        # r149：每次载入新映射表，清空上轮 AI 建议（AI 仅辅助，不跨案卷残留）。
+        self.review_ai_suggestions = {}
+        self.btn_review_ai_apply.setEnabled(False)
+        self._review_manual_render()
+        self.review_history = review_enhance.ReviewHistory()
+        self._review_guard = True
+        self.review_table.setRowCount(len(pairs))
+        self.review_rows = []
+        counts: dict = {}
+        for i, p in enumerate(pairs):
+            counts[p.type] = counts.get(p.type, 0) + 1
+            self.review_table.setItem(i, 0, QTableWidgetItem(ENTITY_LABELS.get(p.type, p.type)))
+            self.review_table.setItem(i, 1, QTableWidgetItem(p.original))
+            self.review_table.setItem(i, 2, QTableWidgetItem(p.pseudonym))
+            combo = QComboBox()
+            combo.addItem("保留", ReviewDecision.KEEP)
+            combo.addItem("授权回填（恢复原文）", ReviewDecision.RESTORE)
+            combo.addItem("修改假名", ReviewDecision.CUSTOM)
+            combo.setCurrentIndex(0)
+            custom = QLineEdit()
+            custom.setEnabled(False)
+            custom.setPlaceholderText("选「修改假名」后填写")
+            combo.currentIndexChanged.connect(
+                lambda idx, c=custom, cb=combo: c.setEnabled(
+                    cb.itemData(idx) == ReviewDecision.CUSTOM))
+            # r131：用户改动入撤销栈；程序化恢复时用 _review_guard 抑制。
+            # 用无参 lambda 包装，避免 currentIndexChanged(int) 的参数传到槽。
+            combo.currentIndexChanged.connect(lambda *_: self._review_on_edit())
+            custom.editingFinished.connect(lambda: self._review_on_edit())
+            self.review_table.setCellWidget(i, 3, combo)
+            self.review_table.setCellWidget(i, 4, custom)
+            self.review_rows.append((combo, custom))
+        self._review_guard = False
+        self.review_history.push(self.review_history.snapshot(self._review_decisions()))
+        self._review_sync_history_buttons()
+        self._review_log(
+            "已载入 %d 条；类型分布：" % len(pairs)
+            + "，".join("%s %d" % (ENTITY_LABELS.get(t, t), n) for t, n in counts.items()))
+
+    def _review_all_keep(self) -> None:
+        for combo, _ in self.review_rows:
+            combo.setCurrentIndex(0)
+
+    # ---------------- r149 路线 C：AI 辅助复核（本地模型，绝不自动套用） ----------------
+
+    def _review_ai_gen(self) -> None:
+        """生成 AI 辅助建议（路线 C）：纯本地规则 + 可选 jieba 分词，绝不自动套用决策。"""
+        from . import review_ai
+        from .review_ai import LEVEL_WARN, ReviewSuggestion
+
+        if not self.review_pairs:
+            QMessageBox.information(self, "提示", "请先载入映射表。")
+            return
+        if not self.cb_review_ai.isChecked():
+            QMessageBox.information(self, "提示", "请先勾选「启用 AI 辅助建议」。")
+            return
+        use_thulac = self.cb_review_ai_thulac.isChecked()
+        suggestions: dict = {}
+        for i, p in enumerate(self.review_pairs):
+            try:
+                s = review_ai.suggest(p, enabled=True, use_thulac=use_thulac)
+            except Exception as exc:
+                s = ReviewSuggestion(LEVEL_WARN, "建议生成失败", str(exc)[:120], None)
+            if s is None:
+                item = QTableWidgetItem("—")
+            else:
+                item = QTableWidgetItem(s.render())
+                item.setToolTip(s.detail)
+                if s.level == LEVEL_WARN:
+                    item.setForeground(Qt.red)
+                suggestions[i] = s
+            self.review_table.setItem(i, 5, item)
+        self.review_ai_suggestions = suggestions
+        self.btn_review_ai_apply.setEnabled(bool(suggestions))
+        self._review_log("AI 建议已生成：%d / %d 条有提示（仅辅助，未套用任何决策）。"
+                         % (len(suggestions), len(self.review_pairs)))
+
+    def _review_ai_apply(self) -> None:
+        """采纳选中行的 AI 建议：仅当用户显式点击才套用 recommended 决策。"""
+        from .review import ReviewDecision
+
+        sug = getattr(self, "review_ai_suggestions", {}) or {}
+        if not sug:
+            QMessageBox.information(self, "提示", "请先「生成 AI 建议」。")
+            return
+        rows = sorted({ix.row() for ix in self.review_table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(
+                self, "提示",
+                "请先在表格中选中要采纳建议的行（可按 Ctrl / Shift 多选）。")
+            return
+        applied = 0
+        self._review_guard = True
+        try:
+            for i in rows:
+                s = sug.get(i)
+                if not s or not s.recommended:
+                    continue
+                if i >= len(self.review_rows):
+                    continue
+                combo, _custom = self.review_rows[i]
+                idx = combo.findData(s.recommended)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                applied += 1
+        finally:
+            self._review_guard = False
+        if applied:
+            self.review_history.push(
+                self.review_history.snapshot(self._review_decisions()))
+            self._review_sync_history_buttons()
+            self._review_log("已采纳 %d 行 AI 建议（决策已套用，请人工复核确认）。" % applied)
+
+    # ---------------- r131：批量同代号 / 撤销栈 / 复核进度 ----------------
+
+    def _review_apply_pairs(self, pairs) -> None:
+        """把决策列表写回表格控件；guard 抑制程序化改动重复入栈。"""
+        from .review import ReviewDecision
+
+        self._review_guard = True
+        try:
+            for p, (combo, custom) in zip(pairs, self.review_rows):
+                idx = combo.findData(p.decision)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                custom.setText(p.custom_pseudonym
+                               if p.decision == ReviewDecision.CUSTOM else "")
+                custom.setEnabled(p.decision == ReviewDecision.CUSTOM)
+        finally:
+            self._review_guard = False
+
+    def _review_sync_history_buttons(self) -> None:
+        h = self.review_history
+        self.btn_review_undo.setEnabled(bool(h and h.can_undo))
+        self.btn_review_redo.setEnabled(bool(h and h.can_redo))
+
+    def _review_on_edit(self) -> None:
+        """用户改动一个决策后压栈（程序化恢复期间跳过）。"""
+        if self._review_guard or self.review_history is None or not self.review_pairs:
+            return
+        self.review_history.push(self.review_history.snapshot(self._review_decisions()))
+        self._review_sync_history_buttons()
+
+    def _review_batch_apply(self) -> None:
+        from . import review_enhance
+        from .review import ReviewDecision
+
+        if not self.review_pairs:
+            QMessageBox.information(self, "提示", "请先载入映射表。")
+            return
+        rows = sorted({ix.row() for ix in self.review_table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "提示", "请先在表格中选中要设置的行（可按 Ctrl / Shift 多选）。")
+            return
+        alias = self.ed_batch_alias.text().strip()
+        try:
+            out = review_enhance.apply_batch_pseudonym(
+                self._review_decisions(), rows, alias)
+        except ValueError as exc:
+            QMessageBox.information(self, "提示", str(exc))
+            return
+        self._review_apply_pairs(out)
+        self.review_history.push(self.review_history.snapshot(out))
+        self._review_sync_history_buttons()
+        self._review_log(f"批量同代号：{len(rows)} 条设为「{alias}」"
+                         f"（{ReviewDecision.CUSTOM} 决策）。")
+
+    def _review_undo(self) -> None:
+        if self.review_history is None:
+            return
+        state = self.review_history.undo()
+        if state is None:
+            return
+        self._review_apply_pairs(self.review_history.apply(self._review_decisions(), state))
+        self._review_sync_history_buttons()
+        self._review_log("已撤销上一步决策改动。")
+
+    def _review_redo(self) -> None:
+        if self.review_history is None:
+            return
+        state = self.review_history.redo()
+        if state is None:
+            return
+        self._review_apply_pairs(self.review_history.apply(self._review_decisions(), state))
+        self._review_sync_history_buttons()
+        self._review_log("已重做决策改动。")
+
+    def _review_progress_toggled(self, on: bool) -> None:
+        self.btn_review_progress_save.setEnabled(on)
+        self.btn_review_progress_restore.setEnabled(on)
+
+    def _review_map_bytes(self) -> bytes:
+        """读取映射表原始字节，用于进度文件指纹（不解析、不解密、不落盘）。"""
+        path = self.ed_review_map.text().strip()
+        if not path or not os.path.isfile(path):
+            raise OSError("映射表路径无效")
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def _review_progress_save(self) -> None:
+        from . import review_enhance
+
+        if not self.cb_review_progress.isChecked() or not self.review_pairs:
+            return
+        default = review_enhance.progress_path_for(self.ed_review_map.text().strip())
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存复核进度", default, filter="复核进度 (*.review.json)")
+        if not path:
+            return
+        try:
+            review_enhance.save_review_progress(
+                path, self._review_map_bytes(), self._review_decisions(),
+                len(self.review_manuals), enabled=True)
+        except (review_enhance.ReviewProgressError, OSError) as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
+            return
+        self._review_log(f"复核进度已保存：{path}（仅决策，不含原文；补录项需重新录入）。")
+
+    def _review_progress_restore(self) -> None:
+        from . import review_enhance
+
+        if not self.cb_review_progress.isChecked() or not self.review_pairs:
+            return
+        default = review_enhance.progress_path_for(self.ed_review_map.text().strip())
+        path, _ = QFileDialog.getOpenFileName(
+            self, "恢复复核进度", os.path.dirname(default),
+            filter="复核进度 (*.review.json *.json);;所有文件 (*.*)")
+        if not path:
+            return
+        try:
+            out, unmatched = review_enhance.restore_review_progress(
+                path, self._review_map_bytes(), self._review_pairs_for_restore(),
+                enabled=True)
+        except (review_enhance.ReviewProgressError, OSError) as exc:
+            QMessageBox.critical(self, "恢复失败", str(exc))
+            return
+        self._review_apply_pairs(out)
+        self.review_history.push(self.review_history.snapshot(out))
+        self._review_sync_history_buttons()
+        self._review_log(f"已恢复复核进度：{len(out)} 条决策"
+                         + (f"，{unmatched} 条未匹配保持默认" if unmatched else "")
+                         + "；人工补录项不随进度保存，需重新录入。")
+
+    def _review_pairs_for_restore(self):
+        """恢复时用的基底：仅类型/原文/默认假名，不含当前决策。"""
+        from . import review as review_mod
+        return [review_mod.ReviewPair(type=p.type, original=p.original,
+                                     pseudonym=p.pseudonym)
+                for p in self.review_pairs]
+
+    # ---------------- r104：人工补录 ----------------
+
+    def _review_manual_add(self) -> None:
+        from . import review as review_mod
+
+        etype = self.cb_manual_type.currentData()
+        text = self.ed_manual_text.text().strip()
+        pseudo = self.ed_manual_pseudo.text().strip()
+        entry = review_mod.ManualEntry(type=etype, original=text, pseudonym=pseudo)
+        if not entry.is_valid():
+            QMessageBox.information(self, "提示", "补录的实体类型与原文不能为空。")
+            return
+        if any(m.type == entry.type and m.normalized_original() == entry.normalized_original()
+               for m in self.review_manuals):
+            QMessageBox.information(self, "提示", "该补录条目已存在（类型与原文归一化后相同）。")
+            return
+        self.review_manuals.append(entry)
+        self._review_manual_render()
+        self.ed_manual_text.clear()
+        self.ed_manual_pseudo.clear()
+        self._review_log(
+            f"已添加补录：{ENTITY_LABELS.get(entry.type, entry.type)} / "
+            f"{entry.original}" + (f" / 自定义值：{entry.pseudonym}" if entry.pseudonym else " / 自动假名"))
+
+    def _review_manual_del(self) -> None:
+        row = self.manual_list.currentRow()
+        if 0 <= row < len(self.review_manuals):
+            self.review_manuals.pop(row)
+            self._review_manual_render()
+
+    def _review_manual_render(self) -> None:
+        self.manual_list.clear()
+        for m in self.review_manuals:
+            label = f"{ENTITY_LABELS.get(m.type, m.type)} ｜ {m.original}" \
+                    + (f" ｜ 自定义值：{m.pseudonym}" if m.pseudonym else " ｜ 自动假名")
+            self.manual_list.addItem(label)
+
+    # ---------------- 决策收集 ----------------
+
+    def _review_decisions(self):
+        from . import review as review_mod
+        from .review import ReviewDecision
+
+        out = []
+        for p, (combo, custom) in zip(self.review_pairs, self.review_rows):
+            decision = combo.currentData()
+            custom_val = custom.text().strip()
+            out.append(review_mod.ReviewPair(
+                type=p.type, original=p.original, pseudonym=p.pseudonym,
+                decision=decision,
+                custom_pseudonym=custom_val if decision == ReviewDecision.CUSTOM else ""))
+        return out
+
+    def _review_export_record(self) -> None:
+        from . import review as review_mod
+
+        if not self.review_pairs:
+            QMessageBox.information(self, "提示", "请先载入映射表。")
+            return
+        decisions = self._review_decisions()
+        map_path = self.ed_review_map.text().strip()
+        out_root = os.path.dirname(os.path.abspath(map_path)) if map_path else ""
+        default_rec = os.path.join(out_root or ".", "复核记录.json")
+        rec_path, _ = QFileDialog.getSaveFileName(
+            self, "导出复核记录", default_rec, filter="JSON (*.json)")
+        if not rec_path:
+            return
+        review_mod.export_review_record(
+            decisions, rec_path, source_root=self.ed_review_source.text().strip(),
+            output_root=out_root, manual_entries=list(self.review_manuals))
+        QMessageBox.information(self, "完成", f"复核记录已导出：{rec_path}")
+
+    def _review_export(self) -> None:
+        from . import review as review_mod
+        from .review import ReviewDecision
+
+        map_path = self.ed_review_map.text().strip()
+        source = self.ed_review_source.text().strip()
+        if not map_path or not os.path.isfile(map_path):
+            QMessageBox.information(self, "提示", "请先选择有效的映射表。")
+            return
+        if not source or not (os.path.isfile(source) or os.path.isdir(source)):
+            QMessageBox.information(self, "提示", "请选择原始待脱敏源（文件夹或文件）。")
+            return
+        decisions = self._review_decisions()
+        if any(d.decision == ReviewDecision.CUSTOM and not d.custom_pseudonym
+               for d in decisions):
+            QMessageBox.information(self, "提示", "「修改假名」的条目必须填写自定义值。")
+            return
+        manuals = list(self.review_manuals)
+        # 复核重跑沿用「脱敏」页当前设置（策略/跳过开关等）；若与原脱敏设置不同，
+        # 未改条目可能略有差异——此处强制生成映射表，保持与「可用复核台」口径一致。
+        cfg = self._config_from_ui()
+        cfg.write_mapping = True
+        cfg.password = self.ed_review_pwd.text()
+        out_root_override = os.path.dirname(os.path.abspath(map_path)) + "_复核"
+        if self._worker is not None:
+            return
+        self.btn_review_export.setEnabled(False)
+        self.btn_run.setEnabled(False)
+        self.review_log.clear()
+        self.review_progress.setValue(0)
+
+        def fn(log, progress, cancel, page_progress=None):
+            return review_mod.apply_review(
+                map_path, source, decisions, cfg, log=log,
+                out_root_override=out_root_override, manual_entries=manuals)
+
+        self._worker = Worker(fn)
+        self._worker.logLine.connect(self._review_log)
+        self._worker.progress.connect(self._review_on_progress)
+        self._worker.finishedWith.connect(self._review_on_done)
+        self._worker.failed.connect(self._review_on_failed)
+        self._worker.start()
+
+    def _review_on_progress(self, done: int, total: int, name: str) -> None:
+        if total > 0:
+            self.review_progress.setValue(int(done * 100 / total))
+
+    def _review_on_done(self, report) -> None:
+        self._worker = None
+        self.btn_review_export.setEnabled(True)
+        self.btn_run.setEnabled(True)
+        self.review_progress.setValue(100)
+        self.review_log.append("")
+        self.review_log.append(report.render())
+        out_dir = os.path.dirname(os.path.abspath(
+            self.ed_review_map.text().strip())) + "_复核"
+        QMessageBox.information(
+            self, "复核稿完成",
+            f"处理文件：{len(report.results)}（成功 {report.ok_count}）\n"
+            f"替换实体：{report.replaced_total} 处\n"
+            f"复核稿已写入：{out_dir}\n"
+            f"（含改写后的映射表；敏感信息须本机保管、不得随脱敏稿外发）")
+
+    def _review_on_failed(self, tb: str) -> None:
+        self._worker = None
+        self.btn_review_export.setEnabled(True)
+        self.btn_run.setEnabled(True)
+        self.review_log.append(tb)
+        QMessageBox.critical(self, "出错", "导出复核稿异常，详见日志。")
+
+    # ------------------------------------------------------------ 关于页（r107）
+
+    def _build_about_tab(self) -> QWidget:
+        """关于：作者 / 版权声明 / README / 更新记录，全部本地离线内容。
+
+        文档由 redact.about 提供：源码模式读工程根文件，目录版 / exe
+        回退到打包时内嵌进 about.py 的副本（_pack_patch.py 自动刷新）。
+        """
+        from . import about as _about
+
+        w = QWidget()
+        root = QVBoxLayout(w)
+        root.setContentsMargins(14, 12, 14, 12)
+
+        head = QLabel(_about.summary_text(_PKG_VERSION))
+        head.setStyleSheet("font-size:13px;")
+        head.setWordWrap(True)
+        root.addWidget(head)
+
+        root.addSpacing(6)
+
+        tabs = QTabWidget()
+        tabs.addTab(self._doc_browser(_about.readme_text()), "说明（README）")
+        tabs.addTab(self._doc_browser(_about.whatsnew_text()), "更新记录")
+        root.addWidget(tabs, 1)
+        return w
+
+    @staticmethod
+    def _doc_browser(text: str) -> QTextBrowser:
+        """只读文档视图：按 Markdown 渲染（表格 / 列表 / 代码块），纯文本兜底。"""
+        tb = QTextBrowser()
+        tb.setOpenExternalLinks(True)
+        try:
+            tb.setMarkdown(text)
+        except Exception:
+            tb.setPlainText(text)
+        # setMarkdown 对空内容不报错但无意义，统一兜底为纯文本
+        if not tb.toPlainText().strip():
+            tb.setPlainText(text)
+        return tb
+
+    # ------------------------------------------------------------ 槽函数
+
+    def _sync_page_progress_visible(self) -> None:
+        """队列里确有 PDF 时才显示「PDF 逐页进度」条（r90：省一行高度）。"""
+        try:
+            has_pdf = any(
+                str(self.list_widget.item(i).text()).lower().endswith(".pdf")
+                for i in range(self.list_widget.count()))
+        except Exception:
+            has_pdf = False
+        if has_pdf or not self.btn_run.isEnabled():
+            # 运行中保持可见，避免进度条中途消失
+            self.page_progress.setVisible(True)
+        else:
+            self.page_progress.setVisible(False)
+
+    def _add_paths(self, paths: List[str]) -> None:
+        existing = {self.list_widget.item(i).text()
+                    for i in range(self.list_widget.count())}
+        for p in paths:
+            ap = os.path.abspath(p)
+            if ap not in existing:
+                self.list_widget.addItem(ap)
+                existing.add(ap)
+        self._sync_page_progress_visible()
+        self._log(f"已添加 {len(paths)} 个路径，共 {self.list_widget.count()} 项")
+
+    def _pick_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "选择文件")
+        if files:
+            self._add_paths(files)
+        self._sync_page_progress_visible()
+
+    def _pick_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择文件夹")
+        if d:
+            self._add_paths([d])
+
+    def _remove_selected(self) -> None:
+        for item in self.list_widget.selectedItems():
+            self.list_widget.takeItem(self.list_widget.row(item))
+
+    def _pick_restore(self) -> None:
+        p = QFileDialog.getExistingDirectory(self, "选择待还原的文件夹")
+        if p:
+            self.ed_restore_inputs.setText(p)
+
+    def _pick_map(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "选择映射表", filter="映射表 (*.map);;所有文件 (*.*)")
+        if p:
+            self.ed_restore_map.setText(p)
+
+    def _open_blacklist(self) -> None:
+        """r107：强制脱敏词库（黑名单）维护对话框。
+
+        词库存为本地纯文本文件（exe 同级 / 当前目录的 强制脱敏词库.txt），
+        跨批次持久生效；保存失败（如目录只读）弹明确警告，不静默丢词。
+        r109：用户词库文件不存在时预填注释示例（全注释 → 零生效词）。
+        """
+        from . import wordlist
+
+        path = wordlist.default_path()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("强制脱敏词库（黑名单）")
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "每行一个词，# 开头为注释，空行忽略。文件：\n%s\n"
+            "按原样匹配（区分大小写与全/半角），允许字间 0~1 个空白/连字符；\n"
+            "去分隔符后不足 2 字符的词自动忽略。识别器漏掉的命中会被强制\n"
+            "遮罩，且优先于白名单豁免；与已识别区间重叠的出现按已替换处理。" % path)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(hint)
+        te = QPlainTextEdit()
+        te.setMinimumWidth(420)
+        te.setMinimumHeight(220)
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    te.setPlainText(fh.read())
+            else:
+                te.setPlainText(wordlist.example_text())
+        except OSError:
+            pass
+        v.addWidget(te)
+        bb = QHBoxLayout()
+        save = QPushButton("保存并关闭")
+        cancel = QPushButton("取消")
+        bb.addStretch(1)
+        bb.addWidget(save)
+        bb.addWidget(cancel)
+        v.addLayout(bb)
+        save.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() == QDialog.Accepted:
+            words = wordlist.prepare(wordlist.parse_lines(te.toPlainText().splitlines()))
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    if words:
+                        fh.write("\n".join(words) + "\n")
+                    else:
+                        fh.write("")
+                self._log(f"强制脱敏词库已保存：{path}（{len(words)} 个生效词）")
+            except OSError as exc:
+                QMessageBox.warning(self, "词库保存失败",
+                                    f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
+
+    def _open_whitelist(self) -> None:
+        """r109：豁免词库（白名单）维护对话框——与黑名单风格统一。
+
+        词库存为本地纯文本文件（豁免词库.txt），跨批次持久生效；保存失败
+        弹明确警告，不静默丢词。
+        """
+        from . import wordlist
+
+        path = wordlist.default_path(wordlist.WHITELIST_FILENAME)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("豁免词库（白名单）")
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "每行一个词，# 开头为注释，空行忽略。文件：\n%s\n"
+            "这些词整体不脱敏（如需要保留的机关全称）；空白按子串匹配。\n"
+            "注意：强制脱敏词库的命中优先于白名单——必脱的词填黑名单。" % path)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(hint)
+        te = QPlainTextEdit()
+        te.setMinimumWidth(420)
+        te.setMinimumHeight(220)
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    te.setPlainText(fh.read())
+        except OSError:
+            pass
+        v.addWidget(te)
+        bb = QHBoxLayout()
+        save = QPushButton("保存并关闭")
+        cancel = QPushButton("取消")
+        bb.addStretch(1)
+        bb.addWidget(save)
+        bb.addWidget(cancel)
+        v.addLayout(bb)
+        save.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() == QDialog.Accepted:
+            words = wordlist.prepare(wordlist.parse_lines(te.toPlainText().splitlines()))
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    if words:
+                        fh.write("\n".join(words) + "\n")
+                    else:
+                        fh.write("")
+                self._log(f"豁免词库已保存：{path}（{len(words)} 个生效词）")
+            except OSError as exc:
+                QMessageBox.warning(self, "词库保存失败",
+                                    f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
+
+    def _open_advanced(self) -> None:
+        """r328 / Z-0043：高级选项对话框。
+
+        承载 8 个原本只能改 config.json 的开关：6 个 bool（脱敏质量/安全）
+        + 2 个复核双阈值。对话框不占主窗口布局，故 r138 零滚动条不受影响。
+        状态存 self._advanced，未打开或未调整时保持 RedactConfig 默认值，
+        默认链路产物逐字节不变。
+        """
+        dlg = QDialog(self)
+        dlg.setWindowTitle("高级选项（脱敏质量与安全）")
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "这些开关默认与本版本一致，未调整时脱敏结果逐字节不变。\n"
+            "前三项直接关系漏脱与安全，建议按需开启；阈值调整只影响报告的"
+            "复核分桶，不改变脱敏结果。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#5b6b7f;font-size:11px;")
+        v.addWidget(hint)
+
+        f = QFormLayout()
+        cks: dict = {}
+        specs = (
+            ("overlap_trim", "跨类型重叠裁剪（修漏脱，r273）",
+             "重叠候选裁剪后保留剩余子段，减少跨类型部分重叠的漏脱。开启会改变产物，须重跑验证。"),
+            ("merge_same_type", "同类型并集合并（修漏脱，r293）",
+             "同类型相交或相邻的候选先并集合并再仲裁，避免同类型重叠时留明文。开启会改变产物。"),
+            ("strip_active_content", "剥离 SVG/HTML 脚本与外链（安全硬化，r176）",
+             "剥离 on* 事件、javascript:/data:text/html 伪协议与外链资源，降低脱敏稿打开时触发脚本或泄露 URL 的风险。"),
+            ("verify_output", "产物原文残留验证（默认开）",
+             "写盘后重抽文本比对本批原文是否残留，只记数量不记原文。关掉只少一层防线，不改变脱敏结果。"),
+            ("context_enhance", "上下文置信度增强（默认开，r58）",
+             "按实体类型的标签词提升置信度。关闭会改变部分低置信度命中的分桶。"),
+            ("pdf_rasterize_scan", "扫描页自动转图涂黑（默认开）",
+             "扫描型 PDF 页自动光栅化后像素级涂黑；关闭则按 PDF 方式设置处理。"),
+        )
+        for key, label, tip in specs:
+            ck = QCheckBox(label)
+            ck.setChecked(bool(self._advanced[key]))
+            ck.setToolTip(tip)
+            cks[key] = ck
+            f.addRow(ck)
+
+        sp_low = QDoubleSpinBox()
+        sp_low.setRange(0.0, 1.0)
+        sp_low.setSingleStep(0.05)
+        sp_low.setDecimals(2)
+        sp_low.setValue(float(self._advanced["low_conf_threshold"]))
+        sp_low.setToolTip("低于此值的命中进「建议人工复核」节。只影响报告分桶，不改脱敏结果。")
+        f.addRow("复核线（低置信阈值）：", sp_low)
+        sp_drop = QDoubleSpinBox()
+        sp_drop.setRange(0.0, 1.0)
+        sp_drop.setSingleStep(0.05)
+        sp_drop.setDecimals(2)
+        sp_drop.setValue(float(self._advanced["drop_line"]))
+        sp_drop.setToolTip("低于此值的候选直接丢弃、连复核都不进。须低于复核线。")
+        f.addRow("丢弃线：", sp_drop)
+        v.addLayout(f)
+
+        bb = QHBoxLayout()
+        save = QPushButton("保存并关闭")
+        cancel = QPushButton("取消")
+        bb.addStretch(1)
+        bb.addWidget(save)
+        bb.addWidget(cancel)
+        v.addLayout(bb)
+        save.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() == QDialog.Accepted:
+            low, drop = float(sp_low.value()), float(sp_drop.value())
+            # 双阈值约束：丢弃线必须低于复核线（config.py 语义），非法则回退默认值
+            if drop >= low:
+                QMessageBox.warning(
+                    self, "阈值不合法",
+                    f"丢弃线（{drop:.2f}）必须低于复核线（{low:.2f}），本次未保存，请重设。")
+                return
+            for key, ck in cks.items():
+                self._advanced[key] = ck.isChecked()
+            self._advanced["low_conf_threshold"] = low
+            self._advanced["drop_line"] = drop
+            self._log("高级选项已更新（保存后对本次及后续脱敏生效）")
+
     # ------------------------------------------------------------ 剪贴板脱敏
     # r158+：纯文本「剪贴板 → 脱敏 → 弹窗展示 + 自动回写剪贴板」闭环。
     # 与文件脱敏的区别（必须明确告知用户）：零落盘、不生成映射表 → 不可还原；
