@@ -9097,6 +9097,94 @@ def test_r171_reliability():
         check("r171 审查清单文件存在", False, str(checklist))
 
 
+def test_r354_batch_report_aggregate() -> None:
+    """第 71 节（r354）：分片报告聚合 —— 覆盖根修复 / 图片预跳过 / GUI 弹窗。
+
+    根因回顾：文件模式下每个文件是独立子进程，每个子进程都在输出根写一份
+    ``脱敏报告.txt``，互相覆盖 → 最终报告只剩最后一个文件的统计。
+    """
+    print("== r354 批次报告聚合 ==")
+    import shutil as _shutil
+    import tempfile as _tempfile
+    import time as _time
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    br_src = (root / "redact" / "batch_runner.py").read_text(encoding="utf-8")
+    cli_src = (root / "redact" / "cli.py").read_text(encoding="utf-8")
+    pl_src = (root / "redact" / "pipeline.py").read_text(encoding="utf-8")
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+
+    # ① 静态：链路各环节存在
+    check("r354 cli：标量回传含 root_stats", '"root_stats"' in cli_src)
+    check("r354 pipeline：root_stats 字段与构造存在",
+          "root_stats: Dict[str, Dict[str, int]]" in pl_src
+          and "report.root_stats =" in pl_src)
+    check("r354 batch_runner：聚合/快照/合并/明细四件套存在",
+          all(k in br_src for k in ("_write_batch_reports", "_snapshot_dir_report",
+                                    "_merge_root_stats", "_file_line")))
+    check("r354 run_sharded 收尾调用聚合报告",
+          "_write_batch_reports(summary, logs_dir" in br_src)
+    check("r354 图片预跳过：父侧判定与 classify 同口径",
+          "skip_images and src.suffix.lower() in IMAGE_EXT" in br_src)
+    check("r354 GUI：小结面板已取消、完成弹窗接线",
+          "summary_box" not in gui_src and "self._summary_text(report)" in gui_src
+          and 'QMessageBox.information(self, "脱敏完成"' in gui_src)
+
+    # ② 动态：聚合报告写出 / 单目录贡献保留 / 图片预跳过
+    from redact.batch_runner import _write_batch_reports, _process_file
+    tmp = _P(_tempfile.mkdtemp(prefix="r354_aggr_"))
+    try:
+        outroot = tmp / "case_脱敏"
+        outroot.mkdir()
+        logs = tmp / "logs"
+        logs.mkdir()
+        summary = {
+            "root_stats": {
+                str(outroot): {"files": 5, "ok": 4, "skipped": 1, "replaced": 12,
+                               "audit_pass": 5, "audit_residual": 0,
+                               "audit_suspect": 0, "audit_skipped": 0,
+                               "audit_errors": 0, "audit_no_text": 0,
+                               "modes": {"file", "dir"}, "contribs": 3},
+            },
+            "file_lines": [
+                (str(outroot), "a_脱敏.docx", "done", 3),
+                (str(outroot), "b_脱敏.jpg", "skipped", 0),
+            ],
+        }
+        _write_batch_reports(summary, logs, lambda m: None)
+        rpt = outroot / "脱敏报告.txt"
+        check("r354 混合贡献：聚合报告已写出", rpt.is_file())
+        if rpt.is_file():
+            text = rpt.read_text(encoding="utf-8")
+            check("r354 聚合报告总数与替换数正确",
+                  "处理文件：5 个（成功 4" in text and "替换实体：12 处" in text)
+            check("r354 聚合报告含逐文件明细",
+                  "a_脱敏.docx —— 完成（替换 3 处）" in text
+                  and "b_脱敏.jpg —— 跳过" in text)
+            check("r354 聚合报告含自检节", "产物残留自检" in text)
+
+        outroot2 = tmp / "case2_脱敏"
+        outroot2.mkdir()
+        (outroot2 / "脱敏报告.txt").write_text("CHILD_REPORT", encoding="utf-8")
+        summary2 = {"root_stats": {str(outroot2): {
+            "files": 2, "ok": 2, "skipped": 0, "replaced": 1,
+            "modes": {"dir"}, "contribs": 1}}, "file_lines": []}
+        _write_batch_reports(summary2, logs, lambda m: None)
+        check("r354 单目录贡献：子报告完整保留不覆盖",
+              (outroot2 / "脱敏报告.txt").read_text(encoding="utf-8")
+              == "CHILD_REPORT")
+
+        jpg = tmp / "x.jpg"
+        jpg.write_bytes(b"fake")
+        t0 = _time.time()
+        outcome, sc = _process_file(jpg, tmp / "cfg.json", logs, skip_images=True)
+        check("r354 图片预跳过：瞬时 skipped 零子进程",
+              outcome == "skipped" and sc == {} and _time.time() - t0 < 2.0)
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_r353_selection_mark() -> None:
     """第 74 节（r353 / Z-0045）：版式划词补标——坐标换算 / 矩形取词 / 词库合并。
 
@@ -12038,6 +12126,7 @@ def main() -> int:
     test_r171_reliability()
     test_r173_sharded_batch()
     test_r353_selection_mark()
+    test_r354_batch_report_aggregate()
     test_r174_shard_byte_equality()
     test_r197_shard_split_equality()
     test_r199_shard_crossproc()

@@ -825,15 +825,9 @@ class MainWindow(QMainWindow):
         self.page_progress.setVisible(False)
         root.addWidget(self.page_progress)
 
-        # 处理小结（结果 / 回溯面板）
-        self.summary_box = QGroupBox("处理小结")
-        sv = QVBoxLayout(self.summary_box)
-        self.summary = QLabel("尚未处理。完成后这里显示本次脱敏的汇总与映射表位置。")
-        self.summary.setWordWrap(True)
-        self.summary.setStyleSheet("color:#8b98ab;font-size:11px;")
-        sv.addWidget(self.summary)
-        self.summary_box.setFixedHeight(82)
-        root.addWidget(self.summary_box)
+        # r354：取消「处理小结」面板——运行中恒定不变易误导（用户以为统计卡住），
+        # 完成后由弹窗展示完整统计（进度信息已有进度条承担）。
+        root.addSpacing(6)
 
         # 日志
         self.log = QTextEdit()
@@ -2950,30 +2944,23 @@ class MainWindow(QMainWindow):
         self.page_progress.setFormat("PDF 逐页进度（空闲）")
         self._log("")
         self._log(report.render())
-        self._show_summary(report)
+        # r354：完成后弹窗展示完整统计（原底部「处理小结」面板已取消）。
+        QMessageBox.information(self, "脱敏完成", self._summary_text(report))
+
+    def _summary_text(self, report) -> str:
+        """构建完成弹窗的统计文本（原 _show_summary，r354 改为弹窗内容）。"""
         elapsed = getattr(report, "elapsed", 0.0) or 0.0
         _mm = int(elapsed // 60)
         _ss = elapsed % 60
         _tstr = f"{elapsed:.1f} 秒" if elapsed < 60 else f"{_mm} 分 {_ss:.1f} 秒"
-        map_note = (
-            "映射表已保存在输出目录下，请按报告提示做人工复核。"
-            if getattr(report, "write_mapping", False)
-            else "本次未生成映射表（默认），脱敏稿不可还原；\n"
-                 "如需还原，请在脱敏设置中开启「生成映射表」后重新处理。"
-        )
-        QMessageBox.information(
-            self, "脱敏完成",
-            f"处理文件：{len(report.results)} 个（成功 {report.ok_count}）\n"
-            f"替换实体：{report.replaced_total} 处\n"
-            f"总耗时：{_tstr}\n\n" + map_note
-        )
-
-    def _show_summary(self, report) -> None:
-        elapsed = getattr(report, "elapsed", 0.0) or 0.0
-        lines = [
-            f"处理文件：{len(report.results)} 个（成功 {report.ok_count}）",
-            f"替换实体：{report.replaced_total} 处 ｜ 耗时：{elapsed:.1f} 秒",
-        ]
+        total = len(getattr(report, "results", []) or [])
+        ok = int(getattr(report, "ok_count", 0) or 0)
+        hold = int(getattr(report, "hold", 0) or 0)
+        skip = int(getattr(report, "skipped", 0) or 0)
+        lines = [f"处理文件：{total} 个（成功 {ok}" +
+                 (f"，隔离 {hold}" if hold else "") +
+                 (f"，跳过 {skip}" if skip else "") + "）",
+                 f"替换实体：{getattr(report, 'replaced_total', 0)} 处 ｜ 耗时：{_tstr}"]
         if getattr(report, "stats", None):
             top = sorted(report.stats.items(), key=lambda kv: -kv[1])[:6]
             parts = [f"{ENTITY_LABELS.get(t, t)} {n}" for t, n in top]
@@ -2982,7 +2969,7 @@ class MainWindow(QMainWindow):
             lines.append(f"映射表：{len(report.mapping_files)} 个（请本机妥善保管）")
         else:
             lines.append("映射表：未生成（默认，产物不可还原）")
-        self.summary.setText("\n".join(lines))
+        return "\n".join(lines)
 
     def _on_failed(self, tb: str) -> None:
         self._worker = None

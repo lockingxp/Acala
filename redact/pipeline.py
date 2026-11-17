@@ -383,6 +383,9 @@ class BatchReport:
     audit_structural_err: int = 0
     # r107：强制脱敏词库（黑名单）生效词数。默认 0 → 报告不显示该节。
     blacklist_words: int = 0
+    # r354：各输出根的机器可读计数（父编排器聚合批次报告用；只含路径与整数，
+    # 零原文内容）。key = 输出根路径，value = files/ok/skipped/replaced/audit_*。
+    root_stats: Dict[str, Dict[str, int]] = field(default_factory=dict)
     # r164：场景化隐名预设的合规口径说明（默认空串 → 默认报告逐字节不变）。
     compliance_note: str = ""
     started: float = 0.0
@@ -1427,6 +1430,25 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         report.groups.append(root)
 
     report.strategy = cfg.strategy
+    # r354：把各输出根计数挂到报告上（cli 标量回传 → 父编排器聚合批次报告）。
+    try:
+        report.root_stats = {
+            root: {
+                "files": len(grp.results),
+                "ok": grp.ok_count,
+                "skipped": grp.skipped_count,
+                "replaced": grp.replaced_total,
+                "audit_pass": grp.audit_pass,
+                "audit_residual": grp.audit_residual,
+                "audit_suspect": grp.audit_suspect,
+                "audit_skipped": grp.audit_skipped,
+                "audit_errors": grp.audit_errors,
+                "audit_no_text": grp.audit_no_text,
+            }
+            for root, grp in per_group.items()
+        }
+    except Exception:  # noqa: BLE001
+        report.root_stats = {}
     # r97：把各输出根的自检计数汇总到总报告（分报告在 grp.render() 里各自呈现）。
     for _grp in per_group.values():
         report.audit_pass += _grp.audit_pass
