@@ -69,6 +69,9 @@ from . import __version__ as _PKG_VERSION
 #（padding / margin / min-height / min-width），以免撑破 r138 的零滚动布局。
 # 显式覆盖 QScrollArea 内容 widget 背景，杜绝白块残留。
 # 拖放列表的专属态仍在 DropListWidget 自身 setStyleSheet，此处定义基础态。
+# r346：QToolTip 原 background/color 同为 #1f2329（深色模式残留→黑底黑字不可读），
+# 改浅底深字；并给固定宽度区间（240~360px）让长提示折行，避免单行横条铺满界面
+# （截图证实）。QToolTip 是独立 top-level 窗口，宽度不影响主界面零滚动布局。
 _APP_QSS = """
 QWidget{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px;color:#1f2329;}
 QMainWindow,QDialog{background:#f7f8fa;}
@@ -112,7 +115,8 @@ QScrollBar::handle:vertical{background:#c9cdd4;border-radius:5px;}
 QScrollBar::handle:vertical:hover{background:#3370ff;}
 QScrollBar:horizontal{height:10px;background:transparent;}
 QScrollBar::handle:horizontal{background:#c9cdd4;border-radius:5px;}
-QToolTip{background:#1f2329;color:#1f2329;border:0;border-radius:4px;padding:4px 8px;}
+QToolTip{background:#ffffff;color:#1f2329;border:1px solid #c9cdd4;border-radius:4px;padding:6px 10px;
+  min-width:240px;max-width:360px;}
 QSplitter::handle{background:#dee0e3;}
 QListWidget{background:#ffffff;border:1px solid #dee0e3;border-radius:6px;}
 QListWidget::item{padding:3px 6px;}
