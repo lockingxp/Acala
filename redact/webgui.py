@@ -1084,7 +1084,7 @@ def _clipboard_action(opts: dict) -> dict:
     from .engine import RedactionEngine
     html_src = opts.get("html") or ""
     try:
-        mapping = MappingStore(cfg.password)
+        mapping = MappingStore(cfg.password, cfg.session_salt)
         ner_inst = _ner.get_ner(cfg.use_ner)
         engine = RedactionEngine(cfg, ner=ner_inst, formula_seed="")
         if html_src.strip():

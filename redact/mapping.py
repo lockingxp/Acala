@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -27,7 +28,7 @@ MAGIC = "REDACT-MAP-1"
 SALT = b"redaction-tool-mapping-v1"
 
 
-def _stable_seq(entity_type: str, plain: str) -> int:
+def _stable_seq(entity_type: str, plain: str, session_salt: str = "") -> int:
     """r198→r201：把假名派生用的 seq 从「进程本地发现顺序计数器」改为「按实体确定性派生」。
 
     原 seq = len(self.order)+1 是进程本地的实体发现顺序计数器：同一实体在
@@ -47,8 +48,8 @@ def _stable_seq(entity_type: str, plain: str) -> int:
     不破坏 r198 的跨进程确定性（同一实体仍必得同一 seq → 同一假名）。落盘只存
     (实体, 假名) 不存 seq，重载历史映射不受影响。
     """
-    digest = hashlib.sha256(
-        f"{entity_type}\x00{plain}".encode("utf-8")).digest()
+    material = f"{entity_type}\x00{plain}" + ("\x00" + session_salt if session_salt else "")
+    digest = hashlib.sha256(material.encode("utf-8")).digest()
     return (int.from_bytes(digest[:8], "big") % (2 ** 63 - 1)) + 1
 
 
@@ -119,8 +120,11 @@ def _derive_key(password: str, salt: bytes,
 class MappingStore:
     """原文 <-> 假名 的一致映射。"""
 
-    def __init__(self, password: str = ""):
+    def __init__(self, password: str = "", session_salt: Optional[str] = None):
         self.password = password
+        # r334：任务级随机盐。None/"" → 生成新盐（新任务）；显式传入 →
+        # 复用指定盐（跨子进程分片、历史映射、复核回填保一致）。
+        self.session_salt: str = session_salt if session_salt else secrets.token_hex(16)
         self.entries: Dict[Tuple[str, str], str] = {}     # (type, key) -> 假名
         self.order: List[Tuple[str, str]] = []
         # r104：人工补录漏项——entries 中由复核人显式补入的键集合。
@@ -154,7 +158,7 @@ class MappingStore:
         # 的 "张  伟"=="张伟"）在任何进程 / 分片 / 批处理顺序下必得同一 seq →
         # 同一假名，修复「大批量跨分片同一真实人被打成两个不同假名」的批内
         # 匿名化一致性缺陷，并恢复 r174「分片不改脱敏结果」的字节级承诺。
-        value = factory(entity_type, plain, _stable_seq(key[0], key[1]))
+        value = factory(entity_type, plain, _stable_seq(key[0], key[1], self.session_salt))
         self.entries[key] = value
         self.order.append(key)
         return value
@@ -172,6 +176,7 @@ class MappingStore:
         return {
             "magic": MAGIC,
             "encrypted": False,
+            "session_salt": self.session_salt,
             "pairs": pairs,
         }
 
@@ -206,7 +211,7 @@ class MappingStore:
                 raise ValueError("该映射表已加密，请用 --password 提供密码")
             payload = _decrypt(base64.b64decode(body.strip()), password)
             data = json.loads(payload.decode("utf-8"))
-        store = cls(password=password)
+        store = cls(password=password, session_salt=data.get("session_salt") or None)
         for item in data.get("pairs", []):
             key = (item["type"], normalize_for_key(item["original"]))
             store.entries[key] = item["pseudonym"]
