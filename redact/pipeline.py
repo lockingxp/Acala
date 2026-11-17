@@ -1142,9 +1142,13 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
     # 这样批内「同原文同假名」不变，批间假名不同，防映射表被长期反推。
     if not cfg.session_salt:
         import secrets as _secrets
-        # 可选环境变量 ACALA_SESSION_SALT：给需要跨任务复现/对照的高级场景
-        # 显式固定盐；默认不设 → 每次任务新盐（防映射反推）。子进程继承父环境。
-        cfg.session_salt = os.environ.get("ACALA_SESSION_SALT") or _secrets.token_hex(16)
+        # r341：关闭批次随机化 → 明确无盐（""），退回 r201 确定性派生；
+        # 开启时可选环境变量 ACALA_SESSION_SALT 供跨任务对照固定盐。
+        if getattr(cfg, "pseudonym_randomize", True):
+            cfg.session_salt = (os.environ.get("ACALA_SESSION_SALT")
+                                or _secrets.token_hex(16))
+        else:
+            cfg.session_salt = ""
 
     # r335：映射表含「原文→假名」全量对应，是可重识别的核心敏感资产。
     # 用户拍板：落盘必须设密码，空则拒绝——杜绝无密码明文 .map 与报告原文节选。

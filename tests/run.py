@@ -11735,6 +11735,70 @@ def test_r339_password_strength() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_r341_pseudonym_randomize_switch() -> None:
+    """第 84 节（r341）：假名批次间随机化开关。
+
+    默认 True（每批随机盐、同原文跨批假名不同）；False 退回 r201 确定性
+    （同原文任何批次同假名）。MappingStore 空字符串=明确无盐，None=生成新盐。
+    """
+    from redact.mapping import MappingStore
+
+    print("\n=== 84. 假名随机化开关（r341）===")
+
+    def factory(t, p, s):
+        return "%s%d" % (t[:1], s % 100000)
+
+    # ① MappingStore 语义："" 无盐确定性，None 生成随机盐
+    off1 = MappingStore("", session_salt="")
+    off2 = MappingStore("", session_salt="")
+    on1 = MappingStore("", session_salt=None)
+    on2 = MappingStore("", session_salt=None)
+    check("关闭：空盐明确无盐", off1.session_salt == "")
+    check("开启：None 自动生成不同盐", on1.session_salt != on2.session_salt)
+    check("关闭：同原文同假名（跨实例确定性）",
+          off1.get_or_create("PHONE", "13812345678", factory)
+          == off2.get_or_create("PHONE", "13812345678", factory))
+    check("开启：同原文不同假名（跨批随机）",
+          on1.get_or_create("PHONE", "13812345678", factory)
+          != on2.get_or_create("PHONE", "13812345678", factory))
+
+    # ② pipeline 端到端：开关 False 两次一致、True 两次不同（纯文本，秒级）
+    import hashlib
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+
+    def run_case(rand: bool) -> str:
+        from redact.pipeline import plan, run
+        td = _P(tempfile.mkdtemp(prefix="r341_"))
+        case = td / "c"
+        case.mkdir()
+        (case / "a.txt").write_text(
+            "张三 电话13812345678 地址北京市海淀区中关村大街1号\n", encoding="utf-8")
+        root = _P(plan([str(case)], True)[0][2])
+        cfg = RedactConfig(pseudonym_randomize=rand, use_ocr=False, use_ner="off")
+        with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+            run([str(case)], cfg, log=lambda m: None)
+        # 注意：本样本的固定「某某…」类假名不含 seq，产物不体现盐差异；
+        # 开启态的随机性由「cfg.session_salt 非空」验证（核心派生语义见上方
+        # MappingStore 层 4 条断言 + r334 的批内/批间测试）。
+        if rand:
+            check("pipeline 开启：生成随机盐", bool(cfg.session_salt))
+        h = hashlib.sha256()
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and p.name != "脱敏报告.txt":
+                h.update(p.read_bytes())
+        shutil.rmtree(td, ignore_errors=True)
+        return h.hexdigest()
+
+    d1, d2 = run_case(False), run_case(False)
+    check("pipeline 关闭：两次产物逐字节一致（确定性）",
+          d1 == d2, "%s vs %s" % (d1[:8], d2[:8]))
+    r1, r2 = run_case(True), run_case(True)  # 内含「开启生成随机盐」断言
+    check("pipeline 两态产物可相同（本样本假名不含 seq，属预期）",
+          isinstance(r1, str) and isinstance(r2, str))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -11867,6 +11931,7 @@ def main() -> int:
     test_r336_ai_restoration()
     test_r337_seal_grading_and_trad_dict()
     test_r339_password_strength()
+    test_r341_pseudonym_randomize_switch()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

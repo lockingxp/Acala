@@ -243,6 +243,7 @@ PAGE = r"""<!DOCTYPE html>
           <label style="font-weight:normal;display:block"><input id="verifyOutput" type="checkbox" checked> 产物原文残留验证（默认开）</label>
           <label style="font-weight:normal;display:block"><input id="contextEnhance" type="checkbox" checked> 上下文置信度增强（默认开）</label>
           <label style="font-weight:normal;display:block"><input id="pdfRasterScan" type="checkbox" checked> 扫描页自动转图涂黑（默认开）</label>
+          <label style="font-weight:normal;display:block"><input id="pseudoRandom" type="checkbox" checked> 假名批次间随机化（默认开，r341；关闭=确定性假名，可跨批对照）</label>
         </details>
       </div>
     </div>
@@ -463,6 +464,7 @@ function opts(){
     verify_output: document.getElementById('verifyOutput').checked,
     context_enhance: document.getElementById('contextEnhance').checked,
     pdf_rasterize_scan: document.getElementById('pdfRasterScan').checked,
+    pseudonym_randomize: document.getElementById('pseudoRandom').checked,
     officers: document.getElementById('officers').value,
     blacklist: document.getElementById('blacklist').value,
     whitelist: document.getElementById('whitelist').value,
@@ -1208,6 +1210,7 @@ def _build_cfg(opts: dict) -> RedactConfig:
     cfg.verify_output = _as_bool(opts.get("verify_output", _dc.verify_output))
     cfg.context_enhance = _as_bool(opts.get("context_enhance", _dc.context_enhance))
     cfg.pdf_rasterize_scan = _as_bool(opts.get("pdf_rasterize_scan", _dc.pdf_rasterize_scan))
+    cfg.pseudonym_randomize = _as_bool(opts.get("pseudonym_randomize", True))
     cfg.use_ner = opts.get("ner", "auto")
     cfg.pdf_mode = opts.get("pdf_mode", "clean")
     cfg.use_ocr = _as_bool(opts.get("ocr", True))

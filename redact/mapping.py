@@ -193,9 +193,12 @@ class MappingStore:
 
     def __init__(self, password: str = "", session_salt: Optional[str] = None):
         self.password = password
-        # r334：任务级随机盐。None/"" → 生成新盐（新任务）；显式传入 →
+        # r334：任务级随机盐。None → 生成新盐（新任务）；非空字符串 →
         # 复用指定盐（跨子进程分片、历史映射、复核回填保一致）。
-        self.session_salt: str = session_salt if session_salt else secrets.token_hex(16)
+        # r341：空字符串 "" 是「明确无盐」——关闭批次随机化时传它，退回
+        # r201 确定性派生（同原文任何批次同假名）。与 None（生成新盐）区分开。
+        self.session_salt: str = (
+            secrets.token_hex(16) if session_salt is None else session_salt)
         self.entries: Dict[Tuple[str, str], str] = {}     # (type, key) -> 假名
         self.order: List[Tuple[str, str]] = []
         # r104：人工补录漏项——entries 中由复核人显式补入的键集合。

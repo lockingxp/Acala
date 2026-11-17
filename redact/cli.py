@@ -165,6 +165,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="r173：强制启用大批量短生命周期子进程分片（默认大批量自动启用）")
     r.add_argument("--no-batch-shard", action="store_true",
                    help="r173：关闭大批量自动分片，强制进程内处理")
+    r.add_argument("--no-pseudonym-randomize", action="store_true",
+                   help="r341：关闭假名批次间随机化，退回确定性假名（同原文任何批次"
+                        "同假名，便于跨批对照/复现历史产物）；默认开启随机化")
     r.add_argument("--batch-shard-threshold", type=int, default=100,
                    help="r196：大批量自动分片阈值（文件总数 ≥ 此值启用短生命周期"
                         "子进程分片）；默认 100（较原 200 更保守），--no-batch-shard "
@@ -526,6 +529,7 @@ def _run_redact(args) -> int:
         bl = bl + [x.strip() for x in args.blacklist.split(",") if x.strip()]
     cfg.blacklist = bl
     cfg.password = args.password
+    cfg.pseudonym_randomize = not getattr(args, "no_pseudonym_randomize", False)
     # r196/r197：大批量自动分片阈值（数量维度默认 100）+ 尺寸维度（默认 1024MB）。
     # --no-batch-shard 时不参与判定；均可经 config.json 覆盖。
     cfg.batch_shard_threshold = getattr(args, "batch_shard_threshold", 100)
