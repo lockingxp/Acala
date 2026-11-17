@@ -389,10 +389,15 @@ class SelectionMarkDialog(QDialog):
         if not path:
             return
         try:
+            # r356：页数探测也是 pdfium 调用，并入进程级锁防并发 0xc000001d。
+            from .formats.pdf_handler import _pdfium_section
             import pypdfium2 as pdfium
-            doc = pdfium.PdfDocument(path)
-            n = len(doc)
-            doc.close()
+            with _pdfium_section():
+                doc = pdfium.PdfDocument(path)
+                try:
+                    n = len(doc)
+                finally:
+                    doc.close()
         except Exception as exc:
             QMessageBox.warning(self, "无法打开", f"PDF 打开失败：{exc}")
             return
@@ -501,6 +506,11 @@ class MainWindow(QMainWindow):
         self.resize(1180, 800)
         self.setMinimumSize(1000, 700)
         self._worker: Optional[Worker] = None
+        # r356：已创建但尚未收到 QThread.finished 的 Worker 强引用池。
+        # QThread 对象无 parent 时只靠 _worker 一个引用，线程 run() 内 emit
+        # 完成信号后、run() 返回前这段窗口里置 None 会析构运行中线程 → qFatal
+        # （Qt6Core 0xc0000409）。保活到 finished 真正到达才 deleteLater。
+        self._retired_workers: List[Worker] = []
         # r352：暂停/恢复——批次运行中临时让出电脑。Event 被工作线程（
         # batch_runner 轮询）与主线程（按钮切换）共享，threading.Event 线程安全。
         self._pause_flag: Optional[threading.Event] = None
@@ -2168,19 +2178,24 @@ class MainWindow(QMainWindow):
                 map_path, source, decisions, cfg, log=log,
                 out_root_override=out_root_override, manual_entries=manuals)
 
-        self._worker = Worker(fn)
-        self._worker.logLine.connect(self._review_log)
-        self._worker.progress.connect(self._review_on_progress)
-        self._worker.finishedWith.connect(self._review_on_done)
-        self._worker.failed.connect(self._review_on_failed)
-        self._worker.start()
+        # r356：parent=self 让 Qt 持有 QThread 的 C++ 对象，Python 引用置 None
+        # 不再触发析构；finished 由 run() 返回后发出，那时 deleteLater 才安全。
+        w = Worker(fn, self)
+        w.finished.connect(self._on_worker_finished)
+        w.logLine.connect(self._review_log)
+        w.progress.connect(self._review_on_progress)
+        w.finishedWith.connect(self._review_on_done)
+        w.failed.connect(self._review_on_failed)
+        self._worker = w
+        self._retired_workers.append(w)
+        w.start()
 
     def _review_on_progress(self, done: int, total: int, name: str) -> None:
         if total > 0:
             self.review_progress.setValue(int(done * 100 / total))
 
     def _review_on_done(self, report) -> None:
-        self._worker = None
+        self._release_worker()
         self.btn_review_export.setEnabled(True)
         self.btn_run.setEnabled(True)
         self.review_progress.setValue(100)
@@ -2196,7 +2211,7 @@ class MainWindow(QMainWindow):
             f"（含改写后的映射表；敏感信息须本机保管、不得随脱敏稿外发）")
 
     def _review_on_failed(self, tb: str) -> None:
-        self._worker = None
+        self._release_worker()
         self.btn_review_export.setEnabled(True)
         self.btn_run.setEnabled(True)
         self.review_log.append(tb)
@@ -2857,14 +2872,19 @@ class MainWindow(QMainWindow):
             return pipeline.run(inputs, cfg, log=log, progress=progress,
                                cancel=cancel, page_progress_callback=page_progress)
 
-        self._worker = Worker(fn)
-        self._worker.logLine.connect(self._log)
-        self._worker.progress.connect(self._on_progress)
-        self._worker.pageProgress.connect(self._on_page_progress)
-        self._worker.finishedWith.connect(self._on_done)
-        self._worker.failed.connect(self._on_failed)
+        # r356：parent=self + retired 保活 + finished→deleteLater，杜绝
+        # 完成信号到达时线程尚未返回就被析构（Qt6Core 0xc0000409 实证）。
+        w = Worker(fn, self)
+        w.finished.connect(self._on_worker_finished)
+        w.logLine.connect(self._log)
+        w.progress.connect(self._on_progress)
+        w.pageProgress.connect(self._on_page_progress)
+        w.finishedWith.connect(self._on_done)
+        w.failed.connect(self._on_failed)
+        self._worker = w
+        self._retired_workers.append(w)
         self._run_start = time.time()
-        self._worker.start()
+        w.start()
 
     def _toggle_pause(self) -> None:
         """r352：切换暂停/恢复。挂起运行中子进程，方便临时用电脑。"""
@@ -2932,8 +2952,7 @@ class MainWindow(QMainWindow):
         self.page_progress.setFormat(f"PDF 逐页 {done}/{total} · {safe}")
 
     def _on_done(self, report) -> None:
-        self._worker = None
-        self._pause_flag = None
+        self._release_worker()
         self.btn_run.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.btn_pause.setEnabled(False)
@@ -2972,14 +2991,71 @@ class MainWindow(QMainWindow):
         return "\n".join(lines)
 
     def _on_failed(self, tb: str) -> None:
-        self._worker = None
-        self._pause_flag = None
+        self._release_worker()
         self.btn_run.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.btn_pause.setEnabled(False)
         self.btn_pause.setText("暂停")
         self._log(tb)
         QMessageBox.critical(self, "出错", "处理过程中出现异常，详见日志。")
+
+    # ------------------------------------------------------------ r356：线程安全回收
+
+    def _release_worker(self) -> None:
+        """r356：业务完成/失败回调里只断开「当前任务」引用，不碰 QThread 对象。
+
+        为什么不能 self._worker = None：finishedWith.emit() 是在 Worker.run()
+        内发出的 queued 信号，GUI 线程执行本槽时工作线程可能还没从 run() 返回。
+        PySide6 对无 parent 的 QObject 按 Python 引用计数析构，引用归零会当场
+        delete 仍在运行的 QThread → Qt qFatal → 0xc0000409（2026-11-17 实证）。
+        真正的对象回收统一交给 _on_worker_finished（QThread.finished 在 run()
+        返回后才发出，此时线程已结束，deleteLater 安全）。
+        """
+        self._worker = None
+        self._pause_flag = None
+
+    def _on_worker_finished(self) -> None:
+        """QThread.finished 槽：线程已结束，此刻才允许安排对象析构。"""
+        w = self.sender()
+        if w is None:
+            return
+        try:
+            self._retired_workers.remove(w)
+        except ValueError:
+            pass
+        # deleteLater 排到事件循环尾部，确保不会与仍在执行的相关槽重入。
+        w.deleteLater()
+
+    def closeEvent(self, event) -> None:
+        """r356：关窗前先取消并等待线程退出，杜绝「析构运行中 QThread」。
+
+        没有这个守卫时，用户在批次/复核运行中点 X：最后一个窗口关闭 →
+        app.exec() 返回 → MainWindow 析构 → 其持有的 _worker / _retired_workers
+        析构仍在运行的 QThread → 与完成回调同款 0xc0000409 fastfail。
+        同时保证暂停态子进程被恢复/终止，不留挂起孤儿。
+        """
+        live = [w for w in self._retired_workers if w.isRunning()]
+        if live:
+            # 先清暂停标志，让 batch_runner 的暂停循环恢复或走取消分支；
+            # 再置 cancel，等当前文件边界/kill 收尾。
+            if self._pause_flag is not None:
+                self._pause_flag.clear()
+            for w in live:
+                w.cancel()
+            # 上限 12s：单个子进程 kill+wait 上限 10s，留 2s 给线程收尾。
+            # wait 会阻塞 GUI 线程，但这是在窗口关闭路径，必须等线程结束。
+            stuck = [w for w in live if not w.wait(12000)]
+            if stuck:
+                # 线程仍未退出：绝对不能放行析构（会重演 0xc0000409）。
+                # 拒绝本次关闭，提示用户稍后重试；任务已在取消中，很快会结束。
+                QTimer.singleShot(
+                    0, lambda: QMessageBox.information(
+                        self, "请稍候",
+                        "后台任务仍在收尾，窗口暂不关闭。\n"
+                        "已发送取消请求，请等几秒后重试关闭窗口。"))
+                event.ignore()
+                return
+        event.accept()
 
     # ------------------------------------------------------------ 还原
 

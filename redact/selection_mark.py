@@ -75,6 +75,10 @@ def extract_text_in_rect(pdf_path: str, page_index: int, rect_pdf: Rect,
         抽到的文本（可能含换行）；页面无文字层（扫描件）返回 None；
         打开失败/页码越界返回 None。
     """
+    # r356：并入 pdf_handler 的进程级 PDFium 锁。pdfium 全局状态非线程安全，
+    # 与后台 pipeline 的 PDF 渲染并发会触发 0xc000001d（进程直接带走）。
+    # 本函数短小、无 OCR 交错，整段持锁即可（同 _SafePdfDocument hold=True）。
+    from .formats.pdf_handler import _pdfium_section
     try:
         import pypdfium2 as pdfium
     except ImportError:            # 打包环境必在；源码环境缺依赖时明确降级
@@ -83,18 +87,19 @@ def extract_text_in_rect(pdf_path: str, page_index: int, rect_pdf: Rect,
         return None
     left, bottom, right, top = rect_pdf
     try:
-        doc = pdfium.PdfDocument(pdf_path)
-        try:
-            if page_index < 0 or page_index >= len(doc):
-                return None
-            page = doc[page_index]
-            textpage = page.get_textpage()
-            # get_text_bounded：矩形内字符按阅读顺序拼接；四边均可选，
-            # 传空则取全页。y 轴为 PDF 坐标（原点左下）。
-            text = textpage.get_text_bounded(
-                left=left, bottom=bottom, right=right, top=top) or ""
-        finally:
-            doc.close()
+        with _pdfium_section():
+            doc = pdfium.PdfDocument(pdf_path)
+            try:
+                if page_index < 0 or page_index >= len(doc):
+                    return None
+                page = doc[page_index]
+                textpage = page.get_textpage()
+                # get_text_bounded：矩形内字符按阅读顺序拼接；四边均可选，
+                # 传空则取全页。y 轴为 PDF 坐标（原点左下）。
+                text = textpage.get_text_bounded(
+                    left=left, bottom=bottom, right=right, top=top) or ""
+            finally:
+                doc.close()
     except Exception:              # pdfium 解析失败（损坏/加密）→ 明确降级
         return None
     text = text.strip()
@@ -111,6 +116,8 @@ def render_page_image(pdf_path: str, page_index: int,
 
     调用方（GUI）负责 PIL → QImage 转换与显示。
     """
+    # r356：同 extract_text_in_rect，整段并入进程级 PDFium 锁。
+    from .formats.pdf_handler import _pdfium_section
     try:
         import pypdfium2 as pdfium
     except ImportError:
@@ -118,17 +125,19 @@ def render_page_image(pdf_path: str, page_index: int,
     if not pdf_path or not os.path.isfile(pdf_path):
         return None
     try:
-        doc = pdfium.PdfDocument(pdf_path)
-        try:
-            if page_index < 0 or page_index >= len(doc):
-                return None
-            page = doc[page_index]
-            # pypdfium2 5.x render 无 mode 参数；默认位图经 to_pil 后统一
-            # 转 RGB，保证 GUI 侧 RGB888 → QImage 的字节布局假设成立。
-            bitmap = page.render(scale=scale)
-            return bitmap.to_pil().convert("RGB")
-        finally:
-            doc.close()
+        with _pdfium_section():
+            doc = pdfium.PdfDocument(pdf_path)
+            try:
+                if page_index < 0 or page_index >= len(doc):
+                    return None
+                page = doc[page_index]
+                # pypdfium2 5.x render 无 mode 参数；默认位图经 to_pil 后统一
+                # 转 RGB，保证 GUI 侧 RGB888 → QImage 的字节布局假设成立。
+                bitmap = page.render(scale=scale)
+                image = bitmap.to_pil().convert("RGB")
+            finally:
+                doc.close()
+        return image
     except Exception:
         return None
 

@@ -10425,6 +10425,117 @@ def test_r355_msg():
         shutil.rmtree(tmp2, ignore_errors=True)
 
 
+def test_r356_qthread_and_pdfium_lock() -> None:
+    """r356：修复 2026-11-17 19:10:10 GUI 崩溃（Qt6Core 0xc0000409）。
+
+    三类守卫：
+      ① 源码守卫：四个完成回调不得直接置 None，必须走 _release_worker；
+         Worker 创建必须带 parent=self；必须连 finished→deleteLater；
+         必须有 closeEvent 且拒绝线程未退出时放行销毁。
+      ② 动态守卫：真实 QThread emit 完成信号后主线程立刻断开引用，
+         线程对象仍须存活到 finished 到达（这是崩溃的直接触发条件）。
+      ③ PDFium 守卫：划词补标两处与 GUI 页数探测一处必须全在进程级锁内。
+    """
+    print("\n=== r356. QThread 生命周期与 PDFium 锁 ===")
+    import re as _re
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    sm_src = (root / "redact" / "selection_mark.py").read_text(encoding="utf-8")
+
+    # ①-a 四个完成回调全部改走 _release_worker（源码级：回调体内无裸置 None）。
+    for cb in ("_on_done", "_on_failed", "_review_on_done", "_review_on_failed"):
+        m = _re.search(r"def %s\(.*?\n(?=    def |\Z)" % cb, gui_src, _re.S)
+        check("r356 回调 %s 不直接析构 worker" % cb,
+              m is not None and "self._worker = None" not in m.group(0)
+              and "_release_worker" in m.group(0))
+
+    # ①-b Worker 创建带 parent + finished 连接 + retired 保活。
+    creations = _re.findall(r"w = Worker\(fn, self\)", gui_src)
+    check("r356 两处 Worker 均带 parent=self", len(creations) == 2, str(len(creations)))
+    check("r356 两处 Worker 均连 finished",
+          gui_src.count("w.finished.connect(self._on_worker_finished)") == 2)
+    check("r356 retired 保活池已挂载",
+          "_retired_workers: List[Worker] = []" in gui_src
+          and gui_src.count("self._retired_workers.append(w)") == 2)
+
+    # ①-c closeEvent 存在，且 wait 超时必须 event.ignore（不许放行析构）。
+    ce = _re.search(r"def closeEvent\(self, event\).*?\n(?=    def |\Z)", gui_src, _re.S)
+    check("r356 closeEvent 存在", ce is not None)
+    if ce:
+        body = ce.group(0)
+        check("r356 closeEvent 超时拒绝关闭（不析构运行中线程）",
+              "event.ignore()" in body and "w.wait(12000)" in body)
+        check("r356 closeEvent 先恢复暂停再取消",
+              "_pause_flag.clear()" in body and "w.cancel()" in body)
+    _rw = _re.search(r"def _release_worker.*?\n(?=    def |\Z)", gui_src, _re.S).group(0)
+    check("r356 _release_worker 内不调用 deleteLater（只断当前引用）",
+          "w.deleteLater()" not in _rw and "self.sender()" not in _rw)
+
+    # ①-d 动态：模拟崩溃时序——emit 后主线程断开引用，线程对象仍须存活。
+    try:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QCoreApplication, QThread, Signal
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication(sys.argv)
+
+        class _SlowExit(QThread):
+            done = Signal()
+
+            def __init__(self):
+                super().__init__()
+                self.released = False
+                self.finished_seen = False
+
+            def run(self):
+                self.done.emit()          # 业务信号（queued）
+                # 刻意延迟：模拟 run() 内 finally 清理（如 cleanup_batch_dir）
+                self.msleep(60)
+                self.released = True
+
+        w = _SlowExit()
+        observed = {}
+
+        def on_done():
+            # 关键：此刻线程尚未从 run() 返回，直接 delete 会 qFatal。
+            observed["alive_at_slot"] = w.isRunning()
+            observed["released_at_slot"] = w.released
+
+        def on_finished():
+            observed["finished_seen"] = True
+
+        w.done.connect(on_done)
+        w.finished.connect(on_finished)
+        w.start()
+        for _ in range(60):
+            app.processEvents()
+            if observed.get("finished_seen"):
+                break
+            import time as _t
+            _t.sleep(0.01)
+        w.wait(3000)
+        check("r356 动态：完成槽到达时线程仍在运行（崩溃窗口真实存在）",
+              observed.get("alive_at_slot") is True
+              and observed.get("released_at_slot") is False, str(observed))
+        check("r356 动态：线程最终从 run() 返回并发出 finished",
+              w.released and observed.get("finished_seen") is True)
+    except ImportError as exc:
+        skip("r356 动态 QThread 时序守卫", "PySide6 不可用: %s" % exc)
+
+    # ③ PDFium：三处裸调用全部并入 _pdfium_section。
+    for fn in ("extract_text_in_rect", "render_page_image"):
+        m = _re.search(r"def %s\(.*?\n(?=def |\Z)" % fn, sm_src, _re.S)
+        check("r356 PDFium %s 已进进程级锁" % fn,
+              m is not None and "_pdfium_section()" in m.group(0))
+    pick = _re.search(r"def _pick_pdf\(self\).*?\n    def |\Z", gui_src, _re.S)
+    check("r356 GUI 页数探测已进进程级锁",
+          pick is not None and "_pdfium_section()" in pick.group(0))
+    check("r356 PDFium 锁为单一信源（复用而非复制）",
+          sm_src.count("from .formats.pdf_handler import _pdfium_section") == 2
+          and gui_src.count("from .formats.pdf_handler import _pdfium_section") == 1)
+
+
 def _struct_pack_filetime():
     """2026-01-01T00:00:00Z 的 FILETIME（1601 纪元 100ns）。"""
     import struct as _struct
@@ -12448,6 +12559,7 @@ def main() -> int:
     test_html()
     test_eml()
     test_r355_msg()
+    test_r356_qthread_and_pdfium_lock()
     test_svg()
     test_xml()
     test_svg_harden()
