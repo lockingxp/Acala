@@ -1,31 +1,16 @@
-"""机器能力探测：自适应 NER 分档与并发度的依据。
+"""机器能力画像与 NER 自适应分档（r332 重构）。
 
-为什么需要它
-------------
-「用哪个 NER 组合」本质是**内存预算问题**；「能开几个并发」才是**CPU 问题**。
-实测（真实案卷 16 文件，含 2 张扫描件走 OCR；三档 × 三档额度）：
+r332：ONNX BERT（CLUENER2020，许可链条不清晰 + 实测零增益）与 THULAC
+（商用许可冲突）已彻底移除。分档只剩两级：
 
-    档位                组合                  峰值 RSS   提交占用   耗时    替换
-    仅内置词典          dict                 195 MiB    257 MiB    26.9s   270
-    词典+thulac         dict+thulac          933 MiB    997 MiB    23.2s   270
-    词典+thulac+ONNX    dict+thulac+onnx    1617 MiB   2132 MiB   107.1s   294
+  档位         标识            说明
+  仅词典       dict            零额外依赖，常驻最小
+  词典+jieba   jieba+dict      MIT 分词增强，实测与仅词典逐实体等价但更快
 
-两个反直觉但重要的实测结论：
-
-1) **仅词典 ≡ 词典+thulac（逐实体完全等价）**。thulac 不是「更准」，而是
-   「更快」（23.2s vs 26.9s）——词典档的姓氏表 + 形态规则本身就做了同样的
-   工作，thulac 用一次分词替代了逐条规则试探。故**弱 CPU 不必回避 thulac**。
-
-2) **ONNX 档「替换数更多」≠「脱得更干净」**。逐实体差集显示它多命中 54 处
-   （含「山」「烟」「本机关」这类碎片误报），人名**零增益**（三档均 40 处），
-   且存在**边界错位**导致的小片段残留（实测 270 个基准实体中 1 处残留，
-   0.37%）。代价是 4.6 倍耗时与 1.7 倍内存。故 **ONNX 不纳入自动选择**。
-
-因此本模块的职责划分是：
-  · **档位**（dict ↔ dict+thulac）由**可用提交额度**决定——装不下就降档；
-  · **并发度**（workers）由 **CPU 档次与线程数**决定——算力弱就别硬并发；
-  · **ONNX** 保留为显式实验档，自动档永不启用，只在机器达标时给出提示。
+· 档位由**可用提交额度**决定；并发度由 **CPU 档次/线程数**决定。
+· jieba 词典仅约 60MB，远低于旧 THULAC 的 740MB 常驻，故更多机器可启用增强档。
 """
+
 
 from __future__ import annotations
 
@@ -40,16 +25,13 @@ _MIB = 1024 * 1024
 
 # 各档位的实测资源需求（r87/r88 真实案卷实测值 + 安全余量）
 NEED_DICT_MIB = 600        # 仅词典档：实测 257MB 提交，留 2 倍余量
-NEED_THULAC_MIB = 1800     # 词典+thulac：实测 997MB 提交，留近 1 倍余量
-NEED_ONNX_MIB = 3200       # +ONNX：实测 2132MB 提交（不自动启用）
+NEED_JIEBA_MIB = 512      # 词典+jieba：词典约 60MB，留充足余量
 
 # CPU 档次分档阈值（逻辑线程数）
 CPU_LOW_THREADS = 4        # ≤4 线程视为算力偏弱
 CPU_MID_THREADS = 5        # ≥5 线程视为中等
 CPU_HIGH_THREADS = 8      # ≥8 线程视为算力充足
 
-# ONNX 档的最低线程数要求（实测 ONNX 推理在少线程机上显著变慢）
-CPU_ONNX_MIN_THREADS = 6
 
 # 自适应档位的文件级并发上限（按算力强弱分档，见 _AdaptiveTier.workers）
 WORKERS_LOW = 1           # 算力弱：单进程，避免多 OCR 会话互抢内存
@@ -61,7 +43,7 @@ WORKERS_HIGH = 3          # 算力充足：可并发
 class _AdaptiveTier:
     """一个自适应资源档位。
 
-    name        —— 档位标识（"dict" / "thulac+dict"）
+    name        —— 档位标识（"dict" / "jieba+dict"）
     min_commit  —— 启用该档所需的**可用提交额度**下限（MiB）
     workers     —— 该档建议的文件级并发上限
     desc        —— 面向用户的中文说明（写入报告与 GUI 提示）
@@ -75,16 +57,14 @@ class _AdaptiveTier:
 
 # 自适应档位表（r279 重构）。表序即优先级：自上而下第一个「额度够」的档位被选中。
 # 此前 recommend() 是散落的 if 链、recommend_workers() 另有一份并发数硬编码、
-# onnx_feasible() 又各自重算一遍「算力弱」，三处口径可能漂移。
+# ONNX/THULAC 移除后只保留两档，口径由本表唯一派生。
 # 现统一由本表派生：加一档只改这里一处。
-# 注意：**ONNX 不在本表内**——实测人名零增益 + 碎片误报 + 边界残留 + 慢 4.6 倍，
-# 永远不纳入自动选择，仅作显式实验档与「本机够格跑」的提示。
 _ADAPTIVE_TIERS: tuple[_AdaptiveTier, ...] = (
     _AdaptiveTier(
-        name="thulac+dict",
-        min_commit=NEED_THULAC_MIB,
+        name="jieba+dict",
+        min_commit=NEED_JIEBA_MIB,
         workers=WORKERS_HIGH,
-        desc="词典+thulac（实测与仅词典档逐实体等价，但更快；约 +740MB 常驻）",
+        desc="词典+jieba（MIT 分词增强，纯本地词典约 +60MB 常驻）",
     ),
     _AdaptiveTier(
         name="dict",
@@ -280,25 +260,25 @@ class MachineProfile:
                 or self.cpu.logical_threads <= CPU_LOW_THREADS)
 
     def recommend(self) -> tuple[str, str]:
-        """返回 (组合, 理由)。组合取值 "dict" 或 "thulac+dict"。
+        """返回 (组合, 理由)。组合取值 "dict" 或 "jieba+dict"。
 
         档位由 _ADAPTIVE_TIERS 表驱动：表序即优先级，取第一个额度够的档位。
 
-        **不返回 onnx**：实测人名零增益 + 碎片误报 + 边界残留 + 4.6 倍耗时。
+        **不返回 ONNX/THULAC**：r332 已彻底移除（许可风险 + 零增益）。
         """
         commit = self.avail_commit_mib
         for tier in _ADAPTIVE_TIERS:
             if commit < tier.min_commit:
                 continue
-            if tier.name == "thulac+dict":
-                return ("thulac+dict",
-                        "可用提交额度 %dMB、CPU %s → 启用 thulac+词典"
-                        "（约 +740MB 常驻；实测与仅词典档逐实体等价，但更快）"
+            if tier.name == "jieba+dict":
+                return ("jieba+dict",
+                        "可用提交额度 %dMB、CPU %s → 启用 jieba+词典"
+                        "（jieba 词典约 +60MB 常驻；MIT 可商用）"
                         % (commit, self.cpu.label))
             return ("dict",
-                    "可用提交额度 %dMB（thulac 需约 %dMB 余量）→ 用仅词典档；"
+                    "可用提交额度 %dMB（jieba 需约 %dMB 余量）→ 用仅词典档；"
                     "如需更快/更稳的召回，请调大 Windows 页文件（系统托管或 ≥16GB）"
-                    % (commit, NEED_THULAC_MIB))
+                    % (commit, NEED_JIEBA_MIB))
         # 额度低于最低档门槛：强制仅词典，并提示页文件
         return ("dict",
                 "可用提交额度仅 %dMB（低于安全线 %dMB）→ 强制仅词典档；"
@@ -312,7 +292,7 @@ class MachineProfile:
         算力弱（少线程）或内存吃紧时降并发，避免多个 OCR 会话同时抢内存
         ——r87 实测 4GB 额度 + 并发下就有 4/16 张扫描件被迫降级识别。
 
-        口径：算力弱 → WORKERS_LOW；额度不足以跑 thulac → 强制 WORKERS_LOW；
+        口径：算力弱 → WORKERS_LOW；额度不足以跑 jieba → 强制 WORKERS_LOW；
         其余按选中档位的 workers 上限。
         """
         if self._weak_cpu():
@@ -321,20 +301,10 @@ class MachineProfile:
             workers = WORKERS_HIGH
         else:
             workers = default
-        if self.avail_commit_mib < NEED_THULAC_MIB:
+        if self.avail_commit_mib < NEED_JIEBA_MIB:
             workers = min(workers, WORKERS_LOW)
         return max(1, workers)
 
-    def onnx_feasible(self) -> tuple[bool, str]:
-        """机器是否「够格」跑 ONNX 档（仅作提示，不自动启用）。"""
-        if self.avail_commit_mib < NEED_ONNX_MIB:
-            return (False, "可用提交额度 %dMB < ONNX 所需约 %dMB"
-                    % (self.avail_commit_mib, NEED_ONNX_MIB))
-        if self.cpu.logical_threads < CPU_ONNX_MIN_THREADS or self._weak_cpu():
-            return (False, "CPU %s 算力偏弱，ONNX 推理会显著变慢"
-                    % self.cpu.label)
-        return (True, "CPU %s、额度 %dMB，机器够格跑 ONNX 档"
-                % (self.cpu.label, self.avail_commit_mib))
 
 
 # ---------------------------------------------------------------- CPU 探测

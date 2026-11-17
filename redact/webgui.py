@@ -187,12 +187,10 @@ PAGE = r"""<!DOCTYPE html>
           <label style="font-weight:normal"><input id="formulaTransform" type="checkbox"> 金额/日期公式变形（同案卷同公式保比例，默认关）</label></div>
         <div><label>中文 NER</label><br>
           <select id="ner">
-            <option value="auto">自动（词典优先）</option>
-            <option value="dict">仅词典</option>
-            <option value="onnx">BERT 模型</option>
-            <option value="jieba">jieba 分词（MIT，推荐）</option>
-            <option value="thulac">thulac 模型（许可受限，不推荐）</option>
-            <option value="off">关闭</option>
+            <option value="auto">自适应（按本机性能自动选，推荐）</option>
+            <option value="dict">仅内置词典（零依赖，常驻最小）</option>
+            <option value="jieba">词典+jieba 分词（MIT，纯本地，识别更稳）</option>
+            <option value="off">关闭 NER（只跑规则层）</option>
           </select></div>
         <div><label>PDF 模式</label><br>
           <select id="pdf">
@@ -323,7 +321,7 @@ PAGE = r"""<!DOCTYPE html>
       </div>
       <div class="row" style="margin-top:8px;">
         <label><input id="rvAiEnabled" type="checkbox"> 启用 AI 辅助建议</label>
-        <label><input id="rvAiThulac" type="checkbox"> 分词精检(thulac)</label>
+        <label><input id="rvAiSeg" type="checkbox"> 分词精检(jieba)</label>
         <button id="rvAiGen" type="button">生成 AI 建议</button>
         <button id="rvAiApply" type="button">采纳选中行建议</button>
       </div>
@@ -758,7 +756,7 @@ function rvAiGen(){
   fd.append('mapping', mapFile, mapFile.name);
   fd.append('password', document.getElementById('rvPassword').value);
   fd.append('ai_gen', 'true');
-  fd.append('ai_thulac', document.getElementById('rvAiThulac').checked ? 'true' : 'false');
+  fd.append('ai_seg', document.getElementById('rvAiSeg').checked ? 'true' : 'false');
   fetch('/api/review_map', {method:'POST', body: fd})
     .then(r=>r.json()).then(d=>{
       if(!d.ok){ hint.innerHTML='<span class="bad">失败：'+htmlEscape(d.error||'')+'</span>'; return; }
@@ -1427,7 +1425,7 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]],
     """复核台：载入 .map，返回可复核条目列表（r102）。
 
     路线 C（AI 辅助复核）：当表单含 ``ai_gen=true`` 时，对每条目离线生成
-    AI 建议（纯本地规则 + 可选 thulac），**绝不自动套用决策**。每个 pair
+    AI 建议（纯本地规则 + 可选 jieba），**绝不自动套用决策**。每个 pair
     始终带 ``ai``(渲染文本) 与 ``ai_recommend``(决策值或 None) 字段，未生成
     时为 None，前端按列展示。
     """
@@ -1437,7 +1435,7 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]],
     map_path = os.path.join(tmp, "m.map")
     password = ""
     ai_gen = False
-    ai_thulac = False
+    ai_seg = False
     source_paths = []
     for name, filename, body in parts:
         if filename and (name == "mapping" or filename.lower().endswith(".map")):
@@ -1450,8 +1448,8 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]],
                 password = ""
         elif name == "ai_gen":
             ai_gen = (body or b"").decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
-        elif name == "ai_thulac":
-            ai_thulac = (body or b"").decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
+        elif name == "ai_seg":
+            ai_seg = (body or b"").decode("utf-8", "ignore").strip().lower() in ("1", "true", "yes")
         elif name == "source":
             # 复核台上下文预览：临时落盘源文件，载入后扫描提取命中上下文（fail-soft）。
             try:
@@ -1496,7 +1494,7 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]],
     if ai_gen:
         try:
             from . import review_ai
-            ai_map = review_ai.suggest_all(pairs, use_thulac=ai_thulac)
+            ai_map = review_ai.suggest_all(pairs, use_segment=ai_seg)
         except Exception:
             ai_map = {}  # fail-soft：建议失败不影响复核主链路
     out = []

@@ -52,7 +52,7 @@ README_DOC = r"""
 |---|---|
 | 输入输出格式 | `.doc` `.wps` `.docx` `.pdf` `.xlsx/.xlsm` `.txt/.md/.csv` `jpg/jpeg/png/bmp/tif/tiff/webp` |
 | 扫描件 / 图片 | OCR 识别后词级像素涂黑；OCR 引擎为可选组件，含倾斜校正 / 对比度增强 / 去噪（按质量门控触发） |
-| 中文 NER | **三种后端全部内置、离线可用**：词典层（零依赖）+ **jieba**（MIT 分词，r331 起为默认，取代 thulac）+ **ONNX BERT**（CLUENER2020，实验档），`auto` 模式自动融合；thulac 仅显式 `--ner thulac` 可用（许可受限） |
+| 中文 NER | **两级后端，全部离线**：词典层（零依赖）+ **jieba** 分词（MIT，纯本地）。ONNX（许可链条不清晰 + 实测零增益）与 THULAC（商用许可冲突）已于 r332 彻底移除；`auto` 按本机能力在两级间选择 |
 | 脱敏策略 | **假名替换（pseudonym）/ 等长遮罩（mask）/ 按类型分别指定（per_type）**，可配 |
 | 跨文件一致性 | **同一文件夹（同一案件）内假名完全一致**，由映射表保障 |
 | 脱敏后审计 | `audit` 子命令 / GUI 审计标签页：原文残留扫描（真泄漏 / 白名单）+ 引擎重扫描 |
@@ -90,8 +90,7 @@ README_DOC = r"""
 dist\不动脱敏\
 ├─ 不动脱敏.exe              薄启动器
 ├─ app\redact\               业务源码（更新补丁覆盖这里）
-├─ models\cluener_onnx\      ONNX BERT NER 模型
-├─ _internal\                第三方依赖 + thulac 模型 + VC++ 运行库
+├─ _internal\                第三方依赖 + OCR 模型 + VC++ 运行库
 └─ 不动脱敏_GUI.bat / 不动脱敏_CLI.bat
 ```
 
@@ -101,7 +100,7 @@ dist\不动脱敏\
 
 ```bash
 pip install -r requirements.txt      # 核心依赖
-pip install -r requirements-ai.txt   # 可选：中文 NER（ONNX/thulac）+ OCR
+pip install -r requirements-ai.txt   # 可选：jieba 分词 NER + OCR
 python main.py gui                   # 启动桌面 GUI
 ```
 
@@ -110,7 +109,7 @@ python main.py gui                   # 启动桌面 GUI
 ### 运行测试
 
 ```bash
-python tests/run.py        # 零依赖断言测试：核心引擎 / docx 端到端 / PDF 还原 / 低置信度复核 / 网页纯函数 / thulac 回退
+python tests/run.py        # 零依赖断言测试：核心引擎 / docx 端到端 / PDF 还原 / 低置信度复核 / 网页纯函数 / jieba 分词回退
 python selftest.py         # 原有自检：PDF 真清洗、doc 二进制、跨文件一致等
 ```
 
@@ -149,7 +148,7 @@ python main.py redact -i "D:\案卷\2026张三案" --strategy pseudonym --pdf-mo
 | `--mask-char` | 遮罩字符，默认 `＊`（全角星号） |
 | `--pdf-mode` | `clean`（真清洗，默认）/ `raster` / `overlay` |
 | `--pdf-dpi` | 光栅化分辨率，默认 200 |
-| `--ner` | `auto` / `dict` / `jieba` / `onnx` / `thulac`（许可受限，不推荐） / `off` |
+| `--ner` | `auto` / `dict` / `jieba` / `off`（旧的 fast/full/onnx/thulac 自动映射到 jieba） |
 | `--no-ocr` | 关闭 OCR |
 | `--officers` | 执法人员姓名，逗号分隔，任何位置强制脱敏 |
 | `--whitelist` | 白名单词，逗号分隔（命中即不脱敏） |
@@ -421,6 +420,13 @@ WHATSNEW_DOC = r"""
 > 压测、搜索调研）与纯清理 / 纯测试内容不记。背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
+
+## v1.0.140-20261117（r332 · 2026-11-17 07:50:00）
+
+- **彻底移除 ONNX 与 THULAC 两个 NER 后端**：删除 OnnxBertNER/ThulacNER 类、模型路径函数、相关打包 hiddenimports 与 5 个模型目录（约 2.4GB，已送回收站可恢复）。JiebaNER 改为独立类（不再继承 ThulacNER）；复核台 AI 建议的 thulac 分词也换为 jieba。onnxruntime 保留——OCR 依赖它。
+- **模式选择重构为四档**：`auto` / `dict` / `jieba` / `off`。桌面 GUI、网页端、CLI 下拉与文案全部同步；旧值 `fast/full/onnx/thulac` 及组合写法由 get_ner 自动映射到 jieba 并记录降级日志，老配置不报错。
+- **描述文字全面修正**：README、MODEL_NOTICES（只留 jieba/OCR/YuNet/依赖）、capability 档位表（NEED_JIEBA_MIB=512，移除 onnx_feasible）、GUI 档位说明、CLI help。删除 3 个过时的模型路径/重构等价性测试，更新分档测试阈值。
+- **验证**：默认链路 digest 31122b27 逐字节不变；聚焦回归 111 条零失败；压测峰值 235MB、水位 +1.1%、无死锁、全门禁通过。能力档位表按新阈值工作（900MB 额度即可启用 jieba）。
 
 ## v1.0.139-20261117（r331 · 2026-11-17 00:15:00）
 

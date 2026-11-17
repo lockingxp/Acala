@@ -24,7 +24,7 @@
 |---|---|
 | 输入输出格式 | `.doc` `.wps` `.docx` `.pdf` `.xlsx/.xlsm` `.txt/.md/.csv` `jpg/jpeg/png/bmp/tif/tiff/webp` |
 | 扫描件 / 图片 | OCR 识别后词级像素涂黑；OCR 引擎为可选组件，含倾斜校正 / 对比度增强 / 去噪（按质量门控触发） |
-| 中文 NER | **三种后端全部内置、离线可用**：词典层（零依赖）+ **jieba**（MIT 分词，r331 起为默认，取代 thulac）+ **ONNX BERT**（CLUENER2020，实验档），`auto` 模式自动融合；thulac 仅显式 `--ner thulac` 可用（许可受限） |
+| 中文 NER | **两级后端，全部离线**：词典层（零依赖）+ **jieba** 分词（MIT，纯本地）。ONNX（许可链条不清晰 + 实测零增益）与 THULAC（商用许可冲突）已于 r332 彻底移除；`auto` 按本机能力在两级间选择 |
 | 脱敏策略 | **假名替换（pseudonym）/ 等长遮罩（mask）/ 按类型分别指定（per_type）**，可配 |
 | 跨文件一致性 | **同一文件夹（同一案件）内假名完全一致**，由映射表保障 |
 | 脱敏后审计 | `audit` 子命令 / GUI 审计标签页：原文残留扫描（真泄漏 / 白名单）+ 引擎重扫描 |
@@ -62,8 +62,7 @@
 dist\不动脱敏\
 ├─ 不动脱敏.exe              薄启动器
 ├─ app\redact\               业务源码（更新补丁覆盖这里）
-├─ models\cluener_onnx\      ONNX BERT NER 模型
-├─ _internal\                第三方依赖 + thulac 模型 + VC++ 运行库
+├─ _internal\                第三方依赖 + OCR 模型 + VC++ 运行库
 └─ 不动脱敏_GUI.bat / 不动脱敏_CLI.bat
 ```
 
@@ -73,7 +72,7 @@ dist\不动脱敏\
 
 ```bash
 pip install -r requirements.txt      # 核心依赖
-pip install -r requirements-ai.txt   # 可选：中文 NER（ONNX/thulac）+ OCR
+pip install -r requirements-ai.txt   # 可选：jieba 分词 NER + OCR
 python main.py gui                   # 启动桌面 GUI
 ```
 
@@ -82,7 +81,7 @@ python main.py gui                   # 启动桌面 GUI
 ### 运行测试
 
 ```bash
-python tests/run.py        # 零依赖断言测试：核心引擎 / docx 端到端 / PDF 还原 / 低置信度复核 / 网页纯函数 / thulac 回退
+python tests/run.py        # 零依赖断言测试：核心引擎 / docx 端到端 / PDF 还原 / 低置信度复核 / 网页纯函数 / jieba 分词回退
 python selftest.py         # 原有自检：PDF 真清洗、doc 二进制、跨文件一致等
 ```
 
@@ -121,7 +120,7 @@ python main.py redact -i "D:\案卷\2026张三案" --strategy pseudonym --pdf-mo
 | `--mask-char` | 遮罩字符，默认 `＊`（全角星号） |
 | `--pdf-mode` | `clean`（真清洗，默认）/ `raster` / `overlay` |
 | `--pdf-dpi` | 光栅化分辨率，默认 200 |
-| `--ner` | `auto` / `dict` / `jieba` / `onnx` / `thulac`（许可受限，不推荐） / `off` |
+| `--ner` | `auto` / `dict` / `jieba` / `off`（旧的 fast/full/onnx/thulac 自动映射到 jieba） |
 | `--no-ocr` | 关闭 OCR |
 | `--officers` | 执法人员姓名，逗号分隔，任何位置强制脱敏 |
 | `--whitelist` | 白名单词，逗号分隔（命中即不脱敏） |
