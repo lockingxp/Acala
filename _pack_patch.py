@@ -136,6 +136,7 @@ def _collect_sources() -> dict:
             rel = os.path.relpath(full, SRC_DIR).replace("\\", "/")
             is_asset = rel.startswith("assets/") and os.path.splitext(fn)[1].lower() in (
                 ".onnx", ".txt", ".md", ".json",
+                ".png", ".ico",   # r338：选中态图标 + 应用图标（均 <32KB）
             )
             if not (fn.endswith(".py") or is_asset):
                 continue
