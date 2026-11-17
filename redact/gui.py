@@ -97,8 +97,9 @@ QComboBox QAbstractItemView{background:#ffffff;border:1px solid #c9cdd4;
   selection-background-color:#e8efff;}
 QCheckBox::indicator,QRadioButton::indicator{width:15px;height:15px;border-radius:4px;
   border:1px solid #c9cdd4;background:#ffffff;}
-QCheckBox::indicator:checked,QRadioButton::indicator:checked{background:#3370ff;border-color:#3370ff;}
-QCheckBox::indicator:hover,QRadioButton::indicator:hover{border-color:#3370ff;}
+QCheckBox::indicator:checked,QRadioButton::indicator:checked{
+  background:#ffffff;border-color:#c9cdd4;image:url(__CHECK_ICON__);}
+QCheckBox::indicator:hover,QRadioButton::indicator:hover{border-color:#8b98ab;}
 QProgressBar{border:0;border-radius:6px;background:#dee0e3;height:8px;text-align:center;}
 QProgressBar::chunk{border-radius:6px;background:#3370ff;}
 QScrollBar:vertical{width:10px;background:transparent;}
@@ -124,6 +125,24 @@ _STYLE_HOT = (
     "background:#e8efff;}"
     "DropListWidget::item{padding:3px 6px;}"
 )
+
+
+def _resolved_qss() -> str:
+    """把 QSS 里的对勾图标占位符替换为随包图标的绝对路径（r338）。
+
+    Qt 样式表 `image:url()` 相对路径在打包/多工作目录下不稳定，故填绝对路径；
+    `__file__` 在源码态与 PyInstaller 解包态都指向 app/redact/gui.py，assets 同目录。
+    图标缺失时退化为「无对勾的空心框」，绝不因可选装饰导致界面起不来。
+    """
+    try:
+        icon = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "assets", "check_black.png")
+        if os.path.isfile(icon):
+            return _APP_QSS.replace("__CHECK_ICON__",
+                                    icon.replace("\\", "/"))
+    except Exception:
+        pass
+    return _APP_QSS.replace("image:url(__CHECK_ICON__);", "")
 
 
 class DropListWidget(QListWidget):
@@ -238,7 +257,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         # r329：现代化浅色主题——全局 QSS 只调颜色/圆角/字体，不动尺寸度量。
-        self.setStyleSheet(_APP_QSS)
+        # r338：选中态为黑色对勾（图标绝对路径运行时注入），非蓝色实心块。
+        self.setStyleSheet(_resolved_qss())
         self.setWindowTitle(f"不动脱敏  v{_PKG_VERSION}")
         # r90：1040x720 在 1080p 屏上纵向只剩约 1/3 给配置区，
         # 改为 1180x800（1366x768 笔记本仍可用，滚动兜底）。
