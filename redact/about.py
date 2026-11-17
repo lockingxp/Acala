@@ -21,7 +21,7 @@ import os
 import sys
 from typing import List
 
-AUTHOR = "redact-dev"
+AUTHOR = "lockingxp"
 COPYRIGHT = "© 2026 不动脱敏。内部使用，保留所有权利。"
 
 # @pack-docs-begin@
