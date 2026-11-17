@@ -10129,6 +10129,316 @@ def test_eml():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _build_cfb_min(streams, mini_cutoff=4096):
+    """r355 测试助手：构造最小合法 CFB（MS-CFB）内存文件。
+
+    streams: list[(path, bytes)]，路径 "A/B" 中 A 为 storage（仅一层嵌套）。
+    覆盖：常规流（>= cutoff）、迷你流（< cutoff）、嵌套 storage。
+    仅用于测试 fixtures（手工构造 .msg），不是产品代码。
+    """
+    import struct as _struct
+
+    SECT, MSECT = 512, 64
+    ENDOFCHAIN, FREE = 0xFFFFFFFE, 0xFFFFFFFF
+    sectors: list = []
+    fat: list = []
+
+    def alloc(data):
+        data = bytes(data)
+        data += b"\x00" * (SECT - len(data) % SECT) if len(data) % SECT else b""
+        sectors.append(data)
+        fat.append(ENDOFCHAIN)
+        return len(sectors) - 1
+
+    def chain(ids):
+        for a, b in zip(ids, ids[1:]):
+            fat[a] = b
+
+    def dir_item(name, typ, left, right, child, start, size):
+        enc = name.encode("utf-16-le") + b"\x00\x00"
+        it = bytearray(128)
+        it[0:64] = enc.ljust(64, b"\x00")[:64]
+        _struct.pack_into("<H", it, 64, len(enc))
+        it[66] = typ
+        it[67] = 1
+        _struct.pack_into("<III", it, 68, left, right, child)
+        _struct.pack_into("<I", it, 116, start)
+        _struct.pack_into("<Q", it, 120, size)
+        return bytes(it)
+
+    mini_buf = bytearray()
+    place = {}
+    for path, data in streams:
+        if len(data) >= mini_cutoff:
+            ids = [alloc(data[o:o + SECT]) for o in range(0, len(data), SECT)]
+            chain(ids)
+            place[path] = ("reg", ids[0], len(data))
+        else:
+            while len(mini_buf) % MSECT:
+                mini_buf.append(0)
+            start = len(mini_buf) // MSECT
+            mini_buf.extend(data)
+            while len(mini_buf) % MSECT:
+                mini_buf.append(0)
+            n = (len(data) + MSECT - 1) // MSECT
+            place[path] = ("mini", start, len(data))
+    if mini_buf:
+        ids = [alloc(bytes(mini_buf[o:o + SECT]))
+               for o in range(0, len(mini_buf), SECT)]
+        chain(ids)
+        root_start, root_size = ids[0], len(mini_buf)
+    else:
+        root_start, root_size = ENDOFCHAIN, 0
+    mf_size = max((v[1] + (v[2] + MSECT - 1) // MSECT)
+                  for v in place.values() if v[0] == "mini") \
+        if any(v[0] == "mini" for v in place.values()) else 0
+    mf = [ENDOFCHAIN] * max(mf_size, 1)
+    for path, v in sorted(place.items()):
+        if v[0] == "mini":
+            first, n = v[1], (v[2] + MSECT - 1) // MSECT
+            for i in range(n - 1):
+                mf[first + i] = first + i + 1
+    mf_raw = b"".join(_struct.pack("<I", x) for x in mf)
+    mf_raw += b"\xff" * ((SECT - len(mf_raw) % SECT) % SECT)
+    mf_ids = [alloc(mf_raw[o:o + SECT]) for o in range(0, len(mf_raw), SECT)]
+    chain(mf_ids)
+    tops: list = []
+    subs: dict = {}
+    for path, _data in streams:
+        segs = path.split("/")
+        start, size = place[path][1], place[path][2]
+        if len(segs) == 1:
+            tops.append((segs[0], 2, start, size))
+        else:
+            subs.setdefault(segs[0], []).append((segs[-1], start, size))
+    for st, kids in subs.items():
+        tops.append((st, 1, 0, 0))
+    items = [(dir_item("Root Entry", 5, FREE, FREE,
+                       1 if tops else FREE, root_start, root_size), 5)]
+    dir_index_of = {}
+    n_top = len(tops)
+    for i, (name, typ, start, size) in enumerate(tops):
+        right = i + 2 if i + 1 < n_top else FREE
+        dir_index_of[name] = len(items)
+        items.append((dir_item(name, typ, FREE, right, FREE, start, size), typ))
+    sub_items = []
+    for st, kids in subs.items():
+        first_idx = len(items) + len(sub_items)
+        for j, (name, start, size) in enumerate(kids):
+            right = first_idx + j + 1 if j + 1 < len(kids) else FREE
+            sub_items.append(dir_item(name, 2, FREE, right, FREE, start, size))
+        it = bytearray(items[dir_index_of[st]][0])
+        _struct.pack_into("<I", it, 76, first_idx)
+        items[dir_index_of[st]] = (bytes(it), 1)
+    final_items = [it[0] for it in items] + sub_items
+    dir_raw = b"".join(final_items)
+    dir_raw += b"\x00" * ((-len(dir_raw)) % SECT)
+    dir_ids = [alloc(dir_raw[o:o + SECT])
+               for o in range(0, len(dir_raw), SECT)]
+    chain(dir_ids)
+    n_pre = len(sectors)
+    nfat = max(1, (4 * (n_pre + 2) + SECT - 1) // SECT)
+    fat_ids = []
+    fat_arr = fat + [ENDOFCHAIN] * nfat
+    for _ in range(nfat):
+        fat_ids.append(alloc(b""))
+    raw = b"".join(_struct.pack("<I", x) for x in fat_arr)
+    raw += b"\xfe" * (SECT * nfat - len(raw))
+    for i, sid in enumerate(fat_ids):
+        sectors[sid] = raw[i * SECT:(i + 1) * SECT]
+    hdr = bytearray(SECT)
+    hdr[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    _struct.pack_into("<H", hdr, 0x1E, 9)
+    _struct.pack_into("<H", hdr, 0x20, 6)
+    _struct.pack_into("<I", hdr, 0x2C, nfat)
+    _struct.pack_into("<I", hdr, 0x30, dir_ids[0])
+    _struct.pack_into("<I", hdr, 0x38, mini_cutoff)
+    _struct.pack_into("<I", hdr, 0x3C, mf_ids[0])
+    _struct.pack_into("<I", hdr, 0x40, len(mf_ids))
+    _struct.pack_into("<I", hdr, 0x44, ENDOFCHAIN)
+    _struct.pack_into("<I", hdr, 0x48, 0)
+    for i in range(109):
+        _struct.pack_into("<I", hdr, 0x4C + 4 * i,
+                          fat_ids[i] if i < len(fat_ids) else FREE)
+    return bytes(hdr) + b"".join(sectors)
+
+
+def test_r355_msg():
+    """r355（Z-0048）：MSG（Outlook OLE 邮件）脱敏——纯 Python 只读 CFB 解析，
+    重建标准 MIME 复用 eml 管道，产物为 .eml（扩展名映射）。
+
+    验证：classify 识别 msg、CFB 解析（常规流 + 迷你流 + 嵌套 storage）、
+    正文/头/主题 PII 脱净、附件二进制原样内嵌、产物扩展名映射、
+    find_output 识别映射产物、坏 MSG 不中断批次。
+    """
+    print("\n=== 22g. MSG 邮件脱敏（r355） ===")
+    import base64
+    import os as _os
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+
+    from redact.config import RedactConfig
+    from redact import pipeline
+    from redact.formats import classify
+    from redact.batch_runner import find_output
+    from redact.formats import cfb_reader
+
+    id_card = _valid_id_18("510104198801011234")
+    phone = "138-0013-8000"
+
+    # ---- CFB 解析器单元验证（常规流 + 迷你流 + 嵌套 + 非法输入）----
+    fixture = [
+        ("SmallOne", b"hello mini world"),
+        ("Subject", "主题测试abc".encode("utf-16-le")),
+        ("BigBlob", b"R" * 8192),
+        ("att/__substg1.0_37010102", b"\x89PNG-data\x00\x01\x02"),
+    ]
+    ole = cfb_reader.OleFile(_build_cfb_min(fixture))
+    check("CFB：迷你流读取", ole.read("SmallOne") == b"hello mini world")
+    check("CFB：宽字符流读取",
+          ole.read("Subject") == "主题测试abc".encode("utf-16-le"))
+    check("CFB：常规流读取", ole.read("BigBlob") == b"R" * 8192)
+    check("CFB：嵌套 storage 流读取",
+          ole.read("att/__substg1.0_37010102") == b"\x89PNG-data\x00\x01\x02")
+    try:
+        cfb_reader.OleFile(b"not-an-ole-file" * 8)
+        check("CFB：非法输入报 OSError", False)
+    except OSError:
+        check("CFB：非法输入报 OSError", True)
+
+    # ---- 静态守卫：零新增依赖 ----
+    root = _P(__file__).resolve().parents[1]
+    cfb_src = (root / "redact" / "formats" / "cfb_reader.py").read_text(
+        encoding="utf-8")
+    msg_src = (root / "redact" / "formats" / "msg_handler.py").read_text(
+        encoding="utf-8")
+    check("r355 零新增依赖：cfb_reader 仅标准库",
+          not any(k in cfb_src for k in ("import olefile", "import olefile",
+                                         "extract-msg", "msg_parser")))
+    check("r355 零新增依赖：msg_handler 仅复用内部模块",
+          "from .cfb_reader import" in msg_src
+          and "from .eml_handler import" in msg_src
+          and "olefile" not in msg_src.replace("OLE", ""))
+
+    # ---- 端到端：手工构造 .msg -> pipeline.run -> .eml 产物 ----
+    tmp = tempfile.mkdtemp(prefix="redact_msg_")
+    try:
+        att_data = b"\x89PNG-fake-evidence-\x00\x01\x02\xff"
+        streams = [
+            ("__substg1.0_0037001F", "关于张  伟案件的处罚决定".encode("utf-16-le")),
+            ("__substg1.0_0C1A001F", "张  伟".encode("utf-16-le")),
+            ("__substg1.0_0C1F001F", "zhangsan@example.com".encode("utf-16-le")),
+            ("__substg1.0_00390040",
+             _struct_pack_filetime()),   # 2026-01-01 提交时间
+            ("__substg1.0_1000001F",
+             ("当事人：张  伟\n身份证号：" + id_card
+              + "\n联系电话：" + phone).encode("utf-16-le")),
+            ("__recip_version1.0_#00000000/__substg1.0_3001001F",
+             "李四".encode("utf-16-le")),
+            ("__recip_version1.0_#00000000/__substg1.0_39FE001F",
+             "lisi@example.org".encode("utf-16-le")),
+            ("__recip_version1.0_#00000000/__substg1.0_0C150003",
+             _struct_pack_int(1)),
+            ("__attach_version1.0_#00000000/__substg1.0_37010102", att_data),
+            ("__attach_version1.0_#00000000/__substg1.0_3707001F",
+             "证据.png".encode("utf-16-le")),
+        ]
+        src = _os.path.join(tmp, "邮件.msg")
+        with open(src, "wb") as fh:
+            fh.write(_build_cfb_min(streams))
+
+        check("classify 识别为 msg", classify(src) == "msg", classify(src))
+
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = False
+        rep = pipeline.run([src], cfg, log=lambda m: None)
+        check("MSG 处理成功", rep.ok_count == 1, str(rep.results))
+
+        out = None
+        for dp, dn, fn in _os.walk(tmp):
+            for f in fn:
+                if f.lower().endswith(".eml") and f != "邮件.msg":
+                    out = _os.path.join(dp, f)
+        check("MSG 产物扩展名映射为 .eml",
+              out is not None and _os.path.isfile(out), str(out))
+        # find_output 按 .msg 源识别 .eml 产物（续跑/重跑去重依赖此判定）
+        check("find_output 识别映射产物",
+              out is not None and find_output(_P(src)) is not None
+              and _P(find_output(_P(src))).resolve() == _P(out).resolve(),
+              str(find_output(_P(src))))
+        if out:
+            import email as _email
+            from email import policy as _policy
+            with open(out, "rb") as fh:
+                out_bytes = fh.read()
+            out_text = out_bytes.decode("utf-8", "replace")
+            # 头是 RFC2047 编码的，须解码后断言（原始字节里看不到中文）
+            parsed = _email.message_from_bytes(out_bytes, policy=_policy.default)
+            subj_dec = str(parsed.get("Subject", ""))
+            check("Subject 头存在且已脱敏",
+                  "处罚决定" in subj_dec and "张" not in subj_dec, subj_dec)
+            # PII 须在解码后的正文/头里断言（MIME 传输编码后原始字节看不到明文）
+            body_text = ""
+            for part in parsed.walk():
+                if part.get_content_type() == "text/plain":
+                    body_text = part.get_content()
+                    break
+            check("正文身份证已脱敏", id_card not in body_text, body_text[:120])
+            check("正文手机号已脱敏", phone not in body_text)
+            from_dec = str(parsed.get("From", ""))
+            check("发件人显示名已脱敏", "张" not in from_dec, from_dec)
+            check("发件地址本地名被掩（域名保留）",
+                  "zhangsan" not in from_dec and "*" in from_dec, from_dec)
+            check("附件二进制原样内嵌（base64 解码一致）",
+                  base64.b64encode(att_data).decode() in out_text
+                  or att_data in out_bytes.replace(b"\r\n", b""),
+                  "attachment payload mismatch")
+            # 附件名同样可能被 RFC2231 编码，取解码后的 filename
+            att_part = None
+            for part in parsed.walk():
+                if part.get_filename():
+                    att_part = part
+                    break
+            check("附件文件名保留",
+                  att_part is not None
+                  and (att_part.get_filename() or "").endswith(".png"),
+                  str(att_part.get_filename() if att_part else None))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- 坏 MSG：解析失败不中断批次（隔离为失败文件）----
+    tmp2 = tempfile.mkdtemp(prefix="redact_msgbad_")
+    try:
+        bad = _os.path.join(tmp2, "坏文件.msg")
+        with open(bad, "wb") as fh:
+            fh.write(b"definitely not an ole file" * 10)
+        cfg = RedactConfig()
+        cfg.use_ner = "off"
+        cfg.use_ocr = False
+        rep = pipeline.run([bad], cfg, log=lambda m: None)
+        check("坏 MSG 不中断批次（标记失败不抛出）",
+              rep.ok_count == 0 and len(rep.results) == 1
+              and not rep.results[0].ok, str(rep.results))
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
+
+
+def _struct_pack_filetime():
+    """2026-01-01T00:00:00Z 的 FILETIME（1601 纪元 100ns）。"""
+    import struct as _struct
+    from datetime import datetime, timezone as _tz
+    epoch = datetime(1601, 1, 1, tzinfo=_tz.utc)
+    secs = (datetime(2026, 1, 1, tzinfo=_tz.utc) - epoch).total_seconds()
+    return _struct.pack("<Q", int(secs * 10_000_000))
+
+
+def _struct_pack_int(v):
+    import struct as _struct
+    return _struct.pack("<i", v)
+
+
 def test_svg():
     """r176：SVG 脱敏——<text>/<tspan> 文本复用 xml_text，<script> 子树排除。
 
@@ -12137,6 +12447,7 @@ def main() -> int:
     test_odf()
     test_html()
     test_eml()
+    test_r355_msg()
     test_svg()
     test_xml()
     test_svg_harden()

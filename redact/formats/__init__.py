@@ -10,6 +10,7 @@ from ..config import (
     EML_EXT,
     HTML_EXT,
     IMAGE_EXT,
+    MSG_EXT,
     OFD_EXT,
     OOXML_PRES_EXT,
     OOXML_SHEET_EXT,
@@ -81,6 +82,10 @@ def classify(path: str) -> str:
         return "html"
     if ext in EML_EXT:
         return "eml"
+    # r355（Z-0048）：MSG（Outlook OLE 邮件）—— 必须先于 OLE 嗅探判定，
+    # 否则 .msg 会被当普通 OLE2 文档走 _sniff_ole_or_zip。
+    if ext in MSG_EXT:
+        return "msg"
     if ext in SVG_EXT:
         return "svg"
     if ext in XML_EXT:

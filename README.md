@@ -46,7 +46,7 @@ dist\不动脱敏\
 
 | 维度 | 支持情况 |
 |---|---|
-| 格式 | 28 种：`.doc` `.docx` `.wps` `.pdf` `.pptx` `.xlsx/.xlsm` `.txt/.md/.csv`、图片（jpg/jpeg/png/bmp/gif/tif/tiff/webp）、`.ofd`、`.rtf`、`.html/.htm`、`.eml`、`.svg`、`.xml`、`.odt/.ods/.odp` |
+| 格式 | 29 种：`.doc` `.docx` `.wps` `.pdf` `.pptx` `.xlsx/.xlsm` `.txt/.md/.csv`、图片（jpg/jpeg/png/bmp/gif/tif/tiff/webp）、`.ofd`、`.rtf`、`.html/.htm`、`.eml`、`.msg`（r355 起，产物重建为标准 `.eml`）、`.svg`、`.xml`、`.odt/.ods/.odp` |
 | 扫描件 / 图片 | OCR 后词级像素涂黑，含倾斜校正 / 对比度增强 / 去噪（按质量门控触发） |
 | 中文 NER | 词典层（零依赖）+ jieba 分词（MIT）；附小型繁体高频繁体词表，`臺北市`、`買賣契約` 等不切碎。**这是分词词表，非繁体 NER 模型**，繁体案卷仍建议人工复核 |
 | 印章提示 | 可选检测疑似红色印章区域，按圆度给「高/中疑似」分级。**只提示、不自动涂黑**，默认关 |

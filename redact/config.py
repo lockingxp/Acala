@@ -129,6 +129,10 @@ SUPPORTED_EXT = {
     # r176 格式扩展：EML 邮件（RFC822 + MIME）—— 执法/政务邮件归档刚需；标准库
     # email 解析，正文 text/plain + text/html 跑引擎，附件原样保留，零新增依赖。
     ".eml",
+    # r355（Z-0048）格式扩展：MSG（Outlook 邮件，OLE/CFB 容器）—— 纯 Python
+    # 只读 CFB 解析 + 重建标准 MIME 复用 eml 管道；产物扩展名映射
+    # .msg -> .eml（见 OUTPUT_EXT_MAP），零新增依赖。
+    ".msg",
     # r176 格式扩展：SVG 矢量图文本（<text>/<tspan>），复用 xml_text，script 排除。
     ".svg",
     # r176 格式扩展：通用 XML 数据/配置文件（整树作为一块），零新增依赖。
@@ -152,6 +156,11 @@ OPENDOCUMENT_EXT = {".odt", ".ods", ".odp"}
 HTML_EXT = {".html", ".htm"}
 # r176 格式扩展：EML 邮件
 EML_EXT = {".eml"}
+# r355（Z-0048）：MSG（Outlook OLE 邮件）
+MSG_EXT = {".msg"}
+# r355：产物扩展名映射——MSG 重建为标准 RFC822，产物用 .eml（互操作性与
+# 可审计性更好；find_output / out_name_for 按此映射解析）。
+OUTPUT_EXT_MAP = {".msg": ".eml"}
 # r176 格式扩展：SVG 矢量图
 SVG_EXT = {".svg"}
 # r176 格式扩展：通用 XML

@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .atomic import atomic_write
-from .config import IMAGE_EXT, OUT_DIR_SUFFIX, REPORT_FILENAME
+from .config import IMAGE_EXT, OUT_DIR_SUFFIX, OUTPUT_EXT_MAP, REPORT_FILENAME
 
 # ---------- 常量（r171 实战标定）----------
 WATCHDOG_STALL = 600          # 目录子进程多久无新进度行视为挂死（秒）
@@ -594,7 +594,9 @@ def _canonical_dir_output(src: Path) -> Optional[Path]:
         return None
     rel = src.relative_to(froot.parent)   # 形如 dir1/dir2/file.ext
     parts = list(rel.parts)
-    name = f"{src.stem}{OUT_FILE_SUFFIX}{src.suffix}"
+    # r355：产物扩展名按 OUTPUT_EXT_MAP 映射（.msg -> .eml）。
+    out_ext = OUTPUT_EXT_MAP.get(src.suffix.lower(), src.suffix)
+    name = f"{src.stem}{OUT_FILE_SUFFIX}{out_ext}"
     transformed = [
         (part + OUT_DIR_SUFFIX) if i < len(parts) - 1 else name
         for i, part in enumerate(parts)
@@ -603,16 +605,22 @@ def _canonical_dir_output(src: Path) -> Optional[Path]:
 
 
 def find_output(src: Path) -> Optional[Path]:
-    """查找某源文件的实际产物（兼容三种落点）。"""
-    name = f"{src.stem}{OUT_FILE_SUFFIX}{src.suffix}"
-    # 文件模式：直接兄弟产物（<源文件同级>/<名>_脱敏.<ext>）
-    cand = src.parent / name
-    if cand.exists():
-        return cand
-    # 文件夹模式：规范产物路径（r176：中间目录也带 _脱敏）
-    canon = _canonical_dir_output(src)
-    if canon is not None and canon.exists():
-        return canon
+    """查找某源文件的实际产物（兼容三种落点）。
+
+    r355：产物扩展名按 OUTPUT_EXT_MAP 映射（.msg -> .eml），先查映射名，
+    再查同名扩展（兼容旧产物）。
+    """
+    out_ext = OUTPUT_EXT_MAP.get(src.suffix.lower(), src.suffix)
+    for ext in dict.fromkeys((out_ext, src.suffix)):   # 去重保序
+        name = f"{src.stem}{OUT_FILE_SUFFIX}{ext}"
+        # 文件模式：直接兄弟产物（<源文件同级>/<名>_脱敏.<ext>）
+        cand = src.parent / name
+        if cand.exists():
+            return cand
+        # 文件夹模式：规范产物路径（r176：中间目录也带 _脱敏）
+        canon = _canonical_dir_output(src)
+        if canon is not None and canon.exists():
+            return canon
     return None
 
 
