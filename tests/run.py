@@ -9119,6 +9119,38 @@ def test_r173_sharded_batch() -> None:
                   ("import requests", "import urllib", "import socket",
                    "import httpx", "http.client", "urlopen")))
 
+    # ①b r352：两处 Popen 必须带 creationflags=_PROC_CREATIONFLAGS。
+    #    Windows 上 GUI 批量反复启动 console 兄弟 exe 会弹黑窗抢占焦点；
+    #    stdout/stderr 已重定向到日志文件，控制台无实际用途，隐藏即可。
+    import subprocess as _sp
+    import sys as _sys
+    from redact.batch_runner import _PROC_CREATIONFLAGS
+    check("r352 常量与平台匹配（win32=CREATE_NO_WINDOW / 其他=0）",
+          _PROC_CREATIONFLAGS == (_sp.CREATE_NO_WINDOW
+                                  if _sys.platform == "win32" else 0),
+          str(_PROC_CREATIONFLAGS))
+    popen_hits = br_src.count("creationflags=_PROC_CREATIONFLAGS")
+    check("r352 子进程隐藏控制台：两处 Popen 均带 creationflags",
+          popen_hits == 2, str(popen_hits))
+
+    # ①c r352：暂停/恢复——GUI 暂停期间挂起子进程（NtSuspendProcess），
+    #    看门狗停表；pause_cb 贯通 run_sharded → 分片/逐文件两条路径。
+    from redact.batch_runner import (_suspend_process, _resume_process,
+                                     run_sharded as _run_sharded)
+    import inspect as _inspect
+    sig = _inspect.signature(_run_sharded)
+    check("r352 run_sharded：pause_cb 参数存在",
+          "pause_cb" in sig.parameters)
+    check("r352 挂起/恢复 helper 存在（ntdll NtSuspend/NtResume）",
+          callable(_suspend_process) and callable(_resume_process)
+          and "NtSuspendProcess" in br_src and "NtResumeProcess" in br_src)
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    check("r352 GUI：暂停按钮与切换逻辑存在",
+          "btn_pause" in gui_src and "_toggle_pause" in gui_src
+          and "pause_cb" in gui_src)
+    check("r352 看门狗暂停感知：watchdog 循环含挂起状态处理",
+          "suspended" in br_src and "[PAUSE]" in br_src)
+
     # ② CLI 三开关齐备（随补丁覆盖 app/redact 即可生效，无需重建 exe）。
     for flag in ("--batch-shard", "--no-batch-shard", "--config-json"):
         check(f"r173 CLI：开关存在 {flag}", flag in cli_src)
