@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .config import ENTITY_LABELS, OPTIONAL_ENTITIES, RedactConfig
+from .config import ENTITY_LABELS, GUI_HIDDEN_TYPES, OPTIONAL_ENTITIES, RedactConfig
 from . import pipeline
 from . import __version__ as _PKG_VERSION
 
@@ -1249,7 +1249,7 @@ class MainWindow(QMainWindow):
         # 勾选/取消都不影响词库命中，放这里会误导用户。
         cols = 6
         for i, (type_key, label) in enumerate(ENTITY_LABELS.items()):
-            if type_key == "CUSTOM":
+            if type_key in GUI_HIDDEN_TYPES:
                 continue
             ck = QCheckBox(label)
             ck.setChecked(type_key in DEFAULT_ENABLED)
