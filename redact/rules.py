@@ -24,6 +24,7 @@ from .dictionary import (
     GIVEN_WORDS_2,
     JUDICIAL_STOPWORDS,
     NAME_DOT,
+    is_minority_translit_name,
     OFFICER_ID_KEYWORDS,
     ORG_SUFFIXES,
     PERSON_BLOCK_WORDS,
@@ -430,7 +431,11 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
     # 「白纸黑字写明」这类 6 字常用短语（首字周/安/白恰为姓氏）被判成人名，
     # 经仲裁层流出（neg_fuzz_ner 压测：dict/onnx 各 25 处 FP/600 轮）。
     # 中文姓名不存在 5+ 字非点形式（复姓最长 4 字），收紧为召回无损。
-    if NAME_DOT not in text and n >= 4 and core[:2] not in COMPOUND_SURNAMES:
+    # J-0198：无分隔符的四字少数民族音译名（扎西多吉/次仁罗布/买买提艾山）
+    # 是真实存在的中文人名，整串音译字时先行放行，不走「4 字仅限复姓」拒绝。
+    if NAME_DOT not in text and n == 4 and is_minority_translit_name(core):
+        pass  # 放行到后续司法停用词/禁用字等守卫
+    elif NAME_DOT not in text and n >= 4 and core[:2] not in COMPOUND_SURNAMES:
         return False
     if _JUDICIAL_STOPWORDS_RE.search(text):
         return False
@@ -476,11 +481,16 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
             if len(core) == 4 and core[3] in PERSON_FORBIDDEN_CHARS:
                 return False
             return True  # 复姓（司马/诸葛…）+ 任意给定名，直接放行
-        if core[0] not in SURNAMES and not any(core.startswith(s) for s in COMPOUND_SURNAMES):
+        if (core[0] not in SURNAMES
+                and not any(core.startswith(s) for s in COMPOUND_SURNAMES)
+                and not is_minority_translit_name(core)):
             return False
         # 末字必须是常见名字用字（挡掉「于本案」「温馨提」「谢您」这类姓氏+任意字）
-        if core[-1] not in GIVEN_TAIL and core not in _GIVEN_WORDS_2_SET \
-                and not (len(core) >= 3 and core[1:] in _GIVEN_WORDS_2_SET):
+        # J-0198：四字音译名（次仁罗布）的末字可能不在汉语名尾表，整体音译已过
+        # 上面守卫，这里一并放行。
+        if (not is_minority_translit_name(core)
+                and core[-1] not in GIVEN_TAIL and core not in _GIVEN_WORDS_2_SET
+                and not (len(core) >= 3 and core[1:] in _GIVEN_WORDS_2_SET)):
             return False
     return True
 
