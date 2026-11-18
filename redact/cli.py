@@ -205,6 +205,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "MB 也启用短生命周期子进程分片）；默认 1024（1GB）。专治少数"
                         "巨型扫描件按数量不触发分片却留在父进程累积内存的退化；"
                         "可用 config.json 的 batch_shard_size_mb 覆盖")
+    # r362：新增配置入口（全部中文文案，遵守输出中文硬约束）
+    r.add_argument("--no-report", action="store_true",
+                   help="不生成落盘的脱敏报告文件（命令行仍显示报告，默认生成）")
+    r.add_argument("--redact-filenames", action="store_true",
+                   help="对文件名与文件夹名中的敏感实体一并脱敏（默认只加后缀不改名）")
+    r.add_argument("--max-workers", type=int, default=0,
+                   help="单进程内文件级并发线程数，0 为自动按机器分档（默认 0）")
+    r.add_argument("--batch-workers", type=int, default=1,
+                   help="分片模式并发子进程数，默认 1；调大提升吞吐但增加内存占用")
+    r.add_argument("--fix-noise", action="store_true",
+                   help="启用脱敏噪声修复（业务词保护/地址清洗/证件生日确定性/宽松识别），"
+                        "会改变产物内容，启用前请确认已留存原件")
 
     s = sub.add_parser("restore", help="按映射表还原（仅供内部核对）")
     s.add_argument("-i", "--input", action="append", required=True)
@@ -527,6 +539,16 @@ def _run_redact(args) -> int:
     cfg.detect_seals = args.detect_seals
     cfg.face_mode = args.face_mode
     cfg.write_mapping = args.write_mapping
+    # r362：新增开关映射
+    cfg.write_report = not args.no_report
+    cfg.redact_filenames = args.redact_filenames
+    cfg.max_workers = max(0, args.max_workers)
+    cfg.batch_workers = max(1, args.batch_workers)
+    if args.fix_noise:
+        cfg.protect_business_terms = True
+        cfg.strict_addr_trim = True
+        cfg.deterministic_birth = True
+        cfg.loose_detection = True
     cfg.enabled = _parse_entities(args.entities, args.all_entities)
     cfg.mask_char = (args.mask_char or "＊")[:1] or "＊"
     cfg.mask_keep_head = args.mask_keep_head
@@ -601,6 +623,7 @@ def _run_redact(args) -> int:
         summary = batch_runner.run_sharded(
             args.input, cfg, cfg_json_dir=_P.cwd(),
             recursive=not args.no_recursive,
+            workers=max(1, int(getattr(cfg, "batch_workers", 1) or 1)),
         )
         done = summary.get("done", 0)
         hold = summary.get("hold", 0)

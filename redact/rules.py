@@ -340,6 +340,55 @@ COMMON_WORDS = {
     "金额", "温度", "高度",
 }
 
+# r362：噪声根因修复——业务词保护扩展表。农业执法高频词里「首字恰为姓氏、
+# 尾字像名尾」的跨界误切（黄色玉→人名造成"金文华米种子"、成实→造成
+# "造尤娟质性"）在基线词表里缺席。默认不启用（开关由 engine 初始化时设置），
+# 开启后并入人名扫描的两个跨界守卫，只缩小误报面、不删既有真名召回词。
+_EXTRA_BUSINESS_WORDS = {
+    "玉米", "玉米", "实质", "性质", "危害", "二维码", "追溯", "追溯码",
+    "代销", "采销", "销售", "生猪", "生猪肉", "查获", "检查",
+    "司法", "复议", "诉讼", "裁定", "执法", "法律", "法定", "期间", "日内向",
+}
+# 业务词前缀：候选串若为这些词的前缀（如「黄色玉」⊂「黄色玉米」、「成实」⊂
+# 「实质性」），说明右边界切在业务词内，应否决。按长度降序便于最长匹配。
+_BUSINESS_PHRASES = tuple(sorted({
+    "黄色玉米", "玉米种子", "实质性", "实质危害", "二维码", "追溯码",
+    "代销种子", "查获生猪", "生猪肉", "日内向", "人民法院",
+}, key=len, reverse=True))
+
+# 模块级开关（engine 初始化时按 cfg 设置；默认 False 保持既有产物字节）
+_PROTECT_BUSINESS_TERMS = False
+_STRICT_ADDR_TRIM = False
+
+
+def configure_noise_fixes(*, protect_business_terms: bool = False,
+                          strict_addr_trim: bool = False) -> None:
+    """r362：设置规则层噪声修复开关。engine 初始化时按 cfg 调用。"""
+    global _PROTECT_BUSINESS_TERMS, _STRICT_ADDR_TRIM
+    _PROTECT_BUSINESS_TERMS = bool(protect_business_terms)
+    _STRICT_ADDR_TRIM = bool(strict_addr_trim)
+    # 开关改变会影响人名判定结果，必须清掉 is_plausible_person_name 的 LRU，
+    # 否则同进程内先关后开（或反之）会命中旧缓存、修复不生效。
+    try:
+        is_plausible_person_name.cache_clear()
+    except (NameError, AttributeError):
+        pass
+
+
+def _common_words_active() -> frozenset:
+    """当前生效的跨界守卫词表（开启保护时并入业务词）。"""
+    return (frozenset(COMMON_WORDS | _EXTRA_BUSINESS_WORDS)
+            if _PROTECT_BUSINESS_TERMS else frozenset(COMMON_WORDS))
+
+
+def _is_business_prefix(core: str) -> bool:
+    """候选是否为业务词组的前缀（开启保护时生效）。"""
+    if not _PROTECT_BUSINESS_TERMS or len(core) < 2:
+        return False
+    return any(phrase.startswith(core) and len(phrase) > len(core)
+               for phrase in _BUSINESS_PHRASES)
+
+
 # 名字「尾字」白名单：在 PERSON_TAIL_OK（公文常用名用字）基础上，补充现代常用名用字，
 # 避免把「姓氏 + 任意字」（如「于本案」「温馨提」「谢您」）误判成人名。
 GIVEN_TAIL = set(GIVEN_CHARS_1) | set(PERSON_TAIL_OK) | set(
@@ -391,7 +440,12 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
         return False
     # 头 2 字（或整 2 字候选）是常见词典词/动词 → 不是人名。
     # 例：「申请行」（申∈姓、行∈名尾）实为「申请」+「行政」的跨界误切，头 2 字「申请」命中即拒。
-    if n >= 2 and (core[:2] in COMMON_WORDS or core in COMMON_WORDS):
+    if n >= 2 and (core[:2] in _common_words_active()
+                   or core in _common_words_active()):
+        return False
+    # r362：业务词前缀否决——「黄色玉」⊂「黄色玉米」、「成实」⊂「实质性」，
+    # 右边界切在业务词内，不是人名（仅开关开启时生效）。
+    if _is_business_prefix(core):
         return False
     # 复姓豁免（第53轮修复）：禁用字守卫按字拒，会误伤含禁用字的复姓名——
     # 「公孙」的公来自 PERSON_FORBIDDEN_CHARS 里「公斤」的公，导致第 338 行
@@ -660,6 +714,15 @@ RE_PHONE_LAND = re.compile(
     + r"(?!\d)"
 )
 RE_PHONE_400 = re.compile(r"(?<!\d)400" + GS + r"\d{3}" + GS + r"\d{4}(?!\d)")
+
+# r362：loose_detection 开启时的宽松手机号——允许多个分隔符（含空格/连字符
+# 混排），覆盖 OCR 把号码拆成「138-0013 8000」这类形态。默认不使用。
+_GS_LOOSE = r"[\s\-‐-―－]*"
+RE_PHONE_MOBILE_LOOSE = re.compile(
+    r"(?<!\d)[" + _D1 + r"][" + _D2 + r"][" + _DCN + r"]"
+    + _GS_LOOSE + r"[" + _DCN + r"]{4}" + _GS_LOOSE + r"[" + _DCN + r"]{4}"
+    + r"(?!\d)"
+)
 
 # 统一社会信用代码：GB 32100 字符集（无 I/O/S/V/Z）。OCR 扫描件常见小写，
 # 故正则同时收小写字母，由 is_valid_uscc 的 .upper() 归一化后校验。
@@ -1099,6 +1162,25 @@ _LEAD_DATE_RESIDUE_RE = re.compile(
 _LEAD_PUNCT_RE = re.compile(r"^[、，,。；;：: \t]+")
 _CJK_HEAD_2_4_RE = re.compile(r"^[一-龥]{2,4}")
 
+# r362：strict_addr_trim 开启时用的扩展前导正则——补「以」字与阿拉伯数字
+# 期限（60日内/6个月内），修「可以自收到本决定书之日起60日内向烟台…」在
+# 「以」处卡死、"日内向"被吞成"某某某"的问题。默认关闭，既有产物不变。
+_LEAD_FUNCS_STRICT = re.compile(
+    r"^(?:可|以|依法|向|根据|依据|按照|关于|对于|由于|未发现|经查|现查明|"
+    r"对|由|经|因|在|将|把|被|为|其|此|该|这|那|自|至|从|让|使|请|拟|"
+    r"申请人|被申请人|被处罚人|当事人|本机关|本局|该局|我局|相对人|"
+    r"结合|鉴于|通过|调查|执法人员|收到|本决定书之日起|六十日内|六十日|六个月内|"
+    r"\d+日内|\d+个月内|日内向|之日起|之日|内|的|了|着|过|等|和|与|及|或|之|"
+    r"而|于|则|若|如|电脑登录|登陆|登录)+"
+)
+# r362：严格模式的机构前导块（阿拉伯数字法定表述 + 中文章节句）
+_STRICT_ORG_LEAD_RE = re.compile(
+    r"^(?:可自收到本决定书之日起\d+日内依法向|"
+    r"自收到本决定书之日起\d+日内依法向|"
+    r"自收到本决定书之日起\d+个月内依法向|"
+    r"\d+日内依法向|\d+个月内依法向|日内向依法向|日内向)"
+)
+
 
 def _trim_leading_org(name: str) -> str:
     """去掉开头的日期/数字残留、前导功能词/动词，以及被误卷进来的前置人名。
@@ -1115,16 +1197,25 @@ def _trim_leading_org(name: str) -> str:
         # 1) 开头日期/数字残留
         name = _LEAD_DATE_RESIDUE_RE.sub("", name)
         # 2) 前导功能词/动词（可依法向 / 对 / 经 / 因 …）
-        m = _LEAD_FUNCS.match(name)
+        #    r362：strict_addr_trim 开启时用扩展表（含「以」/阿拉伯数字期限），
+        #    避免清洗在「可以自…60日内向」的「以」处卡死吞掉法定期间。
+        lead_re = _LEAD_FUNCS_STRICT if _STRICT_ADDR_TRIM else _LEAD_FUNCS
+        m = lead_re.match(name)
         if m:
             name = name[m.end():]
             continue
         # 3) 机构前导块（当事人 / 根据 / 罚款缴至 …）—— r84 起走锚定正则，
-        #    与上面逐条 startswith 的 break-on-first 语义逐位等价
+        #    与上面逐条 startswith 的 break-on-first 语义逐位等价。
+        #    r362：严格模式下补阿拉伯数字法定表述前导块。
         m = _ORG_LEAD_BLOCK_RE.match(name)
         if m:
             name = name[m.end():]
             continue
+        if _STRICT_ADDR_TRIM:
+            sm = _STRICT_ORG_LEAD_RE.match(name)
+            if sm:
+                name = name[sm.end():]
+                continue
         # 4) 前导标点（、，,。；;：: 等）
         name = _LEAD_PUNCT_RE.sub("", name)
         # 5) 前导人名（如「迟荣海」「宋先鹏」）—— 仅当其后紧跟标点/动词/「的」时才切，
@@ -1365,7 +1456,15 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 # 订单号/内部工号这类长数字——两种情况都不能由程序替人拍板。
                 # 这里只产出「疑似」候选：engine 会把它单独收进疑似清单，
                 # **不参与替换**（原文保持不动），由人工核对后决定。
-                add("ID_CARD_SUSPECT", m, 0.45)
+                # r362：loose_detection 开启时，若号码左邻是明确证件语境词
+                # （身份证号/公民身份号码等），视为确系证件号并强制替换——
+                # 这类位置几乎不可能是订单号，残留完整号码风险更高。
+                ctx = folded[max(0, m.start() - 12): m.start()]
+                if (getattr(cfg, "loose_detection", False)
+                        and re.search(r"身份证|公民身份|身份证件|身份号码", ctx)):
+                    add("ID_CARD", m, 0.80)
+                else:
+                    add("ID_CARD_SUSPECT", m, 0.45)
 
         # 15 位旧版身份证：格式+区划合法，且需证件语境词（无校验位，防流水号误伤）
         for m in RE_ID_CARD_15.finditer(folded):
@@ -1428,7 +1527,11 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
     if (has_digit or has_cn_run) and "PHONE" in enabled:
         for m in RE_PHONE_INTL.finditer(folded):
             add("PHONE", m, 0.85)
-        for m in RE_PHONE_MOBILE.finditer(folded):
+        # r362：宽松模式用多分隔符正则替换标准手机号正则（不是追加，避免重复命中）
+        mobile_re = (RE_PHONE_MOBILE_LOOSE
+                     if getattr(cfg, "loose_detection", False)
+                     else RE_PHONE_MOBILE)
+        for m in mobile_re.finditer(folded):
             add("PHONE", m, 0.85)
         for m in RE_PHONE_400.finditer(folded):
             add("PHONE", m, 0.85)
@@ -1786,7 +1889,7 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
         # 「付功」——付∈姓氏、功∈名字尾字），说明切分边界落在词内，
         # 该位置不是人名起点。与 COMMON_WORDS 的头 2 字守卫同思路，只是
         # 词界在候选左侧一个字。
-        if i > 0 and masked[i - 1] + masked[i] in COMMON_WORDS:
+        if i > 0 and masked[i - 1] + masked[i] in _common_words_active():
             i += 1
             continue
         matched = False
@@ -1811,7 +1914,7 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
             # 的「达成」、「货车沿建设路」里的「建设」），说明右边界切在词内——
             # 退一档取短（「李娜」）才是真边界。真名末字恰与下字成词的情况
             # （「王阳明知…」）罕见，且退档后仍脱敏（过脱敏方向安全）。
-            if i + length < n and name[-1] + masked[i + length] in COMMON_WORDS:
+            if i + length < n and name[-1] + masked[i + length] in _common_words_active():
                 continue
             # r307 / Z-0040：地址片段误切人名守卫。
             # 「…路五号」「忠孝東路五段100號」里的「路五」会被当成

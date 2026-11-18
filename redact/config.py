@@ -370,6 +370,36 @@ class RedactConfig:
     # 此字节即切下一片，修「单巨型目录 = 1 个长驻子进程」问题；见 batch_runner）。
     batch_shard_size_mb: float = 1024.0
 
+    # r362：是否生成并落盘「脱敏报告.txt」。默认 True（维持既有行为）；
+    # 关闭后控制台/界面报告展示不受影响，只是不在输出根写报告文件。
+    write_report: bool = True
+    # r362：是否对文件名/文件夹名里的敏感实体做脱敏。默认 False（维持既有
+    # 行为：只加 _脱敏 后缀，名字原样保留）；开启后文件名主体走与正文同一
+    # 映射表替换，保证跨文件一致性。
+    redact_filenames: bool = False
+    # r362：单进程内文件级并发线程数。0 = 自动（沿用 _default_workers 按
+    # CPU/内存分档）；>0 显式指定，CLI --max-workers / GUI 高级选项可设。
+    max_workers: int = 0
+    # r362：分片模式下并发子进程数。默认 1（保守，维持既有行为）；调大
+    # 提升大批量吞吐，代价是内存与模型实例数增加。CLI --batch-workers /
+    # GUI 高级选项可设。
+    batch_workers: int = 1
+
+    # r362：以下四项为脱敏噪声根因修复开关。默认均为 False 以保持既有产物；
+    # 开启后修正对应噪声，须重跑 e2e 基线（不同盐/不同输入产物会变化）。
+    # 业务词保护：把农业执法高频词加入人名扫描的跨界守卫，避免
+    # 「黄色玉米→金文华米种子」「造成实质性→造尤娟质性」这类误替。
+    protect_business_terms: bool = False
+    # 地址前导清洗增强：补「以」/阿拉伯数字「60日内」等前导块，避免
+    # 「日内向」被卷进地址实体吞成「某某某」，保住法定期间与计量单位。
+    strict_addr_trim: bool = False
+    # 证件号生日段确定性：漂移种子改用 (原文,盐) 纯函数，消除同一人跨
+    # 文书/跨分片多个互斥号码；同时钳制未来出生年。
+    deterministic_birth: bool = False
+    # 宽松识别：变形电话多分隔符、证件语境下校验位不过的号强制替换、
+    # .doc 低文本度段落也走引擎。默认关，避免动既有产物。
+    loose_detection: bool = False
+
     def strategy_for(self, entity_type: str) -> str:
         if self.strategy == "per_type":
             return self.per_type_strategy.get(entity_type, "pseudonym")

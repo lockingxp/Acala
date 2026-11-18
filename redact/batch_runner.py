@@ -269,8 +269,10 @@ def _snapshot_dir_report(root_stats: Dict[str, object], logs_dir: Path) -> None:
 
 
 def _write_batch_reports(summary: Dict[str, object], logs_dir: Path,
-                         log: Callable[[str], None]) -> None:
+                         log: Callable[[str], None], write_report: bool = True) -> None:
     """r354 核心修复：批次结束后按输出根写聚合版脱敏报告。
+
+    r362：write_report=False 时跳过落盘（报告仍汇总但不写文件）。
 
     根因：文件模式下每个文件是独立子进程，每个子进程都会在输出根写一份
     ``脱敏报告.txt``——几千个文件互相覆盖，最终报告只剩**最后一个文件**的
@@ -282,6 +284,8 @@ def _write_batch_reports(summary: Dict[str, object], logs_dir: Path,
       来自父侧状态与子进程标量；目录分片子报告若有快照则以
       ``脱敏报告_目录明细.txt`` 保留。
     """
+    if not write_report:
+        return
     from . import __version__
     roots: Dict[str, Dict[str, object]] = summary.get("root_stats") or {}
     if not roots:
@@ -1183,7 +1187,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
     # r354 核心修复：按输出根写聚合版脱敏报告（否则文件模式下报告互相
     # 覆盖，只剩最后一个文件的统计）。异常不阻断主流程。
     try:
-        _write_batch_reports(summary, logs_dir, _log)
+        _write_batch_reports(summary, logs_dir, _log,
+                             write_report=getattr(cfg, "write_report", True))
     except Exception as exc:  # noqa: BLE001
         _log(f"[RPT] 批次聚合报告异常：{type(exc).__name__}: {exc}")
     return summary

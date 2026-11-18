@@ -118,7 +118,11 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
             for sp in spans:
                 rs, re_ = folded.to_raw_span(sp.f_start, sp.f_end)
                 # 区段本身已是文本，阈值仍保留作双保险。
-                if _texty_ratio(run, rs, re_) >= 0.50:
+                # r362：loose_detection 开启时放宽阈值到 0.20，让低文本度
+                # 段落也走引擎（默认 0.50 维持既有产物）。
+                min_texty = (0.20 if getattr(cfg, "loose_detection", False)
+                             else 0.50)
+                if _texty_ratio(run, rs, re_) >= min_texty:
                     kept.append(sp)
                 else:
                     dropped += 1
