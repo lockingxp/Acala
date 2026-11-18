@@ -316,6 +316,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("types", help="列出所有实体类型")
 
+    rt = sub.add_parser(
+        "retention",
+        help="映射表保管期限与到期安全销毁（J-0201）")
+    rt.add_argument("action", choices=("set", "check", "destroy"),
+                    help="set=设置期限 / check=检查状态 / destroy=到期销毁")
+    rt.add_argument("-m", "--mapping", required=True, help="映射表文件路径（.map）")
+    rt.add_argument("-p", "--password", default="", help="映射表口令（若加密）")
+    rt.add_argument("--days", type=int, default=90, help="保管天数（set 用，默认 90）")
+    rt.add_argument("--force", action="store_true", help="未到期也强制销毁（destroy 用）")
+    rt.add_argument("--reason", default="到期销毁", help="销毁原因（写入留痕）")
+    rt.add_argument("--log", default="", help="销毁留痕 JSONL 路径（destroy 用）")
+
     st = sub.add_parser(
         "stats",
         help="统计映射表分类型实体数（只读，零原文，r218）")
@@ -487,6 +499,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .presets import main as _presets_main
 
         return _presets_main(argv[1:])
+
+    if args.cmd == "retention":
+        # J-0201：映射表保管期限与到期销毁，与 stats/ledger 同构，不进 pipeline.run。
+        from .retention import main as _retention_main
+
+        return _retention_main(argv[1:])
 
     if args.cmd == "stats":
         # r218：与 integrity / eval 同构——只读统计工具，不进 pipeline.run、
