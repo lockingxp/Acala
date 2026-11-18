@@ -272,7 +272,9 @@ def test_pdf_restore():
     mapping.save(map_path)
     check("PDF 脱敏替换 > 0", n > 0, f"n={n}")
     red_txt = _pdf_text(red)
-    check("脱敏后姓名消失", "张" not in red_txt or "张  伟" not in red_txt, red_txt[:60])
+    # r368 随机性消除：不断言「不含某单字」——假名姓氏池 FAKE_SURNAMES 含"张"，
+    # 随机 salt 下合法假名可能正是"张某"，单字断言会误报。只断言原文形态消失。
+    check("脱敏后姓名原文形态消失", "张  伟" not in red_txt, red_txt[:60])
     check("脱敏后执法证号消失", "15060519088" not in red_txt, red_txt[:60])
     check("clean 模式底层真清洗（原证号不在文本层）", "15060519088" not in red_txt)
 
@@ -5344,21 +5346,12 @@ def test_r119_birthday_link() -> None:
     cfg_bad.loose_detection = False
     res, _ = _run(f"身份证{bad}。", cfg_bad)
     ids = [v for t, v in res if t == "ID_CARD"]
-    # 假证口径：_fake_id 的 6 位地区码由算术派生，**不保证是真实省级码**
-    # （测试集自身注释已承认「_fake_id 的随机头从未保证过省份前缀」是旧版既有行为），
-    # 故此处校验「校验位 + 出生日期段」而非整串 is_valid_id_card
-    # （后者额外要求省级码合法，会把正常假证误判为非法）。
-    def _id_body_ok(s: str) -> bool:
-        if len(s) != 18:
-            return False
-        y, mo, d = int(s[6:10]), int(s[10:12]), int(s[12:14])
-        if not (1900 <= y <= 2099 and 1 <= mo <= 12 and 1 <= d <= 31):
-            return False
-        total = sum(int(s[i]) * [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9,
-                                 10, 5, 8, 4, 2][i] for i in range(17))
-        return "10X98765432"[total % 11] == s[17]
+    # r368（产品修复后收紧）：_fake_id 的地区码已由 rules.make_id_region_code
+    # 产出真实省级+市级码（r365 修复，交接包 PjABsz5Q...），假证现在能通过
+    # 产品自身的整串合法性判定。此前因地区码是纯算术派生、62% 假证非法，
+    # 测试才不得不绕过整串校验只验校验位+生日段——那个绕过口径已过时。
     check("日历非法证号不进入假证注册表",
-          all(_id_body_ok(v) for v in ids), f"got={ids}")
+          all(is_valid_id_card(v) for v in ids), f"got={ids}")
 
     # ⑦ 两个人各自联动、互不串号
     p1 = _valid_id_18("37062219700101312")
@@ -10496,8 +10489,11 @@ def test_r355_msg():
             # 头是 RFC2047 编码的，须解码后断言（原始字节里看不到中文）
             parsed = _email.message_from_bytes(out_bytes, policy=_policy.default)
             subj_dec = str(parsed.get("Subject", ""))
+            # r368 随机性消除：假名姓氏池含"张"，随机 salt 下合法假名可能
+            # 就是"张某"——禁单字会把合法假名误判为泄漏（历史偶发 FAIL 根因）。
+            # 改为断言原文形态「张  伟」消失 + 非 PII 骨架「处罚决定」保留。
             check("Subject 头存在且已脱敏",
-                  "处罚决定" in subj_dec and "张" not in subj_dec, subj_dec)
+                  "处罚决定" in subj_dec and "张  伟" not in subj_dec, subj_dec)
             # PII 须在解码后的正文/头里断言（MIME 传输编码后原始字节看不到明文）
             body_text = ""
             for part in parsed.walk():
@@ -10507,7 +10503,8 @@ def test_r355_msg():
             check("正文身份证已脱敏", id_card not in body_text, body_text[:120])
             check("正文手机号已脱敏", phone not in body_text)
             from_dec = str(parsed.get("From", ""))
-            check("发件人显示名已脱敏", "张" not in from_dec, from_dec)
+            # r368：同上，只禁原文形态，不禁假名池里的单字姓氏
+            check("发件人显示名已脱敏", "张  伟" not in from_dec, from_dec)
             check("发件地址本地名被掩（域名保留）",
                   "zhangsan" not in from_dec and "*" in from_dec, from_dec)
             check("附件二进制原样内嵌（base64 解码一致）",
