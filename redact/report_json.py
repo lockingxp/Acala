@@ -26,6 +26,33 @@ import tempfile
 from typing import Any, Optional
 
 SCHEMA = "acala.report.v1"
+
+# J-0208：处理方式安全标签（对齐 HL7 PSEUDED/REDACTED/MASKED 与 DICOM PS3.15
+# 逐属性动作表口径）。只描述本批次采用的策略语义，不含任何原文/假名/映射表。
+_STRATEGY_LABEL = {
+    "pseudonym": "PSEUDED",   # 等长可逆假名
+    "mask": "MASKED",         # 等长遮罩（不可逆）
+    "surname": "PSEUDED",     # 保留姓氏的公示隐名，属假名化
+    "per_type": "MIXED",      # 按类型混合，逐类型标签见 per_type_labels
+}
+
+
+def _processing_labels(strategy: str, detected: dict) -> dict:
+    """生成元素级安全标签元数据（纯计数/固定标识，零原文）。
+
+    Args:
+        strategy: 全局脱敏策略字符串（来自 BatchReport.strategy）。
+        detected: {类型: [条目...]}，只取类型键不取内容。
+
+    Returns:
+        含全局标签与各类型标签的 dict；策略为 per_type 时逐类型给出标签。
+    """
+    strategy = str(strategy or "")
+    global_label = _STRATEGY_LABEL.get(strategy, "PSEUDED")
+    per_type = {str(t): _STRATEGY_LABEL.get(strategy, "PSEUDED")
+                for t in sorted((detected or {}).keys())}
+    return {"global": global_label, "per_type": per_type,
+            "note": "PSEUDED=可逆假名；MASKED=等长遮罩；REDACTED=删除；MIXED=按类型混合"}
 PRIVACY_NOTE = (
     "本文件只含计数、状态、固定标识与文件哈希；不含实体原文、假名、映射表、"
     "低置信命中明细或备注正文。文件名按源 basename 原样保留，若文件名本身含"
@@ -80,6 +107,8 @@ def to_machine_dict(grp, version: str = "") -> dict:
         "version": version,
         "privacy_note": PRIVACY_NOTE,
         "strategy": str(getattr(grp, "strategy", "") or ""),
+        "processing_labels": _processing_labels(
+            getattr(grp, "strategy", ""), getattr(grp, "detected", None)),
         "write_mapping": bool(getattr(grp, "write_mapping", False)),
         "counts": {"total": len(results), "ok": ok, "failed": failed,
                    "skipped": skipped},
