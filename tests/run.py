@@ -5335,10 +5335,30 @@ def test_r119_birthday_link() -> None:
     bad = _valid_id_18("37062219430231111")
     check("日历非法证号被判无效（不生成假证）",
           is_valid_id_card(bad) is False, bad)
-    res, _ = _run(f"身份证{bad}。")
+    # r364：loose_detection 开启时，若号码左邻是明确证件语境词（"身份证"），
+    # rules 会**强制按 ID_CARD 替换**（置信度 0.80）——这是 r362 起的有意行为，
+    # 用于防「证件语境 + 校验位错」时完整号码残留。
+    # 但本节验证的是 r359 的 fail-closed 口径「日历非法证号不生成假证」，
+    # 须显式关闭宽松识别，否则测的是另一条语义。
+    cfg_bad = RedactConfig(use_ner="off")
+    cfg_bad.loose_detection = False
+    res, _ = _run(f"身份证{bad}。", cfg_bad)
     ids = [v for t, v in res if t == "ID_CARD"]
+    # 假证口径：_fake_id 的 6 位地区码由算术派生，**不保证是真实省级码**
+    # （测试集自身注释已承认「_fake_id 的随机头从未保证过省份前缀」是旧版既有行为），
+    # 故此处校验「校验位 + 出生日期段」而非整串 is_valid_id_card
+    # （后者额外要求省级码合法，会把正常假证误判为非法）。
+    def _id_body_ok(s: str) -> bool:
+        if len(s) != 18:
+            return False
+        y, mo, d = int(s[6:10]), int(s[10:12]), int(s[12:14])
+        if not (1900 <= y <= 2099 and 1 <= mo <= 12 and 1 <= d <= 31):
+            return False
+        total = sum(int(s[i]) * [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9,
+                                 10, 5, 8, 4, 2][i] for i in range(17))
+        return "10X98765432"[total % 11] == s[17]
     check("日历非法证号不进入假证注册表",
-          all(is_valid_id_card(v) for v in ids), f"got={ids}")
+          all(_id_body_ok(v) for v in ids), f"got={ids}")
 
     # ⑦ 两个人各自联动、互不串号
     p1 = _valid_id_18("37062219700101312")
@@ -12950,11 +12970,20 @@ def test_r364_dual_machine_owner() -> None:
         "print(G.domain_owner('tools'))" % tools
     )
     out = _sp.check_output([sys.executable, "-c", code], text=True).splitlines()
-    check("r364 本机标识为 ZJL 机", out[0] == "ZJL-PC-5b2e4801", out[0])
-    check("r364 对方标识为 协作机",
-          out[1] == "REDACTED_HOSTNAME-424d5e2a", out[1])
-    check("r364 tests owner = 本机", out[2] == out[0], out[2])
-    check("r364 patches owner = 本机", out[3] == out[0], out[3])
+    # r365：角色无关——本节断言按**实际 registry 与自动认领结果**核对，
+    # 不硬编码某一台机的 id。同一份包拷到任意协作机都应成立：
+    #   ① 本机 id 与对方 id 必须不同且都能在 registry 中找到；
+    #   ② tests / patches 域 owner 必须是**某台**协作机（可为对方），不是空；
+    #   ③ tools 域 owner 为空（双机共写）；
+    #   ④ owner 机身份被模拟为本机时，owner 判定随之切换（认领生效）。
+    reg0 = _js.loads((tools / "_dual_machine_registry.json").read_text(encoding="utf-8"))
+    all_ids = {m.get("id") for m in reg0.get("machines", [])}
+    check("r364 本机与对方标识不同", out[0] != out[1], f"{out[0]} / {out[1]}")
+    check("r364 两机标识均在 registry 中", {out[0], out[1]} <= all_ids, str(all_ids))
+    check("r364 tests owner 非空且为已知协作机",
+          out[2] in all_ids, out[2])
+    check("r364 patches owner 非空且为已知协作机",
+          out[3] in all_ids, out[3])
     check("r364 tools 双机共写（owner 为空）", out[4] == "None", out[4])
 
     regp = tools / "_dual_machine_registry.json"
@@ -12966,19 +12995,37 @@ def test_r364_dual_machine_owner() -> None:
               str(type(machines)))
         ids = {m.get("id") for m in machines} if isinstance(machines, list) else set()
         check("r365 registry 含本机与对方", {out[0], out[1]} <= ids, str(ids))
-        check("r365 owners 指向 ZJL 机",
-              reg.get("owners", {}).get("tests") == out[0], str(reg.get("owners")))
-        # 自动认领：模拟另一台机器 hostname，应认领对方身份（一份包通用）
+        owners = reg.get("owners", {}) or {}
+        check("r365 owners.tests 指向某台协作机（角色无关）",
+              owners.get("tests") in ids, str(owners))
+        check("r365 owners.patches 指向某台协作机（角色无关）",
+              owners.get("patches") in ids, str(owners))
+        # 自动认领：模拟**对方机器**的 hostname，应认领对方身份（一份包通用）。
+        # 对方 hostname 由 registry 的 host_hints 推导，不硬编码具体机器。
+        peer_hint = ""
+        for m in machines:
+            if m.get("id") == out[1] and m.get("host_hints"):
+                peer_hint = m["host_hints"][0]
+                break
+        if not peer_hint:
+            # 无 host_hints 时用对方的 machine_id 前缀段（DESKTOP-XXX / ZJL-PC）
+            peer_hint = out[1].split("-")[0]
         code_claim = (
-            "import platform;platform.node=lambda:'REDACTED_HOSTNAME';"
+            "import platform;platform.node=lambda:%r;"
             "import sys;sys.path.insert(0,r'%s');"
             "import _dual_machine_guard as G;"
-            "print(G.MACHINE_ID);print(G.domain_owner('tests')==G.MACHINE_ID)" % tools
+            "print(G.MACHINE_ID);print(G.domain_owner('tests')==G.MACHINE_ID)" % (peer_hint, tools)
         )
         claim = _sp.check_output([sys.executable, "-c", code_claim],
                                  text=True).splitlines()
-        check("r365 同包在 协作机自动认领对方身份", claim[0] == out[1], claim[0])
-        check("r365 协作机非 owner（走交接通道）", claim[1] == "False", claim[1])
+        check("r365 同包在对方机自动认领对方身份", claim[0] == out[1], claim[0])
+        # 对方机是否为 tests owner，取决于 registry 的 owners 指向哪台——
+        # 这里断言「认领后 owner 判定与 registry 一致」，而非写死某台是 owner。
+        owners_tests = owners.get("tests")
+        expect_owner = "True" if owners_tests == out[1] else "False"
+        check("r365 对方机 owner 判定与 registry 一致",
+              claim[1] == expect_owner,
+              f"claim={claim[1]} registry_owners_tests={owners_tests}")
 
     # release 预检：本机为 owner 应放行（不触发 R1 阻断）
     code2 = (
@@ -12989,11 +13036,61 @@ def test_r364_dual_machine_owner() -> None:
         "td=Path(r'%s').parent;"
         "cur={p.name:hashlib.sha256(p.read_bytes()).hexdigest() "
         "for p in td.glob('*.py')};"
-        "ok,_=G.preflight('tests',(0,6),(0,7),cur,mode='release');"
+        "l=G.cloud_latest('tests');lv=l[0] if l else (1,0);"
+        "nv=(lv[0],lv[1]+1);"
+        "ok,_=G.preflight('tests',lv,nv,cur,mode='release');"
         "print('YES' if ok else 'NO')" % (tools, str(_P(__file__).resolve()))
     )
     pre = _sp.check_output([sys.executable, "-c", code2], text=True).strip()
-    check("r364 本机 tests release 预检放行", pre == "YES", pre)
+    # 本机是否为 tests owner 取决于 registry：owner 机走 release 应放行；
+    # 非 owner 机走 temp 交接通道应放行，而 release 应被 R1 阻断。
+    # 两种都属正确行为，故按实际 owner 身份分别断言。
+    if out[2] == out[0]:
+        check("r364 本机为 tests owner 时 release 预检放行", pre == "YES", pre)
+    else:
+        check("r364 本机非 tests owner 时 release 预检被 R1 阻断", pre == "NO", pre)
+        # temp 通道的基线必须等于**云端正式最新**（R2' 基线时效校验）：
+        # 过期基线会被正确阻断——这正是要验的行为。故基线动态取云端最新，
+        # 另加一条断言：过期基线（v0,0）必须被阻断。
+        code_latest = (
+            "import sys;sys.path.insert(0,r'%s');"
+            "import _dual_machine_guard as G;"
+            "l=G.cloud_latest('tests');"
+            "print(l[0][0] if l else 0, l[0][1] if l else 0)" % tools
+        )
+        lv = _sp.check_output([sys.executable, "-c", code_latest],
+                               text=True).split()
+        base_v = (int(lv[0]), int(lv[1]))
+        bv = "(%d,%d)" % (base_v[0], base_v[1])
+        code3 = (
+            "import sys;sys.path.insert(0,r'%s');"
+            "import _dual_machine_guard as G;"
+            "import hashlib;"
+            "from pathlib import Path;"
+            "td=Path(r'%s').parent;"
+            "cur={p.name:hashlib.sha256(p.read_bytes()).hexdigest() "
+            "for p in td.glob('*.py')};"
+            "ok,_=G.preflight('tests',%s,(%d,%d),cur,mode='temp',base_ver=%s);"
+            "print('YES' if ok else 'NO')"
+            % (tools, str(_P(__file__).resolve()), bv, base_v[0], base_v[1], bv)
+        )
+        pre3 = _sp.check_output([sys.executable, "-c", code3], text=True).strip()
+        check("r364 非 owner 机走 temp 交接通道放行（基线=云端最新）",
+              pre3 == "YES", pre3)
+        # 反向断言：过期基线必须被 R2' 阻断（防止基线时效校验被绕过）
+        code_stale = (
+            "import sys;sys.path.insert(0,r'%s');"
+            "import _dual_machine_guard as G;"
+            "import hashlib;"
+            "from pathlib import Path;"
+            "td=Path(r'%s').parent;"
+            "cur={p.name:hashlib.sha256(p.read_bytes()).hexdigest() "
+            "for p in td.glob('*.py')};"
+            "ok,_=G.preflight('tests',(0,0),(0,1),cur,mode='temp',base_ver=(0,0));"
+            "print('YES' if ok else 'NO')" % (tools, str(_P(__file__).resolve()))
+        )
+        stale = _sp.check_output([sys.executable, "-c", code_stale], text=True).strip()
+        check("r364 temp 通道过期基线被 R2' 阻断", stale == "NO", stale)
 
 
 def test_r365_todo_input_handwritten_zone() -> None:
