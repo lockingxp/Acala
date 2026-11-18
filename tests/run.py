@@ -13042,6 +13042,17 @@ def test_r364_dual_machine_owner() -> None:
         "print('YES' if ok else 'NO')" % (tools, str(_P(__file__).resolve()))
     )
     pre = _sp.check_output([sys.executable, "-c", code2], text=True).strip()
+    # r366 R7：谁发布谁定标题/版本，对方只合并不改。静态校验闸门存在——
+    # 云端标题版本与包内 OWNER.json 自证版本不一致时须阻断（上次 v1.0 被改成
+    # v0.9 的事故检测点）。不做联网实测，避免回归依赖云端/导出配额。
+    gsrc = (tools / "_dual_machine_guard.py").read_text(encoding="utf-8")
+    check("r366 guard 含 R7 标题/自证版本一致性闸门",
+          "remote_owner_version" in gsrc
+          and "[阻断-R7]" in gsrc
+          and "owner_ver != cver" in gsrc)
+    sop = tools / "双机协作防互掐SOP.md"
+    check("r366 SOP 明确 R7 版本标识归属",
+          sop.is_file() and "R7 版本标识归属" in sop.read_text(encoding="utf-8"))
     # 本机是否为 tests owner 取决于 registry：owner 机走 release 应放行；
     # 非 owner 机走 temp 交接通道应放行，而 release 应被 R1 阻断。
     # 两种都属正确行为，故按实际 owner 身份分别断言。
