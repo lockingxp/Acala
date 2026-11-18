@@ -707,23 +707,37 @@ def _unrotate_boxes(boxes: List[Tuple[List, str, float]], image: Any) -> List[Tu
     坐标系差一个旋转角 → 框盖歪、敏感字漏脱（fail-open）。
 
     解法：对原图复算一次 deskew 角（``_estimate_skew_angle`` 是纯函数、只在
-    缩略图上算，开销可忽略），把每个框绕图心逆旋转 -angle 还原。正常页角度
+    缩略图上算，开销可忽略），把每个框绕图心逆旋转还原。正常页角度
     为 0（未触发 deskew）时原样返回，零行为变化、零产物字节影响。
+
+    r386 审计轮修复两处致命缺陷：
+      ① 原「仅处理 np.ndarray」守卫使 PIL.Image 输入（生产主流）恒跳过 → 死代码；
+         改为兼容 PIL（转灰度数组）。
+      ② 旋转方向错误：deskew 用 cv2.getRotationMatrix2D(center, +ang)，
+         其逆变换在屏幕坐标系（y 向下）对应数学旋转 +ang，而非 -ang；
+         原 -ang 等于再正转一次（实测偏到 2×ang）。改为 +ang。
 
     Args:
         boxes: [(box, text, score), ...]，坐标已由 _rescale_boxes 还原到
                deskew 图（尺寸与原图相同）。
-        image: 送入 word_boxes 的原始图像（未增强/未旋转）。
+        image: 送入 word_boxes 的原始图像（未增强/未旋转），PIL 或 ndarray。
 
     Returns:
         坐标已逆旋转回原图坐标系的同构列表。
     """
     if not boxes or not ADVANCED_PREPROCESS or cv2 is None:
         return boxes
-    if not isinstance(image, np.ndarray) or image.size == 0:
+    dims = _image_size(image)
+    if dims is None:
         return boxes
     try:
-        gray = _to_gray(image)
+        # 兼容 PIL.Image 与 ndarray：统一转灰度 ndarray 供角度估计。
+        if isinstance(image, np.ndarray):
+            gray = _to_gray(image)
+        else:
+            gray = np.asarray(image.convert("L")) if hasattr(image, "convert") else np.asarray(image)
+        if gray.size == 0:
+            return boxes
         ang = _estimate_skew_angle(gray)
     except Exception:
         return boxes  # 角度复算失败则原样返回（不引入新失败点）
@@ -731,7 +745,7 @@ def _unrotate_boxes(boxes: List[Tuple[List, str, float]], image: Any) -> List[Tu
         return boxes  # 与 _advanced_preprocess 的门控完全一致：未 deskew 则无需逆旋转
     h, w = gray.shape[:2]
     cx, cy = w / 2.0, h / 2.0
-    rad = math.radians(-ang)  # 逆旋转：图像旋了 +ang，框要旋 -ang 回原图
+    rad = math.radians(ang)  # r386：+ang 才是 deskew(+ang) 的逆（实测验证）
     cos_a, sin_a = math.cos(rad), math.sin(rad)
     out: List[Tuple[List, str, float]] = []
     try:

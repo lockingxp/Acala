@@ -152,10 +152,19 @@ def secure_destroy(path: str, password: str, reason: str,
     Raises:
         ValueError: 未到期且未 force。
     """
-    status = check_retention(path, password)
+    # r386 审计轮修复：加密表口令遗失时 check_retention 会抛 ValueError，
+    # 原实现直接传出，导致下方「口令遗失也允许销毁」的分支永远不可达。
+    # 改为：读不出期限时按「无法判定」处理，要求显式 force 才销毁（安全默认）。
+    try:
+        status = check_retention(path, password)
+    except (ValueError, OSError):
+        status = {"status": "unknown", "encrypted": True}
     if status["status"] == "active" and not force:
         raise ValueError("映射表未到期（剩余 %d 天），拒绝销毁；如确需销毁请加 --force"
                          % status["remaining_days"])
+    if status["status"] == "unknown" and not force:
+        raise ValueError("无法读取映射表到期状态（口令错误或文件损坏）；"
+                         "如确需销毁请加 --force")
     # 先取实体数用于留痕（只读，不落盘）
     try:
         data, _ = _read_data(path, password)
