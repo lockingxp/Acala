@@ -529,6 +529,12 @@ class MainWindow(QMainWindow):
             "pseudonym_randomize": _dc.pseudonym_randomize,
             "low_conf_threshold": _dc.low_conf_threshold,
             "drop_line": _dc.drop_line,
+            # r362：报告/命名/线程/分片与噪声修复开关
+            "write_report": _dc.write_report,
+            "redact_filenames": _dc.redact_filenames,
+            "max_workers": _dc.max_workers,
+            "batch_workers": _dc.batch_workers,
+            "fix_noise": False,  # 一键开启四项噪声修复（默认关）
         }
 
         tabs = QTabWidget()
@@ -2477,6 +2483,14 @@ class MainWindow(QMainWindow):
             ("pseudonym_randomize", "假名批次间随机化（默认开，r341）",
              "开启：同原文每批假名不同，防映射表反推（r334）。关闭：退回确定性假名，"
              "同原文任何批次都同假名，便于跨批对照/复现历史产物。关闭会改变产物，须重跑。"),
+            ("write_report", "生成脱敏报告文件（默认开，r362）",
+             "开启：每个输出根写一份脱敏报告.txt。关闭：只把报告显示在界面，不落盘。"),
+            ("redact_filenames", "文件名与文件夹名一并脱敏（默认关，r362）",
+             "开启后对文件名/目录名里的敏感实体一并替换，与正文用同一映射表；"
+             "会改变输出路径，须重新定位产物。"),
+            ("fix_noise", "启用噪声修复（默认关，r362）",
+             "一键开启业务词保护、地址前导清洗、证件生日确定性与宽松识别，"
+             "修正已知脱敏噪声；会改变产物内容，请先留存原件。"),
         )
         for key, label, tip in specs:
             ck = QCheckBox(label)
@@ -2499,6 +2513,28 @@ class MainWindow(QMainWindow):
         sp_drop.setValue(float(self._advanced["drop_line"]))
         sp_drop.setToolTip("低于此值的候选直接丢弃、连复核都不进。须低于复核线。")
         f.addRow("丢弃线：", sp_drop)
+        # r362：线程数与分片设置入口（用户长期诉求：自主选择几线程/多大分片）
+        sp_workers = QSpinBox()
+        sp_workers.setRange(0, 64)
+        sp_workers.setValue(int(self._advanced["max_workers"]))
+        sp_workers.setToolTip("文件级并发线程数；0 为自动按机器性能分档，调大提升多核吞吐。")
+        f.addRow("并发线程数（0=自动）：", sp_workers)
+        sp_bworkers = QSpinBox()
+        sp_bworkers.setRange(1, 16)
+        sp_bworkers.setValue(int(self._advanced["batch_workers"]))
+        sp_bworkers.setToolTip("分片模式并发子进程数；默认 1，调大提升大批量吞吐但增加内存。")
+        f.addRow("分片并发进程数：", sp_bworkers)
+        sp_shard_n = QSpinBox()
+        sp_shard_n.setRange(1, 100000)
+        sp_shard_n.setValue(int(getattr(self, "_shard_threshold", 100)))
+        sp_shard_n.setToolTip("文件数达到此值即自动启用子进程分片，默认 100。")
+        f.addRow("分片阈值（文件数）：", sp_shard_n)
+        sp_shard_mb = QDoubleSpinBox()
+        sp_shard_mb.setRange(1.0, 10240.0)
+        sp_shard_mb.setDecimals(1)
+        sp_shard_mb.setValue(float(getattr(self, "_shard_size_mb", 1024.0)))
+        sp_shard_mb.setToolTip("输入总大小达到此值（MB）也自动分片，默认 1024（1GB）。")
+        f.addRow("分片阈值（MB）：", sp_shard_mb)
         v.addLayout(f)
 
         bb = QHBoxLayout()
@@ -2522,6 +2558,11 @@ class MainWindow(QMainWindow):
                 self._advanced[key] = ck.isChecked()
             self._advanced["low_conf_threshold"] = low
             self._advanced["drop_line"] = drop
+            # r362：线程/分片数值写入（分片阈值单独存，供 use_shard 判定用）
+            self._advanced["max_workers"] = int(sp_workers.value())
+            self._advanced["batch_workers"] = int(sp_bworkers.value())
+            self._shard_threshold = int(sp_shard_n.value())
+            self._shard_size_mb = float(sp_shard_mb.value())
             self._log("高级选项已更新（保存后对本次及后续脱敏生效）")
 
     # ------------------------------------------------------------ 剪贴板脱敏
@@ -2743,6 +2784,18 @@ class MainWindow(QMainWindow):
         cfg.pseudonym_randomize = bool(self._advanced["pseudonym_randomize"])
         cfg.low_conf_threshold = float(self._advanced["low_conf_threshold"])
         cfg.drop_line = float(self._advanced["drop_line"])
+        # r362：新开关贯通（报告/命名/线程/分片/噪声修复）
+        cfg.write_report = bool(self._advanced["write_report"])
+        cfg.redact_filenames = bool(self._advanced["redact_filenames"])
+        cfg.max_workers = int(self._advanced["max_workers"])
+        cfg.batch_workers = int(self._advanced["batch_workers"])
+        cfg.batch_shard_threshold = int(getattr(self, "_shard_threshold", 100))
+        cfg.batch_shard_size_mb = float(getattr(self, "_shard_size_mb", 1024.0))
+        _fix = bool(self._advanced["fix_noise"])
+        cfg.protect_business_terms = _fix
+        cfg.strict_addr_trim = _fix
+        cfg.deterministic_birth = _fix
+        cfg.loose_detection = _fix
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）
         cfg.enabled = [t for t, ck in self.ck_types.items() if ck.isChecked()]
         cfg.officer_names = [x.strip() for x in self.ed_officers.text().split(",") if x.strip()]
@@ -2861,6 +2914,7 @@ class MainWindow(QMainWindow):
                     summary = run_sharded(
                         inputs, cfg, log=log, progress=progress, cancel=cancel,
                         recursive=getattr(cfg, "recursive", True),
+                        workers=max(1, int(getattr(cfg, "batch_workers", 1) or 1)),
                         override_exe=override_exe,
                         cfg_json_dir=cfg_json_dir,
                         # r352：暂停/恢复——轮询本 Event，挂起运行中子进程。

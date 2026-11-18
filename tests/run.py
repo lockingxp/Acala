@@ -7622,15 +7622,24 @@ def test_r328_gui_advanced_switches() -> None:
         "verify_output", "context_enhance", "pdf_rasterize_scan",
         "pseudonym_randomize",   # r359：r341 新增随机化开关，与 gui.py:529 对齐
         "low_conf_threshold", "drop_line",
+        # r362：报告/命名/线程/分片/噪声修复开关
+        "write_report", "redact_filenames", "max_workers",
+        "batch_workers", "fix_noise",
     )
+    # r362：fix_noise 是 GUI 聚合开关（展开为 cfg 四个修复字段），cfg 无同名
+    # 字段，以下静态/运行时比对都以 cfg_fields 为准。
+    cfg_fields = [f for f in fields if f != "fix_noise"]
     gui_src = Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
     check("① GUI 有高级入口按钮",
           "self.btn_advanced = QPushButton" in gui_src and
           "self.btn_advanced.clicked.connect(self._open_advanced)" in gui_src)
     check("① 对话框承载 8 开关",
           all("\"%s\"" % f in gui_src for f in fields))
+    # r362：fix_noise 是 GUI 聚合开关，展开为四个 cfg 修复字段而非同名赋值。
     check("① 配置映射齐全",
-          all("cfg.%s = " % f in gui_src for f in fields))
+          all("cfg.%s = " % f in gui_src for f in cfg_fields)
+          and "cfg.protect_business_terms = _fix" in gui_src
+          and "cfg.loose_detection = _fix" in gui_src)
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     try:
@@ -7647,16 +7656,17 @@ def test_r328_gui_advanced_switches() -> None:
 
     cfg0 = win._config_from_ui()
     dc = RedactConfig()
-    diffs = [f for f in fields if getattr(cfg0, f) != getattr(dc, f)]
-    check("① 未调整时 8 字段等于默认值（产物不变）", not diffs, repr(diffs))
+    # r362：默认值比对以 cfg_fields 为准（fix_noise 是 GUI 聚合开关无同名 cfg 字段）
+    diffs = [f for f in cfg_fields if getattr(cfg0, f) != getattr(dc, f)]
+    check("① 未调整时各字段等于默认值（产物不变）", not diffs, repr(diffs))
 
     for f in fields[:7]:  # r359：7 个布尔开关（后 2 个是阈值字段）
         win._advanced[f] = not win._advanced[f]
     win._advanced["low_conf_threshold"] = 0.9
     win._advanced["drop_line"] = 0.3
     cfg1 = win._config_from_ui()
-    mapped = all(getattr(cfg1, f) == win._advanced[f] for f in fields)
-    check("② 状态修改后 8 字段映射正确", mapped)
+    mapped = all(getattr(cfg1, f) == win._advanced[f] for f in cfg_fields)
+    check("② 状态修改后各字段映射正确", mapped)
     check("② 其他字段不受影响",
           cfg1.strategy == cfg0.strategy and cfg1.mask_char == cfg0.mask_char)
 
@@ -12809,6 +12819,74 @@ def test_zh_output() -> None:
         check(f"CLI 帮助含中文框架文本「{zh}」", zh in help_text, help_text[:200])
 
 
+def test_r362_noise_fixes_and_controls() -> None:
+    """r362：噪声修复 + 报告/命名/线程分片开关的端到端守护。
+
+    默认全关 = 既有产物行为；开启后逐项验证修复效果与开关贯通。
+    """
+    print("\n=== r362. 噪声根因修复与新增开关 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine, apply_spans_to_chars, _birth_drift_ymd
+    from redact.textnorm import FoldedText
+    from redact.mapping import MappingStore, _stable_seq
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    cfg_src = (root / "redact" / "config.py").read_text(encoding="utf-8")
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    cli_src = (root / "redact" / "cli.py").read_text(encoding="utf-8")
+
+    # 1) 开关默认值（默认行为不变）
+    c = RedactConfig()
+    check("r362 报告开关默认开", c.write_report is True)
+    check("r362 文件名脱敏默认关", c.redact_filenames is False)
+    check("r362 线程数默认自动", c.max_workers == 0)
+    check("r362 分片并发默认 1", c.batch_workers == 1)
+    check("r362 四项噪声修复默认关",
+          not c.protect_business_terms and not c.strict_addr_trim
+          and not c.deterministic_birth and not c.loose_detection)
+
+    # 2) CLI/GUI 入口齐备
+    for flag in ("--no-report", "--redact-filenames", "--max-workers",
+                 "--batch-workers", "--fix-noise"):
+        check("r362 CLI 参数 %s" % flag, '"%s"' % flag in cli_src)
+    for key in ("write_report", "redact_filenames", "max_workers",
+                "batch_workers", "fix_noise"):
+        check("r362 GUI 高级项 %s" % key, '"%s"' % key in gui_src)
+
+    # 3) 根因1/2 修复效果（默认 vs 开启）
+    def out(text: str, cfg: RedactConfig) -> str:
+        eng = RedactionEngine(cfg, logger=lambda m: None)
+        folded = FoldedText(text)
+        spans = eng.find(folded, MappingStore())
+        chars = list(text)
+        apply_spans_to_chars(folded, spans, chars)
+        return "".join(chars)
+
+    base = RedactConfig(use_ner="dict", context_enhance=False)
+    fixed = RedactConfig(use_ner="dict", context_enhance=False,
+                         protect_business_terms=True, strict_addr_trim=True)
+    check("r362 黄色玉米不再误替",
+          out("黄色玉米种子", fixed) == "黄色玉米种子",
+          out("黄色玉米种子", fixed))
+    check("r362 实质性危害不再误替",
+          out("造成实质性危害后果", fixed) == "造成实质性危害后果",
+          out("造成实质性危害后果", fixed))
+    addr = "可以自收到本决定书之日起60日内向烟台市蓬莱区人民政府申请行政复议"
+    check("r362 地址吞字修复保住法定期间",
+          "60日内向" in out(addr, fixed), out(addr, fixed))
+    check("r362 默认配置仍复现旧行为（开关真默认关）",
+          "某某" in out(addr, base), out(addr, base))
+
+    # 4) 身份证确定性种子：纯函数 + 未来年钳制
+    canon = "19880101"
+    s = _stable_seq("ID_CARD", "510104198801011234", "test-salt")
+    d1 = _birth_drift_ymd(canon, s, y_hi=2026)
+    d2 = _birth_drift_ymd(canon, s, y_hi=2026)
+    check("r362 生日段为 (原文,盐) 纯函数", d1 == d2, "%s vs %s" % (d1, d2))
+    check("r362 钳制后无未来出生年", d1[:4] <= "2026", d1)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -12950,6 +13028,7 @@ def main() -> int:
     test_r341_pseudonym_randomize_switch()
     test_r359_zh_and_state_guards()
     test_zh_output()
+    test_r362_noise_fixes_and_controls()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

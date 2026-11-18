@@ -675,6 +675,56 @@ def out_name_for(filename: str, suffix: str = OUT_FILE_SUFFIX) -> str:
     return stem + suffix + OUTPUT_EXT_MAP.get(ext.lower(), ext)
 
 
+def _redact_name_segment(seg: str, engine, mapping) -> str:
+    """r362：对文件名主体/目录段做实体脱敏，与正文共用 engine+mapping。
+
+    用引擎识别 + 映射表生成假名，保证「文件名里的张三」与「正文里的张三」
+    得到同一个假名（跨文件一致）。识别不到实体时原样返回。
+    """
+    if not seg:
+        return seg
+    try:
+        from .textnorm import FoldedText
+        from .engine import apply_spans_to_chars
+        folded = FoldedText(seg)
+        spans = engine.find(folded, mapping)
+        if not spans:
+            return seg
+        chars = list(seg)
+        apply_spans_to_chars(folded, spans, chars)
+        return "".join(chars)
+    except Exception:
+        # 文件名脱敏是增强项，失败不影响产物生成（保守回退原名）。
+        return seg
+
+
+def _redact_output_path(dst: str, root: str, engine, mapping) -> str:
+    """r362：对输出路径的相对段（含文件名主体）逐段脱敏，保留扩展名与后缀。"""
+    if not dst or not root:
+        return dst
+    rel = os.path.relpath(dst, root)
+    parts = rel.split(os.sep)
+    new_parts = []
+    for i, part in enumerate(parts):
+        if i == len(parts) - 1:
+            stem, ext = os.path.splitext(part)
+            # 保留末尾 _脱敏 后缀，只脱敏它之前的主体
+            if stem.endswith(OUT_FILE_SUFFIX):
+                core = stem[:-len(OUT_FILE_SUFFIX)]
+                new_parts.append(_redact_name_segment(core, engine, mapping)
+                                 + OUT_FILE_SUFFIX + ext)
+            else:
+                new_parts.append(_redact_name_segment(stem, engine, mapping) + ext)
+        else:
+            if part.endswith(OUT_DIR_SUFFIX):
+                core = part[:-len(OUT_DIR_SUFFIX)]
+                new_parts.append(_redact_name_segment(core, engine, mapping)
+                                 + OUT_DIR_SUFFIX)
+            else:
+                new_parts.append(_redact_name_segment(part, engine, mapping))
+    return os.path.join(root, *new_parts)
+
+
 def collect_files(root: str, recursive: bool, exclude_dirs: Optional[Sequence[str]] = None):
     """遍历目录下的文件，跳过 exclude_dirs（用于排除输出目录）。
 
@@ -1268,6 +1318,11 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             formula_seed = base + "|" + "|".join(rels)
         engine = RedactionEngine(cfg, ner=ner, logger=_log,
                                  formula_seed=formula_seed)
+        # r362：文件名/目录段脱敏（默认关）。开时用同一 engine+mapping 对
+        # 输出路径逐段替换，保证文件名假名与正文假名一致；只改输出侧 dst。
+        if getattr(cfg, "redact_filenames", False):
+            items = [(src, _redact_output_path(dst, root, engine, mapping))
+                     for src, dst in items]
         grp = BatchReport(started=report.started)
         grp.groups = [root]
 
@@ -1277,7 +1332,10 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         # 默认并发上限按机器分档（r110）：4 核机 min(cpu,3) 与历史口径逐字一致
         # （此为默认产物逐字节不变红线的基线档）；更多核按内存 8/12 封顶——OCR
         # 推理释放 GIL，文件级并行是多核吞吐杠杆。用户可显式传 max_workers 覆盖。
-        workers = max_workers if max_workers is not None else _default_workers()
+        # r362：显式参数优先；否则 cfg.max_workers>0 时用它，仍为 0 则自动分档。
+        _cfg_workers = int(getattr(cfg, "max_workers", 0) or 0)
+        workers = (max_workers if max_workers is not None
+                   else (_cfg_workers if _cfg_workers > 0 else _default_workers()))
         parallel = workers > 1 and len(items) > 1
         if parallel:
             _apply_ort_thread_tuning(workers)
@@ -1456,15 +1514,17 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
     report.face_regions, report.face_masked = _count_face_notes(report.results)
     report.elapsed = time.time() - report.started
 
-    # 每个输出根各写一份报告
-    for root, grp in per_group.items():
-        try:
-            path = os.path.join(root, REPORT_FILENAME)
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(grp.render())
-            _log(f"报告已写入：{path}")
-        except Exception as exc:
-            _log(f"报告写入失败：{exc}")
+    # r362：是否落盘报告由 cfg.write_report 控制（默认 True 维持既有行为）。
+    # 报告对象本身照常返回并展示在控制台/界面，只是不写文件。
+    if getattr(cfg, "write_report", True):
+        for root, grp in per_group.items():
+            try:
+                path = os.path.join(root, REPORT_FILENAME)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(grp.render())
+                _log(f"报告已写入：{path}")
+            except Exception as exc:
+                _log(f"报告写入失败：{exc}")
 
     # r171：正常收尾心跳，供外部看门狗区分「跑完」与「卡住」。
     try:

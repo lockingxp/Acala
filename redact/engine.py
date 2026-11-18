@@ -16,6 +16,7 @@ import re
 from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import date
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .config import RedactConfig
@@ -850,6 +851,11 @@ class RedactionEngine:
         self.cfg = cfg
         self.ner = ner
         self.logger = logger
+        # r362：把噪声修复开关同步给规则层（默认全关，既有产物字节不变）。
+        from . import rules as _rules
+        _rules.configure_noise_fixes(
+            protect_business_terms=getattr(cfg, "protect_business_terms", False),
+            strict_addr_trim=getattr(cfg, "strict_addr_trim", False))
         self.pseudo = PseudonymGenerator()
         self.stats: Dict[str, int] = {}
         # 每类命中的 (原文, 替换值, 来源, 置信度)——来源+置信度构成
@@ -1387,11 +1393,23 @@ class RedactionEngine:
                 self._birth_link[canon_real] = canon_fake
                 self._birth_link.setdefault(canon_real[:6], canon_fake[:6])
                 return
-        # 无可用已存假名：确定性漂移（种子取当前映射规模，保证可复现）。
+        # 无可用已存假名：确定性漂移。
         # 15 位一代证只能表达 19YY，漂移钳到 1999，使 YY 后缀与联动日期
         # 展示的世纪一致。
-        y_hi = 1999 if len(plain) == 15 else 2099
-        linked = _birth_drift_ymd(canon_real, len(mapping.order) + 1, y_hi=y_hi)
+        # r362：deterministic_birth 开启时，种子改用 (证件原文, 盐) 的纯函数
+        # （原来用 len(mapping.order)+1 —— 映射表规模的函数，跨分片/跨运行
+        # 规模不同 → 同一人多个互斥号码）；同时把年份上界钳到当前年，消除
+        # 2056/2098 这类未来出生年。默认关闭，既有产物字节不变。
+        if getattr(self.cfg, "deterministic_birth", False):
+            from .mapping import _stable_seq
+            seed = _stable_seq("ID_CARD", plain,
+                               getattr(mapping, "session_salt", ""))
+            y_hi = 1999 if len(plain) == 15 else date.today().year
+            linked = _birth_drift_ymd(canon_real, seed, y_hi=y_hi)
+        else:
+            y_hi = 1999 if len(plain) == 15 else 2099
+            linked = _birth_drift_ymd(canon_real, len(mapping.order) + 1,
+                                      y_hi=y_hi)
         self._birth_link[canon_real] = linked
         self._birth_link.setdefault(canon_real[:6], linked[:6])
 
