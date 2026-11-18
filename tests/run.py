@@ -13603,6 +13603,23 @@ def test_j0201_mapping_retention() -> None:
     except ValueError:
         check("J-0201 非法天数拒绝", True)
 
+    # r386 审计轮：口令遗失的加密表——无 force 拒绝、有 force 可销毁
+    p3 = str(tmp / "lost.map")
+    m3 = MappingStore(password="lost_pwd", session_salt="c" * 32)
+    m3.entries[("PERSON", "王五")] = "赵甲"
+    m3.order.append(("PERSON", "王五"))
+    m3.save(p3)
+    _R.set_retention(p3, "lost_pwd", 1)
+    try:
+        _R.secure_destroy(p3, "wrong_pwd", "口令遗失", str(tmp / "log3.jsonl"))
+        check("J-0201 口令遗失无 force 拒绝（审计轮）", False)
+    except ValueError:
+        check("J-0201 口令遗失无 force 拒绝（审计轮）", True)
+    rec3 = _R.secure_destroy(p3, "wrong_pwd", "口令遗失强删",
+                             str(tmp / "log3.jsonl"), force=True)
+    check("J-0201 口令遗失 force 可销毁（审计轮）",
+          not _P(p3).exists() and rec3["entity_count"] == -1)
+
 
 def test_j0063_ocr_deskew_coords() -> None:
     """J-0063：deskew 旋转后 OCR 框坐标逆旋转回原图（消除坐标错位漏脱）。
@@ -13651,25 +13668,57 @@ def test_j0063_ocr_deskew_coords() -> None:
           abs(_dist(r2[0][0]) - _dist(box)) < 0.5)
 
     # ③ 非法输入不崩、原样返回
-    check("J-0063 非 ndarray 原样返回", ocr._unrotate_boxes(boxes, None) == boxes)
+    check("J-0063 非图像入参原样返回", ocr._unrotate_boxes(boxes, None) == boxes)
+
+    # r386 审计轮修复：PIL 输入（生产主流）必须被处理——原实现仅处理 ndarray，
+    # 是死代码；此断言杀死「PIL 守卫」变异。
+    from PIL import Image as _Image
+    pil = _Image.fromarray(tilted[:, :, ::-1])  # BGR ndarray → RGB PIL
+    p_res = ocr._unrotate_boxes(boxes, pil)
+    check("J-0063 PIL 输入也被逆旋转（审计轮）", p_res[0][0] != box)
+    check("J-0063 PIL 与 ndarray 结果一致", p_res[0][0] == r2[0][0])
+
+    # 方向正确性：用 cv2 的 deskew 矩阵（与产品同语义）做「deskew→逆旋」闭环，
+    # 残差应接近 0；若产品方向反了（再正转一次），残差会明显变大。
+    import math as _math
+    import cv2 as _cv2
+    cx, cy = 300.0, 200.0
+    ang_est = ocr._estimate_skew_angle(ocr._to_gray(tilted))
+    if abs(ang_est) >= ocr._DESKEW_MIN_ANGLE:
+        P = (250.0, 180.0)
+        M = _cv2.getRotationMatrix2D((cx, cy), ang_est, 1.0)  # 与 deskew 同矩阵
+        Pp = (M[0][0] * P[0] + M[0][1] * P[1] + M[0][2],
+              M[1][0] * P[0] + M[1][1] * P[1] + M[1][2])
+        got = ocr._unrotate_boxes([([[Pp[0], Pp[1]]] * 4, "X", 0.9)], tilted)[0][0][0]
+        err_product = _math.dist(got, P)
+        # 错误方向（产品若用 -ang）的残差：同向再转一次
+        b = _math.radians(-ang_est)
+        cb, sb = _math.cos(b), _math.sin(b)
+        wrong = (cx + (Pp[0] - cx) * cb - (Pp[1] - cy) * sb,
+                 cy + (Pp[0] - cx) * sb + (Pp[1] - cy) * cb)
+        err_wrong = _math.dist(wrong, P)
+        check("J-0063 逆旋转方向正确（审计轮）",
+              err_product < err_wrong / 2,
+              f"product={err_product:.1f} wrong={err_wrong:.1f}")
 
 
 def test_j0017_watermark_traceability() -> None:
-    """J-0017：脱敏产物隐形溯源水印（零宽字符，纯文本离线）。
+    """J-0017/r385：脱敏产物隐形溯源水印（CRC + 按句重复 + 滑动窗口投票）。
 
-    验证：①embed 后正文逐字符不变、仅末尾附加零宽；②extract 还原接收者+时间；
-    ③strip 还原原文；④无水印文本不误报；⑤复制粘贴后仍可提取；⑥篡改水印不误判。
+    验证：①正文逐字符不变、strip 还原；②提取接收者+时间；③无水印不误报；
+    ④抗截断（复制中段含完整 marker）；⑤抗 NFKC/小写/杂散零宽干扰；
+    ⑥CRC 篡改不误判；⑦多句子重复标记多数投票。
     """
-    print("\n=== J-0017. 脱敏产物隐形溯源水印 ===")
+    print("\n=== J-0017/r385. 隐形溯源水印（抗截断升级）===")
+    import unicodedata
     from redact import watermark as W
 
-    text = "当事人张某，身份证号110101199001011237，住址北京市朝阳区。"
-    fixed = "2026-11-18T22:00:00"
+    text = "第一句，当事人张某。第二句，住址北京市朝阳区！第三句，电话13800138000？第四句结束。"
+    fixed = "2026-11-19T06:00:00"
     out = W.embed(text, "律所A-001", at=fixed)
 
-    check("J-0017 正文逐字符不变", out.startswith(text) and len(out) > len(text))
-    check("J-0017 仅零宽字符附加",
-          all(c in ("\u200b", "\u200c") for c in out[len(text):]))
+    check("J-0017 正文逐字符保留",
+          "".join(c for c in out if c not in ("\u200b", "\u200c")) == text)
     got = W.extract(out)
     check("J-0017 提取接收者", bool(got) and got[0] == "律所A-001")
     check("J-0017 提取时间戳", bool(got) and got[1] == fixed)
@@ -13677,11 +13726,46 @@ def test_j0017_watermark_traceability() -> None:
     check("J-0017 无水印不误报", W.extract(text) is None)
     check("J-0017 复制粘贴仍可提取", W.extract(str(out)) == got)
 
-    # 篡改同步魔数后应判无水印（防误判）
-    body = out[len(text):]
-    tampered = text + "".join(("\u200c" if c == "\u200b" else "\u200b")
-                              for c in body[:4]) + body[4:]
-    check("J-0017 篡改水印不误判", W.extract(tampered) is None)
+    # 按句重复：marker 数应 ≥ 句子数（每句一个）
+    n_marker = out.count("\u200b") + out.count("\u200c")
+    check("J-0017 按句重复标记", n_marker > 200)
+
+    # 抗截断：复制中段（含完整句子+marker）仍可提取
+    start = len("第一句，当事人张某。")
+    mid = out[start:]
+    check("J-0017 抗截断中段提取", W.extract(mid) == got)
+
+    # 抗 NFKC 归一 / 小写 / 杂散零宽字符干扰
+    check("J-0017 NFKC 后仍可提取", W.extract(unicodedata.normalize("NFKC", out)) == got)
+    check("J-0017 小写后仍可提取", W.extract(out.lower()) == got)
+    noise = "\u200b\u200c" + out[:20] + "\u200d\u200b" + out[20:]
+    check("J-0017 杂散零宽干扰仍可提取", W.extract(noise) == got)
+
+    # CRC 篡改：翻转第一份标记的同步魔数首字符，其余完整标记仍可投票出正确结果
+    first_zw = out.index("\u200b") if "\u200b" in out else out.index("\u200c")
+    bad = ("\u200c" if out[first_zw] == "\u200b" else "\u200b")
+    tampered = out[:first_zw] + bad + out[first_zw + 1:]
+    check("J-0017 单标记篡改仍可由多数投票纠正", W.extract(tampered) == got)
+
+    # 全量标记破坏应判无水印
+    allbad = "".join(("\u200c" if c == "\u200b" else "\u200b")
+                     for c in out)
+    check("J-0017 全量篡改不误报", W.extract(allbad) is None)
+
+    # CRC 有效性（审计轮变异探针发现）：CRC 必须随 payload 变化——
+    # 若 _crc8 被退化成常量（变异探针），此断言立即 FAIL，杀死该变异。
+    check("J-0017 CRC 随 payload 变化（变异探针）",
+          W._crc8("WM2:A|t") != W._crc8("WM2:B|t"))
+    payload = "WM2:审计测试|2026-11-19T00:00:00"
+    good_crc = W._crc8(payload)
+    bad_crc = (good_crc + 1) % 256
+    bits = W._SYNC + W._str_to_bits(payload) + format(bad_crc, "08b")
+    forged = W._bits_to_zw(bits)
+    check("J-0017 CRC 错误标记被拒（变异探针）", W.extract(forged) is None)
+    # 正确 CRC 的同结构标记应被接受
+    good_bits = W._SYNC + W._str_to_bits(payload) + format(good_crc, "08b")
+    check("J-0017 CRC 正确标记被接受",
+          W.extract(W._bits_to_zw(good_bits)) == ("审计测试", "2026-11-19T00:00:00"))
 
 
 def test_j0163_competitor_entities() -> None:

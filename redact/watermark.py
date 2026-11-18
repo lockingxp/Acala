@@ -58,8 +58,63 @@ def _bits_to_str(bits: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
+def _crc8(data: str) -> int:
+    """CRC-8（多项式 0x07）校验字节，防随机零宽串误判为水印。"""
+    crc = 0
+    for b in data.encode("utf-8"):
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+# 句子边界：中文句号/叹号/问号/分号 + 英文句号问号叹号 + 换行。
+# 在每个边界后重复一份水印——即使只复制中间段落也能提取（r385 搜索轮发现）。
+_SENT_END = set("。！？；!?;\n")
+
+
+def _marker(recipient: str, ts: str) -> str:
+    """生成一份带 CRC 的水印标记（同步魔数 + payload + CRC8）。"""
+    payload = "WM2:" + recipient + "|" + ts
+    bits = _SYNC + _str_to_bits(payload) + format(_crc8(payload), "08b")
+    return _bits_to_zw(bits)
+
+
+def _parse_payload(payload: str) -> Optional[Tuple[str, str]]:
+    """解析并校验 payload；返回 (recipient, ts) 或 None。"""
+    if not payload.startswith("WM2:"):
+        return None
+    body = payload[4:]
+    if "|" not in body:
+        return None
+    recipient, ts = body.split("|", 1)
+    return (recipient, ts) if recipient and ts else None
+
+
+def _decode_at(bits: str, start: int) -> Optional[Tuple[Tuple[str, str], int]]:
+    """从 bits 的 start 处尝试解一个完整标记；返回 ((recipient,ts), 结束位) 或 None。"""
+    if start + len(_SYNC) > len(bits) or bits[start:start + len(_SYNC)] != _SYNC:
+        return None
+    p = start + len(_SYNC)
+    # 逐字节解到尾部；payload 是 UTF-8，长度不定，靠 CRC 与结构校验定位。
+    # 策略：从最短可能（"WM2:a|b"）到最长，找到第一个 CRC 自洽的切分点。
+    for end in range(p + 8 * 3, min(len(bits) - 8, p + 8 * 512) + 1, 8):
+        payload = _bits_to_str(bits[p:end])
+        if not payload.startswith("WM2:"):
+            continue
+        crc_bits = bits[end:end + 8]
+        if len(crc_bits) < 8:
+            break
+        if int(crc_bits, 2) != _crc8(payload):
+            continue
+        got = _parse_payload(payload)
+        if got is not None:
+            return got, end + 8
+    return None
+
+
 def embed(text: str, recipient: str, at: Optional[str] = None) -> str:
-    """在文本末尾嵌入隐形溯源水印。
+    """按句重复嵌入隐形溯源水印（正文逐字符不变）。
 
     Args:
         text: 脱敏后的正文（不含水印）。
@@ -67,19 +122,59 @@ def embed(text: str, recipient: str, at: Optional[str] = None) -> str:
         at: 可选时间戳字符串；不传则用当前时间（ISO 秒级）。
 
     Returns:
-        末尾附零宽水印的新文本（正文逐字符不变）。
+        每个句子边界后插一份标记的新文本；无标点时在末尾插一份。
     """
     ts = at or datetime.now().astimezone().isoformat(timespec="seconds")
-    payload = "WM1:" + recipient + "|" + ts
-    bits = _SYNC + _str_to_bits(payload)
-    return text + _bits_to_zw(bits)
+    marker = _marker(recipient, ts)
+    out = []
+    inserted = False
+    for ch in text:
+        out.append(ch)
+        if ch in _SENT_END:
+            out.append(marker)
+            inserted = True
+    if not inserted:
+        out.append(marker)
+    return "".join(out)
 
 
 def extract(text: str) -> Optional[Tuple[str, str]]:
-    """从文本提取水印，返回 (接收者标识, 时间戳)；无有效水印返回 None。
+    """滑动窗口提取水印，多数投票决定结果；无有效水印返回 None。
 
-    只扫描文本末尾的零宽字符段（嵌入位置固定），靠同步魔数校验。
+    全文扫描零宽字符段（不限末尾），CRC 校验过滤杂散零宽字符，
+    对重复标记的解做 Counter 投票——抗截断、复制中段、字符合并错位。
     """
+    # 把全文零宽字符段收集为 (bit串, 在原文中的位置)，逐段滑动解码
+    runs: list[tuple[int, str]] = []
+    i = 0
+    while i < len(text):
+        if text[i] in (_ZW_ONE, _ZW_ZERO):
+            j = i
+            parts = []
+            while j < len(text) and text[j] in (_ZW_ONE, _ZW_ZERO):
+                parts.append("1" if text[j] == _ZW_ONE else "0")
+                j += 1
+            runs.append((i, "".join(parts)))
+            i = j
+        else:
+            i += 1
+
+    from collections import Counter
+    votes: Counter[Tuple[str, str]] = Counter()
+    for _, bits in runs:
+        start = 0
+        while start < len(bits):
+            got = _decode_at(bits, start)
+            if got is None:
+                start += 1
+                continue
+            payload, end = got
+            votes[payload] += 1
+            start = end  # 跳过已解码区间，避免同一标记重复计数
+    if votes:
+        return votes.most_common(1)[0][0]
+
+    # 兼容旧版 WM1（末尾单份无 CRC）：仅当新版零候选时降级
     tail = []
     for ch in reversed(text):
         if ch in (_ZW_ONE, _ZW_ZERO):
@@ -88,26 +183,18 @@ def extract(text: str) -> Optional[Tuple[str, str]]:
             break
     if len(tail) < len(_SYNC) + 8:
         return None
-    zw = "".join(reversed(tail))
-    bits = _zw_to_bits(zw)
+    bits = "".join(reversed(["1" if c == _ZW_ONE else "0" for c in tail]))
     if not bits.startswith(_SYNC):
         return None
     payload = _bits_to_str(bits[len(_SYNC):])
-    if not payload.startswith("WM1:"):
-        return None
-    body = payload[4:]
-    if "|" not in body:
-        return None
-    recipient, ts = body.split("|", 1)
-    return recipient, ts
+    if payload.startswith("WM1:"):
+        return _parse_payload("WM2:" + payload[4:])  # 复用解析
+    return None
 
 
 def strip(text: str) -> str:
-    """移除文本末尾的零宽水印段（如有），返回干净正文。"""
-    end = len(text)
-    while end > 0 and text[end - 1] in (_ZW_ONE, _ZW_ZERO):
-        end -= 1
-    return text[:end]
+    """移除全文所有零宽水印标记，返回干净正文。"""
+    return "".join(ch for ch in text if ch not in (_ZW_ONE, _ZW_ZERO))
 
 
 # ---------------------------------------------------------------- CLI
