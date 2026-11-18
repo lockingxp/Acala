@@ -33,18 +33,17 @@ def redact_text(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     notes: list[str] = []
     ensure_dest_dir(dst)
 
-    # r362：magic-byte 守卫——loose_detection 开启时，扩展名是 .txt 但文件头
-    # 实为 OLE2/ZIP/PDF 的二进制残件不再被 errors=replace 转成乱码写出，
-    # 改为抛错交由上层记为 skipped（默认关闭，既有产物不变）。
-    if getattr(cfg, "loose_detection", False):
-        try:
-            with open(src, "rb") as fh:
-                head = fh.read(8)
-            if (head[:4] == b"\xd0\xcf\x11\xe0" or head[:2] == b"PK"
-                    or head[:4] == b"%PDF"):
-                raise ValueError("文本文件实为二进制容器，拒绝转成乱码产物")
-        except OSError:
-            pass
+    # r364：magic-byte 守卫固化（零副作用）——扩展名是 .txt 但文件头实为
+    # OLE2/ZIP/PDF 的二进制残件不再被 errors=replace 转成乱码写出，改为
+    # 抛错交由上层记为 skipped。
+    try:
+        with open(src, "rb") as fh:
+            head = fh.read(8)
+        if (head[:4] == b"\xd0\xcf\x11\xe0" or head[:2] == b"PK"
+                or head[:4] == b"%PDF"):
+            raise ValueError("文本文件实为二进制容器，拒绝转成乱码产物")
+    except OSError:
+        pass
     raw = _read(src)
     result, count = redact_text_in_memory(raw, engine, mapping)
     _write(dst, result)

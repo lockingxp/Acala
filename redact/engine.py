@@ -851,11 +851,10 @@ class RedactionEngine:
         self.cfg = cfg
         self.ner = ner
         self.logger = logger
-        # r362：把噪声修复开关同步给规则层（默认全关，既有产物字节不变）。
+        # r364：业务词保护 / 地址清洗两项已固化为始终生效（纯 bug 修复，
+        # 无开关）；规则层保持这两个守卫常开。
         from . import rules as _rules
-        _rules.configure_noise_fixes(
-            protect_business_terms=getattr(cfg, "protect_business_terms", False),
-            strict_addr_trim=getattr(cfg, "strict_addr_trim", False))
+        _rules.configure_noise_fixes()
         self.pseudo = PseudonymGenerator()
         self.stats: Dict[str, int] = {}
         # 每类命中的 (原文, 替换值, 来源, 置信度)——来源+置信度构成
@@ -1396,20 +1395,16 @@ class RedactionEngine:
         # 无可用已存假名：确定性漂移。
         # 15 位一代证只能表达 19YY，漂移钳到 1999，使 YY 后缀与联动日期
         # 展示的世纪一致。
-        # r362：deterministic_birth 开启时，种子改用 (证件原文, 盐) 的纯函数
-        # （原来用 len(mapping.order)+1 —— 映射表规模的函数，跨分片/跨运行
-        # 规模不同 → 同一人多个互斥号码）；同时把年份上界钳到当前年，消除
-        # 2056/2098 这类未来出生年。默认关闭，既有产物字节不变。
-        if getattr(self.cfg, "deterministic_birth", False):
-            from .mapping import _stable_seq
-            seed = _stable_seq("ID_CARD", plain,
-                               getattr(mapping, "session_salt", ""))
-            y_hi = 1999 if len(plain) == 15 else date.today().year
-            linked = _birth_drift_ymd(canon_real, seed, y_hi=y_hi)
-        else:
-            y_hi = 1999 if len(plain) == 15 else 2099
-            linked = _birth_drift_ymd(canon_real, len(mapping.order) + 1,
-                                      y_hi=y_hi)
+        # r364：证件生日确定性已固化（纯 bug 修复无开关）。种子恒为
+        # (证件原文, 盐) 的纯函数——原来是 len(mapping.order)+1（映射规模的
+        # 函数），跨分片/跨运行规模不同 → 同一人多个互斥号码；年份上界钳到
+        # 当前年，消除 2056/2098 这类未来出生年。历史映射表已有假名时上面
+        # stored 分支直接读回，不受本算法更换影响。
+        from .mapping import _stable_seq
+        seed = _stable_seq("ID_CARD", plain,
+                           getattr(mapping, "session_salt", ""))
+        y_hi = 1999 if len(plain) == 15 else date.today().year
+        linked = _birth_drift_ymd(canon_real, seed, y_hi=y_hi)
         self._birth_link[canon_real] = linked
         self._birth_link.setdefault(canon_real[:6], linked[:6])
 

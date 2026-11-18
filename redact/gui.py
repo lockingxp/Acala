@@ -534,7 +534,8 @@ class MainWindow(QMainWindow):
             "redact_filenames": _dc.redact_filenames,
             "max_workers": _dc.max_workers,
             "batch_workers": _dc.batch_workers,
-            "fix_noise": False,  # 一键开启四项噪声修复（默认关）
+            # r364：仅宽松识别可关（策略性变更）；其余三项纯 bug 修复已固化
+            "loose_detection": _dc.loose_detection,
         }
 
         tabs = QTabWidget()
@@ -967,16 +968,16 @@ class MainWindow(QMainWindow):
         # r90：三个格式开关统一为**正向表述**「处理 X 文件」且**默认全勾选**。
         # 原实现是反向的「忽略图片 / 忽略 PDF / 忽略 OFD（默认处理）」——
         # 最后一条的说明文字（默认处理）与开关语义（勾选=忽略）自相矛盾，
-        # 用户无法从界面判断当前到底处理不处理。改为正向表述后：
-        # 勾选=处理，一眼可知，且默认三个格式全部处理。
+        # r363：三类格式默认跳过（案卷主体是文书，扫描件/OFD 成本高噪声多）。
+        # 勾选=处理，一眼可知；默认不勾。需要纳入时用户主动勾选。
         self.ck_process_images = QCheckBox("处理图片文件（照片/扫描图）")
-        self.ck_process_images.setChecked(True)
-        self.ck_process_images.setToolTip("取消勾选则跳过所有图片文件（不脱敏）")
+        self.ck_process_images.setChecked(False)
+        self.ck_process_images.setToolTip("默认跳过所有图片；勾选才纳入处理与脱敏")
         self.ck_process_pdf = QCheckBox("处理 PDF 文件")
-        self.ck_process_pdf.setChecked(True)
-        self.ck_process_pdf.setToolTip("取消勾选则跳过所有 PDF 文件")
+        self.ck_process_pdf.setChecked(False)
+        self.ck_process_pdf.setToolTip("默认跳过所有 PDF；勾选才纳入处理")
         self.ck_process_ofd = QCheckBox("处理 OFD 文件（版式文档/电子公文）")
-        self.ck_process_ofd.setChecked(True)
+        self.ck_process_ofd.setChecked(False)
         self.ck_process_ofd.setToolTip(
             "OFD（GB/T 33190-2016）按等长假名替换，版式与坐标不变；"
             "取消勾选则跳过")
@@ -2488,9 +2489,10 @@ class MainWindow(QMainWindow):
             ("redact_filenames", "文件名与文件夹名一并脱敏（默认关，r362）",
              "开启后对文件名/目录名里的敏感实体一并替换，与正文用同一映射表；"
              "会改变输出路径，须重新定位产物。"),
-            ("fix_noise", "启用噪声修复（默认关，r362）",
-             "一键开启业务词保护、地址前导清洗、证件生日确定性与宽松识别，"
-             "修正已知脱敏噪声；会改变产物内容，请先留存原件。"),
+            ("loose_detection", "宽松识别（默认开，r364）",
+             "变形电话正则、证件语境下强制替换校验位不过的号、低文本度段落识别。"
+             "取消勾选可退回原策略（疑似号仅上报不替换）；业务词保护/地址清洗/"
+             "证件号一致性/二进制守卫为错误修复，始终生效不可关闭。"),
         )
         for key, label, tip in specs:
             ck = QCheckBox(label)
@@ -2791,11 +2793,8 @@ class MainWindow(QMainWindow):
         cfg.batch_workers = int(self._advanced["batch_workers"])
         cfg.batch_shard_threshold = int(getattr(self, "_shard_threshold", 100))
         cfg.batch_shard_size_mb = float(getattr(self, "_shard_size_mb", 1024.0))
-        _fix = bool(self._advanced["fix_noise"])
-        cfg.protect_business_terms = _fix
-        cfg.strict_addr_trim = _fix
-        cfg.deterministic_birth = _fix
-        cfg.loose_detection = _fix
+        # r364：仅宽松识别可关；其余三项纯 bug 修复已固化无开关
+        cfg.loose_detection = bool(self._advanced["loose_detection"])
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）
         cfg.enabled = [t for t, ck in self.ck_types.items() if ck.isChecked()]
         cfg.officer_names = [x.strip() for x in self.ed_officers.text().split(",") if x.strip()]

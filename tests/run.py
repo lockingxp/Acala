@@ -59,6 +59,21 @@ def skip(name: str, reason: str) -> None:
     print(f"  [SKIP] {name} —— {reason}")
 
 
+def _cfg_all_formats(**kwargs):
+    """r364：测试专用 cfg——显式纳入图片/PDF/OFD（产品默认已改为跳过）。
+
+    这些测试验证的是各格式处理链路本身，不是默认值；产品默认值由
+    test_format_switch_defaults 单独守护。kwargs 透传 RedactConfig 参数
+    （如 use_ner="off" 保持原测试语义）。
+    """
+    from redact.config import RedactConfig
+    c = RedactConfig(**kwargs)
+    c.skip_images = False
+    c.skip_pdf = False
+    c.skip_ofd = False
+    return c
+
+
 def _valid_id_18(first17: str) -> str:
     """根据前 17 位算出第 18 位校验码（GB 11643-1999）。"""
     weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
@@ -1578,7 +1593,11 @@ def test_id_card_suspect():
         src = os.path.join(tmp, "s.txt")
         with open(src, "w", encoding="utf-8") as fh:
             fh.write(f"甲身份证{good} 乙身份证{bad}。\n")
-        report = pipeline.run([src], RedactConfig(), log=lambda m: None)
+        # r364：本测试验证 r86「校验位不过进疑似清单不替换」原策略，
+        # 须显式关闭宽松识别（默认开会在证件语境强制替换），否则疑似机制被绕过。
+        cfg_sus = _cfg_all_formats()
+        cfg_sus.loose_detection = False
+        report = pipeline.run([src], cfg_sus, log=lambda m: None)
 
         # 1) 合法校验位照常脱敏
         check("合法校验位被替换", report.stats.get("ID_CARD", 0) == 1,
@@ -1602,7 +1621,7 @@ def test_id_card_suspect():
         check("报告含疑似敏感信息节", "疑似敏感信息" in rendered,
               rendered[-200:])
         # 6) 关闭身份证识别后不再产出疑似（用户主动关闭就不该打扰）
-        cfg_off = RedactConfig()
+        cfg_off = _cfg_all_formats()
         cfg_off.enabled = [e for e in cfg_off.enabled if e != "ID_CARD"]
         rep_off = pipeline.run([src], cfg_off, log=lambda m: None)
         check("关闭 ID_CARD 后不产出疑似",
@@ -2087,7 +2106,7 @@ def test_ofd_support():
         check("is_ofd 判定为真",
               __import__("redact.formats.ofd_handler", fromlist=["x"]).is_ofd(src))
 
-        cfg = RedactConfig()
+        cfg = _cfg_all_formats()
         cfg.use_ner = "off"
         rep = pipeline.run([src], cfg, log=lambda m: None)
         check("OFD 处理成功", rep.ok_count == 1, str(rep.results))
@@ -2208,7 +2227,7 @@ def test_ofd_image():
         check("OFD 图片条目被识别为图片", ofd_handler._is_ofd_image(
             "Doc_0/Pages/Page_0/Res/evidence.jpg", jpg_bytes))
 
-        cfg = RedactConfig()
+        cfg = _cfg_all_formats()
         cfg.use_ner = "off"
         cfg.use_ocr = True
         rep = pipeline.run([src], cfg, log=lambda m: None)
@@ -2323,7 +2342,7 @@ def test_xlsx_image():
 
         check("classify 识别为 sheet", classify(src) == "sheet", classify(src))
 
-        cfg = RedactConfig()
+        cfg = _cfg_all_formats()
         cfg.use_ner = "off"
         cfg.use_ocr = True
         rep = pipeline.run([src], cfg, log=lambda m: None)
@@ -2385,7 +2404,7 @@ def test_tiff_multipage():
         ok_font = _mkdocx.render_pii_tiff(src, 3, "身份证 " + id_card)
         check("classify 识别为 image", classify(src) == "image", classify(src))
 
-        cfg = RedactConfig()
+        cfg = _cfg_all_formats()
         cfg.use_ner = "off"
         cfg.use_ocr = True
         rep = pipeline.run([src], cfg, log=lambda m: None)
@@ -2528,30 +2547,29 @@ def test_ner_tier_labels_unique():
 
 
 def test_format_switch_defaults():
-    """r90：图片 / PDF / OFD 三种格式**默认全部处理**，GUI 开关语义一致。
+    """r363：图片 / PDF / OFD 三种格式**默认全部跳过**，GUI 开关语义一致。
 
-    用户 2026-11-05 明确要求三者都默认处理。此前 OFD 的 GUI 文案写
-    「忽略 OFD 文件（…默认处理）」——开关是反向的（勾选=忽略），
-    说明文字与实际行为矛盾，用户无法判断当前是否处理。
-    现统一为**正向表述**「处理 X 文件」且默认全勾选。
+    用户 2026-11-18 明确要求三类格式默认关（案卷主体是文书，扫描件/OFD
+    OCR 成本高、噪声多）。GUI 保持正向表述「处理 X 文件」但默认不勾选，
+    映射取反得到 skip_*=True。CLI 新增 --process-* 显式纳入，--skip-* 保留兼容。
 
     检查三层是否一致：
-      1) config 默认 skip_* 全为 False（即都处理）
-      2) GUI 三个复选框存在、默认勾选、且映射到 skip_* 时取反
-      3) CLI --skip-ofd 语义不变（默认不跳过）
+      1) config 默认 skip_* 全为 True（即都跳过）
+      2) GUI 三个复选框存在、默认不勾选、且映射到 skip_* 时取反
+      3) CLI --process-* 显式纳入，--skip-* 仍保留
     """
-    print("\n=== 23. 格式开关默认值（图片/PDF/OFD 默认全处理）===")
+    print("\n=== 23. 格式开关默认值（图片/PDF/OFD 默认全跳过）===")
     from redact.config import RedactConfig
 
     cfg = RedactConfig()
-    check("默认处理图片（skip_images=False）", cfg.skip_images is False,
+    check("r363 默认跳过图片（skip_images=True）", cfg.skip_images is True,
           str(cfg.skip_images))
-    check("默认处理 PDF（skip_pdf=False）", cfg.skip_pdf is False,
+    check("r363 默认跳过 PDF（skip_pdf=True）", cfg.skip_pdf is True,
           str(cfg.skip_pdf))
-    check("默认处理 OFD（skip_ofd=False）", cfg.skip_ofd is False,
+    check("r363 默认跳过 OFD（skip_ofd=True）", cfg.skip_ofd is True,
           str(cfg.skip_ofd))
 
-    # GUI 层：三个正向开关默认勾选
+    # GUI 层：三个正向开关默认不勾选
     import re as _re
     gui_src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "redact", "gui.py"), encoding="utf-8").read()
@@ -2564,8 +2582,8 @@ def test_format_switch_defaults():
               attr)
         if has:
             seg = gui_src[has.start():has.start() + 400]
-            checked = _re.search(r"self\.%s\.setChecked\(True\)" % attr, seg)
-            check("%s 默认勾选" % attr, checked is not None, label)
+            unchecked = _re.search(r"self\.%s\.setChecked\(False\)" % attr, seg)
+            check("r363 %s 默认不勾选" % attr, unchecked is not None, label)
 
     # GUI → config 映射为取反
     map_ok = all(
@@ -2573,21 +2591,14 @@ def test_format_switch_defaults():
         in gui_src for k in ("images", "pdf", "ofd"))
     check("GUI 正向开关正确映射到 skip_*（取反）", map_ok)
 
-    # 旧的反向开关不应残留（避免两套语义并存）
-    check("无残留的旧反向开关 ck_skip_images",
-          "self.ck_skip_images = QCheckBox" not in gui_src)
-    check("无残留的旧反向开关 ck_skip_pdf",
-          "self.ck_skip_pdf = QCheckBox" not in gui_src)
-    check("无残留的旧反向开关 ck_skip_ofd",
-          "self.ck_skip_ofd = QCheckBox" not in gui_src)
-
-    # CLI 语义：--skip-ofd 仍是「跳过」，默认不跳过
+    # CLI：--skip-* 保留兼容，--process-* 显式纳入
     cli_src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "redact", "cli.py"), encoding="utf-8").read()
-    check("CLI 保留 --skip-ofd（默认不跳过）",
-          '"--skip-ofd"' in cli_src and "cfg.skip_ofd = args.skip_ofd" in cli_src)
-    check("CLI 未残留 --process-ofd（语义已统一）",
-          "--process-ofd" not in cli_src)
+    for k in ("images", "pdf", "ofd"):
+        check("r363 CLI 保留 --skip-%s" % k, '"--skip-%s"' % k in cli_src)
+        check("r363 CLI 新增 --process-%s" % k, '"--process-%s"' % k in cli_src)
+        check("r363 CLI %s 映射取反" % k,
+              "cfg.skip_%s = not args.process_%s" % (k, k) in cli_src)
 
 
 def test_gui_layout_structure():
@@ -4167,6 +4178,7 @@ def test_manual_fill() -> None:
         fh.write(text)
     cfg = RedactConfig()
     cfg.use_ner = "off"
+    cfg.loose_detection = False  # r364：验证补录策略，关宽松识别的强制替换
     cfg.write_mapping = True
     cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
     rep = pipeline.run([src], cfg, log=lambda m: None)
@@ -4305,8 +4317,9 @@ def test_manual_suspect_no_contradiction() -> None:
         src = os.path.join(tmp, "疑似.txt")
         with open(src, "w", encoding="utf-8") as fh:
             fh.write(text)
-        cfg = RedactConfig()
+        cfg = _cfg_all_formats()
         cfg.use_ner = "off"
+        cfg.loose_detection = False  # r364：验证 r86 疑似清单口径，关强制替换
         cfg.write_mapping = True
         cfg.password = cfg.password or "test-pw123"  # r335：落盘须密码
         rep = pipeline.run([src], cfg, log=lambda m: None)
@@ -5285,6 +5298,8 @@ def test_r119_birthday_link() -> None:
 
     # ⑥a 无身份证的日期走 legacy 公式（与旧版逐字节一致）
     cfg = RedactConfig(use_ner="off")
+    # r364：本测试验证非法证号不进假证注册表，须关宽松识别的强制替换
+    cfg.loose_detection = False
     cfg.enabled = list(cfg.enabled) + ["DATE"]
     e2 = RedactionEngine(cfg, logger=lambda m: None)
     # r359：假名 seq 派生纳入 session_salt（r334），引擎与期望值必须用同一
@@ -5379,14 +5394,14 @@ def test_r119_ocr_sidecar() -> None:
         img.save(str(src), "PDF", resolution=150)
 
         # ③ 默认（关）：不产出 sidecar
-        cfg0 = RedactConfig(use_ner="off")
+        cfg0 = _cfg_all_formats(use_ner="off")
         root0 = Path(plan([str(tmp)], True)[0][2])
         run([str(tmp)], cfg0, log=lambda m: None)
         have_sc0 = any(p.name.endswith("_OCR.txt") for p in root0.rglob("*.txt"))
         check("默认不产出 OCR 文字版", not have_sc0)
 
         # ①②④ 开：产出、无原文、主链路逐字节一致
-        cfg1 = RedactConfig(use_ner="off")
+        cfg1 = _cfg_all_formats(use_ner="off")
         cfg1.ocr_sidecar = True
         out1 = tmp / "run_sidecar"
         run([str(tmp)], cfg1, log=lambda m: None, out_root_override=str(out1))
@@ -5579,7 +5594,7 @@ def test_r119_switch_matrix() -> None:
         (case / "正文.txt").write_text("\n".join(LINES), encoding="utf-8")
 
         for i, combo in enumerate(matrix_a):
-            cfg = RedactConfig()
+            cfg = _cfg_all_formats(use_ner="off")
             cfg.strategy = combo["strategy"]
             if combo["strategy"] == "per_type":
                 cfg.per_type_strategy = {"ID_CARD": "mask", "PERSON": "pseudonym"}
@@ -5693,7 +5708,7 @@ def test_r119_switch_matrix() -> None:
         }
         matrix_c = _pairwise_matrix(params_c)
         for i, combo in enumerate(matrix_c):
-            cfg = RedactConfig(use_ner="off")
+            cfg = _cfg_all_formats(use_ner="off")
             cfg.use_ocr = combo["use_ocr"]
             cfg.ocr_sidecar = combo["ocr_sidecar"]          # 只管扫描型 PDF
             cfg.ocr_sidecar_images = combo["ocr_sidecar_images"]  # 只管独立图片
@@ -5988,7 +6003,7 @@ def test_r124_image_ocr_sidecar() -> None:
         img.save(str(case_noocr / "scan.png"))
 
         # ① 默认关
-        cfg_off = RedactConfig(use_ner="off")
+        cfg_off = _cfg_all_formats(use_ner="off")
         run([str(case_off)], cfg_off, log=lambda m: None,
             out_root_override=str(tmp / "out_off"))
         out_off = tmp / "out_off"
@@ -5997,7 +6012,7 @@ def test_r124_image_ocr_sidecar() -> None:
         png_off = out_off / "scan_脱敏.png"
 
         # ②③ 开关开：两种保存分支都产出，且主链路字节不变
-        cfg_on = RedactConfig(use_ner="off")
+        cfg_on = _cfg_all_formats(use_ner="off")
         cfg_on.ocr_sidecar_images = True
         rep_on = run([str(case_on)], cfg_on, log=lambda m: None,
                      out_root_override=str(tmp / "out_on"))
@@ -6229,7 +6244,7 @@ def test_r125_split_ocr_sidecar() -> None:
             case = tmp / ("case_" + name)
             shutil.copytree(seed, case)
             out = tmp / ("out_" + name)
-            cfg = RedactConfig(use_ner="off")
+            cfg = _cfg_all_formats(use_ner="off")  # r364：验证 OCR 文字版须开图片/PDF
             cfg.ocr_sidecar = pdf_on
             cfg.ocr_sidecar_images = img_on
             rep = run([str(case)], cfg, log=lambda m: None,
@@ -7624,22 +7639,20 @@ def test_r328_gui_advanced_switches() -> None:
         "low_conf_threshold", "drop_line",
         # r362：报告/命名/线程/分片/噪声修复开关
         "write_report", "redact_filenames", "max_workers",
-        "batch_workers", "fix_noise",
+        "batch_workers", "loose_detection",
     )
-    # r362：fix_noise 是 GUI 聚合开关（展开为 cfg 四个修复字段），cfg 无同名
-    # 字段，以下静态/运行时比对都以 cfg_fields 为准。
-    cfg_fields = [f for f in fields if f != "fix_noise"]
+    # r364：loose_detection 是真实 cfg 字段（其余三项修复已固化无开关），
+    # 所有字段都可与 RedactConfig 默认值直接比对。
+    cfg_fields = list(fields)
     gui_src = Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
     check("① GUI 有高级入口按钮",
           "self.btn_advanced = QPushButton" in gui_src and
           "self.btn_advanced.clicked.connect(self._open_advanced)" in gui_src)
     check("① 对话框承载 8 开关",
           all("\"%s\"" % f in gui_src for f in fields))
-    # r362：fix_noise 是 GUI 聚合开关，展开为四个 cfg 修复字段而非同名赋值。
+    # r364：全部字段（含 loose_detection）都直接映射为同名 cfg 赋值。
     check("① 配置映射齐全",
-          all("cfg.%s = " % f in gui_src for f in cfg_fields)
-          and "cfg.protect_business_terms = _fix" in gui_src
-          and "cfg.loose_detection = _fix" in gui_src)
+          all("cfg.%s = " % f in gui_src for f in fields))
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     try:
@@ -7656,8 +7669,8 @@ def test_r328_gui_advanced_switches() -> None:
 
     cfg0 = win._config_from_ui()
     dc = RedactConfig()
-    # r362：默认值比对以 cfg_fields 为准（fix_noise 是 GUI 聚合开关无同名 cfg 字段）
-    diffs = [f for f in cfg_fields if getattr(cfg0, f) != getattr(dc, f)]
+    # r364：所有高级字段都有同名 cfg 字段，直接与默认值比对
+    diffs = [f for f in fields if getattr(cfg0, f) != getattr(dc, f)]
     check("① 未调整时各字段等于默认值（产物不变）", not diffs, repr(diffs))
 
     for f in fields[:7]:  # r359：7 个布尔开关（后 2 个是阈值字段）
@@ -9960,7 +9973,7 @@ def test_gif_multipage():
         ok_font = _mkdocx.render_pii_gif(src, 3, "身份证 " + id_card)
         check("classify 识别为 image", classify(src) == "image", classify(src))
 
-        cfg = RedactConfig()
+        cfg = _cfg_all_formats()
         cfg.use_ner = "off"
         cfg.use_ocr = True
         rep = pipeline.run([src], cfg, log=lambda m: None)
@@ -10770,7 +10783,7 @@ def test_r357_embedded_image_fail_closed() -> None:
 
         ih._redact_image_obj = boom
         try:
-            docx_handler.redact_docx(str(src), str(dst), engine, mapping, RedactConfig())
+            docx_handler.redact_docx(str(src), str(dst), engine, mapping, _cfg_all_formats())
         finally:
             ih._redact_image_obj = orig_fn
         with _zf.ZipFile(str(dst), "r") as z:
@@ -11839,8 +11852,7 @@ def test_r277_image_metadata_strip() -> None:
                 has_meta = bool(chk.info.get("icc_profile")) or bool(chk.getexif())
             check(f"{name} 构造后确实带元数据", has_meta, "构造失败，用例无法验证剥离")
 
-            cfg = RedactConfig()
-            cfg.use_ner = "off"
+            cfg = _cfg_all_formats(use_ner="off")  # r364：验证图片元数据须开图片处理
             cfg.use_ocr = False
             rep = _pl.run([src], cfg, log=lambda _m: None)
             out = rep.results[0].output if rep.results else None
@@ -12842,16 +12854,19 @@ def test_r362_noise_fixes_and_controls() -> None:
     check("r362 文件名脱敏默认关", c.redact_filenames is False)
     check("r362 线程数默认自动", c.max_workers == 0)
     check("r362 分片并发默认 1", c.batch_workers == 1)
-    check("r362 四项噪声修复默认关",
-          not c.protect_business_terms and not c.strict_addr_trim
-          and not c.deterministic_birth and not c.loose_detection)
+    check("r364 宽松识别默认开", c.loose_detection is True)
+    # r364：三项纯 bug 修复已固化，cfg 不再有对应开关字段
+    for gone in ("protect_business_terms", "strict_addr_trim",
+                 "deterministic_birth"):
+        check("r364 已移除无意义开关 %s" % gone,
+              not hasattr(c, gone) and gone not in cfg_src)
 
     # 2) CLI/GUI 入口齐备
     for flag in ("--no-report", "--redact-filenames", "--max-workers",
-                 "--batch-workers", "--fix-noise"):
+                 "--batch-workers", "--no-loose-detection"):
         check("r362 CLI 参数 %s" % flag, '"%s"' % flag in cli_src)
     for key in ("write_report", "redact_filenames", "max_workers",
-                "batch_workers", "fix_noise"):
+                "batch_workers", "loose_detection"):
         check("r362 GUI 高级项 %s" % key, '"%s"' % key in gui_src)
 
     # 3) 根因1/2 修复效果（默认 vs 开启）
@@ -12863,9 +12878,7 @@ def test_r362_noise_fixes_and_controls() -> None:
         apply_spans_to_chars(folded, spans, chars)
         return "".join(chars)
 
-    base = RedactConfig(use_ner="dict", context_enhance=False)
-    fixed = RedactConfig(use_ner="dict", context_enhance=False,
-                         protect_business_terms=True, strict_addr_trim=True)
+    fixed = RedactConfig(use_ner="dict", context_enhance=False)
     check("r362 黄色玉米不再误替",
           out("黄色玉米种子", fixed) == "黄色玉米种子",
           out("黄色玉米种子", fixed))
@@ -12875,8 +12888,20 @@ def test_r362_noise_fixes_and_controls() -> None:
     addr = "可以自收到本决定书之日起60日内向烟台市蓬莱区人民政府申请行政复议"
     check("r362 地址吞字修复保住法定期间",
           "60日内向" in out(addr, fixed), out(addr, fixed))
-    check("r362 默认配置仍复现旧行为（开关真默认关）",
-          "某某" in out(addr, base), out(addr, base))
+    # r364：三项已固化，验证 configure_noise_fixes 仅作测试对照入口——
+    # 直接看 _common_words_active() 的词表大小变化，不经过 engine（engine
+    # 初始化会把守卫恢复常开，正好证明产品路径下无法关闭）。
+    from redact import rules as _rules
+    n_on = len(_rules._common_words_active())
+    try:
+        _rules.configure_noise_fixes(protect_business_terms=False)
+        n_off = len(_rules._common_words_active())
+        check("r364 业务词守卫固化常开（词表默认更大）", n_on > n_off,
+              "%d vs %d" % (n_on, n_off))
+    finally:
+        _rules.configure_noise_fixes()
+    check("r364 engine 初始化后守卫恢复常开",
+          len(_rules._common_words_active()) == n_on)
 
     # 4) 身份证确定性种子：纯函数 + 未来年钳制
     canon = "19880101"

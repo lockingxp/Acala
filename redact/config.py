@@ -219,16 +219,15 @@ class RedactConfig:
     recursive: bool = True
     use_ner: str = "auto"                 # auto | dict | onnx | off
     use_ocr: bool = True
-    # 跳过开关（r80）：GUI / CLI 可单独关闭图片或 PDF 的处理。
-    # 例如只脱敏文书类（docx/xlsx/txt）时勾选「忽略图片 / 忽略 PDF」，
-    # 避免对无关的大体积扫描件 / 照片做 OCR 与光栅化，显著提速。
-    skip_images: bool = False
-    skip_pdf: bool = False
-    # r89/r90：OFD 版式文档（党政机关电子公文/档案标准格式，GB/T 33190-2016）。
-    # r90 起与图片、PDF **一致**：默认全部处理（skip=False），需要排除时
-    # 用 GUI/CLI 的「跳过」开关显式排除。三个开关语义统一，避免
-    # 「说明写默认处理、开关却是反向」这类自相矛盾。
-    skip_ofd: bool = False
+    # 跳过开关（r80 / r363）：默认跳过图片、PDF、OFD——案卷库主体是文书类
+    # （docx/xlsx/txt），扫描件/照片 OCR 与光栅化成本高、噪声多；需要纳入时
+    # 用 GUI 勾选「处理图片/PDF/OFD」或 CLI --process-images/--process-pdf/
+    # --process-ofd 显式开启。三个开关语义统一（True=跳过）。
+    skip_images: bool = True
+    skip_pdf: bool = True
+    # r89/r90/r363：OFD 版式文档（党政机关电子公文/档案标准格式，GB/T 33190）。
+    # r363 起与前两者一致：默认跳过（skip=True），显式开启才处理。
+    skip_ofd: bool = True
     context_enhance: bool = True          # 上下文置信度增强（r58：仅按类型匹配标签词提分）
     clean_metadata: bool = True
     # r176：SVG / HTML 安全硬化（默认关，需显式开启）。
@@ -385,20 +384,14 @@ class RedactConfig:
     # GUI 高级选项可设。
     batch_workers: int = 1
 
-    # r362：以下四项为脱敏噪声根因修复开关。默认均为 False 以保持既有产物；
-    # 开启后修正对应噪声，须重跑 e2e 基线（不同盐/不同输入产物会变化）。
-    # 业务词保护：把农业执法高频词加入人名扫描的跨界守卫，避免
-    # 「黄色玉米→金文华米种子」「造成实质性→造尤娟质性」这类误替。
-    protect_business_terms: bool = False
-    # 地址前导清洗增强：补「以」/阿拉伯数字「60日内」等前导块，避免
-    # 「日内向」被卷进地址实体吞成「某某某」，保住法定期间与计量单位。
-    strict_addr_trim: bool = False
-    # 证件号生日段确定性：漂移种子改用 (原文,盐) 纯函数，消除同一人跨
-    # 文书/跨分片多个互斥号码；同时钳制未来出生年。
-    deterministic_birth: bool = False
-    # 宽松识别：变形电话多分隔符、证件语境下校验位不过的号强制替换、
-    # .doc 低文本度段落也走引擎。默认关，避免动既有产物。
-    loose_detection: bool = False
+    # r364：噪声修复固化与开关拆分。
+    # 业务词保护 / 地址前导清洗 / 证件生日确定性三项是**纯 bug 修复**：
+    # 没有场景会想要错误产物（法条被误替、法定期间被吞、同人互斥证件号），
+    # 故直接固化、不设开关（代码里始终生效）。
+    # 宽松识别含策略变更（r86 原本「校验位不过的号进疑似清单不替换」被改为
+    # 语境命中时强制替换），保留开关供用户选择；magic-byte 守卫零副作用已
+    # 固化、不受本开关影响。默认开，--no-loose-detection 可关。
+    loose_detection: bool = True
 
     def strategy_for(self, entity_type: str) -> str:
         if self.strategy == "per_type":

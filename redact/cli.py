@@ -119,12 +119,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="遮罩保留尾部字符数（覆盖各类型默认；执法证号强制为 0）")
     r.add_argument("--no-recursive", action="store_true", help="不递归子目录")
     r.add_argument("--no-ocr", action="store_true", help="关闭 OCR（扫描件将跳过）")
-    r.add_argument("--skip-images", action="store_true",
-                   help="忽略图片文件（不对其做脱敏，适合只处理文书类）")
-    r.add_argument("--skip-pdf", action="store_true",
-                   help="忽略 PDF 文件（不对其做脱敏，适合只处理文书类）")
-    r.add_argument("--skip-ofd", action="store_true",
-                   help="跳过 OFD 文件（版式文档/电子公文；默认处理）")
+    # r363：三类格式默认跳过；--process-* 显式纳入（保留 --skip-* 兼容旧脚本）
+    r.add_argument("--skip-images", action="store_true", default=True,
+                   help="忽略图片文件（默认即忽略，保留此参数兼容旧脚本）")
+    r.add_argument("--skip-pdf", action="store_true", default=True,
+                   help="忽略 PDF 文件（默认即忽略，保留此参数兼容旧脚本）")
+    r.add_argument("--skip-ofd", action="store_true", default=True,
+                   help="忽略 OFD 文件（默认即忽略，保留此参数兼容旧脚本）")
+    r.add_argument("--process-images", action="store_true",
+                   help="纳入图片文件处理（OCR/涂黑），默认跳过")
+    r.add_argument("--process-pdf", action="store_true",
+                   help="纳入 PDF 文件处理，默认跳过")
+    r.add_argument("--process-ofd", action="store_true",
+                   help="纳入 OFD 文件处理，默认跳过")
     r.add_argument("--ner", default="auto",
                    help="中文 NER 档位（r332 起只有两级后端）："
                         "auto（自适应：按本机可用提交额度与 CPU 档次在两级间选择，默认）/ "
@@ -214,9 +221,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="单进程内文件级并发线程数，0 为自动按机器分档（默认 0）")
     r.add_argument("--batch-workers", type=int, default=1,
                    help="分片模式并发子进程数，默认 1；调大提升吞吐但增加内存占用")
-    r.add_argument("--fix-noise", action="store_true",
-                   help="启用脱敏噪声修复（业务词保护/地址清洗/证件生日确定性/宽松识别），"
-                        "会改变产物内容，启用前请确认已留存原件")
+    r.add_argument("--no-loose-detection", action="store_true",
+                   help="关闭宽松识别（变形电话正则、证件语境强制替换校验位不过的号、"
+                        ".doc 低文本度段落识别）；默认开启。仅关闭这三项策略性识别，"
+                        "业务词保护/地址清洗/证件生日确定性/二进制守卫始终生效")
 
     s = sub.add_parser("restore", help="按映射表还原（仅供内部核对）")
     s.add_argument("-i", "--input", action="append", required=True)
@@ -544,20 +552,18 @@ def _run_redact(args) -> int:
     cfg.redact_filenames = args.redact_filenames
     cfg.max_workers = max(0, args.max_workers)
     cfg.batch_workers = max(1, args.batch_workers)
-    if args.fix_noise:
-        cfg.protect_business_terms = True
-        cfg.strict_addr_trim = True
-        cfg.deterministic_birth = True
-        cfg.loose_detection = True
+    # r364：仅宽松识别可关（策略性变更）；其余三项纯 bug 修复已固化无开关
+    cfg.loose_detection = not args.no_loose_detection
     cfg.enabled = _parse_entities(args.entities, args.all_entities)
     cfg.mask_char = (args.mask_char or "＊")[:1] or "＊"
     cfg.mask_keep_head = args.mask_keep_head
     cfg.mask_keep_tail = args.mask_keep_tail
     cfg.recursive = not args.no_recursive
     cfg.use_ocr = not args.no_ocr
-    cfg.skip_images = args.skip_images
-    cfg.skip_pdf = args.skip_pdf
-    cfg.skip_ofd = args.skip_ofd
+    # r363：默认跳过三类；--process-* 显式纳入时取消跳过（--skip-* 保留兼容）
+    cfg.skip_images = not args.process_images
+    cfg.skip_pdf = not args.process_pdf
+    cfg.skip_ofd = not args.process_ofd
     cfg.use_ner = args.ner
     cfg.use_com = args.use_com
     cfg.pdf_mode = args.pdf_mode
