@@ -13604,6 +13604,56 @@ def test_j0201_mapping_retention() -> None:
         check("J-0201 非法天数拒绝", True)
 
 
+def test_j0063_ocr_deskew_coords() -> None:
+    """J-0063：deskew 旋转后 OCR 框坐标逆旋转回原图（消除坐标错位漏脱）。
+
+    验证：①正常/白图（无 deskew）坐标原样；②倾斜页框被逆旋转（非零位移）；
+    ③角度门控外不处理；④逆旋转坐标 clamp 在图内；⑤两端点距离保持（刚体旋转）。
+    """
+    print("\n=== J-0063. OCR 倾斜校正坐标回映射 ===")
+    import math
+    import numpy as np
+    from redact.formats import ocr
+
+    try:
+        import cv2
+    except Exception:
+        cv2 = None
+    if cv2 is None:
+        print("  [跳过] 无 cv2，无法测试 deskew 坐标回映射")
+        return
+
+    box = [[150.0, 150.0], [450.0, 150.0], [450.0, 190.0], [150.0, 190.0]]
+    boxes = [(box, "张三", 0.9)]
+
+    # ① 白图：无墨迹→角度0→原样返回
+    white = np.full((400, 600, 3), 255, dtype=np.uint8)
+    r = ocr._unrotate_boxes(boxes, white)
+    check("J-0063 无 deskew 坐标原样", r[0][0] == box)
+
+    # ② 倾斜 7° 的文字页：框被逆旋转
+    img = np.full((400, 600, 3), 255, dtype=np.uint8)
+    for y in range(100, 320, 40):
+        cv2.rectangle(img, (100, y), (500, y + 10), 0, -1)
+    M = cv2.getRotationMatrix2D((300, 200), 7.0, 1.0)
+    tilted = cv2.warpAffine(img, M, (600, 400), borderValue=(255, 255, 255))
+    r2 = ocr._unrotate_boxes(boxes, tilted)
+    check("J-0063 倾斜页框被逆旋转", r2[0][0] != box)
+
+    # ④ clamp 在图内
+    in_bounds = all(0 <= p[0] <= 600 and 0 <= p[1] <= 400 for p in r2[0][0])
+    check("J-0063 逆旋转坐标 clamp 在图内", in_bounds)
+
+    # ⑤ 刚体旋转：边长保持（首两点距离）
+    def _dist(pts):
+        return math.dist(pts[0], pts[1])
+    check("J-0063 刚体旋转边长保持",
+          abs(_dist(r2[0][0]) - _dist(box)) < 0.5)
+
+    # ③ 非法输入不崩、原样返回
+    check("J-0063 非 ndarray 原样返回", ocr._unrotate_boxes(boxes, None) == boxes)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13760,6 +13810,7 @@ def main() -> int:
     test_j0205_j0192_document_ids()
     test_j0208_processing_labels()
     test_j0201_mapping_retention()
+    test_j0063_ocr_deskew_coords()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

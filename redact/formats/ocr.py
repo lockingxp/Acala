@@ -698,6 +698,57 @@ def _rescale_boxes(boxes: List[Tuple[List, str, float]],
     return out
 
 
+def _unrotate_boxes(boxes: List[Tuple[List, str, float]], image: Any) -> List[Tuple[List, str, float]]:
+    """J-0063：把 deskew 旋转图上得到的框坐标逆旋转回原图坐标系。
+
+    根因：``_advanced_preprocess`` 的倾斜校正用 ``warpAffine`` 旋转图像但
+    **尺寸不变**，故 ``_infer_with_budget`` 的 inv（仅按尺寸算）无法反映这次
+    旋转。OCR 在旋正图上找框，而涂黑在原图上画（image_handler 用原始 img），
+    坐标系差一个旋转角 → 框盖歪、敏感字漏脱（fail-open）。
+
+    解法：对原图复算一次 deskew 角（``_estimate_skew_angle`` 是纯函数、只在
+    缩略图上算，开销可忽略），把每个框绕图心逆旋转 -angle 还原。正常页角度
+    为 0（未触发 deskew）时原样返回，零行为变化、零产物字节影响。
+
+    Args:
+        boxes: [(box, text, score), ...]，坐标已由 _rescale_boxes 还原到
+               deskew 图（尺寸与原图相同）。
+        image: 送入 word_boxes 的原始图像（未增强/未旋转）。
+
+    Returns:
+        坐标已逆旋转回原图坐标系的同构列表。
+    """
+    if not boxes or not ADVANCED_PREPROCESS or cv2 is None:
+        return boxes
+    if not isinstance(image, np.ndarray) or image.size == 0:
+        return boxes
+    try:
+        gray = _to_gray(image)
+        ang = _estimate_skew_angle(gray)
+    except Exception:
+        return boxes  # 角度复算失败则原样返回（不引入新失败点）
+    if abs(ang) < _DESKEW_MIN_ANGLE or abs(ang) > _DESKEW_MAX_ANGLE:
+        return boxes  # 与 _advanced_preprocess 的门控完全一致：未 deskew 则无需逆旋转
+    h, w = gray.shape[:2]
+    cx, cy = w / 2.0, h / 2.0
+    rad = math.radians(-ang)  # 逆旋转：图像旋了 +ang，框要旋 -ang 回原图
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    out: List[Tuple[List, str, float]] = []
+    try:
+        for box, text, score in boxes:
+            points = box if isinstance(box, list) else box.tolist()
+            nb = []
+            for p in points:
+                x, y = float(p[0]) - cx, float(p[1]) - cy
+                # clamp 到图像边界，防止旋转后极端角把框推出画面（涂黑越界无意义）
+                nb.append([min(w, max(0.0, x * cos_a - y * sin_a + cx)),
+                           min(h, max(0.0, x * sin_a + y * cos_a + cy))])
+            out.append((nb, text, score))
+    except Exception:
+        return boxes  # 单个框解析失败整体原样返回，保证不破坏下游
+    return out
+
+
 def _is_oom_exception(exc: BaseException) -> bool:
     """判断异常是否为内存受限（只有这类才值得降采样重试）。
 
@@ -812,7 +863,8 @@ def detect(image, logger=None) -> List[Tuple[List, str, float]]:
     """返回 [(box, text, score), ...]（行级框，足够脱敏使用）。"""
     get_engine(logger)  # 提前触发「正在初始化」日志
     result, _, inv = _infer_with_budget(image, logger)
-    return _rescale_boxes(_repair_boxes(_parse_boxes(result)), inv)
+    boxes = _rescale_boxes(_repair_boxes(_parse_boxes(result)), inv)
+    return _unrotate_boxes(boxes, image)  # J-0063：deskew 旋转回原图坐标系
 
 
 # ---------------------------------------------------------------------------
@@ -978,6 +1030,8 @@ def word_boxes(image, logger=None):
     boxes = _rescale_boxes(_repair_boxes(_parse_boxes(result)), inv)
     if not boxes and word_result is not None:
         boxes = _rescale_boxes(_repair_boxes(_parse_boxes(word_result)), inv)
+    # J-0063：deskew 旋转回原图坐标系（涂黑在原图上做，坐标系必须一致）
+    boxes = _unrotate_boxes(boxes, image)
     # r115：文本型水印剔除（斜向重复文本），防假实体；无水印页零作用
     boxes, _dropped = filter_watermark_boxes(boxes)
     return boxes
