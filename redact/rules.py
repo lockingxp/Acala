@@ -853,6 +853,31 @@ _MEDICAL_ID_CTX = ("医保卡", "医保号", "医疗保障", "社保卡", "医�
 _PROFESSIONAL_ID_CTX = ("执业证", "执业资格", "资格证", "公证员", "医师执业",
                         "律师执业", "人大代表", "代表证号", "证书编号")
 
+# J-0163 竞品实体字典对照补齐（全部默认关 + 语境守卫，防误报）。
+# 来源：安华金和 DMS V3.2 敏感数据特征库与竞品对标情报；产品原有 USCC/护照/
+# 身份证/银行卡/车牌等已覆盖，这里补的是确实缺失的结构化强标识。
+# 每条都要求证件/设备语境词在近旁（±25 字），裸串不收（同 USCC 守卫思路）。
+RE_MAC = re.compile(r"(?<![0-9A-Fa-f:_\-])((?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:_\-])")
+RE_VIN = re.compile(r"(?<![0-9A-Za-z])([A-HJ-NPR-Z0-9]{17})(?![0-9A-Za-z])")  # 车架号：不含 I/O/Q
+RE_IMEI = re.compile(r"(?<![0-9])([0-9]{14,15})(?![0-9])")                    # IMEI 15 / MEID 14
+RE_MILITARY_ID = re.compile(
+    r"(?<![一-龥0-9])((?:[陆海空武警]|解放军|[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼])"
+    r"字第?[0-9A-Z]{4,12}号?)(?![0-9A-Za-z])")
+RE_ORG_CODE = re.compile(r"(?<![0-9A-Za-z])([0-9A-Z]{9})(?![0-9A-Za-z])")     # 组织机构代码 9 位
+RE_BUSINESS_REG = re.compile(r"(?<![0-9])([0-9]{15})(?![0-9])")               # 工商注册号 15 位
+RE_HOME_PERMIT = re.compile(r"(?<![0-9])([0-9]{11})(?![0-9])")                 # 回乡证 11 位
+RE_CUSTOMS_NO = re.compile(r"(?<![0-9])([0-9]{18})(?![0-9])")                  # 海关编号 18 位
+RE_MED_INST = re.compile(r"(?<![0-9A-Za-z])([0-9A-Z]{10,18})(?![0-9A-Za-z])") # 医疗机构登记号
+_MAC_CTX = ("MAC", "mac", "网卡", "物理地址", "硬件地址")
+_VIN_CTX = ("车架", "VIN", "vin", "车辆识别", "车辆代号")
+_IMEI_CTX = ("IMEI", "imei", "MEID", "meid", "手机串号", "设备识别")
+_MILITARY_ID_CTX = ("军官证", "士兵证", "警官证", "部队", "军籍")
+_ORG_CODE_CTX = ("组织机构代码", "机构代码", "组织代码")
+_BUSINESS_REG_CTX = ("工商注册号", "注册号", "工商登记")
+_HOME_PERMIT_CTX = ("回乡证", "返乡证", "港澳居民来往")
+_CUSTOMS_NO_CTX = ("海关编号", "海关编码", "报关单", "进出口")
+_MED_INST_CTX = ("医疗机构登记", "医疗机构执业", "医院登记号")
+
 # IP 的上下文关键词（借鉴 USCC 守卫思路）：纯数字点分串可能是软件版本号
 # （如 2.3.1.4），必须附近出现网络语境词才收。
 _IP_CTX = ("IP", "ip", "Ip", "iP", "地址", "服务器", "主机", "网络",
@@ -866,6 +891,15 @@ _DRIVER_LICENSE_CTX_RE = _alt_pattern(_DRIVER_LICENSE_CTX)
 _TAX_ID_CTX_RE = _alt_pattern(_TAX_ID_CTX)
 _MEDICAL_ID_CTX_RE = _alt_pattern(_MEDICAL_ID_CTX)
 _PROFESSIONAL_ID_CTX_RE = _alt_pattern(_PROFESSIONAL_ID_CTX)
+_MAC_CTX_RE = _alt_pattern(_MAC_CTX)
+_VIN_CTX_RE = _alt_pattern(_VIN_CTX)
+_IMEI_CTX_RE = _alt_pattern(_IMEI_CTX)
+_MILITARY_ID_CTX_RE = _alt_pattern(_MILITARY_ID_CTX)
+_ORG_CODE_CTX_RE = _alt_pattern(_ORG_CODE_CTX)
+_BUSINESS_REG_CTX_RE = _alt_pattern(_BUSINESS_REG_CTX)
+_HOME_PERMIT_CTX_RE = _alt_pattern(_HOME_PERMIT_CTX)
+_CUSTOMS_NO_CTX_RE = _alt_pattern(_CUSTOMS_NO_CTX)
+_MED_INST_CTX_RE = _alt_pattern(_MED_INST_CTX)
 
 
 def is_valid_ipv4(text: str) -> bool:
@@ -1691,6 +1725,54 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             ctx = folded[max(0, m.start() - 25): m.end() + 25]
             if _PROFESSIONAL_ID_CTX_RE.search(ctx):
                 add("PROFESSIONAL_ID", m, 0.80)
+
+    # --- 竞品实体字典对照补齐（J-0163，全部需语境词守卫防误报）
+    # MAC 形态自带分隔符，误报极低但仍要求网络语境；其余纯数字/字母串一律语境锚定。
+    if has_alnum and "MAC" in enabled:
+        for m in RE_MAC.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _MAC_CTX_RE.search(ctx):
+                add("MAC", m, 0.85, group=1)
+    if has_alnum and "VIN" in enabled:
+        for m in RE_VIN.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _VIN_CTX_RE.search(ctx):
+                add("VIN", m, 0.82, group=1)
+    if has_digit and "IMEI" in enabled:
+        for m in RE_IMEI.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _IMEI_CTX_RE.search(ctx):
+                add("IMEI", m, 0.80, group=1)
+    if has_alnum and "MILITARY_ID" in enabled:
+        for m in RE_MILITARY_ID.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _MILITARY_ID_CTX_RE.search(ctx):
+                add("MILITARY_ID", m, 0.85, group=1)
+    if has_alnum and "ORG_CODE" in enabled:
+        for m in RE_ORG_CODE.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _ORG_CODE_CTX_RE.search(ctx):
+                add("ORG_CODE", m, 0.80, group=1)
+    if has_digit and "BUSINESS_REG" in enabled:
+        for m in RE_BUSINESS_REG.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _BUSINESS_REG_CTX_RE.search(ctx):
+                add("BUSINESS_REG", m, 0.80, group=1)
+    if has_digit and "HOME_PERMIT" in enabled:
+        for m in RE_HOME_PERMIT.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _HOME_PERMIT_CTX_RE.search(ctx):
+                add("HOME_PERMIT", m, 0.80, group=1)
+    if has_digit and "CUSTOMS_NO" in enabled:
+        for m in RE_CUSTOMS_NO.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _CUSTOMS_NO_CTX_RE.search(ctx):
+                add("CUSTOMS_NO", m, 0.80, group=1)
+    if has_alnum and "MED_INST" in enabled:
+        for m in RE_MED_INST.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _MED_INST_CTX_RE.search(ctx):
+                add("MED_INST", m, 0.78, group=1)
 
     # --- 车牌（第二字必字母，has_alnum 门控）
     if has_alnum and "PLATE" in enabled:

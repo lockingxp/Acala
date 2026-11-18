@@ -58,6 +58,7 @@ dist\不动脱敏\
 | 假名冲突检测 | `conflict-check` 命令：不同原文共用假名 / 同人被拆多假名（只读） |
 | 集合风险告知 | `mosaic-risk` 命令：按材料集合评估马赛克效应再识别风险（只读） |
 | 证件号族补全 | `DRIVER_LICENSE`/`TAX_ID`/`MEDICAL_ID`/`PROFESSIONAL_ID` 四类证件号识别（默认关） |
+| 竞品实体字典补齐 | MAC/车架号/IMEI/军官证/组织机构代码/工商注册号/回乡证/海关编号/医疗机构登记号（9 类，默认关+语境守卫） |
 | 元素级安全标签 | JSON 报告含 `processing_labels`（PSEUDED/MASKED/REDACTED），支撑审计举证 |
 | 映射表保管期限 | `retention` 子命令：设置期限/检查状态/到期安全销毁（默认不启用） |
 | 隐形溯源水印 | `watermark` 子命令：按接收者用零宽字符嵌入/提取/移除（默认不启用） |

@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from redact.config import DEFAULT_ENABLED, ENTITY_LABELS, RedactConfig
+from redact.config import DEFAULT_ENABLED, ENTITY_LABELS, GUI_HIDDEN_TYPES, RedactConfig
 from redact.engine import RedactionEngine
 from redact.mapping import MappingStore
 from redact.textnorm import FoldedText
@@ -565,9 +565,9 @@ def test_webgui_pure():
     import re as _re
 
     # r107：CUSTOM（强制脱敏词）不进类型复选框——由词库驱动而非识别器
-    check("webgui 类型复选框已注入 PAGE（CUSTOM 除外）",
+    check("webgui 类型复选框已注入 PAGE（隐藏项除外）",
           "__TYPE_CHECKBOXES__" not in webgui.PAGE
-          and webgui.PAGE.count('name="ptype"') == len(ENTITY_LABELS) - 1)
+          and webgui.PAGE.count('name="ptype"') == len(ENTITY_LABELS) - len(GUI_HIDDEN_TYPES))
     check("webgui CUSTOM 不在类型复选框里", 'value="CUSTOM"' not in webgui.PAGE)
     checked = _re.findall(r'value="([A-Z_]+)" checked', webgui.PAGE)
     check("webgui 默认勾选 = DEFAULT_ENABLED", checked == DEFAULT_ENABLED, str(checked))
@@ -1191,8 +1191,8 @@ def test_gui_types_box():
 
     ck = win.ck_types
     # r107：CUSTOM（强制脱敏词）由词库驱动，不进类型开关区
-    check("类型复选框齐全（CUSTOM 除外）",
-          len(ck) == len(ENTITY_LABELS) - 1, f"count={len(ck)}")
+    check("类型复选框齐全（隐藏项除外）",
+          len(ck) == len(ENTITY_LABELS) - len(GUI_HIDDEN_TYPES), f"count={len(ck)}")
     check("CUSTOM 不在类型开关区", "CUSTOM" not in ck)
     check("默认勾选 = DEFAULT_ENABLED",
           [t for t, c in ck.items() if c.isChecked()] == DEFAULT_ENABLED)
@@ -13684,6 +13684,55 @@ def test_j0017_watermark_traceability() -> None:
     check("J-0017 篡改水印不误判", W.extract(tampered) is None)
 
 
+def test_j0163_competitor_entities() -> None:
+    """J-0163：竞品实体字典对照补齐（9 类结构化标识，默认关+语境守卫）。
+
+    验证：①9 类带语境全命中；②无语境裸串零误报；③默认全关（e2e 零影响）；
+    ④假名等长同形态、不残留原文。
+    """
+    print("\n=== J-0163. 竞品实体字典对照补齐 ===")
+    from redact.config import RedactConfig
+    from redact.rules import match_rules
+    from redact.textnorm import FoldedText
+
+    types = ["MAC", "VIN", "IMEI", "MILITARY_ID", "ORG_CODE",
+             "BUSINESS_REG", "HOME_PERMIT", "CUSTOMS_NO", "MED_INST"]
+    cfg = RedactConfig(enabled=types)
+    cases = [
+        ("MAC地址 00:1A:2B:3C:4D:5E", "MAC"),
+        ("车架号 LSVAU2180F2100001", "VIN"),
+        ("IMEI 860123456789012", "IMEI"),
+        ("军官证 陆字第12345678号", "MILITARY_ID"),
+        ("组织机构代码 12345678X", "ORG_CODE"),
+        ("工商注册号 370100123456789", "BUSINESS_REG"),
+        ("回乡证 12345678901", "HOME_PERMIT"),
+        ("海关编号 123456789012345678", "CUSTOMS_NO"),
+        ("医疗机构登记号 1234567890", "MED_INST"),
+    ]
+    for text, typ in cases:
+        hits = [h for h in match_rules(FoldedText(text).folded, cfg) if h.type == typ]
+        check(f"J-0163 {typ} 命中", len(hits) >= 1)
+
+    # 无语境裸串不误报
+    for text in ("单号123456789012345", "编号12345678X", "代码00:1A:2B:3C:4D:5E"):
+        check(f"J-0163 无语境不误报「{text[:5]}」",
+              len(match_rules(FoldedText(text).folded, cfg)) == 0)
+
+    # 默认全关
+    dcfg = RedactConfig()
+    for t in types:
+        check(f"J-0163 {t} 默认关", t not in dcfg.enabled)
+
+    # 假名等长同形态
+    from redact.engine import PseudonymGenerator
+    gen = PseudonymGenerator()
+    fake = gen.generate("VIN", "LSVAU2180F2100001", 999)
+    check("J-0163 假名等长", len(fake) == len("LSVAU2180F2100001"))
+    check("J-0163 假名形态保持",
+          all(c.isdigit() == o.isdigit() for c, o in zip(fake, "LSVAU2180F2100001")))
+    check("J-0163 假名不残留原文", fake != "LSVAU2180F2100001")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13842,6 +13891,7 @@ def main() -> int:
     test_j0201_mapping_retention()
     test_j0063_ocr_deskew_coords()
     test_j0017_watermark_traceability()
+    test_j0163_competitor_entities()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

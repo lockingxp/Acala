@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs
 
-from .config import (DEFAULT_ENABLED, ENTITY_LABELS, OUT_FILE_SUFFIX,
+from .config import (DEFAULT_ENABLED, ENTITY_LABELS, GUI_HIDDEN_TYPES, OUT_FILE_SUFFIX,
                      VALID_FACE_MODES, VALID_STRATEGIES, RedactConfig)
 
 # 任务结果：job_id -> (zip_bytes, report_text, out_dir_or_none)
@@ -1020,7 +1020,7 @@ _TYPE_CHECKBOXES = "".join(
     '<span title="%s">%s</span></label>' % (
         key, "checked" if key in DEFAULT_ENABLED else "", key, label,
     )
-    for key, label in ENTITY_LABELS.items() if key != "CUSTOM"
+    for key, label in ENTITY_LABELS.items() if key not in GUI_HIDDEN_TYPES
 )
 PAGE = PAGE.replace("__TYPE_CHECKBOXES__", _TYPE_CHECKBOXES)
 

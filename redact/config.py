@@ -38,6 +38,16 @@ ENTITY_LABELS: Dict[str, str] = {
     "TAX_ID": "纳税人识别号",
     "MEDICAL_ID": "医保/社保卡号",
     "PROFESSIONAL_ID": "职业资格证号",
+    # J-0163：竞品实体字典对照补齐（默认关，需语境词守卫）
+    "MAC": "MAC 地址",
+    "VIN": "车架号",
+    "IMEI": "设备识别码",
+    "MILITARY_ID": "军官证号",
+    "ORG_CODE": "组织机构代码",
+    "BUSINESS_REG": "工商注册号",
+    "HOME_PERMIT": "回乡证号",
+    "CUSTOMS_NO": "海关编号",
+    "MED_INST": "医疗机构登记号",
     # r107：强制脱敏词库命中的词。不进 NER 识别链（无候选来源），
     # 只由词库匹配产生；不进类型开关区（见 GUI/WebGUI 的排除），
     # 替换走通用等长遮罩（PseudonymGenerator._generic）。
@@ -66,7 +76,19 @@ DEFAULT_ENABLED: List[str] = [
 ]
 
 OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD",
-                                "DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID"]
+                                "DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID",
+                                "MAC", "VIN", "IMEI", "MILITARY_ID", "ORG_CODE",
+                                "BUSINESS_REG", "HOME_PERMIT", "CUSTOMS_NO", "MED_INST"]
+
+# r107/r384：不进 GUI/WebGUI 类型复选框的项。CUSTOM 由词库驱动非识别器；
+# 其余为默认关的边缘证件类型——塞进主面板会把 6 列网格撑到 6 行，展开态
+# 超视口（r138 布局测试硬失败）。这些类型仍可通过 config.json 的 enabled
+# 数组启用，只是不占用普通用户的主面板空间。
+GUI_HIDDEN_TYPES = frozenset({
+    "CUSTOM", "DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID",
+    "MAC", "VIN", "IMEI", "MILITARY_ID", "ORG_CODE",
+    "BUSINESS_REG", "HOME_PERMIT", "CUSTOMS_NO", "MED_INST",
+})
 
 # r92：四种脱敏策略。surname 为公示隐名（保留姓氏 + 某，不可还原）。
 VALID_STRATEGIES = ("pseudonym", "mask", "per_type", "surname")
