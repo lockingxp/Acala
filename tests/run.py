@@ -13403,6 +13403,41 @@ def test_j0033_identifiability() -> None:
           and "k=1" in rep.render())
 
 
+def test_j0204_ocr_confusable_id() -> None:
+    """J-0204 P0：OCR 混淆字证件号静默漏检修复。
+
+    验证：①等长归一化正确；②混淆字符检出；③正常数字串零混淆；
+    ④端到端：混淆证件号被 ID_CARD 识别并替换；⑤正常证件号路径不受影响。
+    """
+    print("\n=== J-0204. OCR 混淆字证件号 ===")
+    from redact.ocr_confusable import (has_confusable, normalize_for_detection,
+                                       confusable_positions)
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    good = "110101199001011237"
+    bad = good.replace("0", "O", 1)          # 11O101...
+    check("J-0204 混淆检出", has_confusable(bad))
+    norm = normalize_for_detection(bad)
+    check("J-0204 归一化等长", len(norm) == len(bad) and norm == good,
+          f"{norm} len={len(norm)}")
+    check("J-0204 正常数字串无混淆", not has_confusable(good))
+    check("J-0204 混淆位置正确", confusable_positions(bad) == [2])
+
+    cfg = RedactConfig(use_ner="off", session_salt="")
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+    spans_bad = eng.find(FoldedText(f"身份证{bad}。"), MappingStore("", session_salt=""))
+    ids_bad = [s for s in spans_bad if s.type == "ID_CARD"]
+    check("J-0204 混淆证件号被识别", len(ids_bad) == 1,
+          str([(s.type, s.text) for s in spans_bad]))
+    spans_good = eng.find(FoldedText(f"身份证{good}。"), MappingStore("", session_salt=""))
+    ids_good = [s for s in spans_good if s.type == "ID_CARD"]
+    check("J-0204 正常证件号仍识别", len(ids_good) == 1,
+          str([(s.type, s.text) for s in spans_good]))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13554,6 +13589,7 @@ def main() -> int:
     test_j0043_xlsx_pivot_cache()
     test_j0008_ofd_signature_warning()
     test_j0033_identifiability()
+    test_j0204_ocr_confusable_id()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

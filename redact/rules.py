@@ -1494,9 +1494,20 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
 
     # --- 身份证（校验位）
     if has_digit and "ID_CARD" in enabled:
-        for m in RE_ID_CARD.finditer(folded):
+        _id_hits = list(RE_ID_CARD.finditer(folded))
+        # J-0204：扫描件 OCR 常把 0 读成 O/Q/D、1 读成 l/I 等，原串不匹配
+        # 纯数字正则。仅当原串**没有任何合法证件号命中**且含混淆字符时，
+        # 用等长归一化串兜底再跑一次——span 位置一一对应，不破坏等长替换。
+        if not _id_hits:
+            from .ocr_confusable import has_confusable as _has_conf
+            from .ocr_confusable import normalize_for_detection as _norm_conf
+            if _has_conf(folded):
+                _norm = _norm_conf(folded)
+                _id_hits = list(RE_ID_CARD.finditer(_norm))
+        for m in _id_hits:
             raw = _clean(m.group(0))
-            if is_valid_id_card(raw):
+            from .ocr_confusable import normalize_for_detection as _norm_raw
+            if is_valid_id_card(_norm_raw(raw)):
                 add("ID_CARD", m, 1.0)
             else:
                 # r86：校验位不过的 18 位号不再静默丢弃。
