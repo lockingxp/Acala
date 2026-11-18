@@ -13179,6 +13179,73 @@ def test_j0177_pseudonym_irreversibility() -> None:
     check("J-0177 自检输出含中文结论", "结论：" in text and "通过" in text, text[:80])
 
 
+def test_j0175_pseudonym_conflict() -> None:
+    """J-0175 P0：假名冲突与别名未合并检测（只读）。
+
+    验证：①不同原文共用假名被检出；②包含关系的疑似别名被检出；
+    ③空白变体（归一化同键）不误报；④无冲突时 has_conflict 为假；⑤中文输出。
+    """
+    print("\n=== J-0175. 假名冲突与别名检测 ===")
+    from redact.pseudonym_conflict import detect_conflicts
+
+    class _M:
+        entries: dict = {}
+
+    m = _M()
+    m.entries = {
+        ("PERSON", "甲"): "张某",
+        ("PERSON", "乙"): "张某",           # 反向冲突
+        ("PERSON", "张伟"): "李某",
+        ("PERSON", "张伟律师"): "王五",     # 疑似别名
+        ("PERSON", "李  四"): "赵六",
+        ("PERSON", "李四"): "赵六",          # 空白变体同假名，不算冲突
+    }
+    rep = detect_conflicts(m)
+    check("J-0175 反向冲突被检出", any(
+        c.pseudonym == "张某" and set(c.originals) == {"甲", "乙"}
+        for c in rep.reverse), str(rep.reverse))
+    check("J-0175 疑似别名被检出", any(
+        "张伟" in c.originals and "张伟律师" in c.originals
+        for c in rep.aliases), str(rep.aliases))
+    check("J-0175 空白变体不误报反向冲突",
+          all(set(c.originals) != {"李  四", "李四"} for c in rep.reverse),
+          str(rep.reverse))
+    check("J-0175 映射条目数正确", rep.entries_checked == 6, str(rep.entries_checked))
+    check("J-0175 有冲突结论为真", rep.has_conflict)
+
+    clean = _M()
+    clean.entries = {("PERSON", "甲"): "张某", ("PERSON", "乙"): "李某"}
+    rep2 = detect_conflicts(clean)
+    check("J-0175 无冲突时结论为假", not rep2.has_conflict)
+    check("J-0175 输出含中文结论", "结论：" in rep.render(), rep.render()[:80])
+
+
+def test_j0176_mosaic_risk() -> None:
+    """J-0176 P0：马赛克效应再识别风险告知（按材料集合，只读）。
+
+    验证：①日期+地区+性别组合判高风险；②仅日期+地区判中；③无准标识符
+    判低；④分文件明细正确；⑤中文输出与风险说明。
+    """
+    print("\n=== J-0176. 马赛克效应再识别风险 ===")
+    from redact.mosaic_risk import assess_texts
+
+    high = assess_texts([
+        ("甲.txt", "出生于1985年3月12日，住北京市朝阳区，男。"),
+        ("乙.txt", "1985/03/12 上海市浦东新区 女"),
+    ])
+    check("J-0176 三要素组合判高风险", high.risk == "高" and high.level == 2,
+          f"risk={high.risk} hits={high.hits}")
+    check("J-0176 分文件数正确", high.files == 2 and len(high.per_file) == 2)
+
+    mid = assess_texts([("丙.txt", "1985年3月12日，广州市天河区。")])
+    check("J-0176 日期+地区判中风险", mid.risk == "中", mid.risk)
+
+    low = assess_texts([("丁.txt", "本案事实清楚，证据确实充分。")])
+    check("J-0176 无准标识符判低风险", low.risk == "低", low.risk)
+    check("J-0176 中文风险告知", "风险" in high.render() and "说明" in high.render(),
+          high.render()[:80])
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13324,6 +13391,8 @@ def main() -> int:
     test_r364_dual_machine_owner()
     test_r365_todo_input_handwritten_zone()
     test_j0177_pseudonym_irreversibility()
+    test_j0175_pseudonym_conflict()
+    test_j0176_mosaic_risk()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
