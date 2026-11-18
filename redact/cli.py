@@ -316,6 +316,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("types", help="列出所有实体类型")
 
+    wm = sub.add_parser(
+        "watermark",
+        help="脱敏产物隐形溯源水印（J-0017，纯文本零宽字符）")
+    wm.add_argument("action", choices=("embed", "extract", "strip"),
+                    help="embed=嵌入 / extract=提取 / strip=移除")
+    wm.add_argument("-i", "--input", required=True, help="输入文本文件路径")
+    wm.add_argument("-o", "--output", default="", help="输出文本文件路径（embed/strip 用）")
+    wm.add_argument("--recipient", default="", help="接收者标识（embed 用）")
+    wm.add_argument("--at", default="", help="可选时间戳（embed 用）")
+
     rt = sub.add_parser(
         "retention",
         help="映射表保管期限与到期安全销毁（J-0201）")
@@ -499,6 +509,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .presets import main as _presets_main
 
         return _presets_main(argv[1:])
+
+    if args.cmd == "watermark":
+        # J-0017：隐形溯源水印，与 stats/ledger 同构的独立工具，不进 pipeline.run。
+        from .watermark import main as _wm_main
+
+        _a = ["watermark", args.action, "-i", args.input]
+        if args.output:
+            _a += ["-o", args.output]
+        if args.recipient:
+            _a += ["--recipient", args.recipient]
+        if args.at:
+            _a += ["--at", args.at]
+        return _wm_main(_a[1:])
 
     if args.cmd == "retention":
         # J-0201：映射表保管期限与到期销毁，与 stats/ledger 同构，不进 pipeline.run。

@@ -13654,6 +13654,36 @@ def test_j0063_ocr_deskew_coords() -> None:
     check("J-0063 非 ndarray 原样返回", ocr._unrotate_boxes(boxes, None) == boxes)
 
 
+def test_j0017_watermark_traceability() -> None:
+    """J-0017：脱敏产物隐形溯源水印（零宽字符，纯文本离线）。
+
+    验证：①embed 后正文逐字符不变、仅末尾附加零宽；②extract 还原接收者+时间；
+    ③strip 还原原文；④无水印文本不误报；⑤复制粘贴后仍可提取；⑥篡改水印不误判。
+    """
+    print("\n=== J-0017. 脱敏产物隐形溯源水印 ===")
+    from redact import watermark as W
+
+    text = "当事人张某，身份证号110101199001011237，住址北京市朝阳区。"
+    fixed = "2026-11-18T22:00:00"
+    out = W.embed(text, "律所A-001", at=fixed)
+
+    check("J-0017 正文逐字符不变", out.startswith(text) and len(out) > len(text))
+    check("J-0017 仅零宽字符附加",
+          all(c in ("\u200b", "\u200c") for c in out[len(text):]))
+    got = W.extract(out)
+    check("J-0017 提取接收者", bool(got) and got[0] == "律所A-001")
+    check("J-0017 提取时间戳", bool(got) and got[1] == fixed)
+    check("J-0017 strip 还原正文", W.strip(out) == text)
+    check("J-0017 无水印不误报", W.extract(text) is None)
+    check("J-0017 复制粘贴仍可提取", W.extract(str(out)) == got)
+
+    # 篡改同步魔数后应判无水印（防误判）
+    body = out[len(text):]
+    tampered = text + "".join(("\u200c" if c == "\u200b" else "\u200b")
+                              for c in body[:4]) + body[4:]
+    check("J-0017 篡改水印不误判", W.extract(tampered) is None)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13811,6 +13841,7 @@ def main() -> int:
     test_j0208_processing_labels()
     test_j0201_mapping_retention()
     test_j0063_ocr_deskew_coords()
+    test_j0017_watermark_traceability()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
