@@ -831,6 +831,51 @@ def _strip_dangerous_annotations(page) -> bool:
         return False
 
 
+def detect_signature_fields(reader) -> int:
+    """J-0004：检测 PDF 中是否含数字签名字段（脱敏改写会使签名失效）。
+
+    签名以 AcroForm 字段 ``/FT /Sig`` 或页面注释 ``/Subtype /Widget`` 且
+    ``/FT /Sig`` 存在。只读探测，不改文档；返回签名字段个数（0=无签名）。
+    检测失败一律返回 0——这是提示性告警，不能阻断脱敏主流程。
+    """
+    try:
+        n = 0
+        root = getattr(reader, "trailer", None)
+        if root is not None:
+            acro = root.get("/Root")
+            if acro is not None and hasattr(acro, "get_object"):
+                acro = acro.get_object()
+            form = acro.get("/AcroForm") if hasattr(acro, "get") else None
+            if form is not None and hasattr(form, "get_object"):
+                form = form.get_object()
+            fields = form.get("/Fields") if hasattr(form, "get") else None
+            if fields is not None:
+                for f in fields:
+                    try:
+                        fo = f.get_object() if hasattr(f, "get_object") else f
+                        if getattr(fo, "get", None) and fo.get("/FT") == "/Sig":
+                            n += 1
+                    except Exception:
+                        continue
+        if n:
+            return n
+        # 回退：页面 widget 注释的 /FT /Sig
+        for page in reader.pages:
+            annots = page.get("/Annots")
+            if annots is None:
+                continue
+            for a in annots:
+                try:
+                    obj = a.get_object() if hasattr(a, "get_object") else a
+                    if getattr(obj, "get", None) and obj.get("/FT") == "/Sig":
+                        n += 1
+                except Exception:
+                    continue
+        return n
+    except Exception:
+        return 0
+
+
 def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                page_progress=None, cancel=None) -> tuple:
     """
@@ -863,6 +908,18 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     from . import cnfont as _cnfont
 
     _cnfont.drain_font_warnings()  # 丢弃上一批次残留，避免跨批次串味
+    # J-0004：签名 PDF 改写后签名必然失效，须显式告知用户重新签章。
+    # 只读探测，检测不到不阻断（扫描件无签名字段）。
+    try:
+        _sig_n = detect_signature_fields(PdfReader(src))
+        if _sig_n:
+            msg = (f"原件含 {_sig_n} 个数字签名字段；脱敏改写会使签名失效，"
+                   "产物须由签发方重新签章后方可正式使用。")
+            notes.append(msg)
+            if log:
+                log(f"  [提示] {msg}")
+    except Exception:
+        pass
     ensure_dest_dir(dst)
     total = 0
 

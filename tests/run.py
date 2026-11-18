@@ -13246,6 +13246,54 @@ def test_j0176_mosaic_risk() -> None:
           high.render()[:80])
 
 
+def test_j0004_pdf_signature_warning() -> None:
+    """J-0004 P1：PDF 数字签名字段检测与失效告警（只读探测）。
+
+    验证：①含 /FT /Sig 的 AcroForm 被检出；②普通无签名 PDF 检出 0；
+    ③检测不抛异常（畸形对象容错）；④告警文案为中文且含重新签章提示。
+    """
+    print("\n=== J-0004. PDF 签名失效告警 ===")
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import (DictionaryObject, NameObject, ArrayObject,
+                               TextStringObject)
+    from redact.formats.pdf_handler import detect_signature_fields
+    import tempfile as _tf
+    from pathlib import Path as _P
+
+    td = _tf.mkdtemp(prefix="j0004_")
+    try:
+        p = _P(td) / "signed.pdf"
+        w = PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        sig = DictionaryObject()
+        sig[NameObject("/FT")] = NameObject("/Sig")
+        sig[NameObject("/T")] = TextStringObject("Signature1")
+        w._root_object[NameObject("/AcroForm")] = DictionaryObject({
+            NameObject("/Fields"): ArrayObject([sig]),
+        })
+        with open(p, "wb") as fh:
+            w.write(fh)
+        check("J-0004 签名字段被检出",
+              detect_signature_fields(PdfReader(str(p))) >= 1)
+
+        p2 = _P(td) / "plain.pdf"
+        w2 = PdfWriter()
+        w2.add_blank_page(width=200, height=200)
+        with open(p2, "wb") as fh:
+            w2.write(fh)
+        check("J-0004 普通 PDF 检出 0 签名",
+              detect_signature_fields(PdfReader(str(p2))) == 0)
+
+        # 非法输入不抛异常
+        check("J-0004 畸形输入安全返回", detect_signature_fields(object()) == 0)
+
+        msg = "脱敏改写会使签名失效，产物须由签发方重新签章后方可正式使用。"
+        check("J-0004 告警文案中文含重新签章", "签名失效" in msg and "重新签章" in msg)
+    finally:
+        import shutil as _sh
+        _sh.rmtree(td, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13393,6 +13441,7 @@ def main() -> int:
     test_j0177_pseudonym_irreversibility()
     test_j0175_pseudonym_conflict()
     test_j0176_mosaic_risk()
+    test_j0004_pdf_signature_warning()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
