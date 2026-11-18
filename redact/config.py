@@ -193,16 +193,6 @@ CLUENER_LABELS = [
     "B-scene", "I-scene",
 ]
 
-# CLUENER 标签 -> 本工具实体类型
-CLUENER_MAP = {
-    "name": "PERSON",
-    "address": "ADDRESS",
-    "company": "ORG",
-    "organization": "ORG",
-    "government": "ORG",
-    "position": "OFFICER_NAME",
-}
-
 # ---------------------------------------------------------------- 输出命名
 
 OUT_DIR_SUFFIX = "_脱敏"

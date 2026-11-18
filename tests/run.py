@@ -11974,72 +11974,62 @@ def test_r279_cpu_tier_arm() -> None:
           tier("Generic ARMv8", 16, 2400))
 
 
-def test_r284_ner_label_map_guard() -> None:
-    """r284 / Z-0028：NER 标签映射静默失效的可观测性与防御。
+def test_r284_ner_label_guard_removed() -> None:
+    """r360：r284 标签映射计数链路已彻底清除（r331 移除 ONNX 后不再有意义）。
 
-    背景：建标签集时若 config.json 的 id2label 覆盖了默认标签集，而模型标签
-    体系与 CLUENER_MAP 对不上（上游换 CoNLL 的 PER/LOC/ORG 是典型），则所有
-    span 会被静默丢弃 → NER 层零产出而报告看不出任何异常，用户只会以为
-    「这台机器没识别出任何人名」。此轮要求：显式告警 + 计数上报，且正常
-    路径产物字节不变。
-
-    r359：r331 移除 ONNX 后，模型 id2label 覆盖问题不再存在（jieba/词典
-    后端无模型标签集），CLUENER_MAP / _labels_are_mappable / _check_label_scheme
-    已随 ONNX 删除。计数链路（label_map_degraded 等）成为 inert 残留，永远
-    返回 0。本测试改为验证「机制已安全降级为 inert、不误报、产物不受影响」；
-    僵尸代码的彻底清理涉及报告字段与 digest 红线，另立专项，不在本轮做。
+    r284 曾为「模型标签体系与映射表对不上导致 NER 静默零产出」建立告警+计数。
+    r331 移除 ONNX 后 jieba/词典后端没有模型标签集，整套计数恒为 0 成为僵尸。
+    r360 从 ner/engine/pipeline/report_json/config 五处彻底删除，本节守住
+    「符号确实不存在 + 词典后端仍正常 + 报告字段已消失」三重意图。
     """
-    print("\n=== r284. NER 标签映射失效防护（r331 后 inert 口径）===")
+    print("\n=== r360. NER 标签映射僵尸链路已清除 ===")
     from redact import ner as _ner
     from redact import engine as _engine
+    from redact import pipeline as _pipeline
+    from redact import config as _config
+    from dataclasses import fields as _fields
 
-    # 1) 模型标签映射函数已随 ONNX 移除——不再有「模型标签体系」概念。
-    check("r331 后无 OnnxBertNER 类（NER 后端仅 jieba/词典）",
-          not hasattr(_ner, "OnnxBertNER"))
-    check("标签映射校验函数已随 ONNX 移除",
-          not hasattr(_ner, "_labels_are_mappable")
-          and not hasattr(_ner, "_check_label_scheme"))
+    # 1) 模型标签映射与计数符号全部不存在——防止僵尸代码复活。
+    for mod, syms in (
+        (_ner, ("OnnxBertNER", "_labels_are_mappable", "_check_label_scheme",
+                "label_map_degraded", "label_unmapped_spans", "reset_label_map_stats")),
+        (_engine, ("ner_label_degraded", "ner_label_unmapped_spans",
+                   "reset_ner_label_stats")),
+        (_pipeline, ("_ner_label_degraded", "_ner_label_unmapped")),
+        (_config, ("CLUENER_MAP",)),
+    ):
+        for sym in syms:
+            check("r360 已清除符号 %s.%s" % (mod.__name__.split(".")[-1], sym),
+                  not hasattr(mod, sym))
 
-    # 2) 计数链路保留但恒为 0（inert）——不误报降级、不污染报告。
-    _ner.reset_label_map_stats()
-    check("inert 降级计数初始为 0", _ner.label_map_degraded() == 0)
-    _engine.reset_ner_label_stats()
-    check("engine 透出降级计数为 0（无 ONNX 后不误报）",
-          _engine.ner_label_degraded() == 0)
-    check("engine 透出未映射 span 计数为 0",
-          _engine.ner_label_unmapped_spans() == 0)
+    # 2) BatchReport 字段已删除。
+    names = {f.name for f in _fields(_pipeline.BatchReport)}
+    check("r360 BatchReport 无标签降级字段",
+          "degraded_ner_label" not in names and "ner_label_unmapped" not in names)
 
-    # 3) 当前后端（jieba/词典）仍能正常工作，不受标签映射机制移除影响。
+    # 3) 词典后端仍能正常识别（不受清理影响）。
     from redact.config import RedactConfig
     from redact.engine import RedactionEngine
     from redact.mapping import MappingStore
     eng = RedactionEngine(RedactConfig(use_ner="dict"), logger=lambda m: None)
     hits = eng.find(FoldedText("当事人张伟，电话13800138000。"), MappingStore())
-    check("标签映射机制移除后词典后端仍识别人名",
+    check("r360 词典后端仍识别人名",
           any(h.type == "PERSON" for h in hits), str([(h.type, h.text) for h in hits]))
 
-    # 7) 机器可读报告：正常路径不出现新字段（保 digest 不变），
-    #    降级时出现且带未映射计数
+    # 4) 机器可读报告不含已删字段（红线的可读性守护）。
     from redact import report_json as _rj
 
     class _Grp:
         degraded_ner = 0
-        degraded_ner_label = 0
-        ner_label_unmapped = 0
+        degraded_ocr = 0
+        watermark_dropped = 0
 
     payload = _rj.to_machine_dict(_Grp(), "v-test")
-    check("正常路径 JSON 不含新字段（保 digest 不变）",
+    check("r360 报告 JSON 不含已删标签字段（保 digest 不变）",
           "degraded_ner_label" not in payload and "ner_label_unmapped" not in payload,
           str(sorted(payload.keys())))
-
-    _Grp.degraded_ner_label = 1
-    _Grp.ner_label_unmapped = 42
-    payload2 = _rj.to_machine_dict(_Grp(), "v-test")
-    check("降级时 JSON 含标签降级字段",
-          payload2.get("degraded_ner_label") == 1, str(payload2.get("degraded_ner_label")))
-    check("降级时 JSON 含未映射 span 计数",
-          payload2.get("ner_label_unmapped") == 42,
-          str(payload2.get("ner_label_unmapped")))
+    check("r360 报告渲染无标签体系不匹配提示",
+          "NER 模型标签体系不匹配" not in _pipeline.BatchReport().render())
 
 
 def test_r301_whitelist_separator_normalization() -> None:
@@ -12795,6 +12785,30 @@ def test_r359_zh_and_state_guards() -> None:
     check("r359 闸门 owner 释放后清空", gate._owner is None and gate._next == 3)
 
 
+def test_zh_output() -> None:
+    """输出中文硬约束（r202 / r359）：所有端用户可见输出必须中文。
+
+    John 包第 69 节移植回来：zh_guard 全量扫描（含 r359 加强的 webgui 后端
+    双扫 + argparse error 实测）+ CLI 帮助框架文本的正向中文断言。技术标识符
+    （NER/PDF/SHA256 等）白名单放行。与 test_r359_zh_and_state_guards 互补：
+    本节守住「帮助里确实有中文框架文案」的正向面，后者守住 r359 各修复点。
+    """
+    print("\n=== 69. 输出中文硬约束（正向中文框架 + 零违规）===")
+    from tests import zh_guard
+
+    hits = zh_guard.scan_all()
+    detail = "；".join(f"{rel}:L{ln} {txt}" for rel, ln, txt, kind in hits[:8])
+    check("所有用户可见输出均为中文（0 违规）", not hits, detail)
+
+    from redact.cli import build_parser
+    help_text = build_parser().format_help()
+    for en in ("usage:", "positional arguments:", "options:",
+               "show this help message and exit"):
+        check(f"CLI 帮助无英文框架文本「{en}」", en not in help_text, help_text[:200])
+    for zh in ("用法：", "位置参数：", "可选参数："):
+        check(f"CLI 帮助含中文框架文本「{zh}」", zh in help_text, help_text[:200])
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -12921,7 +12935,7 @@ def main() -> int:
     test_r273_overlap_trim()
     test_r277_image_metadata_strip()
     test_r279_cpu_tier_arm()
-    test_r284_ner_label_map_guard()
+    test_r284_ner_label_guard_removed()
     test_r289_six_entity_assertions()
     test_r293_merge_same_type()
     test_r297_birth_date_validation()
@@ -12935,6 +12949,7 @@ def main() -> int:
     test_r339_password_strength()
     test_r341_pseudonym_randomize_switch()
     test_r359_zh_and_state_guards()
+    test_zh_output()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
