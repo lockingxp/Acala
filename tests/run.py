@@ -13543,6 +13543,67 @@ def test_j0208_processing_labels() -> None:
     check("J-0208 未知策略降级 PSEUDED", lab["global"] == "PSEUDED")
 
 
+def test_j0201_mapping_retention() -> None:
+    """J-0201：映射表保管期限与到期安全销毁。
+
+    验证：①明文/加密两路 set→check 正常；②未到期拒绝销毁、到期/force 才销毁；
+    ③销毁后文件不存在且留痕零原文；④加密表 set 后仍可正常 load；⑤错密码拒绝。
+    """
+    print("\n=== J-0201. 映射表保管期限与安全销毁 ===")
+    import json as _json
+    import tempfile as _tf
+    from pathlib import Path as _P
+    from redact.mapping import MappingStore
+    from redact import retention as _R
+
+    tmp = _P(_tf.mkdtemp(prefix="j0201_"))
+    # 明文表全流程
+    m = MappingStore("", session_salt="a" * 32)
+    m.entries[("PERSON", "张三")] = "李某"
+    m.order.append(("PERSON", "张三"))
+    p = str(tmp / "m.map")
+    m.save(p)
+    check("J-0201 初始未设期限", _R.check_retention(p, "")["status"] == "unset")
+    _R.set_retention(p, "", 30)
+    st = _R.check_retention(p, "")
+    check("J-0201 设期限后 active", st["status"] == "active" and st["remaining_days"] == 30)
+    try:
+        _R.secure_destroy(p, "", "测试", str(tmp / "log.jsonl"))
+        check("J-0201 未到期拒绝销毁", False)
+    except ValueError:
+        check("J-0201 未到期拒绝销毁", True)
+    log = str(tmp / "log.jsonl")
+    rec = _R.secure_destroy(p, "", "到期测试", log, force=True)
+    check("J-0201 force 销毁文件删除", not _P(p).exists())
+    check("J-0201 留痕零原文",
+          "张三" not in _P(log).read_text(encoding="utf-8")
+          and rec["entity_count"] == 1)
+
+    # 加密表：set 后仍可 load，错密码拒绝
+    m2 = MappingStore(password="secret123", session_salt="b" * 32)
+    m2.entries[("PERSON", "李四")] = "王某"
+    m2.order.append(("PERSON", "李四"))
+    p2 = str(tmp / "enc.map")
+    m2.save(p2)
+    _R.set_retention(p2, "secret123", 10)
+    st2 = _R.check_retention(p2, "secret123")
+    check("J-0201 加密表期限正常", st2["status"] == "active" and st2["encrypted"])
+    loaded = MappingStore.load(p2, "secret123")
+    check("J-0201 加密表 set 后仍可 load", ("PERSON", "李四") in loaded.entries)
+    try:
+        _R.check_retention(p2, "wrong_pwd")
+        check("J-0201 错密码拒绝", False)
+    except ValueError:
+        check("J-0201 错密码拒绝", True)
+
+    # 非法天数
+    try:
+        _R.set_retention(p2, "secret123", 0)
+        check("J-0201 非法天数拒绝", False)
+    except ValueError:
+        check("J-0201 非法天数拒绝", True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13698,6 +13759,7 @@ def main() -> int:
     test_j0198_minority_translit_name()
     test_j0205_j0192_document_ids()
     test_j0208_processing_labels()
+    test_j0201_mapping_retention()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
