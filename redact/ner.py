@@ -37,46 +37,6 @@ from .dictionary import (
 )
 from .textnorm import SEP, is_blank
 
-# ---------------------------------------------------------------- 标签映射可观测性
-# r284 / Z-0028：标签映射此前是**完全静默**的——
-#   · 建标签集时若 config.json 存在，用其 id2label 整体覆盖默认标签集，
-#     读取失败走 except Exception: pass 静默吞掉；
-#   · 解码时 CLUENER_MAP.get(ent) 映射不到就丢弃该 span，无任何告警。
-# 于是「模型标签体系一变」（例如上游换成 CoNLL 的 PER/LOC/ORG）会导致
-# **NER 层零产出而报告看不出任何异常**，用户只会以为「这台机器没识别出
-# 任何人名」——属静默质量退化（fail-open），与 r239 的推理异常降级同类。
-#
-# 此处只记**数量与固定文案**，绝不记录原文、假名、异常详情或模型标签原文。
-# 正常路径下两个计数恒为 0，报告与产物字节不变。
-_LABEL_MAP_DEGRADED = 0      # 标签体系不可用（建表时校验失败）的次数
-_LABEL_UNMAPPED_SPANS = 0    # 模型识别出但 CLUENER_MAP 无对应键、被丢弃的 span 数
-
-
-def label_map_degraded() -> int:
-    """NER 标签映射失效的降级次数（r284）。
-
-    >0 意味着模型标签体系与本工程的映射表对不上，NER 识别结果不可信，
-    报告须显式提示用户复核。
-    """
-    return _LABEL_MAP_DEGRADED
-
-
-def label_unmapped_spans() -> int:
-    """模型识别出但无对应实体类型、被丢弃的 span 总数（r284）。
-
-    >0 说明模型确实在输出实体，但标签名不在 CLUENER_MAP 里——
-    与「模型没识别出」是两回事，报告里分开呈现以便定位。
-    """
-    return _LABEL_UNMAPPED_SPANS
-
-
-def reset_label_map_stats() -> None:
-    """清零标签映射计数（每次批处理开始时调用）。"""
-    global _LABEL_MAP_DEGRADED, _LABEL_UNMAPPED_SPANS
-    _LABEL_MAP_DEGRADED = 0
-    _LABEL_UNMAPPED_SPANS = 0
-
-
 # ---------------------------------------------------------------- 词典 NER
 
 

@@ -89,24 +89,6 @@ def _ner_degraded_segments() -> int:
         return 0
 
 
-def _ner_label_degraded() -> int:
-    """取 NER 标签映射失效降级计数（r284 / Z-0028）。模块缺失时按 0 处理。"""
-    try:
-        from . import engine as _engine_mod
-        return int(getattr(_engine_mod, "ner_label_degraded", lambda: 0)())
-    except Exception:
-        return 0
-
-
-def _ner_label_unmapped() -> int:
-    """取「模型识别出但映射表无对应类型」的被丢弃 span 数（r284 / Z-0028）。"""
-    try:
-        from . import engine as _engine_mod
-        return int(getattr(_engine_mod, "ner_label_unmapped_spans", lambda: 0)())
-    except Exception:
-        return 0
-
-
 def _watermark_dropped_frames() -> int:
     """取文本型水印剔除计数（r115）。模块缺失时按 0 处理。"""
     try:
@@ -354,8 +336,6 @@ class BatchReport:
     degraded_ocr: int = 0
     # r239：NER 后端推理异常的文本段数（>0 表示该段只由规则与词典兜底）
     degraded_ner: int = 0
-    degraded_ner_label: int = 0      # r284 / Z-0028：NER 标签体系与映射表不匹配
-    ner_label_unmapped: int = 0      # r284 / Z-0028：识别出但无对应类型的 span 数
     # r115：剔除的文本型水印框数（>0 表示 OCR 输入侧已滤掉斜向重复水印）
     watermark_dropped: int = 0
     # r88：本次自适应档的决策信息（档位 / 理由 / 机器画像）
@@ -537,16 +517,6 @@ class BatchReport:
             lines.append(f"  本次有 {self.degraded_ner} 个文本段的 NER 推理发生异常，")
             lines.append("  这些段已自动降级为规则与内置词典识别，人名/机构/地址等")
             lines.append("  依赖模型的类型可能未被识别。请重点人工核对，或修复环境后重跑。")
-            lines.append("")
-        if self.degraded_ner_label:
-            # r284 / Z-0028：标签体系与映射表对不上，NER 结果不可信。
-            lines.append("--- ⚠ 识别能力降级提示（NER 模型标签体系不匹配，可能漏脱）---")
-            lines.append("  本次加载的 NER 模型标签与本工程的实体映射表对不上，")
-            lines.append("  模型识别结果无法转换为可脱敏的实体类型，相关内容不会被脱敏。")
-            if self.ner_label_unmapped:
-                lines.append(f"  共 {self.ner_label_unmapped} 处识别结果因无对应类型被丢弃。")
-            lines.append("  请核对模型来源（模型 config.json 的标签集），或在本工程更新")
-            lines.append("  映射表后重跑。人名/机构/地址等依赖模型识别的类型请重点人工核对。")
             lines.append("")
         if self.watermark_dropped:
             lines.append("--- ℹ 文本型水印处理（r115）---")
@@ -1170,12 +1140,6 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         _engine_mod.reset_ner_degraded()
     except Exception:
         pass
-    # r284 / Z-0028：每批次清零 NER 标签映射计数（跨次运行不得累积）
-    try:
-        from . import engine as _engine_mod
-        _engine_mod.reset_ner_label_stats()
-    except Exception:
-        pass
     # r334：任务级随机盐——本任务首次进入时生成一个，写回 cfg 以便跨文件、
     # 跨子进程分片共用（asdict(cfg) 经 --config-json 透传）。子进程已带盐则不覆盖。
     # 这样批内「同原文同假名」不变，批间假名不同，防映射表被长期反推。
@@ -1428,8 +1392,6 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
 
         grp.degraded_ocr = _degraded_ocr_frames()
         grp.degraded_ner = _ner_degraded_segments()
-        grp.degraded_ner_label = _ner_label_degraded()
-        grp.ner_label_unmapped = _ner_label_unmapped()
         grp.watermark_dropped = _watermark_dropped_frames()
         grp.ner_info = _last_ner_info()
         grp.blacklist_words = report.blacklist_words
@@ -1457,10 +1419,6 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         report.degraded_ocr = max(report.degraded_ocr, grp.degraded_ocr)
         # 全局单调计数（同 r87 / r239），跨输出根取最终值而非累加
         report.degraded_ner = max(report.degraded_ner, grp.degraded_ner)
-        report.degraded_ner_label = max(report.degraded_ner_label,
-                                        grp.degraded_ner_label)
-        report.ner_label_unmapped = max(report.ner_label_unmapped,
-                                        grp.ner_label_unmapped)
         report.watermark_dropped = max(report.watermark_dropped,
                                         grp.watermark_dropped)
         report.groups.append(root)
