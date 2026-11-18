@@ -13438,6 +13438,28 @@ def test_j0204_ocr_confusable_id() -> None:
           str([(s.type, s.text) for s in spans_good]))
 
 
+def test_j0198_minority_translit_name() -> None:
+    """J-0198 P0：四字无分隔符少数民族音译人名识别（消除静默漏检）。
+
+    验证：①四字藏名被识别；②常见四字短语不误报；③普通/复姓/带点名不受影响；
+    ④音译字表是封闭集（非音译四字拒绝）。
+    """
+    print("\n=== J-0198. 少数民族音译人名 ===")
+    from redact.rules import is_plausible_person_name
+    from redact.dictionary import is_minority_translit_name
+
+    for name in ("扎西多吉", "次仁罗布", "罗布顿珠", "格桑云登", "卓玛央宗"):
+        check(f"J-0198 {name} 被识别", is_plausible_person_name(name))
+    for phrase in ("中华民族", "周边环境", "行政区域", "事实清楚"):
+        check(f"J-0198 「{phrase}」不误报",
+              not is_plausible_person_name(phrase))
+    check("J-0198 普通姓名不受影响", is_plausible_person_name("张伟"))
+    check("J-0198 复姓不受影响", is_plausible_person_name("司马相如"))
+    check("J-0198 带分隔符名不受影响",
+          is_plausible_person_name("买买提·艾山"))
+    check("J-0198 音译字表封闭", not is_minority_translit_name("中华人民共和国"))
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13590,6 +13612,7 @@ def main() -> int:
     test_j0008_ofd_signature_warning()
     test_j0033_identifiability()
     test_j0204_ocr_confusable_id()
+    test_j0198_minority_translit_name()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
