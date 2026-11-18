@@ -13508,6 +13508,41 @@ def test_j0205_j0192_document_ids() -> None:
     check("J-0205 假名不残留原文", fake != "91370100MA3D1234X")
 
 
+def test_j0208_processing_labels() -> None:
+    """J-0208：元素级安全标签随报告导出（纯元数据，零原文）。
+
+    验证：①各策略映射到正确 HL7 标签；②per_type 混合标注；③标签只含类型键
+    不含原文/假名；④未知策略降级为 PSEUDED（fail-safe，不崩）。
+    """
+    print("\n=== J-0208. 元素级安全标签 ===")
+    from redact import report_json
+    from redact.pipeline import BatchReport
+
+    for strategy, expect in (("pseudonym", "PSEUDED"), ("mask", "MASKED"),
+                             ("surname", "PSEUDED"), ("per_type", "MIXED")):
+        grp = BatchReport()
+        grp.strategy = strategy
+        grp.detected = {"PERSON": [("张三", "李某", "rule", 0.9)]}
+        payload = report_json.to_machine_dict(grp, "1.0.176-20261118")
+        lab = payload["processing_labels"]
+        check(f"J-0208 {strategy} → {expect}", lab["global"] == expect)
+        check(f"J-0208 {strategy} 逐类型标签存在", "PERSON" in lab["per_type"])
+
+    # 零原文：标签块里绝不出现实体原文或假名
+    grp = BatchReport()
+    grp.strategy = "pseudonym"
+    grp.detected = {"PERSON": [("张三案卷", "李某甲", "rule", 0.9)]}
+    lab = report_json.to_machine_dict(grp)["processing_labels"]
+    blob = str(lab)
+    check("J-0208 标签零原文零假名",
+          "张三" not in blob and "李某" not in blob)
+
+    # 未知策略 fail-safe 不崩
+    grp.strategy = "unknown_future"
+    lab = report_json.to_machine_dict(grp)["processing_labels"]
+    check("J-0208 未知策略降级 PSEUDED", lab["global"] == "PSEUDED")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13662,6 +13697,7 @@ def main() -> int:
     test_j0204_ocr_confusable_id()
     test_j0198_minority_translit_name()
     test_j0205_j0192_document_ids()
+    test_j0208_processing_labels()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
