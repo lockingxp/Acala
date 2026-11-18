@@ -153,6 +153,21 @@ def _collect_text_blocks(root) -> List[List]:
     return blocks
 
 
+def detect_ofd_signature(names: list) -> int:
+    """J-0008：只读检测 OFD 包内是否含电子签章（改写会使签章验签失效）。
+
+    依据 GB/T 33190 与常见实现：签章以独立 ``*.sig`` / ``*signature*`` 部件
+    或 ``Signatures`` 目录形式存在。只数部件名，不解析签名内容——提示性告警，
+    检测不到不阻断脱敏。返回签章相关部件数。
+    """
+    n = 0
+    for name in names or []:
+        low = str(name).lower()
+        if low.endswith(".sig") or "signature" in low or "/signatures/" in low:
+            n += 1
+    return n
+
+
 def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                log: Optional[Callable[[str], None]] = None) -> int:
     """OFD 脱敏主流程。返回替换总数。
@@ -175,6 +190,11 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
     try:
         with zipfile.ZipFile(src, "r") as zin:
             names = zin.namelist()
+            # J-0008：OFD 改写会使电子签章验签失效，须显式告知（只读探测）
+            _sig_n = detect_ofd_signature(names)
+            if _sig_n and log:
+                log("  [提示] 原件含 %d 个电子签章部件；脱敏改写会使签章验签失效，"
+                    "产物须由签发方重新签章后方可正式使用。" % _sig_n)
             with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
                 for name in names:
                     info = zin.getinfo(name)
