@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from typing import Union
 
 DEFAULT_PREFIX = ".redact_tmp_"
@@ -74,7 +75,19 @@ def atomic_write(path: str, payload: Payload, *,
                 fh.flush()
                 if fsync:
                     os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
+        # r359：Windows 下目标可能被杀软/索引器瞬时占用（WinError 5/32）。
+        # 临时名已唯一、内容已 fsync，仅对 replace 本身做有界退避重试；
+        # 耗尽仍原样抛 OSError，交调用方按既有降级路径记日志，不掩盖真错误。
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except OSError as exc:
+                if (os.name != "nt"
+                        or getattr(exc, "winerror", None) not in (5, 32)
+                        or attempt == 4):
+                    raise
+                time.sleep(0.01 * (2 ** attempt))
         tmp_path = ""  # 已成功搬移，finally 无需再清理
     finally:
         if fd != -1:

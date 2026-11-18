@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from typing import List, Optional, Sequence
 
@@ -32,6 +33,20 @@ class ChineseArgumentParser(argparse.ArgumentParser):
     _REQUIRED = "必填参数："
     _EXIT = "显示此帮助信息并退出"
 
+    # r359：argparse 运行时拼出的英文报错（--help 已中文化但 error() 未覆盖）。
+    # 按顺序逐条替换，覆盖 invalid choice / choose from / 缺参 / 类型错误等。
+    _ERR_MAP = (
+        (r"the following arguments are required: ", "缺少必需参数："),
+        (r"unrecognized arguments: ", "无法识别的参数："),
+        (r"invalid choice: ", "无效取值："),
+        (r"ambiguous option: ", "选项有歧义："),
+        (r"expected one argument$", "需要一个参数值"),
+        (r"expected at least one argument$", "至少需要一个参数值"),
+        (r"expected at most one argument$", "最多接受一个参数值"),
+        (r"invalid \w+ value: ", "参数值非法："),
+        (r"^argument ", "参数 "),
+    )
+
     def format_usage(self) -> str:
         return super().format_usage().replace("usage:", self._USAGE)
 
@@ -45,6 +60,19 @@ class ChineseArgumentParser(argparse.ArgumentParser):
                 .replace("required arguments:", self._REQUIRED)
                 .replace("show this help message and exit", self._EXIT)
         )
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        """r359：argparse 默认 error() 输出整句英文，违反中文硬约束。
+
+        只替换最终呈现给用户的字符串，不改解析逻辑；(choose from ...) 在
+        invalid choice 替换后仍残留英文，单独处理。self.exit(2, ...) 保持
+        argparse 原语义（退出码 2）。
+        """
+        for pat, zh in self._ERR_MAP:
+            message = re.sub(pat, zh, message)
+        message = message.replace("choose from", "可选值：")
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}：参数错误：{message}\n")
 
 
 def build_parser() -> argparse.ArgumentParser:

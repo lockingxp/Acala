@@ -636,7 +636,12 @@ def _canonical_dir_output(src: Path) -> Optional[Path]:
     froot = _find_output_root(src)
     if froot is None:
         return None
-    rel = src.relative_to(froot.parent)   # 形如 dir1/dir2/file.ext
+    # r359：相对基准必须是「源目录」本身，不是 froot.parent。froot 形如
+    # <parent>/<源目录名>_脱敏，若从 froot.parent 起算，rel 首段就是源目录名，
+    # 会被再次加上 _脱敏 变成双层（case_脱敏/case_脱敏/a_脱敏.txt），导致
+    # find_output 永久落空 → 分片 done=0 返回 1、r197 unify_move 归位失败。
+    src_root = froot.parent / froot.name[:-len(OUT_FILE_SUFFIX)]
+    rel = src.relative_to(src_root)   # 形如 dir1/dir2/file.ext（相对源目录）
     parts = list(rel.parts)
     # r355：产物扩展名按 OUTPUT_EXT_MAP 映射（.msg -> .eml）。
     out_ext = OUTPUT_EXT_MAP.get(src.suffix.lower(), src.suffix)

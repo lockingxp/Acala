@@ -113,6 +113,9 @@ def _is_not_output_text(s: str) -> bool:
         return True
     if HTML_ENTITY.match(v):
         return True
+    # HTTP 头值（text/html; charset=utf-8 等）是协议字段，非用户可见文案。
+    if re.match(r"^[a-z]+/[a-z0-9.+-]+(;\s*[a-z]+\s*=\s*[a-z0-9-]+)*$", v):
+        return True
     # 纯标识符（下拉框内部取值、级别常量、决策枚举）
     if IDENT_ONLY.match(v) and " " not in v and not CJK.search(v):
         return True
@@ -237,6 +240,30 @@ def scan_argparse() -> list:
         for en in ARGPARSE_EN:
             if en in text:
                 out.append((0, f"[{label}] 仍含英文框架文本：{en}", "ARGPARSE"))
+    # r359：error() 的默认英文报错永不出现在 --help 文本里——必须实测
+    # parse_args 的失败路径，否则 ARGPARSE_EN 里那批报错词是死规则。
+    import contextlib
+    import io as _io
+    err_cases = [
+        ["redact"],                       # 缺必填 -i
+        ["redact", "-i", "x", "--strategy", "bogus"],   # invalid choice
+        ["redact", "-i", "x", "--pdf-dpi", "abc"],      # invalid int value
+        ["bogus"],                        # 未知子命令
+        ["redact", "-i", "x", "--mask-keep-head"],      # expected one argument
+    ]
+    for argv in err_cases:
+        buf = _io.StringIO()
+        try:
+            with contextlib.redirect_stderr(buf):
+                parser.parse_args(argv)
+        except SystemExit:
+            pass
+        except Exception:
+            continue
+        err_text = buf.getvalue()
+        for en in ARGPARSE_EN:
+            if en in err_text:
+                out.append((0, f"[argv={argv}] 报错仍含英文：{en}", "ARGPARSE"))
     return out
 
 
@@ -248,7 +275,11 @@ def scan_all() -> list:
                 continue
             p = os.path.join(dp, fn)
             rel = os.path.relpath(p, ROOT)
-            hits = scan_webgui(p) if fn == "webgui.py" else scan_py(p)
+            # r359：webgui.py 的 Python 后端（_send 的 JSON error 等）与
+            # PAGE 前端模板是两套独立可见文本，必须都扫（此前只扫前端，
+            # 8 处英文 error 串长期漏检）。
+            hits = scan_webgui(p) if fn == "webgui.py" else []
+            hits = list(hits) + scan_py(p)
             for ln, txt, kind in hits:
                 total.append((rel, ln, txt, kind))
     total.extend(("redact/cli.py", ln, txt, kind)

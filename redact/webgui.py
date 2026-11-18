@@ -405,7 +405,9 @@ function tab(i){
     document.getElementById(id).style.display = (k===i) ? '' : 'none';
     document.getElementById('t'+(k+1)).classList.toggle('on', k===i);
   });
-  ['result','resultR','rvResult'].forEach(id=>document.getElementById(id).style.display='none');
+  // r359：切页不再清空三个结果区（result/resultR/rvResult 本就分属
+  // p1/p2/p3，隐藏它们会让切回页面时报告消失且高度突变）。结果区只在
+  // 真正重跑/载入时被 showResult / 载入流程覆盖。
 }
 
 function bindDrop(ids, store){
@@ -721,12 +723,27 @@ function rvLoad(){
         ok += '（上下文预览 '+ctxN+' 条）';
       }
       hint.innerHTML='<span class="ok">'+ok+'</span>';
+      rvHist = []; rvCursor = -1;  // r359：撤销链只在新载入时重置
       rvRenderTable();
     }).catch(e=>{ hint.innerHTML='<span class="bad">请求出错：'+htmlEscape(String(e))+'</span>'; });
 }
 function rvRenderTable(){
   const t = document.getElementById('rvTable');
   if(!rvPairs.length){ t.textContent='（无条目）'; return; }
+  // r359：整块 innerHTML 重建前留存用户状态——① <details> 开合（data-ty
+  // 为稳定键）② 已填的决策/自定义值。否则每次重绘（如生成 AI 建议）都会
+  // 折叠分组、清空已填值，表现为「有些话出现了又消失」。撤销链不在此动。
+  const openState = {};
+  t.querySelectorAll('details[data-ty]').forEach(d=>{
+    openState[d.getAttribute('data-ty')] = d.open;
+  });
+  const saved = {};
+  t.querySelectorAll('#rvTable select[data-i]').forEach(sel=>{
+    saved['s'+sel.getAttribute('data-i')] = sel.value;
+  });
+  t.querySelectorAll('#rvTable input[data-ci]').forEach(inp=>{
+    saved['c'+inp.getAttribute('data-ci')] = inp.value;
+  });
   // 按类型分组（沿用 ENTITY_LABELS 顺序），组头显示类型标签 + 计数。
   const groups = {};
   rvPairs.forEach((p,i)=>{ (groups[p.type] = groups[p.type] || []).push(i); });
@@ -739,7 +756,7 @@ function rvRenderTable(){
   ordered.forEach(ty=>{
     const label = rvPairs[groups[ty][0]].type_label || ty;
     const idxs = groups[ty];
-    h += '<details class="card" open style="margin-bottom:10px;">'
+    h += '<details class="card" data-ty="'+htmlEscape(ty)+'" open style="margin-bottom:10px;">'
        + '<summary style="cursor:pointer;font-weight:600;">'+htmlEscape(label)
        + ' <span style="color:#9ca3af;font-weight:400;">('+idxs.length+')</span></summary>';
     h += '<table style="width:100%; border-collapse:collapse; font-size:13px; margin-top:8px;">'
@@ -770,10 +787,23 @@ function rvRenderTable(){
     h += '</table></details>';
   });
   t.innerHTML = h;
+  // r359：重建后回填开合态与已填值。
+  t.querySelectorAll('details[data-ty]').forEach(d=>{
+    const k = d.getAttribute('data-ty');
+    if (k in openState) d.open = openState[k];
+  });
+  t.querySelectorAll('#rvTable select[data-i]').forEach(sel=>{
+    const k = 's'+sel.getAttribute('data-i');
+    if (k in saved) sel.value = saved[k];
+  });
+  t.querySelectorAll('#rvTable input[data-ci]').forEach(inp=>{
+    const k = 'c'+inp.getAttribute('data-ci');
+    if (k in saved) inp.value = saved[k];
+  });
   t.querySelectorAll('#rvTable select, #rvTable input[data-ci]').forEach(el=>{
     el.addEventListener('change', rvPush);
   });
-  rvHist = []; rvCursor = -1; rvPush();
+  rvPush();
 }
 function rvAllKeep(){
   document.querySelectorAll('#rvTable select').forEach(s=>s.value='keep');
@@ -1555,7 +1585,16 @@ def _review_load_pairs(parts: List[Tuple[Optional[str], Optional[str], bytes]],
                 if t:
                     j = t.find(needle_norm)
                     if j >= 0:
-                        return t[max(0, j - _audit._CONTEXT_SPAN):min(len(t), j + len(needle_norm) + _audit._CONTEXT_SPAN)]
+                        # r359：只返回命中原文之外的左右两段。原先把命中点
+                        # ±span 整段返回，必然把原文本身再显示一遍，与「原文」
+                        # 列叠成同一段文字连续出现两次。
+                        span = _audit._CONTEXT_SPAN
+                        left = t[max(0, j - span):j].strip()
+                        right = t[j + len(needle_norm):
+                                  min(len(t), j + len(needle_norm) + span)].strip()
+                        if left and right:
+                            return left + " …… " + right
+                        return left or right
             return ""
         for i, p in enumerate(pairs):
             try:
@@ -1627,7 +1666,9 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
                 manuals_raw = "[]"
     if not os.path.isfile(map_path):
         return {"ok": False, "error": "请上传映射表 .map"}
-    password = opts.get("password") or ""
+    # r359：password 已在上面 1602 行从 opts 初始化、并在 parts 循环里按
+    # name=="password" 覆盖；此处不得再重置为 opts（会吞掉前端传入的密码，
+    # 导致加密映射表载入永远失败）。
     try:
         all_pairs = review_mod.load_review_pairs(map_path, password)
     except Exception as exc:
@@ -1825,6 +1866,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_error(self, code: int, message: str) -> None:
+        """r359：错误 JSON 统一中文编码——前端 htmlEscape(data.error) 直接显示它。"""
+        self._send(code, json.dumps(
+            {"ok": False, "error": message}, ensure_ascii=False).encode("utf-8"))
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
@@ -1836,7 +1882,7 @@ class _Handler(BaseHTTPRequestHandler):
             with _JOBS_LOCK:
                 entry = _JOBS.get(job)
             if not entry:
-                self._send(404, b'{"ok":false,"error":"job not found"}')
+                self._send_error(404, "任务不存在或已过期")
                 return
             zip_bytes, _rep, _od = entry
             self.send_response(200)
@@ -1847,7 +1893,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(zip_bytes)
             return
-        self._send(404, b'{"ok":false,"error":"not found"}')
+        self._send_error(404, "未找到")
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -1858,7 +1904,7 @@ class _Handler(BaseHTTPRequestHandler):
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)
                 if not m:
-                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    self._send_error(400, "缺少 multipart 边界，请重传文件")
                     return
                 parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
                 data = _process_upload(parts, {})
@@ -1866,7 +1912,7 @@ class _Handler(BaseHTTPRequestHandler):
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)
                 if not m:
-                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    self._send_error(400, "缺少 multipart 边界，请重传文件")
                     return
                 parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
                 data = _process_restore(parts, {})
@@ -1894,7 +1940,7 @@ class _Handler(BaseHTTPRequestHandler):
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)
                 if not m:
-                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    self._send_error(400, "缺少 multipart 边界，请重传文件")
                     return
                 parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
                 data = _review_load_pairs(parts)
@@ -1902,7 +1948,7 @@ class _Handler(BaseHTTPRequestHandler):
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)
                 if not m:
-                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    self._send_error(400, "缺少 multipart 边界，请重传文件")
                     return
                 parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
                 data = _process_review(parts, {})
@@ -1911,14 +1957,14 @@ class _Handler(BaseHTTPRequestHandler):
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)
                 if not m:
-                    self._send(400, b'{"ok":false,"error":"missing multipart boundary"}')
+                    self._send_error(400, "缺少 multipart 边界，请重传文件")
                     return
                 parts = _parse_multipart(raw, m.group(1).strip().encode("utf-8"))
                 fn = (_review_progress_save if parsed.path.endswith("_save")
                       else _review_progress_restore)
                 data = fn(parts)
             else:
-                self._send(404, b'{"ok":false,"error":"not found"}')
+                self._send_error(404, "未找到")
                 return
         except Exception as exc:  # noqa: BLE001
             import traceback

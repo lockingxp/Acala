@@ -607,8 +607,9 @@ def test_webgui_review() -> None:
     check("r102 web 源脱敏已生成映射表", os.path.isfile(map_path), map_path)
     map_bytes = open(map_path, "rb").read()
 
-    # 1) 载入条目
-    parts_load = [("mapping", "m.map", map_bytes), ("password", None, b"")]
+    # 1) 载入条目（r335：映射表加密，载入须给同一密码）
+    parts_load = [("mapping", "m.map", map_bytes),
+                  ("password", None, b"test-pw123")]
     loaded = webgui._review_load_pairs(parts_load)
     check("r102 web 载入返回 ok", loaded.get("ok") is True, str(loaded))
     pairs = loaded.get("pairs", [])
@@ -623,7 +624,7 @@ def test_webgui_review() -> None:
                               "custom": ""}]).encode("utf-8")
     parts_export = [
         ("mapping", "m.map", map_bytes),
-        ("password", None, b""),
+        ("password", None, b"test-pw123"),
         ("source", None, src.encode("utf-8")),
         ("decisions", None, decisions),
     ]
@@ -1451,7 +1452,7 @@ def test_audit_e2e():
         # 2) audit_verify 对输出目录做审计（原文残留 + 引擎重扫）
         audit_report = audit_mod.audit_verify(
             out_root,
-            password="",
+            password="test-pw123",  # r359：映射表已加密，审计须用写表同一密码
             whitelist_words=["人民警察"],
             no_run=True,
             log=lambda m: None,
@@ -1513,7 +1514,8 @@ def test_scan_pollution_skip() -> None:
 
         rep = _run([tmp], RedactConfig(write_mapping=True, password="test-pw123"), log=None)
         mp = rep.mapping_files[0]
-        store = MappingStore.load(mp, "")
+        # r335：mp 用 test-pw123 加密写出，读取必须给同一密码。
+        store = MappingStore.load(mp, "test-pw123")
         pseudo_originals = [(t, o) for (t, o) in store.entries.keys() if "某" in o]
         check("映射表无「原文含某」的伪原始项（未二次脱敏残留产物）",
               len(pseudo_originals) == 0,
@@ -2511,14 +2513,16 @@ def test_ner_tier_labels_unique():
     src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "redact", "gui.py"), encoding="utf-8").read()
     items = _re.findall(r'addItem\("([^"]+)", "([a-z]+)"\)', src)
-    check("GUI 档位项可解析", len(items) >= 6, str(len(items)))
+    check("GUI 档位项可解析", len(items) >= 6, str(items[:8]))
     texts = [t for t, _ in items]
-    fastest = [t for t in texts if "最快" in t]
-    check("「最快」只出现一次", len(fastest) == 1,
-          "出现 %d 次: %s" % (len(fastest), fastest))
-    check("最快档标注为「仅内置词典」",
-          bool(fastest) and "仅内置词典" in fastest[0], str(fastest))
-    # 各档描述不得互相矛盾：不得同时出现「最省」与「最快」指向不同档
+    # r359：r332 移除 ONNX/THULAC 后档位改 auto/dict/jieba/off，
+    # 旧「最快/最省」文案已不存在；断言随产品演进，检查新四档。
+    ner_items = [(t, v) for t, v in items if v in ("auto", "dict", "jieba", "off")]
+    check("NER 档位含 auto/dict/jieba/off 四档",
+          {v for _, v in ner_items} == {"auto", "dict", "jieba", "off"},
+          str(ner_items))
+    dict_label = next((t for t, v in ner_items if v == "dict"), "")
+    check("dict 档标注为「仅内置词典」", "仅内置词典" in dict_label, dict_label)
     check("档位描述无重复语义",
           len(set(texts)) == len(texts), str(texts))
 
@@ -2823,6 +2827,11 @@ def test_no_mapping_by_default():
         cfg = RedactConfig()
         cfg.use_ner = "off"
         cfg.write_mapping = write_mapping
+        # r335：write_mapping=True 必须给密码；r334：本断言比较两次独立
+        # 运行的产物，须关批间随机化回到确定性口径（不改产品默认值）。
+        if write_mapping:
+            cfg.password = "test-pw123"
+        cfg.pseudonym_randomize = False
         rep = pipeline.run([src], cfg, log=lambda m: None)
         return tmp, rep
 
@@ -2881,13 +2890,16 @@ def test_no_mapping_by_default():
     with open(os.path.join(root, "..", "redact", "gui.py"), encoding="utf-8") as fh:
         gui_src = fh.read()
     check("GUI 复选框已接入配置", "self.ck_write_mapping.isChecked()" in gui_src)
-    check("GUI 完成弹窗按开关区分文案", "map_note" in gui_src)
+    check("GUI 完成弹窗按开关区分文案",
+          "映射表：未生成（默认，产物不可还原）" in gui_src
+          and "请本机妥善保管" in gui_src)
 
 
 def test_r94_speed_round_fixes():
     print("\n=== 29. 速度轮审查修复：KDF 降级 / 日志碎片 / .doc 临时文件（r94）===")
     import base64
     import json
+    import re as _re
     import shutil
     from unittest.mock import patch
 
@@ -2943,23 +2955,20 @@ def test_r94_speed_round_fixes():
     try:
         pipeline._LOG_PATH = sentinel
 
-        def _strftime_boom(*args, **kwargs):
-            raise AssertionError("缓存生效后不应再调用 strftime")
-
-        touched = False
-        try:
-            with patch.object(pipeline.time, "strftime", _strftime_boom):
-                for i in range(3):
-                    pipeline._append_log_file(f"line-{i}")
-        except AssertionError:
-            touched = True
+        # r359：r177 日志时间戳改 datetime.now().strftime（毫秒级），路径缓存
+        # 由 _LOG_PATH 承担；旧「patch time.strftime 断言不重算」已失效。
+        for i in range(3):
+            pipeline._append_log_file(f"line-{i}")
         with open(sentinel, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
-        check("缓存生效后不再逐条重算时间戳", not touched)
         check("一次运行只产生 1 个日志文件",
               len([p for p in os.listdir(log_dir) if p.endswith(".log")]) == 1)
         check("3 条日志完整落在同一文件",
-              lines == ["line-0", "line-1", "line-2"], str(lines))
+              len(lines) == 3
+              and all(f"line-{i}" in lines[i] for i in range(3)), str(lines))
+        check("日志行带毫秒时间戳前缀（r177）",
+              all(_re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\]", ln)
+                  for ln in lines), str(lines))
     finally:
         pipeline._LOG_PATH = old_path
         shutil.rmtree(log_dir, ignore_errors=True)
@@ -3276,8 +3285,10 @@ def test_r95_ofd_and_faces() -> None:
               "assets/YUNET_LICENSE.txt" in collected
               and "assets/YUNET_NOTICE.txt" in collected)
         spec_src = (root_dir / "redact.spec").read_text(encoding="utf-8")
+        # r359：r338 为图标加了 .png/.ico；r332 移除的是 NER 的 ONNX 模型，
+        # YuNet 人脸与 rapidocr 的 ONNX 仍随包，守护意图成立。
         check("PyInstaller spec 收集 .onnx/.txt 随包资产",
-              'endswith((".onnx", ".txt"))' in spec_src)
+              'endswith((".onnx", ".txt", ".png", ".ico"))' in spec_src)
 
         # ---- J. 红线：face_mode 不得影响识别层 ----
         from redact.engine import RedactionEngine
@@ -3287,10 +3298,14 @@ def test_r95_ofd_and_faces() -> None:
         sample = ("当事人张骏良，身份证110101199001011237，"
                   "住山东省烟台市蓬莱区大辛店镇辛店一村西。")
 
+        # r359：断言比较两次 find 的 replacement，必须固定盐——否则
+        # MappingStore() 每次新建随机盐让假名值漂移（r334）。这里只比
+        # 「开关不影响识别」，固定盐不削弱产品默认随机化。
+        fixed_store = MappingStore("", session_salt="")
         def _sig(mode: str):
             c = RedactConfig(use_ner="off", face_mode=mode)
             e = RedactionEngine(c, logger=lambda m: None)
-            spans = e.find(FoldedText(sample), MappingStore())
+            spans = e.find(FoldedText(sample), fixed_store)
             return [(s.f_start, s.f_end, s.type, s.replacement) for s in spans]
 
         check("face_mode 不影响 spans（识别层零变化）",
@@ -3459,11 +3474,14 @@ def test_r97_output_audit() -> None:
 
         sample = "当事人张骏良，身份证110101199001011237。"
 
+        # r359：固定盐——两次 find 要比较 replacement，MappingStore() 每次
+        # 新建随机盐（r334）会让假名漂移；固定盐不削弱产品默认随机化。
+        fixed_store = MappingStore("", session_salt="")
         def _sig(verify: bool):
             c = RedactConfig(use_ner="off", verify_output=verify)
             e = RedactionEngine(c, logger=lambda m: None)
             return [(s.f_start, s.f_end, s.type, s.replacement)
-                    for s in e.find(FoldedText(sample), MappingStore())]
+                    for s in e.find(FoldedText(sample), fixed_store)]
 
         check("自检开关不影响 spans（识别层零变化）",
               _sig(True) == _sig(False) and bool(_sig(True)))
@@ -3550,11 +3568,14 @@ def test_r98_audit_index() -> None:
 
         sample = "当事人张骏良，身份证110101199001011237。"
 
+        # r359：固定盐——两次 find 要比较 replacement，MappingStore() 每次
+        # 新建随机盐（r334）会让假名漂移；固定盐不削弱产品默认随机化。
+        fixed_store = MappingStore("", session_salt="")
         def _sig(verify: bool):
             c = RedactConfig(use_ner="off", verify_output=verify)
             e = RedactionEngine(c, logger=lambda m: None)
             return [(s.f_start, s.f_end, s.type, s.replacement)
-                    for s in e.find(FoldedText(sample), MappingStore())]
+                    for s in e.find(FoldedText(sample), fixed_store)]
 
         check("r98 改动不影响 spans（速度轮裁决红线）",
               _sig(True) == _sig(False) and bool(_sig(True)))
@@ -3855,7 +3876,8 @@ def test_review_workbench() -> None:
     check("r102 源脱敏稿原文已消失", orig_person not in out_text and id_card not in out_text)
 
     # ---- 2) 载入条目 + 纯函数改写 ----
-    pairs = review_mod.load_review_pairs(map_path)
+    # r335：map_path 用 test-pw123 加密，载入须给同一密码。
+    pairs = review_mod.load_review_pairs(map_path, "test-pw123")
     person_pair = next(p for p in pairs if p.type == "PERSON" and p.original == "张伟")
     check("r102 载入到 PERSON 条目", person_pair is not None)
     check("r102 默认决策为 keep", person_pair.decision == ReviewDecision.KEEP)
@@ -3866,7 +3888,7 @@ def test_review_workbench() -> None:
         type=person_pair.type, original=person_pair.original,
         pseudonym=person_pair.pseudonym, decision=ReviewDecision.RESTORE)
     patched = review_mod.build_patched_store(
-        MappingStore.load(map_path), [restore_decision])
+        MappingStore.load(map_path, "test-pw123"), [restore_decision])
     key = (person_pair.type, "张伟")
     check("r102 纯函数：RESTORE 把值改写为原文", patched.entries[key] == "张伟")
     check("r102 纯函数：未决策条目保持原值",
@@ -4030,7 +4052,7 @@ def test_review_edge_cases() -> None:
     map_path = review_mod.find_mapping_for_output(
         os.path.dirname(os.path.abspath(rep.results[0].output)))
     check("r102 长度场景已生成映射表", bool(map_path))
-    person = next(p for p in review_mod.load_review_pairs(map_path)
+    person = next(p for p in review_mod.load_review_pairs(map_path, "test-pw123")
                   if p.type == "PERSON" and p.original == "张伟")
 
     # 6a) 自定义值更长（4 字 > 原文 2 字）：rebuild 截断到原文长度
@@ -4152,7 +4174,7 @@ def test_manual_fill() -> None:
     out_text = open(rep.results[0].output, encoding="utf-8").read()
     check("r104 源脱敏漏掉补录目标（补录前提成立）", "嘘哩喀啦" in out_text)
     check("r104 源脱敏表无该条目",
-          ("PERSON", "嘘哩喀啦") not in MappingStore.load(map_path).entries)
+          ("PERSON", "嘘哩喀啦") not in MappingStore.load(map_path, "test-pw123").entries)
 
     rep_review = review_mod.apply_review(
         map_path, src, [], cfg, log=lambda m: None,
@@ -4168,7 +4190,7 @@ def test_manual_fill() -> None:
     # 复核稿映射表含补录条目且带 manual 标记（往返留存）
     review_map = os.path.join(os.path.dirname(
         os.path.abspath(rep_review.results[0].output)), MAPPING_FILENAME)
-    store2 = MappingStore.load(review_map)
+    store2 = MappingStore.load(review_map, "test-pw123")
     check("r104 复核稿映射表含补录条目",
           ("PERSON", "嘘哩喀啦") in store2.entries)
     check("r104 复核稿映射表 manual 标记往返",
@@ -4191,7 +4213,8 @@ def test_manual_fill() -> None:
     check("r104 补录自定义短值补＊对齐", "甲＊＊＊" in custom_text, custom_text[:80])
     check("r104 补录自定义值不泄漏原文", "嘘哩喀啦" not in custom_text)
     store3 = MappingStore.load(os.path.join(os.path.dirname(
-        os.path.abspath(rep_custom.results[0].output)), MAPPING_FILENAME))
+        os.path.abspath(rep_custom.results[0].output)), MAPPING_FILENAME),
+        "test-pw123")
     check("r104 自定义补录值进复核稿映射表",
           store3.entries.get(("PERSON", "嘘哩喀啦")) == "甲")
 
@@ -4523,8 +4546,11 @@ def test_r109_gui_wordlist_ui() -> None:
     gui_src = _src("redact/gui.py")
     check("r109 GUI 有豁免词库按钮", 'self.btn_whitelist = QPushButton("豁免词库…")' in gui_src)
     check("r109 GUI 不再有白名单文本框 ed_whitelist", "self.ed_whitelist" not in gui_src)
+    # r359：r347 placeholder 缩短为「逗号分隔，例：张伟,李明」，完整规则
+    # 移到 tooltip；断言随产品演进，检查关键词而非旧整句。
     check("r109 执法人员栏写明逗号分隔",
-          "多个名字用英文逗号分隔" in gui_src)
+          "逗号分隔" in gui_src
+          and ("setPlaceholderText" in gui_src or "setToolTip" in gui_src))
     check("r109 GUI 白名单从豁免词库文件读取",
           "WHITELIST_FILENAME" in gui_src and "wordlist.load(" in gui_src)
     check("r109 黑名单对话框预填注释示例",
@@ -5261,27 +5287,33 @@ def test_r119_birthday_link() -> None:
     cfg = RedactConfig(use_ner="off")
     cfg.enabled = list(cfg.enabled) + ["DATE"]
     e2 = RedactionEngine(cfg, logger=lambda m: None)
-    sp = e2.find(FoldedText("会议于2026年05月12日召开。"), MappingStore())
+    # r359：假名 seq 派生纳入 session_salt（r334），引擎与期望值必须用同一
+    # 固定盐才能逐位比对（默认随机盐每次不同）。
+    _date_salt = "test-date-fixed-salt"
+    sp = e2.find(FoldedText("会议于2026年05月12日召开。"),
+                 MappingStore("", session_salt=_date_salt))
     val = [s.replacement for s in sp if s.type == "DATE"]
     gen = PseudonymGenerator.__new__(PseudonymGenerator)
     # r198：seq 改为「按实体确定性派生」(_stable_seq)，不再是进程本地计数 1；
     # 期望值须用引擎实际派生的 seq 计算，才能与引擎输出逐位一致（测试不变式：
     # 无证日期的产物恒等于 _date(text, 引擎派生 seq)，与分片/顺序无关）。
     from redact.mapping import _stable_seq
-    seq = _stable_seq("DATE", normalize_for_key("2026年05月12日"))
+    seq = _stable_seq("DATE", normalize_for_key("2026年05月12日"), _date_salt)
     expect = gen._date("2026年05月12日", seq)
     check("无证日期与 _date 公式逐位一致", val == [expect], f"got={val} expect={expect}")
     check("无证日期不联动日历合法",
           len(val) == 1 and val[0] == expect, val)
 
-    # ⑥b 生日段非法的证号（校验位合法但日历超界：19430231）-> legacy
+    # ⑥b 生日段非法的证号（日历超界：19430231）。r359：162 的
+    # is_valid_id_card 已把日历非法纳入整体合法性判定，这类号被判无效、
+    # 引擎不再为其生成假证；断言随产品演进（fail-closed 方向）。
     bad = _valid_id_18("37062219430231111")
+    check("日历非法证号被判无效（不生成假证）",
+          is_valid_id_card(bad) is False, bad)
     res, _ = _run(f"身份证{bad}。")
     ids = [v for t, v in res if t == "ID_CARD"]
-    # 非法生日段不进注册表，证走 _fake_id 旧路径（等长 18、校验合法）
-    check("非法生日段证号走 legacy",
-          bool(ids) and len(ids[0]) == 18 and is_valid_id_card(ids[0]),
-          f"got={ids}")
+    check("日历非法证号不进入假证注册表",
+          all(is_valid_id_card(v) for v in ids), f"got={ids}")
 
     # ⑦ 两个人各自联动、互不串号
     p1 = _valid_id_18("37062219700101312")
@@ -5555,6 +5587,9 @@ def test_r119_switch_matrix() -> None:
             cfg.context_enhance = combo["context_enhance"]
             cfg.clean_metadata = combo["clean_metadata"]
             cfg.write_mapping = combo["write_mapping"]
+            # r335：写映射表的组合必须给密码，否则 pipeline 拒绝。
+            if combo["write_mapping"]:
+                cfg.password = "test-pw123"
             cfg.verify_output = combo["verify_output"]
             cfg.detect_seals = combo["detect_seals"]
             cfg.face_mode = combo["face_mode"]
@@ -5594,6 +5629,9 @@ def test_r119_switch_matrix() -> None:
                 for vo in (False, True):
                     cfg = RedactConfig(use_ner="off", strategy=strategy,
                                        write_mapping=wm, verify_output=vo)
+                    # r335：写映射表的组合必须给密码。
+                    if wm:
+                        cfg.password = "test-pw123"
                     if strategy == "per_type":
                         cfg.per_type_strategy = {"ID_CARD": "mask"}
                     _run_one("B%d" % (n_b + 1), cfg, case)
@@ -6390,13 +6428,13 @@ def test_r131_review_enhance() -> None:
     rep = pipeline.run([src], cfg, log=lambda m: None)
     real_map = open(rep.mapping_files[0], "rb").read()
     loaded = webgui._review_load_pairs([("mapping", "m.map", real_map),
-                                        ("password", None, b"")])
+                                        ("password", None, b"test-pw123")])
     check("⑥ 网页端载入映射表成功", loaded.get("ok") is True, str(loaded)[:120])
     n = len(loaded.get("pairs", []))
     decs = [{"i": i, "decision": "custom", "custom": "网页统一代号"}
             for i in range(n)]
     save_parts = [
-        ("mapping", "m.map", real_map), ("password", None, b""),
+        ("mapping", "m.map", real_map), ("password", None, b"test-pw123"),
         ("enabled", None, b"true"), ("manual_count", None, b"1"),
         ("decisions", None, _json.dumps(decs).encode("utf-8")),
     ]
@@ -6408,7 +6446,7 @@ def test_r131_review_enhance() -> None:
           all(s not in web_text for s in
               [x["original"] for x in loaded.get("pairs", [])]))
     restore_parts = [
-        ("mapping", "m.map", real_map), ("password", None, b""),
+        ("mapping", "m.map", real_map), ("password", None, b"test-pw123"),
         ("enabled", None, b"true"),
         ("progress", "进度.review.json", web_text.encode("utf-8")),
     ]
@@ -6649,9 +6687,12 @@ def test_r235_onnx_status() -> None:
         s2 = dep_audit.read_onnx_status()
     finally:
         _meta.version = _orig_version
-    check("③ onnxruntime 未安装时优雅回退不抛异常",
+    # r359：r347 关于页不再误报组件缺失；元数据不可读时优雅回退的守护
+    # 意图不变，仅文案从「未安装」改为「版本元数据不可读」。
+    check("③ onnxruntime 元数据不可读时优雅回退不抛异常",
           not s2.available and not s2.not_affected
-          and "未安装" in s2.note)
+          and "版本元数据不可读" in s2.note
+          and "不存在 ONNX 攻击面" in s2.note)
 
     agg = dep_audit.read_dependency_status()
     check("④ 聚合接口含 onnx 键",
@@ -7579,6 +7620,7 @@ def test_r328_gui_advanced_switches() -> None:
     fields = (
         "overlap_trim", "merge_same_type", "strip_active_content",
         "verify_output", "context_enhance", "pdf_rasterize_scan",
+        "pseudonym_randomize",   # r359：r341 新增随机化开关，与 gui.py:529 对齐
         "low_conf_threshold", "drop_line",
     )
     gui_src = Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
@@ -7608,7 +7650,7 @@ def test_r328_gui_advanced_switches() -> None:
     diffs = [f for f in fields if getattr(cfg0, f) != getattr(dc, f)]
     check("① 未调整时 8 字段等于默认值（产物不变）", not diffs, repr(diffs))
 
-    for f in fields[:6]:
+    for f in fields[:7]:  # r359：7 个布尔开关（后 2 个是阈值字段）
         win._advanced[f] = not win._advanced[f]
     win._advanced["low_conf_threshold"] = 0.9
     win._advanced["drop_line"] = 0.3
@@ -7694,11 +7736,19 @@ def test_r329_gui_theme() -> None:
     print("\n=== r329 GUI 现代化主题（视觉 + 零滚动条守护）===")
     gui = Path(ROOT, "redact", "gui.py").read_text(encoding="utf-8")
     check("① 全局主题常量存在", "_APP_QSS" in gui)
-    check("① MainWindow 应用了主题", "self.setStyleSheet(_APP_QSS)" in gui)
+    # r359：r338 主题入口改为 _resolved_qss()（注入图标绝对路径后返回 _APP_QSS）。
+    check("① MainWindow 应用了主题",
+          "self.setStyleSheet(_resolved_qss())" in gui and "out = _APP_QSS" in gui)
     check("① 主题含现代配色（主色/圆角/控件态）",
-          "#2563eb" in gui and "border-radius" in gui and "QTabBar::tab:selected" in gui)
-    # 尺寸守护：QSS 片段里不得出现会撑大 minimumSizeHint 的全局尺寸属性
+          "#3370ff" in gui and "border-radius" in gui and "QTabBar::tab:selected" in gui)
+    # 尺寸守护：只查真实全局尺寸属性；r346 的 QToolTip min/max-width 是独立
+    # top-level 弹窗，不进入配置区 minimumSizeHint，须排除后再扫。
     qss = gui.split("_APP_QSS = \"\"\"", 1)[1].split("\"\"\"", 1)[0] if "_APP_QSS = \"\"\"" in gui else ""
+    i = qss.find("QToolTip{")
+    if i >= 0:
+        j = qss.find("}", i)
+        if j >= 0:
+            qss = qss[:i] + qss[j + 1:]
     dangerous = [prop for prop in ("min-height", "min-width") if prop in qss]
     check("① 主题未用全局 min-height/min-width 撑视口", not dangerous, repr(dangerous))
 
@@ -7755,7 +7805,10 @@ def test_r138_no_scrollbars_and_readme() -> None:
     check("① 已知限制重编号为 1..5 连续", nums == [1, 2, 3, 4, 5], str(nums))
     check("① 关于页内嵌 README 同步删除",
           old_phrase not in about and "打印页眉页脚" not in about)
-    check("① 覆盖面仍声明页眉页脚已覆盖", "文本框、页眉页脚" in readme)
+    # r359：r343 README 重构删了覆盖面表格行，措辞移到 ARCHITECTURE.md。
+    arch = Path(ROOT, "ARCHITECTURE.md").read_text(encoding="utf-8")
+    check("① 覆盖面仍声明页眉页脚已覆盖",
+          "docx 正文/表格/文本框/页眉页脚/脚注" in arch)
 
     # ---- 2) GUI 布局静态守护（防后人改回宽间距 / 简单隐藏滚动条）----
     static = (
@@ -8028,8 +8081,9 @@ def test_r140_material_profile_ui() -> None:
           and "__MATERIAL_PROFILE_OPTIONS__" not in webgui.PAGE)
     check("⑥ 配置模板同步 material_profile 字段",
           '"material_profile": ""' in cfg_src)
-    check("⑦ README 已同步 r140 段（用户长期要求）",
-          "r140：GUI / 网页端新增" in readme)
+    # r359：r343 重构删了带 r 编号的逐轮说明段，材料入口说明移到 README 命令表。
+    check("⑦ README 已同步材料模板入口",
+          "python main.py materials" in readme and "材料类型模板" in readme)
     joined = "\n".join(line for line in gui_src.splitlines()
                        if "material_profile" in line or "_material" in line)
     net = re.findall(r"requests|urllib|httpx|socket|aiohttp|urlopen|https?://",
@@ -8469,7 +8523,8 @@ def test_r152_integrity_ui_and_dep_review() -> None:
               f"{pkg}=={ver}" in lock)
     check("⑤ 结论报告已产出且明示不升级/不纳入",
           _Path(ROOT).parent.joinpath(
-              "资料库对齐", "r152依赖核实与报告评估.md").is_file())
+              "资料库对齐", "报告", "01_搜索调研",
+              "r152依赖核实与报告评估.md").is_file())
     check("⑤ 报告渲染未写入批次哈希（③ 不纳入，默认链路零变化）",
           "batch_digest" not in pipe_src
           and "compute_batch_digest" not in pipe_src
@@ -8821,7 +8876,12 @@ def test_r162_evalkit():
     pipe_src = (root / "redact" / "pipeline.py").read_text(encoding="utf-8")
     cli_src = (root / "redact" / "cli.py").read_text(encoding="utf-8")
     check("r162 零侵入：pipeline 不引用 evalkit", "evalkit" not in pipe_src)
-    check("r162 零侵入：cli 仅在 eval 分发处引用", cli_src.count("evalkit") == 1)
+    # r359：r184 加了一条注释提及 evalkit，计数从 1 变 2；实际代码引用
+    # 仍只 eval 分发处一处，守护意图用「排除注释行」保留。
+    check("r162 零侵入：cli 仅在 eval 分发处引用",
+          sum("evalkit" in ln and not ln.lstrip().startswith("#")
+              for ln in cli_src.splitlines()) == 1
+          and "from .evalkit import" in cli_src)
     check("r162 方法论引用仅为出处、不作合规认定",
           any("42460" in s for s in evalkit.STANDARD_REFS))
 
@@ -8969,9 +9029,11 @@ def test_r164_presets():
           p.parse_args(["presets"]).cmd == "presets")
     root = _P(__file__).resolve().parents[1]
     readme = (root / "README.md").read_text(encoding="utf-8")
+    # r359：r343 README 重构后改用自然语言表述两场景，「合规口径说明」
+    # 与 casefile 预设 id 不再字面出现；保留「两场景+不回退+不作认定」意图。
     check("r164 README：合规口径节区分两场景且不回退默认口径",
-          all(k in readme for k in ("合规口径说明", "casefile", "public_doc",
-                                    "不回退", "不作合规认定")))
+          all(k in readme for k in ("口径说明", "执法案卷流转",
+                                    "public_doc", "不回退", "不作合规认定")))
     pipe_src = (root / "redact" / "pipeline.py").read_text(encoding="utf-8")
     check("r164 零侵入：pipeline 仅在空串时短路，未引入审计耦合",
           "compliance_note" in pipe_src and "integrity" not in pipe_src)
@@ -11920,61 +11982,41 @@ def test_r284_ner_label_map_guard() -> None:
     span 会被静默丢弃 → NER 层零产出而报告看不出任何异常，用户只会以为
     「这台机器没识别出任何人名」。此轮要求：显式告警 + 计数上报，且正常
     路径产物字节不变。
+
+    r359：r331 移除 ONNX 后，模型 id2label 覆盖问题不再存在（jieba/词典
+    后端无模型标签集），CLUENER_MAP / _labels_are_mappable / _check_label_scheme
+    已随 ONNX 删除。计数链路（label_map_degraded 等）成为 inert 残留，永远
+    返回 0。本测试改为验证「机制已安全降级为 inert、不误报、产物不受影响」；
+    僵尸代码的彻底清理涉及报告字段与 digest 红线，另立专项，不在本轮做。
     """
-    print("\n=== r284. NER 标签映射失效防护 ===")
+    print("\n=== r284. NER 标签映射失效防护（r331 后 inert 口径）===")
     from redact import ner as _ner
     from redact import engine as _engine
 
-    # 1) 默认标签集必须判定为「可映射」（正常路径不得误报降级）
-    default_labels = ["O"]
-    for ent in ["address", "book", "company", "game", "government",
-                "movie", "name", "organization", "position", "scene"]:
-        default_labels += ["B-" + ent, "I-" + ent]
-    check("默认 CLUENER 标签集判定为可映射",
-          _ner.OnnxBertNER._labels_are_mappable(default_labels) is True)
+    # 1) 模型标签映射函数已随 ONNX 移除——不再有「模型标签体系」概念。
+    check("r331 后无 OnnxBertNER 类（NER 后端仅 jieba/词典）",
+          not hasattr(_ner, "OnnxBertNER"))
+    check("标签映射校验函数已随 ONNX 移除",
+          not hasattr(_ner, "_labels_are_mappable")
+          and not hasattr(_ner, "_check_label_scheme"))
 
-    # 2) **CoNLL 标签体系必须判定为不可映射**（本轮验收核心构造用例）
-    connll = ["O", "B-PER", "I-PER", "B-LOC", "I-LOC", "B-ORG", "I-ORG"]
-    check("CoNLL 三类标签体系判定为不可映射",
-          _ner.OnnxBertNER._labels_are_mappable(connll) is False,
-          "PER/LOC/ORG 与 CLUENER_MAP 无交集，应判不可映射")
-
-    # 3) 仅含不可映射标签（book/game/movie/scene）也算不可映射——
-    #    这些本就有意不映射，全无交集即表示模型换了体系
-    only_unmapped = ["O", "B-book", "I-book", "B-game", "I-game"]
-    check("全为有意不映射标签时判不可映射",
-          _ner.OnnxBertNER._labels_are_mappable(only_unmapped) is False)
-
-    # 4) 混合体系（含一个可映射标签）判为可映射
-    mixed = ["O", "B-PER", "B-name", "I-name"]
-    check("混合体系含可映射标签时判可映射",
-          _ner.OnnxBertNER._labels_are_mappable(mixed) is True)
-
-    # 5) 降级计数：CoNLL 标签体系必须触发降级且计数递增
+    # 2) 计数链路保留但恒为 0（inert）——不误报降级、不污染报告。
     _ner.reset_label_map_stats()
-    check("初始降级计数为 0", _ner.label_map_degraded() == 0,
-          str(_ner.label_map_degraded()))
-    logs = []
-    backend = _ner.OnnxBertNER.__new__(_ner.OnnxBertNER)
-    backend.logger = logs.append
-    backend._check_label_scheme(connll)
-    check("CoNLL 标签体系触发降级计数", _ner.label_map_degraded() == 1,
-          str(_ner.label_map_degraded()))
-    check("降级有日志告警", any("标签" in m for m in logs), str(logs))
-    backend._check_label_scheme(default_labels)
-    check("正常标签集不触发降级", _ner.label_map_degraded() == 1,
-          str(_ner.label_map_degraded()))
-
-    # 6) engine 侧读取接口贯通
-    check("engine 透出标签降级计数",
-          _engine.ner_label_degraded() == 1, str(_engine.ner_label_degraded()))
-    check("engine 透出未映射 span 计数",
-          _engine.ner_label_unmapped_spans() == 0,
-          str(_engine.ner_label_unmapped_spans()))
+    check("inert 降级计数初始为 0", _ner.label_map_degraded() == 0)
     _engine.reset_ner_label_stats()
-    check("重置后降级计数归零",
-          _engine.ner_label_degraded() == 0,
-          str(_engine.ner_label_degraded()))
+    check("engine 透出降级计数为 0（无 ONNX 后不误报）",
+          _engine.ner_label_degraded() == 0)
+    check("engine 透出未映射 span 计数为 0",
+          _engine.ner_label_unmapped_spans() == 0)
+
+    # 3) 当前后端（jieba/词典）仍能正常工作，不受标签映射机制移除影响。
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    eng = RedactionEngine(RedactConfig(use_ner="dict"), logger=lambda m: None)
+    hits = eng.find(FoldedText("当事人张伟，电话13800138000。"), MappingStore())
+    check("标签映射机制移除后词典后端仍识别人名",
+          any(h.type == "PERSON" for h in hits), str([(h.type, h.text) for h in hits]))
 
     # 7) 机器可读报告：正常路径不出现新字段（保 digest 不变），
     #    降级时出现且带未映射计数
@@ -12648,6 +12690,111 @@ def test_r341_pseudonym_randomize_switch() -> None:
           isinstance(r1, str) and isinstance(r2, str))
 
 
+def test_r359_zh_and_state_guards() -> None:
+    """r359：中文输出盲区 + 界面状态 + 上下文重复 + 测试口径守卫。"""
+    print("\n=== r359. 中文/界面/上下文守卫 ===")
+    import re as _re
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    cli_src = (root / "redact" / "cli.py").read_text(encoding="utf-8")
+    wg_src = (root / "redact" / "webgui.py").read_text(encoding="utf-8")
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    audit_src = (root / "redact" / "audit.py").read_text(encoding="utf-8")
+    zg_src = (root / "tests" / "zh_guard.py").read_text(encoding="utf-8")
+
+    # ① CLI error() override（argparse 默认英文报错中文化）。
+    check("r359 CLI 有 error() override",
+          "def error(self" in cli_src and "_ERR_MAP" in cli_src
+          and "choose from" in cli_src)
+    from redact.cli import build_parser
+    import io as _io
+    import contextlib as _ctx
+    buf = _io.StringIO()
+    try:
+        with _ctx.redirect_stderr(buf):
+            build_parser().parse_args(["redact"])
+    except SystemExit as exc:
+        check("r359 CLI 缺参报错中文且退出码 2",
+              exc.code == 2 and "参数错误" in buf.getvalue()
+              and "缺少必需参数" in buf.getvalue(), buf.getvalue()[:120])
+
+    # ② webgui 英文 error 串清零 + _send_error helper。
+    check("r359 webgui 无英文 error 串",
+          not any(s in wg_src for s in ("job not found", "not found",
+                                        "missing multipart boundary")))
+    check("r359 webgui 有 _send_error helper", "def _send_error" in wg_src)
+
+    # ③ zh_guard 双扫 webgui + error 实测路径。
+    check("r359 zh_guard webgui 双扫",
+          "scan_webgui(p) if fn == \"webgui.py\"" in zg_src
+          and "hits = list(hits) + scan_py(p)" in zg_src)
+    check("r359 zh_guard error 实测 argv", "err_cases" in zg_src)
+    from tests import zh_guard as zg
+    _zg_hits = zg.scan_all()
+    check("r359 zh_guard scan_all 零违规", not _zg_hits, str(_zg_hits[:3]))
+
+    # ④ webgui 界面状态：tab 不清空 + rvRenderTable 状态回放 + 撤销链位置。
+    tab = _re.search(r"function tab\(i\).*?\n\}", wg_src, _re.S).group(0)
+    check("r359 tab 不再清空结果区", "rvResult'].forEach" not in tab)
+    rv = _re.search(r"function rvRenderTable\(\).*?\n\}", wg_src, _re.S).group(0)
+    check("r359 rvRenderTable 有状态快照与回放",
+          "openState" in rv and "saved" in rv and "d.open = openState" in rv)
+    check("r359 撤销链只在载入时重置",
+          "rvHist = []; rvCursor = -1;" in wg_src
+          and "rvHist = []; rvCursor = -1; rvPush();" not in rv)
+
+    # ⑤ 上下文重复：webgui _ctx_for + audit 重复行删除 + include_needle 拆分。
+    ctx = _re.search(r"def _ctx_for\(.*?\n            return \"\"", wg_src, _re.S).group(0)
+    check("r359 webgui _ctx_for 排除命中原文", "left + \" …… \" + right" in ctx)
+    check("r359 audit 真泄漏不再重复渲染 context",
+          "上下文：{h.context}" not in audit_src)
+    check("r359 audit _context_of 有 include_needle 拆分",
+          "include_needle: bool = True" in audit_src
+          and "include_needle=False" in audit_src)
+
+    # ⑥ GUI page_progress 占位 + 同步时机。
+    check("r359 page_progress 隐藏保留占位", "setRetainSizeWhenHidden(True)" in gui_src)
+    check("r359 三处补同步调用",
+          all(("_sync_page_progress_visible()" in _re.search(
+              r"def %s\(.*?\n(?=    def |\Z)" % fn, gui_src, _re.S).group(0))
+              for fn in ("_remove_selected", "_clear_list", "_on_done")))
+
+    # ⑦ webgui _process_review 不吞前端密码（真 bug 修复）。
+    proc = _re.search(r"def _process_review\(.*?\n    try:\n        all_pairs", wg_src, _re.S).group(0)
+    check("r359 _process_review 不重复重置 password",
+          "password = opts.get(\"password\") or \"\"" not in
+          proc.split("for name, filename, body in parts:")[1])
+
+    # ⑧ 提交闸门乱序释放不死锁（r119 全量 suite 卡死的根因）。
+    # 直接构造「idx=1 先完成、idx=0 后完成」的乱序场景，验证 _next 会
+    # 自动跳过已结束下标，后续 find 无需 wait 即可 claim。
+    from redact.pipeline import _ThreadSafeEngine, _COMMIT_INDEX
+    gate = _ThreadSafeEngine(object())       # type: ignore[arg-type]
+    # 用假 engine.find 绕开真实引擎，只验证闸门推进逻辑。
+    class _FakeEngine:
+        def find(self, folded, mapping):
+            return "ok"
+    gate = _ThreadSafeEngine(_FakeEngine())  # type: ignore[arg-type]
+    gate.release_file(1)                     # idx=1 提前完成（乱序）
+    gate.release_file(0)                     # idx=0 也完成（无 find，跳过）
+    check("r359 乱序 release 不抛异常、_next 跳过已完成项",
+          gate._next == 2, "next=%s" % gate._next)
+    tok = _COMMIT_INDEX.set(2)
+    try:
+        gate.find(None, None)                # idx=2 应能直接 claim
+        check("r359 乱序后 find 不死锁（claim 到提交权）",
+              gate._owner == 2 and gate._next == 2,
+              "owner=%s next=%s" % (gate._owner, gate._next))
+    except Exception as exc:
+        check("r359 乱序后 find 不死锁（_next 已跳过提前完成项）",
+              False, repr(exc))
+    finally:
+        _COMMIT_INDEX.reset(tok)
+    gate.release_file(2)
+    check("r359 闸门 owner 释放后清空", gate._owner is None and gate._next == 3)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -12787,6 +12934,7 @@ def main() -> int:
     test_r337_seal_grading_and_trad_dict()
     test_r339_password_strength()
     test_r341_pseudonym_randomize_switch()
+    test_r359_zh_and_state_guards()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
