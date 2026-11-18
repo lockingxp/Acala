@@ -33,6 +33,11 @@ ENTITY_LABELS: Dict[str, str] = {
     "SOCIAL": "微信/QQ/社交账号",
     "PROPERTY_CERT": "权属证书编号",
     "COORD": "经纬度坐标",
+    # J-0205/J-0192：证件号族补全（默认关，需证件语境词守卫）
+    "DRIVER_LICENSE": "驾驶证号",
+    "TAX_ID": "纳税人识别号",
+    "MEDICAL_ID": "医保/社保卡号",
+    "PROFESSIONAL_ID": "职业资格证号",
     # r107：强制脱敏词库命中的词。不进 NER 识别链（无候选来源），
     # 只由词库匹配产生；不进类型开关区（见 GUI/WebGUI 的排除），
     # 替换走通用等长遮罩（PseudonymGenerator._generic）。
@@ -60,7 +65,8 @@ DEFAULT_ENABLED: List[str] = [
     "SOCIAL",
 ]
 
-OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD"]
+OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD",
+                                "DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID"]
 
 # r92：四种脱敏策略。surname 为公示隐名（保留姓氏 + 某，不可还原）。
 VALID_STRATEGIES = ("pseudonym", "mask", "per_type", "surname")

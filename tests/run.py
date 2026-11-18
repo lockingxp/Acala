@@ -13460,6 +13460,54 @@ def test_j0198_minority_translit_name() -> None:
     check("J-0198 音译字表封闭", not is_minority_translit_name("中华人民共和国"))
 
 
+def test_j0205_j0192_document_ids() -> None:
+    """J-0205/J-0192：证件号族补全（驾驶证/税号/医保/职业资格证号）。
+
+    验证：①四类带语境词命中；②无语境的纯数字串不误报（防流水号误伤）；
+    ③职业资格证号全串匹配（防 fail-open 残留末位）；④假名等长且形态保持。
+    """
+    print("\n=== J-0205/J-0192. 证件号族补全 ===")
+    from redact.config import RedactConfig
+    from redact.rules import match_rules
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig(enabled=["DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID"])
+    cases = [
+        ("驾驶证号：370100123456789", "DRIVER_LICENSE"),
+        ("纳税人识别号为91370100MA3D1234X", "TAX_ID"),
+        ("医保卡号 1234567890 已登记", "MEDICAL_ID"),
+        ("律师执业证号：鲁01123456789", "PROFESSIONAL_ID"),
+    ]
+    for text, typ in cases:
+        hits = [h for h in match_rules(FoldedText(text).folded, cfg) if h.type == typ]
+        check(f"J-0205/0192 {typ} 命中", len(hits) >= 1)
+
+    # 职业资格证号必须全串匹配，末位不残留（fail-open 守卫）
+    prof = [h for h in match_rules(FoldedText("律师执业证号：鲁01123456789").folded, cfg)
+            if h.type == "PROFESSIONAL_ID"]
+    check("J-0192 职业资格证号全串匹配（无末位残留）",
+          bool(prof) and prof[0].text.endswith("9"))
+
+    # 无语境词的裸数字串不误报
+    for text in ("流水号123456789012345", "编号370100123456789", "金额1234567890元"):
+        hits = match_rules(FoldedText(text).folded, cfg)
+        check(f"J-0205/0192 无语境不误报「{text[:6]}」", len(hits) == 0)
+
+    # 默认关闭：默认 enabled 不含这四类（e2e 零影响）
+    dcfg = RedactConfig()
+    for t in ("DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID"):
+        check(f"J-0205/0192 {t} 默认关", t not in dcfg.enabled)
+
+    # 假名等长且形态保持（数字位→数字）
+    from redact.engine import PseudonymGenerator
+    gen = PseudonymGenerator()
+    fake = gen.generate("TAX_ID", "91370100MA3D1234X", 12345)
+    check("J-0205 假名等长", len(fake) == len("91370100MA3D1234X"))
+    check("J-0205 假名数字位仍为数字",
+          all((c.isdigit() == o.isdigit()) for c, o in zip(fake, "91370100MA3D1234X")))
+    check("J-0205 假名不残留原文", fake != "91370100MA3D1234X")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13613,6 +13661,7 @@ def main() -> int:
     test_j0033_identifiability()
     test_j0204_ocr_confusable_id()
     test_j0198_minority_translit_name()
+    test_j0205_j0192_document_ids()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
