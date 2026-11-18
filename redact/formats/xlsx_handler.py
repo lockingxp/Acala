@@ -27,6 +27,52 @@ _F = "{%s}f" % S
 _META_LOCAL = {"creator", "lastModifiedBy"}
 
 
+def _process_pivot_cache(data: bytes, engine, mapping) -> tuple:
+    """J-0043：脱敏透视表缓存里的 PII（cacheField/@name 与 sharedItems/@v）。
+
+    透视缓存是独立于单元格文本的 PII 副本：单元格里的姓名被替换后，缓存里
+    的 sharedItems 仍保留原文，用户点开透视表即可从下拉项反查——这是
+    「公式脱敏不等于数据脱敏」同型的隐蔽泄漏面。
+
+    实现复用 ooxml_text 的等长替换口径：把每个属性值包装成临时文本节点，
+    交给 redact_blocks 识别替换，再写回属性。解析失败保留原字节，不阻断。
+    """
+    from lxml import etree
+    from .ooxml_text import redact_blocks
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001
+        return data, 0
+
+    # 只处理含 PII 风险的属性：cacheField 的 name、sharedItems 下 s/n/d 的 v
+    holders: list[tuple[object, str, object]] = []
+    for el in root.iter():
+        tag = etree.QName(el).localname if isinstance(el.tag, str) else ""
+        if tag == "cacheField" and el.get("name"):
+            holders.append((el, "name", etree.Element("v")))
+        elif tag in ("s", "n", "d") and el.get("v"):
+            holders.append((el, "v", etree.Element("v")))
+    if not holders:
+        return data, 0
+
+    # 把属性值塞进临时节点，拼接成一块交给统一引擎（保持等长与折叠口径）
+    tmp = etree.Element("root")
+    nodes = []
+    for el, attr, node in holders:
+        node.text = el.get(attr)
+        tmp.append(node)
+        nodes.append(node)
+    count = redact_blocks([nodes], engine, mapping)
+    if not count:
+        return data, 0
+    for (el, attr, node), _ in zip(holders, nodes):
+        if node.text is not None:
+            el.set(attr, node.text)
+    return etree.tostring(root, encoding="utf-8", xml_declaration=True), count
+
+
 def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 log: Callable[[str], None] | None = None) -> int:
     """返回替换总数。"""
@@ -52,6 +98,10 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         total += count
                     elif low.startswith("xl/worksheets/") or low.startswith("xl/chartsheets/"):
                         data, count = _process_sheet(data, engine, mapping)
+                        total += count
+                    elif low.startswith("xl/pivotcache/"):
+                        # J-0043：透视缓存是独立 PII 副本，需与单元格同口径脱敏
+                        data, count = _process_pivot_cache(data, engine, mapping)
                         total += count
                     elif "docprops" in low and cfg.clean_metadata:
                         data = _clean_docprops(data)
