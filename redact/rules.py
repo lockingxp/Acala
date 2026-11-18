@@ -356,14 +356,15 @@ _BUSINESS_PHRASES = tuple(sorted({
     "代销种子", "查获生猪", "生猪肉", "日内向", "人民法院",
 }, key=len, reverse=True))
 
-# 模块级开关（engine 初始化时按 cfg 设置；默认 False 保持既有产物字节）
-_PROTECT_BUSINESS_TERMS = False
-_STRICT_ADDR_TRIM = False
+# r364：业务词保护 / 地址清洗已固化为常开（纯 bug 修复无开关）。
+# configure_noise_fixes 保留仅为测试显式关闭对照用，默认 True。
+_PROTECT_BUSINESS_TERMS = True
+_STRICT_ADDR_TRIM = True
 
 
-def configure_noise_fixes(*, protect_business_terms: bool = False,
-                          strict_addr_trim: bool = False) -> None:
-    """r362：设置规则层噪声修复开关。engine 初始化时按 cfg 调用。"""
+def configure_noise_fixes(*, protect_business_terms: bool = True,
+                          strict_addr_trim: bool = True) -> None:
+    """r364：规则层噪声守卫设置（默认常开，仅测试对照时可关）。"""
     global _PROTECT_BUSINESS_TERMS, _STRICT_ADDR_TRIM
     _PROTECT_BUSINESS_TERMS = bool(protect_business_terms)
     _STRICT_ADDR_TRIM = bool(strict_addr_trim)
