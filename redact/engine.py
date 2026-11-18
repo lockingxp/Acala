@@ -40,7 +40,7 @@ from .textnorm import (
     rebuild_with_blank_pattern,
     strip_separators,
 )
-from .rules import is_plausible_person_name
+from .rules import is_plausible_person_name, make_id_region_code
 from . import material, wordlist
 
 _USCC_CHARSET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
@@ -468,11 +468,16 @@ class PseudonymGenerator:
         （8 位 YYYYMMDD，来自 RedactionEngine._birth_link 注册表），
         由调用方显式传入；不传时保持旧版 seq 算术生日段（mask 策略等
         不经引擎联动的路径，以及 _id_birth_canon 判不出的非常规号段）。
+
+        r365：地区码改用 rules.make_id_region_code()——此前 6 位地区码由纯
+        算术派生，前两位不保证是真实省级码，导致 62% 的假证被产品自带的
+        is_valid_id_card 判为非法（假证连自身校验都过不了，与「格式保真」
+        主张冲突）。现改为「真实省级码 + 真实市级码 + 派生县级码」。
         """
         n = len(plain)
         if n == 18:
             # 6 位地区码 + 8 位生日 + 3 位顺序码
-            head = self._digits(6, seq + 1)
+            head = make_id_region_code(seq)
             if birth is None:
                 birth = ("19" + str(60 + (seq % 40))
                          + f"{(seq % 12) + 1:02d}{(seq % 28) + 1:02d}")
@@ -482,7 +487,7 @@ class PseudonymGenerator:
             return body + _ID_CHECK[total % 11]
         if n == 15 and birth is not None:
             # 一代证：6 地区 + 6 位生日(YYMMDD) + 3 顺序码，无校验位
-            head = self._digits(6, seq + 1)
+            head = make_id_region_code(seq)
             seq3 = self._digits(3, seq + 5, first_nonzero=False)
             return head + birth[2:] + seq3
         return self._digits(n, seq)
