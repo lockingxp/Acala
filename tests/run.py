@@ -13294,6 +13294,61 @@ def test_j0004_pdf_signature_warning() -> None:
         _sh.rmtree(td, ignore_errors=True)
 
 
+def test_j0043_xlsx_pivot_cache() -> None:
+    """J-0043 P1：xlsx 透视缓存 PII 脱敏（缓存是独立的反查泄漏面）。
+
+    验证：①含 pivotCache 的 xlsx 能被处理；②缓存 sharedItems/@v 里的原文
+    姓名不再出现；③缓存 XML 仍合法可解析；④无 pivotCache 的 xlsx 不受影响。
+    """
+    print("\n=== J-0043. xlsx 透视缓存脱敏 ===")
+    import zipfile as _zf
+    import tempfile as _tf
+    from pathlib import Path as _P
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.formats.xlsx_handler import redact_xlsx
+
+    td = _P(_tf.mkdtemp(prefix="j0043_"))
+    src = td / "pivot.xlsx"
+    dst = td / "pivot_脱敏.xlsx"
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    pivot = (f'<?xml version="1.0" encoding="utf-8"?>'
+             f'<pivotCacheDefinition xmlns="{ns}"><cacheFields>'
+             f'<cacheField name="当事人"><sharedItems count="2">'
+             f'<s v="张伟"/><s v="李红"/></sharedItems></cacheField>'
+             f'</cacheFields></pivotCacheDefinition>')
+    with _zf.ZipFile(src, "w") as z:
+        z.writestr("xl/workbook.xml", f'<?xml version="1.0"?><workbook xmlns="{ns}"/>')
+        z.writestr("xl/pivotCache/pivotCacheDefinition1.xml", pivot)
+
+    cfg = RedactConfig(use_ner="off", session_salt="")
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+    n = redact_xlsx(str(src), str(dst), eng, MappingStore("", session_salt=""), cfg)
+    check("J-0043 透视缓存替换 > 0", n > 0, str(n))
+    with _zf.ZipFile(dst) as z:
+        out = z.read("xl/pivotCache/pivotCacheDefinition1.xml").decode("utf-8")
+    check("J-0043 缓存原文姓名已脱敏",
+          "张伟" not in out and "李红" not in out, out[:160])
+    from lxml import etree
+    try:
+        etree.fromstring(out.encode())
+        check("J-0043 缓存 XML 合法", True)
+    except Exception as exc:  # noqa: BLE001
+        check("J-0043 缓存 XML 合法", False, str(exc)[:80])
+
+    # 无 pivotCache 的 xlsx 正常处理不报错
+    src2 = td / "plain.xlsx"
+    dst2 = td / "plain_脱敏.xlsx"
+    with _zf.ZipFile(src2, "w") as z:
+        z.writestr("xl/workbook.xml", f'<?xml version="1.0"?><workbook xmlns="{ns}"/>')
+    n2 = redact_xlsx(str(src2), str(dst2), eng, MappingStore("", session_salt=""), cfg)
+    check("J-0043 无 pivotCache 不报错", dst2.is_file() and n2 == 0, str(n2))
+
+    import shutil as _sh
+    _sh.rmtree(td, ignore_errors=True)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13442,6 +13497,7 @@ def main() -> int:
     test_j0175_pseudonym_conflict()
     test_j0176_mosaic_risk()
     test_j0004_pdf_signature_warning()
+    test_j0043_xlsx_pivot_cache()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
