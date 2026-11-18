@@ -830,6 +830,29 @@ RE_IP = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 RE_PASSPORT = re.compile(r"(?<![A-Za-z0-9])([EHMTehmt]\d{8})(?!\d)")
 _PASSPORT_CTX = ("护照", "通行证", "证件号码", "证件号", "证号")
 
+# J-0205/J-0192：证件号族补全（默认关，需上下文锚定防误报）。
+# 这些号码裸串与流水号/单据编号形态重叠，单独数字串误报率极高，
+# 故一律要求前文/近旁出现证件语境词才收（同 USCC/PASSPORT 守卫思路）。
+#   驾驶证号：第一代 9~12 位数字；第二代与身份证同形（已由 ID_CARD 覆盖），
+#             这里只收带「驾驶证」语境的 12~15 位档案号。
+#   纳税人识别号：15/17/18/20 位大写字母数字（统一社会信用代码已单列）。
+#   医保卡号：10 位数字；社保卡号 18 位与身份证同形（ID_CARD 覆盖）。
+#   职业资格证号：律师执业证（省简称+7~8位）/ 公证员/医师执业编码 / 人大代表证。
+RE_DRIVER_LICENSE = re.compile(r"(?<![0-9A-Za-z])([0-9]{12,15})(?![0-9A-Za-z])")
+RE_TAX_ID = re.compile(r"(?<![0-9A-Za-z])([0-9A-HJ-NPQRTUWXY]{15}|[0-9A-HJ-NPQRTUWXY]{17}|[0-9A-HJ-NPQRTUWXY]{18}|[0-9A-HJ-NPQRTUWXY]{20})(?![0-9A-Za-z])")
+RE_MEDICAL_ID = re.compile(r"(?<![0-9])([0-9]{10})(?![0-9])")
+RE_PROFESSIONAL_ID = re.compile(
+    r"(?<![0-9A-Za-z])"
+    r"(?:(?:[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼]"
+    r"[0-9A-Z]{6,14})|(?:\d{8,14}))"
+    r"(?![0-9A-Za-z])"
+)
+_DRIVER_LICENSE_CTX = ("驾驶证", "驾照", "驾驶执照", "机动车驾驶证")
+_TAX_ID_CTX = ("纳税人识别号", "纳税识别号", "税号", "纳税人识别号")
+_MEDICAL_ID_CTX = ("医保卡", "医保号", "医疗保障", "社保卡", "医保编号")
+_PROFESSIONAL_ID_CTX = ("执业证", "执业资格", "资格证", "公证员", "医师执业",
+                        "律师执业", "人大代表", "代表证号", "证书编号")
+
 # IP 的上下文关键词（借鉴 USCC 守卫思路）：纯数字点分串可能是软件版本号
 # （如 2.3.1.4），必须附近出现网络语境词才收。
 _IP_CTX = ("IP", "ip", "Ip", "iP", "地址", "服务器", "主机", "网络",
@@ -839,6 +862,10 @@ _IP_CTX = ("IP", "ip", "Ip", "iP", "地址", "服务器", "主机", "网络",
 _ID15_CTX_RE = _alt_pattern(_ID15_CTX)
 _PASSPORT_CTX_RE = _alt_pattern(_PASSPORT_CTX)
 _IP_CTX_RE = _alt_pattern(_IP_CTX)
+_DRIVER_LICENSE_CTX_RE = _alt_pattern(_DRIVER_LICENSE_CTX)
+_TAX_ID_CTX_RE = _alt_pattern(_TAX_ID_CTX)
+_MEDICAL_ID_CTX_RE = _alt_pattern(_MEDICAL_ID_CTX)
+_PROFESSIONAL_ID_CTX_RE = _alt_pattern(_PROFESSIONAL_ID_CTX)
 
 
 def is_valid_ipv4(text: str) -> bool:
@@ -1640,6 +1667,30 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             ctx = folded[max(0, m.start() - 25): m.end() + 25]
             if _PASSPORT_CTX_RE.search(ctx):
                 add("PASSPORT", m, 0.85, group=1)
+
+    # --- 证件号族补全（J-0205/J-0192，均需证件语境词守卫防流水号误报）
+    # 上下文窗口取 ±25 字，与护照同口径；各类型默认关（OPTIONAL_ENTITIES），
+    # 不影响默认产物字节（e2e digest 零变化）。
+    if has_digit and "DRIVER_LICENSE" in enabled:
+        for m in RE_DRIVER_LICENSE.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _DRIVER_LICENSE_CTX_RE.search(ctx):
+                add("DRIVER_LICENSE", m, 0.82, group=1)
+    if has_alnum and "TAX_ID" in enabled:
+        for m in RE_TAX_ID.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _TAX_ID_CTX_RE.search(ctx):
+                add("TAX_ID", m, 0.80, group=1)
+    if has_digit and "MEDICAL_ID" in enabled:
+        for m in RE_MEDICAL_ID.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _MEDICAL_ID_CTX_RE.search(ctx):
+                add("MEDICAL_ID", m, 0.78, group=1)
+    if has_alnum and "PROFESSIONAL_ID" in enabled:
+        for m in RE_PROFESSIONAL_ID.finditer(folded):
+            ctx = folded[max(0, m.start() - 25): m.end() + 25]
+            if _PROFESSIONAL_ID_CTX_RE.search(ctx):
+                add("PROFESSIONAL_ID", m, 0.80)
 
     # --- 车牌（第二字必字母，has_alnum 门控）
     if has_alnum and "PLATE" in enabled:

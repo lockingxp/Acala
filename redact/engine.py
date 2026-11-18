@@ -393,6 +393,10 @@ class PseudonymGenerator:
             return self._case_no(plain, seq)
         if entity_type == "SOCIAL":
             return self._social(plain, seq)
+        # J-0205/J-0192：证件号族复用「同形态等长」生成（字母位→字母、数字位→数字、
+        # 结构字符保留），保持与 SOCIAL 一致的可读形态，不残留原文。
+        if entity_type in ("DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID"):
+            return self._social(plain, seq)
         if entity_type == "PLATE":
             return self._plate(plain, seq)
         if entity_type == "COORD":
