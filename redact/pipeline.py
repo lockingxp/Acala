@@ -979,9 +979,12 @@ class _ThreadSafeEngine:
         self._lock = threading.Lock()
         # 提交闸门：_owner 为当前持有提交权（已 claim）的文件下标；
         # _next 为下一个允许 claim 的文件下标（从 0 起，与规范排序一致）。
+        # r359：_finished 记录「提前完成但尚未轮到」的文件下标——乱序完成
+        # （如跳过文件瞬间结束）时不再抛异常卡死 _next，而是等轮到时跳过。
         self._gate = threading.Condition()
         self._owner = None
         self._next = 0
+        self._finished = set()
 
     def find(self, folded, mapping):
         idx = _COMMIT_INDEX.get(None)
@@ -991,8 +994,17 @@ class _ThreadSafeEngine:
                 return self._engine.find(folded, mapping)
         # 闸门模式：等待轮到本文件下标，claim 后释放闸门（不长期持锁），
         # 真正的引擎 find 在 _lock 下执行（OCR 已在 handler 锁外完成）。
+        # 同一文件多次 find 时 _owner==idx，直接放行（保持该文件内提交连续）。
         with self._gate:
-            while self._next != idx:
+            # 等待轮到本文件下标。等待中若发现 _next 落在「已提前完成」的
+            # 下标上，主动推进跳过它——避免"提前完成的下标不是当前 _next"
+            # 时没有任何 release 来触发 _advance，导致后续永久 wait。
+            while self._next != idx and self._owner != idx:
+                if self._next in self._finished:
+                    self._finished.discard(self._next)
+                    self._next += 1
+                    self._gate.notify_all()
+                    continue
                 self._gate.wait()
             if self._owner is None:
                 self._owner = idx
@@ -1003,20 +1015,32 @@ class _ThreadSafeEngine:
         """文件处理完毕（无论是否真正调用过 find）释放其提交权，放行下一文件。
 
         必须放在 _process_one 的 finally 中调用，避免任一文件异常导致闸门死锁。
-        从未 claim（如被跳过 / 不支持类型）的文件：仅推进 _next。
+        r359：允许乱序完成——跳过/异常文件可能比前面的文件先结束。提前完成的
+        下标记入 _finished，等 _next 推进到它时自动跳过；若在该文件尚未 claim
+        时收到 release，则直接推进 _next。彻底消除「乱序 release 抛异常 → _next
+        卡死 → 后续文件永久 wait」的死锁（test_r119 C 组实测捕获）。
         """
         with self._gate:
+            # 推进 _next：跨过所有「已完成且未 claim」的下标。
+            def _advance(cur: int) -> int:
+                nxt = cur
+                while nxt in self._finished:
+                    self._finished.discard(nxt)
+                    nxt += 1
+                return nxt
+
             if self._owner == idx:
                 self._owner = None
-                self._next = idx + 1
+                self._next = _advance(idx + 1)
             elif self._next == idx:
                 # 该文件全程未进入 find（跳过 / 无实体），直接放行。
-                self._next = idx + 1
+                self._next = _advance(idx + 1)
+            elif idx < self._next:
+                # 已推进过（重复 release）：幂等忽略。
+                pass
             else:
-                # 不应发生：顺序错位。显式报错而非静默，便于定位并发缺陷。
-                raise RuntimeError(
-                    f"release_file 顺序错位：期望 _next={self._next} "
-                    f"但收到 {idx}（owner={self._owner}）")
+                # 乱序完成：记录，轮到它时由 _advance 跳过。
+                self._finished.add(idx)
             self._gate.notify_all()
 
     # 报告阶段只读访问底层引擎的累计状态（find 已串行化，故无竞争）

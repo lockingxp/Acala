@@ -148,9 +148,10 @@ class AuditReport:
         if self.leaks:
             lines.append("--- ⚠ 真泄漏（须修复） ---")
             for h in self.leaks[:50]:
+                # r359：h.context 已在括号内给出，此前下一行再原样输出一次
+                # （同一段上下文连续重复两遍），删掉重复行。
                 lines.append(f"  [真泄漏] 『{h.needle}』 在 {os.path.basename(h.file)}"
                              f"（{h.context}）")
-                lines.append(f"    上下文：{h.context}")
             lines.append("")
         if self.re_scan_hits:
             lines.append(f"--- ⚠ 引擎重扫描：发现 {self.re_scan_hits} 处未脱敏实体 ---")
@@ -280,8 +281,18 @@ def extract_text(path: str) -> str:
     return ""
 
 
-def _context_of(path: str, needle: str, span: int = _CONTEXT_SPAN) -> str:
-    """取 needle 在脱敏输出中的上下文片段（用于白名单判定与人工复核）。"""
+def _context_of(path: str, needle: str, span: int = _CONTEXT_SPAN,
+                *, include_needle: bool = True) -> str:
+    """取 needle 在脱敏输出中的上下文片段（用于白名单判定与人工复核）。
+
+    Args:
+        path: 文件路径。
+        needle: 命中原文。
+        span: 左右各取多少字。
+        include_needle: True=窗口含 needle 全文（白名单判定需要——
+            「人民法院」等白名单词可能正是 needle 的组成部分，去掉就误判）；
+            False=只返回 needle 之外的左右两段，供展示，避免与「原文」列重复。
+    """
     raw = extract_text(path)
     flat = _norm(raw)
     needle_n = _norm(needle)
@@ -290,12 +301,19 @@ def _context_of(path: str, needle: str, span: int = _CONTEXT_SPAN) -> str:
         return ""
     s = max(0, i - span)
     e = min(len(flat), i + len(needle_n) + span)
-    return flat[s:e]
+    if include_needle:
+        return flat[s:e]
+    # r359：展示口径——排除 needle 本身，左右两段用省略号连接。
+    left = flat[s:i].strip()
+    right = flat[i + len(needle_n):e].strip()
+    if left and right:
+        return left + " …… " + right
+    return left or right
 
 
 def context_of(path: str, needle: str, span: int = _CONTEXT_SPAN) -> str:
-    """公开包装：取 needle 在 path 文本中的上下文窗口（供复核台「上下文预览」复用）。"""
-    return _context_of(path, needle, span)
+    """公开包装：取 needle 的展示用上下文（不含 needle 本身，避免重复显示）。"""
+    return _context_of(path, needle, span, include_needle=False)
 
 
 def norm_text(s: str) -> str:

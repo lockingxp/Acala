@@ -832,6 +832,10 @@ class MainWindow(QMainWindow):
         self.page_progress.setTextVisible(True)
         self.page_progress.setFormat("PDF 逐页进度（空闲）")
         self.page_progress.setValue(0)
+        # r359：隐藏时保留占位高度，避免队列增删 PDF 切换显隐时窗口上下跳。
+        _pp_policy = self.page_progress.sizePolicy()
+        _pp_policy.setRetainSizeWhenHidden(True)
+        self.page_progress.setSizePolicy(_pp_policy)
         self.page_progress.setVisible(False)
         root.addWidget(self.page_progress)
 
@@ -2305,6 +2309,8 @@ class MainWindow(QMainWindow):
     def _remove_selected(self) -> None:
         for item in self.list_widget.selectedItems():
             self.list_widget.takeItem(self.list_widget.row(item))
+        # r359：移除最后一个 PDF 后立即同步进度条显隐，避免滞后跳变。
+        self._sync_page_progress_visible()
 
     def _pick_restore(self) -> None:
         p = QFileDialog.getExistingDirectory(self, "选择待还原的文件夹")
@@ -2941,6 +2947,8 @@ class MainWindow(QMainWindow):
             if ret != QMessageBox.Yes:
                 return
         self.list_widget.clear()
+        # r359：清空后进度条应回到隐藏态（运行中由 btn_run 禁用保持可见）。
+        self._sync_page_progress_visible()
 
     def _on_progress(self, done: int, total: int, name: str) -> None:
         if total > 0:
@@ -2974,6 +2982,8 @@ class MainWindow(QMainWindow):
         finally:
             # r358：btn_run 在弹窗关闭后才恢复，模态期间保持禁用防重入。
             self.btn_run.setEnabled(True)
+            # r359：运行结束后按队列当前内容同步进度条显隐。
+            self._sync_page_progress_visible()
 
     def _summary_text(self, report) -> str:
         """构建完成弹窗的统计文本（原 _show_summary，r354 改为弹窗内容）。"""
