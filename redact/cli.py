@@ -305,6 +305,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="马赛克效应再识别风险告知：按材料集合评估准标识符组合（J-0176，只读）")
     mr.add_argument("files", nargs="*", help="脱敏产物文本文件（可多个）")
 
+    ic = sub.add_parser("identifiability-check",
+                        help="可识别性自检：准标识符组合唯一性 k=1 检测（J-0033，只读）")
+    ic.add_argument("files", nargs="*", help="脱敏产物文本文件（可多个）")
+
     sub.add_parser("presets",
                    help="r164：列出场景化隐名预设（案卷流转 / 上网文书公开）及口径")
 
@@ -458,6 +462,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .mosaic_risk import main as _mr_main
 
         return _mr_main(argv[1:])
+
+    if args.cmd == "identifiability-check":
+        # J-0033：只读可识别性自检，不进主脱敏链路。
+        from .identifiability import main as _ic_main
+
+        return _ic_main(argv[1:])
 
     if args.cmd == "integrity":
         # r151：独立工具，与 audit 同构——把子命令之后的参数整体转发。

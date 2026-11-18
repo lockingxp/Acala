@@ -13370,6 +13370,39 @@ def test_j0008_ofd_signature_warning() -> None:
     check("J-0008 告警中文含重新签章", "验签失效" in msg and "重新签章" in msg)
 
 
+def test_j0033_identifiability() -> None:
+    """J-0033 P1：可识别性自检（准标识符组合 k=1 唯一性，只读）。
+
+    验证：①唯一组合被检出；②重复组合不算可挑出；③单类准标识符不构成
+    组合；④风险分级；⑤中文输出。
+    """
+    print("\n=== J-0033. 可识别性自检 ===")
+    from redact.identifiability import assess_texts
+
+    rep = assess_texts([
+        ("甲.txt", "1985年3月12日，住北京市朝阳区，男。"),
+        ("乙.txt", "1990年7月8日，住上海市浦东新区，女。"),
+    ])
+    check("J-0033 唯一组合被检出", len(rep.unique_combos) > 0
+          and rep.risk == "高", f"uniq={len(rep.unique_combos)} risk={rep.risk}")
+    check("J-0033 记录数组合计数 > 0", rep.records > 0, str(rep.records))
+
+    # 同一组合在两份材料重复 → 不可单独挑出
+    same = assess_texts([
+        ("丙.txt", "1985年3月12日，北京市朝阳区，男。"),
+        ("丁.txt", "1985年3月12日，北京市朝阳区，男。"),
+    ])
+    check("J-0033 重复组合不算唯一", len(same.unique_combos) == 0,
+          str(same.unique_combos))
+
+    # 只有日期一类 → 不构成组合
+    one = assess_texts([("戊.txt", "1985年3月12日，本案事实清楚。")])
+    check("J-0033 单类准标识符不误报", one.records == 0 and one.risk == "低")
+
+    check("J-0033 中文输出", "可识别性风险" in rep.render()
+          and "k=1" in rep.render())
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13520,6 +13553,7 @@ def main() -> int:
     test_j0004_pdf_signature_warning()
     test_j0043_xlsx_pivot_cache()
     test_j0008_ofd_signature_warning()
+    test_j0033_identifiability()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
