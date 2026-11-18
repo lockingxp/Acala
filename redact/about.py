@@ -82,6 +82,7 @@ dist\不动脱敏\
 | 跨文件一致性 | 同批次内完全一致；批次间默认随机（可关） |
 | 可逆还原 | 假名模式凭加密映射表还原；遮罩 / 光栅不可逆 |
 | 脱敏后审计 | `audit` 命令 / GUI 审计页：原文残留扫描 + 引擎重扫描 |
+| 假名复原自检 | `pseudonym-check` 命令：验证假名派生含随机盐、不可从替换值反推（只读） |
 | 人工复核 | 低置信度命中单独列出；复核台可逐项裁决、采纳 AI 建议 |
 | 大批量 | 文件数或体积超阈值自动分片为短生命周期子进程 |
 | 依赖 | 核心功能零外部办公软件；AI 组件缺失自动降级词典层 |
@@ -225,7 +226,7 @@ GUI 与 CLI 均内置**自动分片**：文件数或总体积超阈值即拆为�
 
 `--json-report <路径>` 额外写出 JSON 报告（默认关），只含计数、状态、固定标识与文件哈希，**零原文口径**：不写实体原文、假名、映射表或低置信明细。
 
-CLI 子命令：`gui` `web` `redact` `restore` `audit` `integrity` `eval` `types` `materials` `presets` `stats` 等，完整参数见 `--help`。**退出码**：`0` = 至少一份成功或输入为空；`1` = 存在失败 / 参数错误 / 报告写出失败。编排请按退出码判定，不要解析中文控制台输出（Windows 控制台为 GBK）。
+CLI 子命令：`gui` `web` `redact` `restore` `audit` `pseudonym-check` `integrity` `eval` `types` `materials` `presets` `stats` 等，完整参数见 `--help`。**退出码**：`0` = 至少一份成功或输入为空；`1` = 存在失败 / 参数错误 / 报告写出失败。编排请按退出码判定，不要解析中文控制台输出（Windows 控制台为 GBK）。
 
 网页端本地 HTTP 路由：`/api/redact`、`/api/restore`、`/api/path`、`/api/integrity`、`/api/clipboard`、`/api/ai-restore`、`/api/review_map`、`/api/review_export`、`/api/review_progress_save`、`/api/review_progress_restore`、`/api/download`。全部仅本机可达、零遥测。
 
@@ -263,6 +264,10 @@ WHATSNEW_DOC = r"""
 > 压测、搜索调研）与纯清理 / 纯测试内容不记。背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
+
+## v1.0.168-20261118（r369 · 2026-11-18 18:50:00）
+
+- 新增假名复原规则性自检命令，验证假名派生含随机盐且不可从替换值反推，只读不改产物。
 
 ## v1.0.167-20261118（r368 · 2026-11-18 17:30:00）
 

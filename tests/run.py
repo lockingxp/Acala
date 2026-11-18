@@ -13140,6 +13140,45 @@ def test_r365_todo_input_handwritten_zone() -> None:
     check("r365 已归并状态单调（合并不回退）", parts[4] == "True", r)
 
 
+def test_j0177_pseudonym_irreversibility() -> None:
+    """J-0177 P0：假名复原不可规则性自检（日本假名加工信息指南 2-1-1）。
+
+    验证：①128-bit 随机 salt 通过全项；②短盐/空盐被拦截；③映射表盐不
+    一致被拦截；④假名串不含 salt 片段；⑤无 salt 无法复现派生；⑥输出中文。
+    """
+    print("\n=== J-0177. 假名复原规则性自检 ===")
+    from redact.pseudonym_guard import check_irreversibility
+    from redact.mapping import MappingStore, _stable_seq
+
+    salt = "a" * 32
+    m = MappingStore("", session_salt=salt)
+    m.entries[("PERSON", "张伟")] = "李某"
+    rep = check_irreversibility(salt, m)
+    check("J-0177 真 salt 自检通过", rep.passed and rep.salt_bits == 128,
+          str([(c.name, c.passed) for c in rep.checks]))
+    check("J-0177 抽样数为 1", rep.samples == 1, str(rep.samples))
+
+    bad = check_irreversibility("short", m)
+    check("J-0177 短 salt 被拦截", not bad.passed
+          and any(not c.passed for c in bad.checks))
+    empty = check_irreversibility("", m)
+    check("J-0177 空 salt 被拦截", not empty.passed)
+
+    # 映射表盐与任务盐不一致须拦截
+    mism = check_irreversibility("b" * 32, m)
+    check("J-0177 换表 salt 不一致被拦截",
+          not mism.passed and any("映射表盐" in c.name and not c.passed
+                                  for c in mism.checks))
+
+    # salt 确实参与派生：同原文有无 salt 所得 seq 不同
+    check("J-0177 salt 参与 seq 派生",
+          _stable_seq("PERSON", "张伟", salt) != _stable_seq("PERSON", "张伟", ""))
+
+    # 用户可见输出全中文（无英文提示行）
+    text = rep.render()
+    check("J-0177 自检输出含中文结论", "结论：" in text and "通过" in text, text[:80])
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13284,6 +13323,7 @@ def main() -> int:
     test_r362_noise_fixes_and_controls()
     test_r364_dual_machine_owner()
     test_r365_todo_input_handwritten_zone()
+    test_j0177_pseudonym_irreversibility()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

@@ -291,6 +291,11 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--candidate-review", action="store_true",
                    help="r188 交互式批量裁决（原文仅 stdout 内存态，决策零明文）")
 
+    pc = sub.add_parser("pseudonym-check",
+                        help="假名复原规则性自检：验证假名不可从替换值反推（J-0177，只读）")
+    pc.add_argument("--salt", default="", help="任务随机盐（十六进制）；不传则读映射表")
+    pc.add_argument("--mapping", default="", help="映射表文件路径（可选，校验盐一致性）")
+
     sub.add_parser("presets",
                    help="r164：列出场景化隐名预设（案卷流转 / 上网文书公开）及口径")
 
@@ -426,6 +431,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .audit import main as _audit_main
 
         return _audit_main(argv[1:])
+
+    if args.cmd == "pseudonym-check":
+        # J-0177：只读自检，不进主脱敏链路（零产物字节影响）。
+        from .pseudonym_guard import main as _pg_main
+
+        return _pg_main(argv[1:])
 
     if args.cmd == "integrity":
         # r151：独立工具，与 audit 同构——把子命令之后的参数整体转发。
