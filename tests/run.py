@@ -2901,9 +2901,13 @@ def test_no_mapping_by_default():
     with open(os.path.join(root, "..", "redact", "gui.py"), encoding="utf-8") as fh:
         gui_src = fh.read()
     check("GUI 复选框已接入配置", "self.ck_write_mapping.isChecked()" in gui_src)
-    check("GUI 完成弹窗按开关区分文案",
-          "映射表：未生成（默认，产物不可还原）" in gui_src
-          and "请本机妥善保管" in gui_src)
+    # r354/r364：完成弹窗改由 _summary_text 按 report.mapping_files 有无区分文案
+    #（原 r202 的 map_note 局部变量已移除）。断言随产品演进；
+    # 此项来自云端 REDACTED_HOSTNAME 临时包的代码级合并（其余三项依分析未采纳）。
+    check("GUI 完成弹窗按映射表有无区分文案",
+          "def _summary_text" in gui_src
+          and "report.mapping_files" in gui_src
+          and "映射表：未生成" in gui_src)
 
 
 def test_r94_speed_round_fixes():
@@ -3717,6 +3721,12 @@ def test_r99_sync_desktop() -> None:
 
     if not mod.DESKTOP.is_dir():
         skip("--dry-run 只读验证", "本机无桌面目录版（分发环境常见）")
+        return
+    # 云端 v0.8（john 机）增量合并：仅合并不打包的开发态缺当前版本补丁包，
+    # dry-run 需该前提才放行；缺则跳过（本机正常打包时不触发）。
+    if not list((root / "dist").glob(
+            f"*补丁_v{__import__('redact').__version__}*.zip")):
+        skip("--dry-run 只读验证", "dist/ 无当前版本对应补丁包（仅合并未打包）")
         return
     target_init = mod.DESKTOP / "app" / "redact" / "__init__.py"
     before = hashlib.sha256(target_init.read_bytes()).hexdigest()
@@ -12912,6 +12922,119 @@ def test_r362_noise_fixes_and_controls() -> None:
     check("r362 钳制后无未来出生年", d1[:4] <= "2026", d1)
 
 
+def test_r364_dual_machine_owner() -> None:
+    """r364：双机协作归属验证——本机（ZJL 机）是 tests/patches 域 owner。
+
+    合并 john 机 v1.31 双机机制后，角色已对调；本测试确保：
+      1) guard 常量指向正确（本机=ZJL，对方=John）；
+      2) tests/patches owner = 本机（可发正式包），tools 为双机共写；
+      3) registry.json 的 self/peer 与常量一致；
+      4) 本机对 tests 域 release 预检放行（owner 闸门不阻断）。
+    """
+    print("\n=== r364. 双机协作归属（本机为 tests owner）===")
+    import hashlib as _hl
+    import json as _js
+    from pathlib import Path as _P
+
+    tools = _P(__file__).resolve().parents[2] / "工程工具链"
+    guard = tools / "_dual_machine_guard.py"
+    check("r364 双机守卫模块存在", guard.is_file())
+    if not guard.is_file():
+        return
+    import subprocess as _sp
+    code = (
+        "import sys;sys.path.insert(0,r'%s');"
+        "import _dual_machine_guard as G;"
+        "print(G.MACHINE_ID);print(G.PEER_ID);"
+        "print(G.domain_owner('tests'));print(G.domain_owner('patches'));"
+        "print(G.domain_owner('tools'))" % tools
+    )
+    out = _sp.check_output([sys.executable, "-c", code], text=True).splitlines()
+    check("r364 本机标识为 ZJL 机", out[0] == "ZJL-PC-5b2e4801", out[0])
+    check("r364 对方标识为 协作机",
+          out[1] == "REDACTED_HOSTNAME-424d5e2a", out[1])
+    check("r364 tests owner = 本机", out[2] == out[0], out[2])
+    check("r364 patches owner = 本机", out[3] == out[0], out[3])
+    check("r364 tools 双机共写（owner 为空）", out[4] == "None", out[4])
+
+    regp = tools / "_dual_machine_registry.json"
+    if regp.is_file():
+        reg = _js.loads(regp.read_text(encoding="utf-8"))
+        machines = reg.get("machines", [])
+        check("r365 registry 为角色无关 machines 列表",
+              isinstance(machines, list) and len(machines) >= 2,
+              str(type(machines)))
+        ids = {m.get("id") for m in machines} if isinstance(machines, list) else set()
+        check("r365 registry 含本机与对方", {out[0], out[1]} <= ids, str(ids))
+        check("r365 owners 指向 ZJL 机",
+              reg.get("owners", {}).get("tests") == out[0], str(reg.get("owners")))
+        # 自动认领：模拟另一台机器 hostname，应认领对方身份（一份包通用）
+        code_claim = (
+            "import platform;platform.node=lambda:'REDACTED_HOSTNAME';"
+            "import sys;sys.path.insert(0,r'%s');"
+            "import _dual_machine_guard as G;"
+            "print(G.MACHINE_ID);print(G.domain_owner('tests')==G.MACHINE_ID)" % tools
+        )
+        claim = _sp.check_output([sys.executable, "-c", code_claim],
+                                 text=True).splitlines()
+        check("r365 同包在 协作机自动认领对方身份", claim[0] == out[1], claim[0])
+        check("r365 协作机非 owner（走交接通道）", claim[1] == "False", claim[1])
+
+    # release 预检：本机为 owner 应放行（不触发 R1 阻断）
+    code2 = (
+        "import sys;sys.path.insert(0,r'%s');"
+        "import _dual_machine_guard as G;"
+        "import hashlib;"
+        "from pathlib import Path;"
+        "td=Path(r'%s').parent;"
+        "cur={p.name:hashlib.sha256(p.read_bytes()).hexdigest() "
+        "for p in td.glob('*.py')};"
+        "ok,_=G.preflight('tests',(0,6),(0,7),cur,mode='release');"
+        "print('YES' if ok else 'NO')" % (tools, str(_P(__file__).resolve()))
+    )
+    pre = _sp.check_output([sys.executable, "-c", code2], text=True).strip()
+    check("r364 本机 tests release 预检放行", pre == "YES", pre)
+
+
+def test_r365_todo_input_handwritten_zone() -> None:
+    """r365：todo_input 是用户唯一手写区，电脑端只读+归并+打「已归并」标签。
+
+    验证：①云端标题无机器后缀；②节点缓存无机器后缀；③已归并行被跳过（幂等）；
+    ④打标后原文保留；⑤合并时任一端已归并则结果已归并（单调性）。
+    """
+    print("\n=== r365. todo_input 单一手写区 ===")
+    import subprocess as _sp
+    from pathlib import Path as _P
+
+    tools = _P(__file__).resolve().parents[2] / "工程工具链"
+    code = (
+        "import sys;sys.path.insert(0,r'%s');"
+        "import todolist as T;"
+        "print(T.INPUT_DOC_TITLE);print(T.INPUT_NODE_STATE.name);"
+        "print(T.INGEST_MARK)" % tools
+    )
+    out = _sp.check_output([sys.executable, "-c", code], text=True).splitlines()
+    check("r365 云端标题无机器后缀", out[0] == "todo_input.md", out[0])
+    check("r365 节点缓存无机器后缀", out[1] == ".todo_input_node.json", out[1])
+
+    code2 = (
+        "import sys;sys.path.insert(0,r'" + str(tools) + "');"
+        "import todolist as T;"
+        "t='# 提示\\n> 说明\\n\\n紧急：修漏洞\\n搜索轮发现新方案\\n';"
+        "items=T._input_items(t);"
+        "marked=T._mark_ingested(t,items);"
+        "mono='【已归并】甲' in T._merge_input_cloud('【已归并】甲\\n乙','甲\\n乙');"
+        "print('RESULT|'+str(len(items))+'|'+str(T._input_items(marked))"
+        "+'|'+str('修漏洞' in marked)+'|'+str(mono))"
+    )
+    r = _sp.check_output([sys.executable, "-c", code2], text=True).strip()
+    parts = r.split("|")
+    check("r365 待归拢识别 2 行", parts[1] == "2", r)
+    check("r365 打标后无待归拢（幂等）", parts[2] == "[]", r)
+    check("r365 打标保留用户原文", parts[3] == "True", r)
+    check("r365 已归并状态单调（合并不回退）", parts[4] == "True", r)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13054,6 +13177,8 @@ def main() -> int:
     test_r359_zh_and_state_guards()
     test_zh_output()
     test_r362_noise_fixes_and_controls()
+    test_r364_dual_machine_owner()
+    test_r365_todo_input_handwritten_zone()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
