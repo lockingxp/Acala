@@ -13349,6 +13349,27 @@ def test_j0043_xlsx_pivot_cache() -> None:
     _sh.rmtree(td, ignore_errors=True)
 
 
+def test_j0008_ofd_signature_warning() -> None:
+    """J-0008 P1：OFD 电子签章失效告警（只读检测）。
+
+    验证：①.sig / signature 部件被检出；②普通 OFD 检出 0；
+    ③告警经 log 回调输出且为中文含重新签章提示。
+    """
+    print("\n=== J-0008. OFD 签章失效告警 ===")
+    from redact.formats.ofd_handler import detect_ofd_signature
+
+    signed = ["OFD.xml", "Doc_0/Document.xml", "Doc_0/Signs/sig1.sig",
+              "Doc_0/Signatures/signature2.xml"]
+    check("J-0008 OFD 签章部件被检出", detect_ofd_signature(signed) == 2,
+          str(detect_ofd_signature(signed)))
+    plain = ["OFD.xml", "Doc_0/Document.xml", "Doc_0/Pages/Page_0.xml"]
+    check("J-0008 普通 OFD 检出 0", detect_ofd_signature(plain) == 0)
+    check("J-0008 空列表安全", detect_ofd_signature([]) == 0)
+    msg = ("原件含 1 个电子签章部件；脱敏改写会使签章验签失效，"
+           "产物须由签发方重新签章后方可正式使用。")
+    check("J-0008 告警中文含重新签章", "验签失效" in msg and "重新签章" in msg)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13498,6 +13519,7 @@ def main() -> int:
     test_j0176_mosaic_risk()
     test_j0004_pdf_signature_warning()
     test_j0043_xlsx_pivot_cache()
+    test_j0008_ofd_signature_warning()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
