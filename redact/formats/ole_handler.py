@@ -51,6 +51,66 @@ def is_ole(path: str) -> bool:
         return False
 
 
+class OleLeakError(RuntimeError):
+    """r392（P0）：二进制 .doc 产物仍含可识别敏感信息，拒绝写盘。
+
+    等长替换路径下，文本区段识别遗漏、对齐失败、快速保存打散的旧流都
+    可能让产物残留明文。旧实现「原样复制 + 请人工确认」等于把含明文的
+    文件交给用户当脱敏稿用（实测定性为二次泄露）。现改为 fail-closed：
+    产物文本层扫描命中任一启用实体即抛本异常，pipeline 记失败、不产出。
+    """
+
+
+def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
+                limit: int = 3) -> list:
+    """扫描二进制串的可读文本层，返回仍命中的**明文**敏感信息样例（至多 limit 条）。
+
+    只读：用 ``engine.candidates``（带 LRU 缓存的纯识别），不改映射表。
+    两种字节对齐各扫一遍，与替换阶段同一套区段枚举，覆盖一致。
+
+    已替换的假值（映射表里的 pseudonym）不算泄露——等长假名必然仍匹配
+    证件号正则，必须按映射簿白名单过滤，否则正常产物也会误判。
+    """
+    fakes = set()
+    if mapping is not None:
+        try:
+            fakes = {mapping.entries[k] for k in mapping.order}
+        except Exception:
+            fakes = set()
+    leaks: list = []
+    seen = set()
+    padded = data if len(data) % 2 == 0 else data + b"\x00"
+    for offset in (0, 1):
+        body = padded[offset:]
+        if not body:
+            continue
+        try:
+            text = body.decode("utf-16-le", errors="surrogatepass")
+        except Exception:
+            continue
+        for m in _RUN_RE.finditer(text):
+            run = m.group(0)
+            has_cjk = any("一" <= ch <= "龥" for ch in run)
+            if not has_cjk and len(run) < 8:
+                continue
+            if _texty_ratio(run, 0, len(run)) < 0.50:
+                continue
+            folded = FoldedText(run)
+            for cand in engine.candidates(folded, cfg):
+                # 与 find 同口径：疑似证件号（ID_CARD_SUSPECT）只报疑似不
+                # 替换，不属泄露；白名单已在 candidates 层剔除。
+                if cand.type == "ID_CARD_SUSPECT":
+                    continue
+                snippet = folded.folded[cand.start:cand.end]
+                if snippet in fakes or snippet in seen:
+                    continue
+                seen.add(snippet)
+                leaks.append("%s「%s」" % (cand.type, snippet[:24]))
+                if len(leaks) >= limit:
+                    return leaks
+    return leaks
+
+
 def _texty_ratio(text: str, pos: int, end: int, window: int = 24) -> float:
     """命中位置前后的「文本度」，用于排除二进制噪声误命中。"""
     s = max(0, pos - window)
@@ -154,8 +214,15 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         break
 
     if result is None:
+        # r392（P0）：原样复制前先扫文本层——含明文就不再「复制+请人工确认」，
+        # 直接判失败；无命中才放行（此时确实没有可识别信息）。
+        leaks = _scan_leaks(raw, engine, cfg, mapping)
+        if leaks:
+            raise OleLeakError(
+                "二进制 .doc 文本层仍含可识别敏感信息（%s），已拒绝产出。"
+                "请改用 --use-com（本机 WPS/Word 转换）路径重跑" % "、".join(leaks))
         shutil.copyfile(src, dst)
-        notes.append("未在二进制流中定位到可替换的敏感信息，已原样复制，需人工确认")
+        notes.append("未在二进制流中定位到可替换的敏感信息，且文本层扫描无命中，已原样复制")
         if _img_hits and not cfg.use_com:
             notes.append(
                 f"含 {_img_hits} 处疑似内嵌图片（照片/扫描图）：.doc 二进制图片无法在等长"
@@ -163,6 +230,13 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         return 0, notes
 
     new_raw, count = result
+    # r392（P0）：写盘前硬校验产物文本层——等长替换可能漏（识别遗漏、
+    # 跨区段实体、快速保存旧流），残留明文即拒绝产出，杜绝二次泄露。
+    leaks = _scan_leaks(new_raw, engine, cfg, mapping)
+    if leaks:
+        raise OleLeakError(
+            "替换后产物文本层仍含可识别敏感信息（%s），已拒绝产出。"
+            "请改用 --use-com（本机 WPS/Word 转换）路径重跑" % "、".join(leaks))
     with open(dst, "wb") as fh:
         fh.write(new_raw)
 

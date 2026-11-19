@@ -203,7 +203,8 @@ _PSEUDO_CITIES: Dict[int, Tuple[str, ...]] = {
 _CASE_DIGIT_CHARS = frozenset("一二三四五六七八九十百零壹贰叁肆伍陆柒捌玖拾")
 
 
-def _geo_alias(content: str, table: Dict[int, Tuple[str, ...]]) -> str:
+def _geo_alias(content: str, table: Dict[int, Tuple[str, ...]],
+               variant: int = 0) -> str:
     """按字数从假地名库取等长虚构地名，长度无匹配则「某」补位。
 
     用 ``zlib.crc32`` 做确定性选择（非内置 ``hash``——后者每进程随机种子，
@@ -213,7 +214,7 @@ def _geo_alias(content: str, table: Dict[int, Tuple[str, ...]]) -> str:
     pool = table.get(len(content))
     if not pool:
         return "某" * len(content)
-    return pool[zlib.crc32(content.encode("utf-8")) % len(pool)]
+    return pool[(zlib.crc32(content.encode("utf-8")) + variant) % len(pool)]
 
 
 # 月份天数表（非闰年；闰年在 _days_in_month 内单独判）
@@ -400,9 +401,17 @@ class PseudonymGenerator:
     # ------------------------------------------------------------ 对外
 
     def generate(self, entity_type: str, plain: str, seq: int) -> str:
-        """plain 为去空白后的原文；返回等长假名（最多重试 12 次避免撞车）。"""
+        """plain 为去空白后的原文；返回等长假名（最多重试 12 次避免撞车）。
+
+        r395：ADDRESS/ORG 的假地名池小（crc32 取模多对一），撞车时须让重试
+        真正改选假地名，否则 12 次重试产出同一值 → 兜底全掩码。故对这两类
+        把 attempt 作为改选偏移显式下传；其余实体类型签名与行为完全不变。
+        """
+        geo = entity_type in ("ADDRESS", "ORG")
         for attempt in range(12):
-            value = self._build(entity_type, plain, seq + attempt * 17)
+            value = (self._build(entity_type, plain, seq + attempt * 17,
+                                 variant=attempt) if geo
+                     else self._build(entity_type, plain, seq + attempt * 17))
             if len(value) != len(plain):
                 value = self._fit(value, len(plain))
             if value not in self._used and value != plain:
@@ -413,7 +422,8 @@ class PseudonymGenerator:
 
     # ------------------------------------------------------------ 分发
 
-    def _build(self, entity_type: str, plain: str, seq: int) -> str:
+    def _build(self, entity_type: str, plain: str, seq: int,
+               variant: int = 0) -> str:
         if entity_type in ("PERSON", "OFFICER_NAME"):
             return self._person(plain, seq)
         if entity_type == "ID_CARD":
@@ -443,9 +453,9 @@ class PseudonymGenerator:
         if entity_type == "EMAIL":
             return self._email(plain, seq)
         if entity_type == "ADDRESS":
-            return self._address(plain, seq)
+            return self._address(plain, seq, variant)
         if entity_type == "ORG":
-            return self._org(plain, seq)
+            return self._org(plain, seq, variant)
         if entity_type == "DATE":
             return self._date(plain, seq)
         if entity_type == "AMOUNT":
@@ -784,7 +794,7 @@ class PseudonymGenerator:
                 out.append(chr(ord("a") + (seq + i) % 26))
         return "".join(out)
 
-    def _address(self, plain: str, seq: int) -> str:
+    def _address(self, plain: str, seq: int, variant: int = 0) -> str:
         """地址假名（r390 可读地名版）：省/市两级用虚构地名，其后一律「某」，等长保版式。
 
         用「结构词」定义版式骨架：行政区划层级字（省/市/区/县/镇/乡/街道/村/社区/
@@ -795,9 +805,9 @@ class PseudonymGenerator:
         例：山东省烟台市蓬莱区大辛店镇 -> 汉东省江城市某某区某某某镇
             幸福花园3栋2单元101室     -> 某某某某某栋某单元某某某室（无省市）
         """
-        return _mask_structure_geo(plain)
+        return _mask_structure_geo(plain, variant)
 
-    def _org(self, plain: str, seq: int) -> str:
+    def _org(self, plain: str, seq: int, variant: int = 0) -> str:
         """机构假名（r390）：与地址同规则——省/市两级虚构地名，其余内容字「某」。
 
         例：烟台市蓬莱区市场监督管理局 -> 江城市某某区某某某某某某局
@@ -822,8 +832,12 @@ class PseudonymGenerator:
             int(m.group(1)), m.group(2), int(m.group(3)),
             m.group(4), int(m.group(5)), m.group(6),
         )
-        # 年：在 [1920, 2099] 内确定性漂移，保持 4 位
-        y2 = 1920 + (y - 1920 + seq * 37 + 5) % 180
+        # 年：在 [1920, 当前年] 内确定性漂移，保持 4 位。
+        # r392（P1，IMA 噪声）：上界原为 2099，假生日会漂出「2094 年出生」
+        # 这类未来值，笔录自述段直接不可用；截到当前年后不再产生未来日期。
+        y_hi = date.today().year
+        y_span = max(2, y_hi - 1920 + 1)
+        y2 = 1920 + (y - 1920 + seq * 37 + 5) % y_span
         # 月：1-12 内漂移，保持原位数（原 1 位则限 1-9，避免补零变长）
         mo2 = (mo - 1 + seq * 5 + 2) % min(12, 10 ** len(m.group(3)) - 1) + 1
         # 日：与年月联动取该月真实天数上限，1..maxd 内漂移；
@@ -967,7 +981,7 @@ def _mask_structure_plain(plain: str) -> str:
     return masked
 
 
-def _mask_structure_geo(plain: str) -> str:
+def _mask_structure_geo(plain: str, variant: int = 0) -> str:
     """地址/机构假名（r390 可读地名版）：保留结构词；**省、市两级**内容字
     用虚构地名等长替换（长度无匹配「某」补位），其后的内容字一律「某」，
     等长保版式。
@@ -1008,7 +1022,8 @@ def _mask_structure_geo(plain: str) -> str:
     if prov_end != -1:
         chars = [k for k in range(prov_end) if not keep[k]]
         if chars:
-            name = _geo_alias("".join(plain[k] for k in chars), _PSEUDO_PROVINCES)
+            name = _geo_alias("".join(plain[k] for k in chars),
+                              _PSEUDO_PROVINCES, variant)
             for i, k in enumerate(chars):
                 out[k] = name[i]
     # 市段内容字 → 等长假市名
@@ -1016,7 +1031,8 @@ def _mask_structure_geo(plain: str) -> str:
         strt = prov_end if prov_end != -1 else 0
         chars = [k for k in range(strt, city_end) if not keep[k]]
         if chars:
-            name = _geo_alias("".join(plain[k] for k in chars), _PSEUDO_CITIES)
+            name = _geo_alias("".join(plain[k] for k in chars),
+                              _PSEUDO_CITIES, variant)
             for i, k in enumerate(chars):
                 out[k] = name[i]
     # 省市之后一律「某」

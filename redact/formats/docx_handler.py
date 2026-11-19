@@ -92,6 +92,11 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 
                 if low.endswith(".xml") and _looks_like_wordprocessingml(data):
                     new_data, count = process_xml(data, TEXT_TAGS, BLOCK_TAGS, engine, mapping)
+                    # r392（P2，IMA 噪声）：剥离域代码指令（w:instrText）。
+                    # 域内 PII 已随 process_xml 替换，但 MERGEFIELD / 引用类
+                    # 关键字与列名本身不是实体、必然残留——它们对下游文本
+                    # 提取可见（Word 界面不显示），整段清空即彻底无残留。
+                    new_data = _strip_field_instructions(new_data, log)
                     data = new_data
                     total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
@@ -101,6 +106,35 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 
                 zout.writestr(info, data)
     return total
+
+
+def _strip_field_instructions(data: bytes, log=None) -> bytes:
+    """清空 w:instrText 的文本（域代码指令剥离）。
+
+    保留元素本身与结构（w:fldChar 配对不受影响），仅令指令文本为空；
+    Word 仍显示域的缓存结果，文本提取工具不再读到 MERGEFIELD 等指令串。
+    非 wordprocessing XML 或解析失败原样返回（尽力而为、不阻断脱敏）。
+    """
+    if b"instrText" not in data:
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+    n = 0
+    for el in root.iter(_INSTR):
+        if el.text:
+            el.text = None
+            n += 1
+    if not n:
+        return data
+    if log:
+        log(f"域代码指令剥离：清空 {n} 处 w:instrText")
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8",
+                           standalone=True)
 
 
 def _looks_like_wordprocessingml(data: bytes) -> bool:

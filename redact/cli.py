@@ -181,7 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="生成脱敏映射表，并在报告中写入「原文 -> 替换值」节选"
                         "（默认关闭：产物不可还原，也不另存一份原文清单）")
     r.add_argument("-p", "--password", default="",
-                   help="映射表加密密码，可留空（仅 --write-mapping 时有效）")
+                   help="映射表加密密码，可留空（仅 --write-mapping / "
+                        "--reuse-mapping 时有效）")
+    r.add_argument("--reuse-mapping", default="",
+                   help="沿用历史映射表（跨批次复用）：载入该表继续脱敏并写回，"
+                        "同一当事人的假值在各批之间保持一致；须与 --password "
+                        "（该表原密码）同用")
     r.add_argument("--json-report", default="",
                    help="r163：额外写出机器可读 JSON 报告到指定路径（默认关，"
                         "只含计数/状态/文件哈希，零原文零假名，不改动默认产物）")
@@ -358,18 +363,16 @@ def build_parser() -> argparse.ArgumentParser:
     lg.add_argument("--export", default="",
                    help="把台账复制为只读证据副本到该路径（先校验后复制）")
 
+    # r394：evidence 子命令改为 REMAINDER 透传，消除与 evidence.build_parser()
+    # 的重复定义。r393 曾在此硬编码 bundle 子解析器，导致 evidence.py 新增的
+    # verify 子命令在主 CLI 被 argparse 拦截（"无效取值：'verify'"），桌面 exe
+    # 的审计员无法校验证据包。透传后参数原样交 evidence.main()，单一真相源。
     ev = sub.add_parser(
         "evidence",
-        help="组装合规审计证据导出包（台账+派生记录，零原文，r226）")
-    ev_sub = ev.add_subparsers(dest="sub")
-    ev_b = ev_sub.add_parser("bundle",
-                             help="把台账 + 派生处理活动记录组装成证据包")
-    ev_b.add_argument("-m", "--ledger", required=True,
-                      help="台账文件路径（.jsonl，须先通过链式校验）")
-    ev_b.add_argument("-o", "--out-dir", required=True,
-                      help="证据包输出目录（建议放在脱敏输出树之外）")
-    ev_b.add_argument("--reports-dir", default="",
-                      help="可选：report_json 副本所在目录，一并收入证据包")
+        help="合规审计证据包：bundle 组装 / verify 校验（参数透传，零原文，默认关）")
+    ev.add_argument("rest", nargs=argparse.REMAINDER,
+                    help="透传给 evidence 子命令（bundle/verify）及其参数；"
+                         "留空显示其子命令帮助")
     return p
 
 
@@ -544,9 +547,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.cmd == "evidence":
         # r226：合规审计证据导出包，与 stats/ledger 同构（只读聚合，不进 pipeline.run）。
+        # r394：用 argparse 收集到的 rest 透传（单一真相源 = evidence.build_parser），
+        # 不再依赖 argv[1:] 的原始切片；rest 为空时 evidence.main([]) 显示其子命令帮助。
         from .evidence import main as _evidence_main
 
-        return _evidence_main(argv[1:])
+        return _evidence_main(list(args.rest))
 
     parser.print_help()
     return 1
@@ -583,7 +588,8 @@ def _run_redact(args) -> int:
             print(f"    [页 {done}/{total}] {note}", flush=True)
 
         report = pipeline.run(args.input, cfg, log=log, progress=progress,
-                              page_progress_callback=page_progress)
+                              page_progress_callback=page_progress,
+                              mapping_path=cfg.reuse_mapping or None)
         print()
         print(report.render())
         # r178：写跨进程标量汇总（零原文：只整数/路径）。父编排器据此回收
@@ -630,6 +636,7 @@ def _run_redact(args) -> int:
     cfg.detect_seals = args.detect_seals
     cfg.face_mode = args.face_mode
     cfg.write_mapping = args.write_mapping
+    cfg.reuse_mapping = getattr(args, "reuse_mapping", "") or ""
     # r362：新增开关映射
     cfg.write_report = not args.no_report
     cfg.redact_filenames = args.redact_filenames
@@ -686,19 +693,35 @@ def _run_redact(args) -> int:
         MASK_KEEP["OFFICER_ID"] = (0, min(cfg.mask_keep_tail, 0))
 
     # r335：映射表落盘必须设密码（空则拒绝）。前置拦截，避免分片子进程各自失败。
-    if cfg.write_mapping and not cfg.password:
-        print("[错误] 已指定生成映射表（--write-mapping）但未提供密码。\n"
+    # r392：--reuse-mapping 同样落盘（载入后写回），同样须密码。
+    _map_needs_pw = cfg.write_mapping or cfg.reuse_mapping
+    if _map_needs_pw and not cfg.password:
+        print("[错误] 映射表相关操作（--write-mapping / --reuse-mapping）"
+              "但未提供密码。\n"
               "       映射表含原文与假名对应关系，无密码将明文落盘。\n"
-              "       请用 --password 提供密码，或去掉 --write-mapping。", flush=True)
+              "       请用 --password 提供密码，或去掉映射表开关。", flush=True)
         return 2
     # r339：密码强度规则（≥8 位、字母+数字），前端拦截给清晰错误。
-    if cfg.write_mapping:
+    if _map_needs_pw:
         from .mapping import validate_password
         _pw_err = validate_password(cfg.password)
         if _pw_err:
             print("[错误] 映射表密码不合格：%s。\n"
                   "       规则：至少 8 位，且同时包含字母和数字（不区分大小写）。"
                   % _pw_err, flush=True)
+            return 2
+    # r392：--reuse-mapping 的目标文件必须存在且可载入，前置拦截给清楚错误。
+    if cfg.reuse_mapping:
+        if not os.path.isfile(cfg.reuse_mapping):
+            print("[错误] --reuse-mapping 指定的映射表不存在：%s"
+                  % cfg.reuse_mapping, flush=True)
+            return 2
+        try:
+            from .mapping import MappingStore
+            MappingStore.load(cfg.reuse_mapping, cfg.password)
+        except Exception as exc:
+            print("[错误] 历史映射表载入失败（密码不对或文件损坏）：%s"
+                  % str(exc)[:120], flush=True)
             return 2
     # r173/r196：大批量短生命周期子进程分片（直击 r171 根因）。
     # 小批量（<阈值）仍走下方原进程内 pipeline.run，字节级产物逐字节不变。
@@ -737,7 +760,8 @@ def _run_redact(args) -> int:
         print(f"    [页 {done}/{total}] {note}", flush=True)
 
     report = pipeline.run(args.input, cfg, log=log, progress=progress,
-                          page_progress_callback=page_progress)
+                          page_progress_callback=page_progress,
+                          mapping_path=cfg.reuse_mapping or None)
     # r164：仅 public_doc 预设附带口径说明；默认 casefile 为空串，报告不变。
     report.compliance_note = presets.compliance_note(
         getattr(args, "preset", ""))
