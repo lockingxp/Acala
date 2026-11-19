@@ -13858,6 +13858,55 @@ def test_r401_audit_ole_offset() -> None:
           "无法判定" in rep.render() and rep.unverifiable[0] in rep.unverifiable)
 
 
+def test_r404_watermark_perf_and_validation() -> None:
+    """r404：水印 extract 性能 + recipient 分隔符校验。
+
+    盲区来源：J-0017 的水印测试（变异 4 覆盖 CRC8）只测正确性与单次
+    提取，从未测大文本性能——旧实现逐字符 Python 收集 + _decode_at
+    逐位滑动，10 万字符提取需 40 秒（桌面 exe 卡死级）。另发现 embed
+    不校验 recipient 分隔符：含 | 会使解析时接收者与时间戳串位
+    （实证「律所|甲」-> ('律所', '甲|2026…')），溯源指向错误接收者。
+
+    覆盖：
+      1) 10 万字符（2 万句）extract 在合理时间内完成且结果正确；
+      2) embed 拒绝含 | 的 recipient（fail-fast）；
+      3) 既有功能不回退：多句、复制中段、混合水印投票。
+    """
+    import time as _time
+    from redact.watermark import embed, extract
+
+    print("\n=== 88. 水印提取性能与接收者校验（r404）===")
+
+    # ① 大文本性能（10 万字符正文 = 2 万句）
+    big = "正文内容。" * 20000
+    w = embed(big, "张三", at="2026-11-19T10:00:00+08:00")
+    t0 = _time.time()
+    got = extract(w)
+    dt = _time.time() - t0
+    check("r404 10万字符提取结果正确",
+          got == ("张三", "2026-11-19T10:00:00+08:00"), f"got={got}")
+    check("r404 10万字符提取 < 15 秒", dt < 15.0, f"耗时 {dt:.1f}s")
+
+    # ② recipient 含分隔符拒绝
+    try:
+        embed("x。", "律所|甲", at="t")
+        check("r404 含分隔符 recipient 被拒绝", False, "未抛 ValueError")
+    except ValueError:
+        check("r404 含分隔符 recipient 被拒绝", True)
+
+    # ③ 既有功能不回退
+    check("r404 多句提取不回退",
+          extract(embed("第一句。第二句！", "李四", at="t"))
+          == ("李四", "t"))
+    w2 = embed("甲句。乙句。丙句。", "王五", at="t")
+    mid = w2[w2.find("乙"):w2.find("丙")]
+    check("r404 复制中段提取不回退", extract(mid) == ("王五", "t"))
+    w3 = embed("甲。", "张三", at="t1") + embed("乙。", "李四", at="t2")
+    got3 = extract(w3)
+    check("r404 混合水印投票不回退", got3 in (("张三", "t1"), ("李四", "t2")),
+          f"got={got3}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -14026,6 +14075,7 @@ def main() -> int:
     test_r398_date_pseudonym_determinism()
     test_r400_ole_offset_deadcode()
     test_r401_audit_ole_offset()
+    test_r404_watermark_perf_and_validation()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

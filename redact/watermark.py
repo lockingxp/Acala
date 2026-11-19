@@ -23,6 +23,7 @@ CLI：
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from datetime import datetime
 from typing import Optional, Sequence, Tuple
@@ -71,6 +72,12 @@ def _crc8(data: str) -> int:
 # 句子边界：中文句号/叹号/问号/分号 + 英文句号问号叹号 + 换行。
 # 在每个边界后重复一份水印——即使只复制中间段落也能提取（r385 搜索轮发现）。
 _SENT_END = set("。！？；!?;\n")
+
+# r404：零宽字符段收集与同步点搜索改为预编译正则（旧实现逐字符 Python
+# 循环，10 万字符文本提取水印需 40 秒，桌面 exe 不可用）。正则下沉到
+# C 层，同样的「段」语义、同样的多数投票。
+_ZW_RUN_RE = re.compile(r"[\u200b\u200c]+")
+_SYNC_BITS = _SYNC  # 同步魔数比特串（用于段内对齐跳跃）
 
 
 def _marker(recipient: str, ts: str) -> str:
@@ -123,7 +130,16 @@ def embed(text: str, recipient: str, at: Optional[str] = None) -> str:
 
     Returns:
         每个句子边界后插一份标记的新文本；无标点时在末尾插一份。
+
+    Raises:
+        ValueError: recipient 为空或含 ``|``（r404）。payload 用 ``|`` 分隔
+            接收者与时间戳，含该字符会使解析时两者串位——溯源指向错误的
+            接收者。旧实现静默接受，extract 得到错位的
+            (recipient, ts)（实证：``律所|甲`` → ``('律所', '甲|2026…')``）。
+            embed 是溯源入口，应 fail-fast 而非产出无法正确溯源的水印。
     """
+    if not recipient or "|" in recipient:
+        raise ValueError("接收者标识不能为空、且不得包含分隔符 |")
     ts = at or datetime.now().astimezone().isoformat(timespec="seconds")
     marker = _marker(recipient, ts)
     out = []
@@ -138,38 +154,67 @@ def embed(text: str, recipient: str, at: Optional[str] = None) -> str:
     return "".join(out)
 
 
+def _try_decode_known_len(bits: str, start: int, payload_len: int) -> Optional[Tuple[Tuple[str, str], int]]:
+    """按已知 payload 字节长度直接解码（r404 性能优化，与 _decode_at 同语义）。
+
+    marker 定长（同 recipient+ts 的 marker bits 数固定）。extract 遍历的
+    数万段几乎全是同一 marker 的重复：第一次用 _decode_at 慢速扫出长度后，
+    后续段按该长度一次 CRC 校验即可命中，省去 33 步切分 × 288 次 CRC 迭代。
+    解码失败返回 None（调用方回退慢速路径，保证语义不缩小）。
+    """
+    p = start + len(_SYNC)
+    end = p + payload_len * 8
+    if end + 8 > len(bits):
+        return None
+    payload = _bits_to_str(bits[p:end])
+    if not payload.startswith("WM2:"):
+        return None
+    if int(bits[end:end + 8], 2) != _crc8(payload):
+        return None
+    got = _parse_payload(payload)
+    return (got, end + 8) if got is not None else None
+
+
 def extract(text: str) -> Optional[Tuple[str, str]]:
     """滑动窗口提取水印，多数投票决定结果；无有效水印返回 None。
 
     全文扫描零宽字符段（不限末尾），CRC 校验过滤杂散零宽字符，
     对重复标记的解做 Counter 投票——抗截断、复制中段、字符合并错位。
+
+    r404：性能修复。旧实现对全文逐字符 Python 收集零宽段、且 _decode_at
+    失败时 start+=1 逐位滑动（含整个段的全长扫描），10 万字符文本提取
+    需 40 秒（桌面_exe 不可用）。两处优化（语义不变）：
+      1) 段收集用预编译正则 finditer（C 层）；
+      2) 段内解码失败时跳到下一个同步魔数位置（marker 以 SYNC 开头，
+         逐位滑动只会重复必然失败的尝试）。
     """
-    # 把全文零宽字符段收集为 (bit串, 在原文中的位置)，逐段滑动解码
-    runs: list[tuple[int, str]] = []
-    i = 0
-    while i < len(text):
-        if text[i] in (_ZW_ONE, _ZW_ZERO):
-            j = i
-            parts = []
-            while j < len(text) and text[j] in (_ZW_ONE, _ZW_ZERO):
-                parts.append("1" if text[j] == _ZW_ONE else "0")
-                j += 1
-            runs.append((i, "".join(parts)))
-            i = j
-        else:
-            i += 1
+    runs = [(m.start(), _zw_to_bits(m.group(0)))
+            for m in _ZW_RUN_RE.finditer(text)]
 
     from collections import Counter
     votes: Counter[Tuple[str, str]] = Counter()
+    # r404：已知 payload 长度的快速路径。同一文本的水印 marker 等长，
+    # 首段慢速解出后，后续段按该长度一次命中（20000 段从 ~33 步 × 288 次
+    # CRC 降到 1 次 CRC）。长度不一致（混合水印）时回退慢速路径。
+    known_payload_len: Optional[int] = None
     for _, bits in runs:
         start = 0
         while start < len(bits):
-            got = _decode_at(bits, start)
+            got = None
+            if known_payload_len is not None:
+                got = _try_decode_known_len(bits, start, known_payload_len)
             if got is None:
-                start += 1
+                got = _decode_at(bits, start)
+            if got is None:
+                # r404：跳到下一个 SYNC 对齐点，而非 start+=1 逐位滑动
+                nxt = bits.find(_SYNC_BITS, start + 1)
+                start = nxt if nxt != -1 else len(bits)
                 continue
             payload, end = got
             votes[payload] += 1
+            if known_payload_len is None:
+                # end 含 CRC 8 位：payload_len = (end - start - sync - crc) / 8
+                known_payload_len = (end - start - len(_SYNC) - 8) // 8
             start = end  # 跳过已解码区间，避免同一标记重复计数
     if votes:
         return votes.most_common(1)[0][0]
