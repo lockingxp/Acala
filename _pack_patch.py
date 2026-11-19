@@ -404,9 +404,9 @@ def make_patch() -> None:
         for rel in sorted(set(changed) | set(added)):
             src = os.path.join(SRC_DIR, rel.replace("/", os.sep))
             z.write(src, "app/redact/" + rel)
-        # 删除的文件：写一份空标记，由说明文档告知
-        for rel in sorted(removed):
-            z.writestr("app/redact/" + rel, "")
+        # removed 文件不落 zip：空标记会被人误读为「漏文件」，且手工解压
+        # 会以 0 字节覆盖用户已有内容。删除的权威来源是 _patch_meta.json 的
+        # removed 列表（_apply_patches.py 按它 unlink），不在 zip 里留痕迹。
         # 应用脚本、说明与完整更新记录
         z.writestr("应用补丁.bat", _root_bytes("应用补丁.bat", APPLY_BAT))
         z.writestr("更新说明.txt", _root_bytes("更新说明.txt", README_TXT))

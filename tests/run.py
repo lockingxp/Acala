@@ -13667,6 +13667,60 @@ def test_r396_empty_salt_roundtrip() -> None:
           f"salt={old.session_salt!r}")
 
 
+def test_r398_date_pseudonym_determinism() -> None:
+    """r398：日期假名上界须为固定常数，不得用 date.today()（跨日漂移）。
+
+    盲区来源：r392 把 _date 的年份漂移上界从 2099 改为 date.today().year
+    防「未来假生日」。但 today() 使 y_span 随运行日期变化：同一原文同一 seq
+    在不同日期运行得到不同假年（今天 1980、明年 1951），破坏 r198/r201 确定性
+    派生与 r174「分片不改结果」（跨日子进程各拿各的 today()）。r334 的 test_79
+    ⑤ 与 r117 日期断言都只测单次合法性，未测跨日一致性。
+
+    覆盖：
+      1) 跨日一致：monkeypatch date.today 到 2030 年，同一原文同 seq 的假名不变；
+      2) 无未来日期：假年 <= 2025（杜绝「2094 年出生」类未来值，r392 目标保留）；
+      3) 真实日历合法：月日在该月真实天数内（r117 既有口径不回退）；
+      4) 等长保版式。
+    """
+    import datetime as _dt
+    import calendar as _cal
+    from redact.engine import PseudonymGenerator
+    import redact.engine as _EN
+
+    print("\n=== 85. 日期假名跨日确定性（r398）===")
+
+    def _fake_today(year: int):
+        class _FD(_dt.date):
+            @classmethod
+            def today(cls):
+                return _dt.date(year, 1, 1)
+        return _FD
+
+    src = "2020年5月12日"
+    orig_date = _EN.date
+    try:
+        p1 = PseudonymGenerator()
+        v1 = p1.generate("DATE", src, 100)
+        _EN.date = _fake_today(2030)
+        p2 = PseudonymGenerator()
+        v2 = p2.generate("DATE", src, 100)
+        _EN.date = _fake_today(1999)
+        p3 = PseudonymGenerator()
+        v3 = p3.generate("DATE", src, 100)
+    finally:
+        _EN.date = orig_date
+
+    check("r398 跨日假名一致（2030/1999 不变）",
+          v1 == v2 == v3, f"今天={v1} 2030={v2} 1999={v3}")
+    y = int(v1[:4])
+    mo = int(v1.split("年")[1].split("月")[0])
+    d = int(v1.split("月")[1].rstrip("日"))
+    check("r398 假年无未来值（<=2025）", 1920 <= y <= 2025, f"y={y}")
+    check("r398 假日期日历合法",
+          1 <= mo <= 12 and 1 <= d <= _cal.monthrange(y, mo)[1], v1)
+    check("r398 等长保版式", len(v1) == len(src), f"{v1} vs {src}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13832,6 +13886,7 @@ def main() -> int:
     test_j0393_evidence_verify()
     test_r394_cli_evidence_passthrough()
     test_r396_empty_salt_roundtrip()
+    test_r398_date_pseudonym_determinism()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
