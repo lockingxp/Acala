@@ -18,6 +18,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date
 from typing import Dict, List, Optional, Sequence, Tuple
+import zlib
 
 from .config import RedactConfig
 from .dictionary import (
@@ -178,6 +179,41 @@ def merge_same_type_intersections(cands: Sequence[Candidate],
 _CASE_FAKE_CHARS = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
 # 案号骨架虚词（号/字/第）零辨别力、决定文体可读性，保留不换。
 _CASE_KEEP = frozenset("号字第")
+
+# 假地名库（r390）：虚构行政区划，用于地址/机构假名的省、市两级与案号机关
+# 代字的**地域段**。口径——仅收录「XX 省 / XX 市」形态在现实县级以上行政区
+# 划中不存在者（县区同名无碍，因产品中始终以层级组合出现，如「汉东省江城
+# 市」）。来源：影视剧/短剧/都市小说的已成共识虚构地名 + 诗意向补位，
+# 长度覆盖 2~4 字（真实地名有 3 字市如牡丹江、4 字市如呼伦贝尔）。
+# 长度仍不匹配或更长 → 调用方按「某」补位。
+_PSEUDO_PROVINCES: Dict[int, Tuple[str, ...]] = {
+    2: ("汉东", "东川", "天南", "江南", "北源", "南岭"),
+    3: ("北疆原", "南屏岭", "东岑川"),
+}
+_PSEUDO_CITIES: Dict[int, Tuple[str, ...]] = {
+    2: ("滨海", "江州", "江城", "滨江", "海河", "江中",
+        "京州", "津港", "绿藤", "霖海", "江潭", "汉江",
+        "北江", "松江", "南州", "宁州", "榕州", "燕州",
+        "西红", "鹅城", "洋城", "海平", "青港", "星海"),
+    3: ("鹿鸣原", "听涛湾", "栖梧谷", "云岭峰", "汀兰清", "鹤鸣川"),
+    4: ("雪岭苍原", "漠北青川"),
+}
+# 案号机关段中疑似序数/层级字（一中/二审）：前 2 字规则不得吞掉，只换第 1 字。
+_CASE_DIGIT_CHARS = frozenset("一二三四五六七八九十百零壹贰叁肆伍陆柒捌玖拾")
+
+
+def _geo_alias(content: str, table: Dict[int, Tuple[str, ...]]) -> str:
+    """按字数从假地名库取等长虚构地名，长度无匹配则「某」补位。
+
+    用 ``zlib.crc32`` 做确定性选择（非内置 ``hash``——后者每进程随机种子，
+    会破坏跨进程/跨批次稳定性与映射表还原）。同一原文 → 同一假名，
+    全文一致、可逆向映射。
+    """
+    pool = table.get(len(content))
+    if not pool:
+        return "某" * len(content)
+    return pool[zlib.crc32(content.encode("utf-8")) % len(pool)]
+
 
 # 月份天数表（非闰年；闰年在 _days_in_month 内单独判）
 _MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
@@ -562,37 +598,92 @@ class PseudonymGenerator:
         return body + str(check)
 
     def _case_no(self, plain: str, seq: int) -> str:
-        """案号：保留结构（括号/〔〕/年份/号），汉字与数字位皆替换（年份 20xx 保留）。
+        """案号假名（r390 可读版）：保留案件结构，仅假名化地域与序号。
 
-        机关代字（如「烟蓬农」=烟台市蓬莱区农业农村局）是强准标识符：
-        同机关、同年、同案件类别的序号空间很小，只换序号仍可能定位到具体案件
-        （NIST SP 800-188 准标识符组合重识别）。故 CJK 字符一律替换为占位字
-        （类别词如「罚/责改」无法与机关可靠切分，且组合仍具辨别力，一并替换）。
-        天干地支作占位字：明显是假名、不与真实机关代字混淆，且逐字等长保版式。
+        规则（用户 2026-11-19 明确）：机关代字中的**地域段**是唯一准标识
+        符（如「烟蓬」=烟台市蓬莱区、「沪」=上海），用虚构地名等长替换；
+        案件类别词（农/罚告听/民终/一中）与案由（（种子））全国通用、无地
+        域定位力，保留以恢复可读性；年份 20xx 与「号/字/第」保留，序号数
+        字假名化。
+
+        切分判据：地域段 = 开头 CJK 段 + 首个年份段后的首个 CJK 段
+        （覆盖两类形态：「烟蓬农（种子）罚告听〔2026〕33号」与
+        「(2026)沪01民终123号」，后者地域在年份后）。地域段前 2 字假名化，
+        若第 2 字为序数字（一中/二审）则只换第 1 字。
+
+        例：烟蓬农（种子）罚告听〔2026〕33号 → 江城农（种子）罚告听〔2026〕41号
+            (2026)沪01民终123号            → (2026)江01民终456号
         """
-        out = []
+        # 段切分：d=数字串 br=括号对 cjk=连续汉字 o=其他字符
+        segs = []
         i = 0
+        close_of = {"（": "）", "(": ")", "[": "]", "〔": "〕", "【": "】"}
         while i < len(plain):
             ch = plain[i]
             if ch.isdigit():
                 j = i
                 while j < len(plain) and plain[j].isdigit():
                     j += 1
-                seg = plain[i:j]
-                if len(seg) == 4 and seg.startswith("20"):
-                    out.append(seg)          # 年份不属于敏感信息，保留
-                else:
-                    out.append(self._digits(len(seg), seq + i))
+                segs.append(("d", plain[i:j]))
                 i = j
+            elif ch in close_of:
+                j = plain.find(close_of[ch], i + 1)
+                j = j if j != -1 else i + 1
+                segs.append(("br", plain[i:j + 1]))
+                i = j + 1
             elif "一" <= ch <= "龥":
-                if ch in _CASE_KEEP:
-                    out.append(ch)          # 号/字/第：骨架虚词，保留
-                else:
-                    out.append(_CASE_FAKE_CHARS[(seq + i) % len(_CASE_FAKE_CHARS)])
-                i += 1
+                j = i
+                while j < len(plain) and "一" <= plain[j] <= "龥":
+                    j += 1
+                segs.append(("cjk", plain[i:j]))
+                i = j
             else:
-                out.append(ch)
+                segs.append(("o", ch))
                 i += 1
+
+        def _is_year_seg(text: str) -> bool:
+            inner = text[1:-1].strip() if text and text[0] in close_of else text
+            return len(inner) == 4 and inner.startswith("20")
+
+        # 需地域化的段：首个 cjk 段 + 首个年份段后的首个 cjk 段
+        # （跳过「号/字/第」这类纯骨架虚字段，避免误当地域）
+        def _is_skeleton(tx: str) -> bool:
+            return bool(tx) and all(c in _CASE_KEEP for c in tx)
+
+        geo_idx = set()
+        first_cjk = next((k for k, (t, tx) in enumerate(segs)
+                          if t == "cjk" and not _is_skeleton(tx)), None)
+        if first_cjk is not None:
+            geo_idx.add(first_cjk)
+        year_seg = next((k for k, (t, tx) in enumerate(segs)
+                         if (t == "d" and len(tx) == 4 and tx.startswith("20"))
+                         or (t == "br" and _is_year_seg(tx))), None)
+        if year_seg is not None:
+            after = next((k for k in range(year_seg + 1, len(segs))
+                          if segs[k][0] == "cjk" and not _is_skeleton(segs[k][1])), None)
+            if after is not None:
+                geo_idx.add(after)
+
+        out = []
+        for k, (t, tx) in enumerate(segs):
+            if t == "cjk" and k in geo_idx:
+                if len(tx) >= 2 and tx[1] in _CASE_DIGIT_CHARS:
+                    # 「沪一中」类：第 2 字为序数字，只换第 1 字
+                    pool = _PSEUDO_CITIES[2]
+                    out.append(pool[zlib.crc32(tx.encode("utf-8")) % len(pool)][0]
+                               + tx[1:])
+                elif len(tx) >= 2:
+                    out.append(_geo_alias(tx[:2], _PSEUDO_CITIES) + tx[2:])
+                else:
+                    pool = _PSEUDO_CITIES[2]
+                    out.append(pool[zlib.crc32(tx.encode("utf-8")) % len(pool)][0])
+            elif t == "d":
+                if len(tx) == 4 and tx.startswith("20"):
+                    out.append(tx)              # 年份不敏感，保留
+                else:
+                    out.append(self._digits(len(tx), seq + k))
+            else:
+                out.append(tx)                  # 括号/类别词/其他字符保留
         return "".join(out)
 
     def _social(self, plain: str, seq: int) -> str:
@@ -666,28 +757,25 @@ class PseudonymGenerator:
         return "".join(out)
 
     def _address(self, plain: str, seq: int) -> str:
-        """地址假名：保留结构词，内容字等长「某」化。
+        """地址假名（r390 可读地名版）：省/市两级用虚构地名，其后一律「某」，等长保版式。
 
         用「结构词」定义版式骨架：行政区划层级字（省/市/区/县/镇/乡/街道/村/社区/
         馆/寨/组/队/路/街/巷/大道/胡同/工业园区/开发区/旗）和门牌字（号/栋/幢/单元/
         室/楼/层/户/院/排/间）。骨架词原样保留，其余字逐字替换为「某」，保证
         等长（docx/.doc 版式不跳）。
 
-        例：山东省烟台市蓬莱区大辛店镇辛店一村西 -> 某某省某某市某某区大辛店镇辛店一村西
-            幸福花园3栋2单元101室            -> 某某某某某栋某单元某某某室
-            钟楼北路1号                     -> 钟某北路某号
-            朝阳路                          -> 朝某路
+        例：山东省烟台市蓬莱区大辛店镇 -> 汉东省江城市某某区某某某镇
+            幸福花园3栋2单元101室     -> 某某某某某栋某单元某某某室（无省市）
         """
-        return _mask_structure_plain(plain)
+        return _mask_structure_geo(plain)
 
     def _org(self, plain: str, seq: int) -> str:
-        """机构假名：保留结构词（后缀/密钥层级），内容字等长「某」化。
+        """机构假名（r390）：与地址同规则——省/市两级虚构地名，其余内容字「某」。
 
-        例：烟台市蓬莱区市场监督管理局 -> 某市某区市场监督管理局
-            XX农业科技有限公司        -> 某某有限公司
-            山东省曲阜市尔福农药厂     -> 某省某市某尔福农业厂? 需 star
+        例：烟台市蓬莱区市场监督管理局 -> 江城市某某区某某某某某某局
+            XX农业科技有限公司        -> 某某某某某某某有限公司（无省市）
         """
-        return _mask_structure_plain(plain)
+        return _mask_structure_geo(plain)
 
     def _date(self, plain: str, seq: int) -> str:
         """日期：保持 年/月/日 结构与其余分隔符，数字位替换。
@@ -849,6 +937,70 @@ def _mask_structure_plain(plain: str) -> str:
     if masked == plain:                      # 没有内容字可脱敏 → 全「某」
         return "某" * len(plain)
     return masked
+
+
+def _mask_structure_geo(plain: str) -> str:
+    """地址/机构假名（r390 可读地名版）：保留结构词；**省、市两级**内容字
+    用虚构地名等长替换（长度无匹配「某」补位），其后的内容字一律「某」，
+    等长保版式。
+
+    规则（用户 2026-11-19 明确）：省市两级负责「像地名」的可读性，之后
+    层级（区/县/镇/乡/村/路/门牌）定位力已足够低，一律「某」直到最后一级。
+
+    例：山东省烟台市蓬莱区大辛店镇   → 汉东省江城市某某区某某某镇
+        烟台市蓬莱区市场监督管理局   → 江城市某某区某某某某某某局
+        幸福花园3栋2单元101室        → 某某某某某栋某单元某某某室（无省市，同旧规则）
+    """
+    n = len(plain)
+    keep = [False] * n
+    for m in _STRUCTURE_RE.finditer(plain):
+        for k in range(m.start(), m.end()):
+            keep[k] = True
+
+    # 省层结束位置：第一个「省」或「自治区」（含层级词本身）。
+    prov_end = -1
+    p_prov = plain.find("省")
+    p_auto = plain.find("自治区")
+    for cand in (p_prov, p_auto):
+        if cand != -1 and (prov_end == -1 or cand + (2 if cand == p_auto else 1) < prov_end):
+            prov_end = cand + (3 if cand == p_auto else 1)
+    # 市层结束位置：省层之后第一个「市」；无省层则从头取第一个「市」。
+    city_end = -1
+    if prov_end != -1:
+        rel = plain[prov_end:].find("市")
+        if rel != -1:
+            city_end = prov_end + rel + 1
+    else:
+        rel = plain.find("市")
+        if rel != -1:
+            city_end = rel + 1
+
+    out = list(plain)
+    # 省段内容字 → 等长假省名
+    if prov_end != -1:
+        chars = [k for k in range(prov_end) if not keep[k]]
+        if chars:
+            name = _geo_alias("".join(plain[k] for k in chars), _PSEUDO_PROVINCES)
+            for i, k in enumerate(chars):
+                out[k] = name[i]
+    # 市段内容字 → 等长假市名
+    if city_end != -1:
+        strt = prov_end if prov_end != -1 else 0
+        chars = [k for k in range(strt, city_end) if not keep[k]]
+        if chars:
+            name = _geo_alias("".join(plain[k] for k in chars), _PSEUDO_CITIES)
+            for i, k in enumerate(chars):
+                out[k] = name[i]
+    # 省市之后一律「某」
+    tail = city_end if city_end != -1 else (prov_end if prov_end != -1 else 0)
+    for k in range(tail, n):
+        if not keep[k]:
+            out[k] = "某"
+    result = "".join(out)
+    if result == plain:                      # 无内容字 → 全「某」兜底
+        return "某" * n
+    return result
+
 
 
 # ---------------------------------------------------------------- 识别引擎

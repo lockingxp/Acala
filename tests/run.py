@@ -107,8 +107,10 @@ def test_core_engine():
             check("执法证号等长替换", len(s.replacement) == len(strip_blanks(s.text)),
                   f"{s.text!r} -> {s.replacement!r}")
 
-    # 案号假名：机关代字是强准标识符（同机关同年同类别序号空间小），
-    # 必须整体假名化——只换序号仍可定位案件（NIST SP 800-188 准标识符重识别）。
+    # 案号假名（r390）：机关代字的**地域段**（如「烟蓬」=烟台市蓬莱区）才是
+    # 准标识符（同地域同年同类别序号空间小，NIST SP 800-188 组合重识别），
+    # 须假名化为虚构地名；而案件类别（农/肥料/交/罚告）全国通用、无地域
+    # 定位力，保留以恢复可读性。
     case_text = "案件交办通知书（烟农肥料交〔2026〕2号），送达了烟蓬农（肥料）罚告〔2026〕5号"
     ft2 = FoldedText(case_text)
     spans2 = engine.find(ft2, MappingStore())
@@ -117,9 +119,10 @@ def test_core_engine():
             rep = s.replacement
             check("案号等长替换", len(rep) == len(strip_blanks(s.text)),
                   f"{s.text!r} -> {rep!r}")
-            leaked = [c for c in "烟蓬农肥料交罚告" if c in rep]
-            check("案号假名不含机关/类别字", not leaked, f"残留字: {leaked} -> {rep!r}")
-            check("案号假名保留年份与号", "2026" in rep and rep.endswith("号"), f"{rep!r}")
+            leaked = [c for c in "烟蓬" if c in rep]
+            check("案号地域假名化", not leaked, f"地域字残留: {leaked} -> {rep!r}")
+            check("案号年份保留", "2026" in rep and "〔2026〕" in rep, f"{rep!r}")
+            check("案号号字保留", rep.endswith("号"), f"{rep!r}")
 
 
 def strip_blanks(s: str) -> str:
@@ -13817,6 +13820,74 @@ def test_j0163_competitor_entities() -> None:
     check("J-0163 假名不残留原文", fake != "LSVAU2180F2100001")
 
 
+def test_j0390_geo_alias() -> None:
+    """r390：假地名库——地址/机构的省、市两级用虚构地名，其后一律「某」；
+    案号地域段假名化、类别词保留。用户 2026-11-19 明确规则。"""
+    print("\n=== J-0390. 假地名假名（地址/机构/案号可读性） ===")
+    from redact.engine import PseudonymGenerator
+
+    def _addr(plain: str) -> str:
+        return PseudonymGenerator().generate("ADDRESS", plain, 1)
+
+    def _org(plain: str) -> str:
+        return PseudonymGenerator().generate("ORG", plain, 1)
+
+    def _case(plain: str) -> str:
+        return PseudonymGenerator().generate("CASE_NO", plain, 7)
+
+    # ---- 地址：省市两级虚构地名，其后一律某 ----
+    got = _addr("山东省烟台市蓬莱区大辛店镇")
+    check("r390 地址省市假地名", got == "汉东省江城市某某区某某某镇", got)
+    got = _addr("北京市朝阳区建国路88号")
+    check("r390 直辖市市层假名化", got == "霖海市某某区某某路某某号", got)
+    # 3 字省/市（黑龙江/牡丹江形态）
+    got = _addr("黑龙江省牡丹江市东安区太平路66号")
+    check("r390 三字省市假地名", got == "北疆原省栖梧谷市某某区某某路某某号", got)
+    # 4 字市（呼伦贝尔形态）
+    got = _addr("内蒙古自治区呼伦贝尔市海拉尔区")
+    check("r390 四字市假地名", got == "北疆原自治区漠北青川市某某某区", got)
+    # 无省市维持旧形态
+    got = _addr("幸福花园3栋2单元101室")
+    check("r390 无省市维持某", got == "某某某某某栋某单元某某某室", got)
+    # 等长
+    for p in ("山东省烟台市蓬莱区大辛店镇", "内蒙古自治区呼伦贝尔市海拉尔区"):
+        check("r390 地址等长", len(_addr(p)) == len(p), p)
+
+    # ---- 机构：与地址同规则 ----
+    got = _org("烟台市蓬莱区市场监督管理局")
+    check("r390 机构市层假名化", got == "江城市某某区市场监督管理局", got)
+    got = _org("山东省财政厅")
+    check("r390 机构省层假名化", got == "汉东省财政厅", got)
+    check("r390 机构等长", len(_org("烟台市蓬莱区市场监督管理局"))
+          == len("烟台市蓬莱区市场监督管理局"))
+
+    # ---- 案号：地域段假名化、类别词保留 ----
+    got = _case("烟蓬农（种子）罚告听〔2026〕33号")
+    check("r390 案号地域假名化", not any(c in got for c in "烟蓬"), got)
+    check("r390 案号类别保留", "农（种子）罚告听" in got, got)
+    check("r390 案号年份保留", "〔2026〕" in got, got)
+    check("r390 案号号字保留", got.endswith("号"), got)
+    check("r390 案号等长", len(got) == len("烟蓬农（种子）罚告听〔2026〕33号"), got)
+    # 年份在前形态：(2026)沪01民终123号 —— 沪假名化、民终保留、数字假名化
+    got = _case("(2026)沪01民终123号")
+    check("r390 案号年份后地域假名化", "沪" not in got and "民终" in got, got)
+    check("r390 案号年份前括号保留", got.startswith("(2026)"), got)
+    # 序数字保护：沪一中 只换「沪」
+    got = _case("沪一中民终123号")
+    check("r390 案号序数字保护", got[0] != "沪" and "一中民终" in got, got)
+    # 类别词骨架不当地域：案号尾「号」保留
+    got = _case("黑01民初88号")
+    check("r390 案号号字不被当地域", got.endswith("号") and "民初" in got, got)
+
+    # ---- 确定性：同一原文反复生成同假名（跨进程/全文一致） ----
+    a1 = _addr("山东省烟台市")
+    a2 = _addr("山东省烟台市")
+    check("r390 假名确定性稳定", a1 == a2 and a1 == "汉东省江城市", a1)
+    # 假名不与真实地名库重名：汉东/江城等不在真实省市区
+    check("r390 假地名不触碰真实地名",
+          _addr("山东省") == "汉东省" and _addr("烟台市") == "江城市")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13976,6 +14047,7 @@ def main() -> int:
     test_j0063_ocr_deskew_coords()
     test_j0017_watermark_traceability()
     test_j0163_competitor_entities()
+    test_j0390_geo_alias()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
