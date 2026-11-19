@@ -268,34 +268,6 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--json-out", default="",
                    help="把校验结论另存为 JSON（可选）")
 
-    e = sub.add_parser(
-        "eval",
-        help="r162 可信评测包：分层黄金集 / 漏检率 KPI / 对抗性旁路断言（独立工具）")
-    e.add_argument("--per-type", type=int, default=100,
-                   help="每类实体合成样本数（建议 >=500；默认 100 快验）")
-    e.add_argument("--self-test", action="store_true",
-                   help="框架负向自证（默认模式）")
-    e.add_argument("--engine", action="store_true",
-                   help="用现网引擎跑真实评测（如实输出，不宣称达标）")
-    e.add_argument("--json-out", default="",
-                   help="把可复算结论另存为 JSON（只含计数与指标）")
-    # r184：补齐 evalkit 既有但顶层 parser 未声明的真实评测/候选复核参数，
-    # 修复「eval --real 从 CLI 进不去」的 parse bug（顶层 parse_args 全量校验）。
-    e.add_argument("--real", metavar="DIR", default="",
-                   help="真实案卷黄金集评测（高精度自动标注 + 现网引擎真实召回）")
-    e.add_argument("--real-manifest", metavar="JSONL", default="",
-                   help="从隐私清单(JSONL)还原真实黄金集并评测")
-    e.add_argument("--real-json-out", default="",
-                   help="真实召回结论另存为 JSON（零样例原文）")
-    e.add_argument("--candidates", metavar="DIR", default="",
-                   help="r184 #369：案卷根，生成去重复核清单（零明文）")
-    e.add_argument("--candidate-peek", metavar="SHA", default="",
-                   help="按 key/sha 前缀查看候选原文（stdout 运行时内存态，不落盘）")
-    e.add_argument("--candidate-finalize", action="store_true",
-                   help="读人工决策回展成 golden_manual.jsonl（零明文）")
-    e.add_argument("--candidate-review", action="store_true",
-                   help="r188 交互式批量裁决（原文仅 stdout 内存态，决策零明文）")
-
     pc = sub.add_parser("pseudonym-check",
                         help="假名复原规则性自检：验证假名不可从替换值反推（J-0177，只读）")
     pc.add_argument("--salt", default="", help="任务随机盐（十六进制）；不传则读映射表")
@@ -500,13 +472,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .integrity import main as _integrity_main
 
         return _integrity_main(argv[1:])
-
-    if args.cmd == "eval":
-        # r162：独立评测工具，与 integrity 同构——不进 pipeline.run、
-        # 不新增配置字段、不碰默认链路，产物逐字节不变。
-        from .evalkit import main as _eval_main
-
-        return _eval_main(argv[1:])
 
     if args.cmd == "presets":
         from .presets import main as _presets_main
