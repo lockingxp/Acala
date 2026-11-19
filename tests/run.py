@@ -6814,277 +6814,6 @@ def test_r180_origin_provenance() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_r184_golden_candidates() -> None:
-    """r184 大功能轮：#369 链路解阻塞——去重复核清单 + 零原文落盘 + 决策回展。
-
-    覆盖：① extract_candidates 按类型过滤且偏移合法；② dedupe 按 (类型,
-    sha256) 去重、count 与 sample 正确；③ masked_display：PERSON 保留姓氏、
-    ORG/ADDRESS 全掩码；④ save/load_review_queue 落盘零明文（不含真实人名/
-    机构/地址）；⑤ 路径防穿越 _safe_join 拒绝 ../；⑥ load_decisions +
-    finalize_manual 只回展 keep 的唯一值到全量 occurrence，格式与
-    golden_real._load_manual 兼容；⑦ CLI 顶层 parser 接受 eval --real/
-    --candidates（修 r184 parse bug）；⑧ 完全离线：模块零联网符号。
-    """
-    print("\n=== r184. #369 黄金集候选复核链路（零原文落盘）===")
-    import json
-    import tempfile
-    from pathlib import Path
-
-    from redact import golden_candidates as gc
-    from redact.evalkit import EntityMatch
-
-    # 合成案卷文本（假数据，含重复值验证去重/回展）
-    docs = [
-        ("sub/a.txt", "当事人张伟到济南市环境保护局办理手续，张伟签字。"),
-        ("sub/b.txt", "张伟与李娜共同居住于济南市历下区某路1号。"),
-    ]
-
-    # 注入式 detector：按固定子串定位，返回 EntityMatch（模拟引擎初筛）
-    def _detector(text: str):
-        out = []
-        targets = [
-            ("张伟", "PERSON"), ("李娜", "PERSON"),
-            ("济南市环境保护局", "ORG"),
-            ("济南市历下区某路1号", "ADDRESS"),
-        ]
-        for val, et in targets:
-            start = 0
-            while True:
-                i = text.find(val, start)
-                if i < 0:
-                    break
-                out.append(EntityMatch(et, val, i, i + len(val)))
-                start = i + len(val)
-        return out
-
-    # ① 抽取：类型过滤 + 偏移合法 + 张伟出现 3 次
-    cands = gc.extract_candidates(docs, _detector)
-    check("① 抽取仅保留 PERSON/ORG/ADDRESS 且偏移合法",
-          len(cands) >= 6
-          and all(c.end <= len(dict(docs)[c.doc]) and c.start < c.end
-                  for c in cands)
-          and all(c.etype in gc.CANDIDATE_TYPES for c in cands))
-    zw = [c for c in cands if c.value == "张伟"]
-    check("① 重复值张伟被逐处抽取（3 处）", len(zw) == 3)
-
-    # ② 去重：张伟 3 处 -> 1 个唯一值，count=3
-    items = gc.dedupe(cands)
-    zw_item = next((it for it in items if it.key.startswith("PERSON:")
-                    and it.masked.startswith("张")), None)
-    check("② dedupe 按 (类型,sha256) 去重，张伟唯一值 count=3",
-          zw_item is not None and zw_item.count == 3 and len(items) == 4)
-
-    # ③ 掩码：PERSON 保留姓氏、ORG/ADDRESS 全掩码、等长
-    check("③ masked_display：PERSON 保姓、ORG/ADDRESS 全掩码且等长",
-          gc.masked_display("PERSON", "张伟") == "张*"
-          and gc.masked_display("ORG", "济南市环境保护局") == "*" * 8
-          and gc.masked_display("ADDRESS", "济南市") == "***")
-
-    # ④ 落盘零明文：清单不含任何真实敏感串
-    tmp = Path(tempfile.mkdtemp(prefix="r184_gc_"))
-    try:
-        qpath = tmp / gc.REVIEW_QUEUE_NAME
-        n = gc.save_review_queue(items, str(qpath))
-        raw = qpath.read_text(encoding="utf-8")
-        secrets = ["张伟", "李娜", "济南市环境保护局", "济南市历下区某路1号"]
-        check("④ 复核清单落盘零明文（不含任何真实敏感串）",
-              n == len(items)
-              and all(s not in raw for s in secrets)
-              and "masked" in raw and "key" in raw)
-        loaded = gc.load_review_queue(str(qpath))
-        check("④ load_review_queue 往返一致",
-              len(loaded) == len(items)
-              and loaded[0].key == items[0].key
-              and loaded[0].sample.start == items[0].sample.start)
-
-        # ⑤ 路径防穿越
-        try:
-            gc._safe_join(str(tmp), "../outside.txt")
-            crossed = True
-        except ValueError:
-            crossed = False
-        check("⑤ _safe_join 拒绝 ../ 路径穿越", crossed is False)
-
-        # ⑥ 决策回展：只 keep 张伟和李娜（PERSON），ORG/ADDRESS discard
-        person_keys = [it.key for it in items if it.etype == "PERSON"]
-        dpath = tmp / gc.DECISIONS_NAME
-        with dpath.open("w", encoding="utf-8") as fh:
-            for k in person_keys:
-                fh.write(json.dumps({"key": k, "keep": True}) + "\n")
-            for it in items:
-                if it.etype != "PERSON":
-                    fh.write(json.dumps({"key": it.key, "keep": False}) + "\n")
-        decisions = gc.load_decisions(str(dpath))
-        recs = gc.finalize_manual(cands, decisions)
-        check("⑥ finalize 只回展 keep 的 PERSON 到全量 occurrence（张伟3+李娜1=4）",
-              len(recs) == 4
-              and all(set(r) == {"doc", "type", "start", "end"} for r in recs)
-              and all(r["type"] == "PERSON" for r in recs)
-              and all(not any(s in json.dumps(r, ensure_ascii=False) for s in secrets)
-                      for r in recs))
-
-        # ⑥b 与 golden_real._load_manual 对接：写 manual 到 root 能被加载
-        from redact import golden_real as gr
-        mpath = tmp / gc.MANUAL_NAME
-        gc.write_manual(recs, str(mpath))
-        manual = gr._load_manual(str(tmp))
-        total = sum(len(v) for v in manual.values())
-        check("⑥b golden_manual.jsonl 被 golden_real._load_manual 正确加载",
-              total == len(recs))
-    finally:
-        import shutil
-        shutil.rmtree(tmp, ignore_errors=True)
-
-    # ⑦ CLI parse 回归（r184 修 eval --real / --candidates 顶层 parse bug）
-    from redact import cli
-    p = cli.build_parser()
-    a = p.parse_args(["eval", "--real", "Z:/x"])
-    b = p.parse_args(["eval", "--candidates", "Z:/x", "--candidate-finalize"])
-    c = p.parse_args(["eval", "--candidates", "Z:/x", "--candidate-peek", "abc"])
-    check("⑦ CLI 顶层 parser 接受 eval --real/--candidates/peek/finalize",
-          a.real == "Z:/x" and b.candidate_finalize is True
-          and c.candidate_peek == "abc")
-
-    # ⑧ 完全离线：模块源码零联网符号
-    import inspect
-    src = inspect.getsource(gc)
-    check("⑧ golden_candidates 零联网调用（完全离线铁律）",
-          all(tok not in src for tok in
-              ("requests.", "urllib.request", "http://", "https://",
-               "socket.", "httpx", "aiohttp")))
-
-    # ⑨ r185 修复：detector 失败不再静默吞，failed_docs 可观测 + count 正确
-    def _flaky(text: str):
-        if "b.txt" in text or "历下区" in text:
-            raise RuntimeError("NER backend down")
-        return _detector(text)
-
-    failed: list[str] = []
-    partial = gc.extract_candidates(docs, _flaky, failed_docs=failed)
-    check("⑨ detector 异常被收集（不静默吞），其余篇仍出候选",
-          len(failed) == 1 and failed[0] == "sub/b.txt"
-          and len(partial) > 0 and len(partial) < len(cands))
-
-    # ⑩ r185 fail-closed：注入失败 detector 的 run_extract 报 complete=False
-    tmp2 = Path(tempfile.mkdtemp(prefix="r185_gc_"))
-    try:
-        # 用合成 docs/detector 直接验证高层语义（monkeypatch iter_case_texts）
-        import redact.golden_candidates as _gcm
-        orig_iter = _gcm.iter_case_texts
-        _gcm.iter_case_texts = lambda root: docs
-        try:
-            r_ext = _gcm.run_extract(str(tmp2), detector=_flaky)
-            check("⑩ run_extract 失败篇可观测且 complete=False",
-                  r_ext["detector_failed"] == 1 and r_ext["complete"] is False)
-            # 写一份决策 + 复核清单（extract 已写），finalize 应拒绝写 manual
-            (tmp2 / gc.DECISIONS_NAME).write_text(
-                json.dumps({"key": gc.load_review_queue(
-                    str(tmp2 / gc.REVIEW_QUEUE_NAME))[0].key, "keep": True}) + "\n",
-                encoding="utf-8")
-            r_fin = _gcm.run_finalize(str(tmp2), detector=_flaky)
-            check("⑩ run_finalize fail-closed：失败时拒绝写 manual（written=False）",
-                  r_fin["complete"] is False and r_fin["written"] is False
-                  and not (tmp2 / gc.MANUAL_NAME).exists())
-        finally:
-            _gcm.iter_case_texts = orig_iter
-    finally:
-        import shutil
-        shutil.rmtree(tmp2, ignore_errors=True)
-
-    # ⑪ r188：review_candidates 注入 IO 的全分支决策逻辑
-    from redact.evalkit import EntityMatch as _EM
-    _items = gc.dedupe(gc.extract_candidates(docs, _detector))
-    _decisions: dict[str, bool] = {}
-    _shown: list[str] = []
-
-    def _sink(k: str, keep: bool) -> None:
-        _decisions[k] = keep
-
-    def _peek(it) -> str:
-        # 模拟按偏移取原文（测试用固定串，生产侧 peek_value 从源案卷取）
-        return "张伟"
-
-    # 4 个唯一值，输入序列：y(保留) / n(丢弃) / s(稍后) / q(退出)
-    answers = iter(["y", "n", "s", "q"])
-    stat = gc.review_candidates(
-        _items, _peek, {}, _sink,
-        input_fn=lambda _prompt: next(answers),
-        output_fn=_shown.append,
-    )
-    check("⑪ review 全分支：keep/discard/skip/quit 计数正确",
-          stat["kept"] == 1 and stat["discarded"] == 1
-          and stat["skipped"] == 1 and stat["quit"] is True
-          and len(_decisions) == 2)
-    # 原文只进 output_fn（内存态），决策 dict 只含 key+bool（零明文）
-    check("⑪ 决策零明文 + 原文仅进 stdout 内存态",
-          all(isinstance(v, bool) for v in _decisions.values())
-          and any("张伟" in s for s in _shown)
-          and all("张伟" not in str(k) for k in _decisions))
-
-    # 断点续裁 + fail-closed：已有决策项跳过；未识别输入不写任何决策（不默认 keep）
-    _written2: list[tuple[str, bool]] = []
-    _one = _items[:1]
-    stat2 = gc.review_candidates(
-        _one, _peek, {}, lambda k, v: _written2.append((k, v)),
-        input_fn=lambda _prompt: "乱码输入",
-        output_fn=lambda _s: None,
-    )
-    check("⑪ 未识别输入 fail-closed：按 skip 且不写决策（不默认 keep）",
-          stat2["skipped"] == 1 and len(_written2) == 0)
-    # 已有决策的项被跳过（断点续裁）
-    stat3 = gc.review_candidates(
-        _one, _peek, {_one[0].key: True}, lambda k, v: _written2.append((k, v)),
-        input_fn=lambda _prompt: "y",
-        output_fn=lambda _s: None,
-    )
-    check("⑪ 断点续裁：已决策项跳过（already>=1、不重复写）",
-          stat3["already"] == 1 and len(_written2) == 0)
-
-    # ⑫ r188 CLI parse：--candidate-review 顶层双 parser 均接受
-    p2 = cli.build_parser()
-    c2 = p2.parse_args(["eval", "--candidates", "Z:/x", "--candidate-review"])
-    check("⑫ CLI/顶层 parser 接受 --candidate-review",
-          c2.candidate_review is True)
-
-    # ⑬ r192：EOF / Ctrl-C 优雅收尾（不再 traceback 逃逸）+ 友好提示
-    def _eof(_p: str) -> str:
-        raise EOFError()
-
-    def _ctrlc(_p: str) -> str:
-        raise KeyboardInterrupt()
-
-    for exc_name, fn in (("EOF", _eof), ("Ctrl-C", _ctrlc)):
-        shown3: list[str] = []
-        st3 = gc.review_candidates(
-            _items[:1], _peek, {}, lambda k, v: None,
-            input_fn=fn, output_fn=shown3.append)
-        check(f"⑬ {exc_name} 优雅收尾（quit=True、友好提示、不逃逸）",
-              st3["quit"] is True and st3["peek_failed"] == 0
-              and any("中断" in s and "续裁" in s for s in shown3))
-
-    # ⑭ r192：peek 单篇异常可观测跳过（不中断整轮、不写决策、零原文/明细）
-    written4: list[tuple[str, bool]] = []
-    shown4: list[str] = []
-    two = _items[:2]
-
-    _bad_key = two[0].key
-
-    def _peek_flaky(it) -> str:
-        if it.key == _bad_key:
-            raise OSError("doc moved")
-        return "正常原文"
-
-    answers4 = iter(["y"])
-    st4 = gc.review_candidates(
-        two, _peek_flaky, {}, lambda k, v: written4.append((k, v)),
-        input_fn=lambda _p: next(answers4), output_fn=shown4.append)
-    check("⑭ peek 异常可观测跳过：peek_failed=1、第2项仍裁决、零原文/明细",
-          st4["peek_failed"] == 1 and st4["skipped"] >= 1
-          and len(written4) == 1  # 仅第2项写决策
-          and any("跳过" in s and "doc moved" not in s for s in shown4)
-          and all("doc moved" not in s for s in shown4))
-
-
 def test_r133_atomic_and_progress_limits() -> None:
     """第 55 节（r133）：统一原子写信源 + 复核进度 fail-closed 加固。
 
@@ -8845,95 +8574,6 @@ def test_r161_deep_residual():
           and SECRET not in " ".join(f_all.notes + f_clean.notes))
     check("r161 接线：pipeline 扫描不改产物字节",
           sha(p_all) == hashlib.sha256(Path(p_all).read_bytes()).hexdigest())
-
-
-def test_r162_evalkit():
-    """第 65 节（r162）：可信评测包（分层黄金集 / 漏检率 KPI / 旁路门禁）。
-
-    覆盖：确定性分层语料、四种对抗性匹配模式、Entity-level 指标与漏检率、
-    旁路门禁负向自证、报告零样例原文、CLI 注册、结构性零侵入（不进 pipeline）。
-    """
-    import json
-    from pathlib import Path as _P
-    from redact import evalkit
-    from redact.evalkit import (MATCH_MODES, GoldenCase, EntityMatch,
-                                build_golden_set, evaluate, bypass_gate,
-                                fold_value, leak_survives, self_test)
-
-    # 1) 分层与确定性
-    a = build_golden_set(6)
-    b = build_golden_set(6)
-    types = {c.entity_type for c in a}
-    check("r162 黄金集：六类实体分层齐全",
-          types == {"PERSON", "PHONE", "ID_CARD", "ORG", "ADDRESS", "DATE"})
-    check("r162 黄金集：同参数结果完全确定（可复算）", a == b)
-    check("r162 黄金集：case_id 为哈希且不含样例原文",
-          all(len(c.case_id) == 12 and c.value not in c.case_id for c in a))
-    check("r162 黄金集：期望区间与文本自洽",
-          all(c.text[c.start:c.end] == c.value for c in a))
-    check("r162 黄金集：每条含四种 protected 断言",
-          all(tuple(m for _v, m in c.protected) == MATCH_MODES for c in a))
-
-    # 2) 四种对抗性归一化
-    check("r162 归一化：NFKC 折叠全角数字",
-          "13800138000" in evalkit.normalize_for_detection("１３８００１３８０００"))
-    check("r162 归一化：零宽字符剥离",
-          evalkit.normalize_for_detection("张\u200b三") == "张三")
-    check("r162 alnum：分隔符混淆被剥除",
-          fold_value("1 3 8-0 0 1 3", "alnum") == "1380013")
-    check("r162 四种模式：未知模式明确报错",
-          _raises(lambda: fold_value("x", "unknown"), ValueError))
-    check("r162 leak_survives：exact / normalized / alnum 各自生效",
-          leak_survives("甲138乙", "138", "exact")
-          and leak_survives("甲1\u200b3\u200b8乙", "138", "normalized")
-          and leak_survives("甲1 3 8乙", "138", "alnum"))
-
-    # 3) 指标与漏检率（核心 KPI）
-    perfect = evalkit._perfect_detector(a)
-    rep = evaluate(perfect, a)
-    check("r162 完美检测器：F1=1.00 / 漏检率=0 / 边界严格=1.00",
-          abs(rep.f1 - 1.0) < 1e-9 and rep.miss_rate == 0.0
-          and abs(rep.boundary_strict_rate - 1.0) < 1e-9)
-    check("r162 报告：按类型分层且零样例原文",
-          len(rep.per_type) == 6
-          and all(c.value not in json.dumps(rep.as_dict(), ensure_ascii=False)
-                  for c in a))
-    drop = a[0].text
-    partial = evaluate(lambda t: [] if t == drop else perfect(t), a)
-    check("r162 漏检率单列 KPI：注入一条漏检即 >0", partial.miss_rate > 0.0)
-    check("r162 漏检率 = FN / 期望实体总数",
-          abs(partial.miss_rate - partial.fn / partial.total) < 1e-9)
-    check("r162 检测器异常 fail-closed（不静默算通过）",
-          evaluate(lambda t: (_ for _ in ()).throw(RuntimeError("x")), a).fn == len(a))
-
-    # 4) 旁路门禁负向自证
-    gate_ok = bypass_gate(evalkit._clean_redact(a), a)
-    gate_bad = bypass_gate(lambda t: t, a)
-    check("r162 旁路门禁：干净脱敏通过", gate_ok["passed"])
-    check("r162 旁路门禁：原样输出判 bypass", not gate_bad["passed"])
-    check("r162 旁路门禁：四种混淆模式均被触发",
-          all(gate_bad["by_mode"][m] > 0 for m in MATCH_MODES))
-    check("r162 旁路门禁：脱敏函数异常 fail-closed",
-          not bypass_gate(lambda t: (_ for _ in ()).throw(RuntimeError("x")), a)["passed"])
-    check("r162 框架自证 self_test 全绿", self_test(6)["passed"])
-
-    # 5) CLI 注册 + 结构性零侵入
-    from redact.cli import build_parser as _cli_parser
-    ns = _cli_parser().parse_args(["eval", "--self-test"])
-    check("r162 CLI：eval 子命令已注册且参数可解析",
-          ns.cmd == "eval" and ns.self_test)
-    root = _P(__file__).resolve().parents[1]
-    pipe_src = (root / "redact" / "pipeline.py").read_text(encoding="utf-8")
-    cli_src = (root / "redact" / "cli.py").read_text(encoding="utf-8")
-    check("r162 零侵入：pipeline 不引用 evalkit", "evalkit" not in pipe_src)
-    # r359：r184 加了一条注释提及 evalkit，计数从 1 变 2；实际代码引用
-    # 仍只 eval 分发处一处，守护意图用「排除注释行」保留。
-    check("r162 零侵入：cli 仅在 eval 分发处引用",
-          sum("evalkit" in ln and not ln.lstrip().startswith("#")
-              for ln in cli_src.splitlines()) == 1
-          and "from .evalkit import" in cli_src)
-    check("r162 方法论引用仅为出处、不作合规认定",
-          any("42460" in s for s in evalkit.STANDARD_REFS))
 
 
 def test_r163_report_json():
@@ -11267,8 +10907,6 @@ def test_r205_nfkc_pre_detection() -> None:
     """
     print("\n=== r205. H4 审计：NFKC 前置归一防绕过 ===")
     from redact.textnorm import FoldedText
-    from redact import evalkit
-
     # 全角数字电话：NFKC 折叠后变 ASCII，引擎识别为 PHONE
     cfg = RedactConfig(use_ner="off")
     engine = RedactionEngine(cfg, logger=lambda m: None)
@@ -11279,7 +10917,8 @@ def test_r205_nfkc_pre_detection() -> None:
 
     # 零宽连接符注入姓名：归一后移除，姓名连成可识别串
     zw = "当\u200b事\u200b人"
-    norm = evalkit.normalize_for_detection(zw)
+    # r392：evalkit 已移除，零宽折叠改用产品实际实现 FoldedText（哨兵 \x00 = 已剔除）
+    norm = FoldedText(zw).folded.replace("\x00", "")
     check("r205 零宽连接符被移除", "\u200b" not in norm and "当事人" in norm, repr(norm))
 
 
@@ -13967,6 +13606,67 @@ def test_r394_cli_evidence_passthrough() -> None:
           f"help={help_txt[:120]}")
 
 
+def test_r396_empty_salt_roundtrip() -> None:
+    """r396：映射表序列化往返须严格保留 session_salt 三态，空串不可被吞成随机盐。
+
+    盲区来源：r334 的 test_79 ⑤ 只测非空盐（"salt-A"）往返；r341 的开关测试
+    只测构造期，不测落盘重载。根因：MappingStore.loads 用
+    `data.get("session_salt") or None`，空串 ""（r341「明确无盐」=确定性派生）
+    被折叠成 None → __init__ 生成随机盐 → 确定性批次落盘后重载，后续新增实体
+    假名与原表分叉（同批分片各自 load 拿到不同随机盐，击穿 r174/r341）。
+
+    覆盖：
+      1) 空盐表 dumps→loads 后 salt 仍为空串（不被随机盐替换）；
+      2) 空盐表重载后新增实体的假名 == 原确定性派生（逐字节一致）；
+      3) 分片确定性：两份独立 load 的同一空盐表，新增同一实体得同一假名；
+      4) 非空盐透传不变（跨分片复用指定盐，r334 行为不回退）；
+      5) 历史表无 session_salt 字段兼容（缺字段 → 新盐，旧行为不变）。
+    """
+    from redact.mapping import MappingStore, _stable_seq
+
+    def factory(etype: str, plain: str, seq: int) -> str:
+        return "%s%05d" % (etype[:1], seq % 100000)
+
+    # ①② 空盐往返：salt 保持 ""，且新增实体假名 = 确定性派生期望
+    empty = MappingStore("", session_salt="")
+    empty.get_or_create("PERSON", "张伟", factory)
+    reloaded = MappingStore.loads(empty.dumps())
+    check("r396 空盐往返 salt 仍为空串", reloaded.session_salt == "",
+          f"salt={reloaded.session_salt!r}")
+    expect_seq = _stable_seq("PERSON", "李娜", "")
+    expect_fake = factory("PERSON", "李娜", expect_seq)
+    got_fake = reloaded.get_or_create("PERSON", "李娜", factory)
+    check("r396 空盐重载新增实体=确定性派生", got_fake == expect_fake,
+          f"got={got_fake} expect={expect_fake}")
+
+    # ③ 分片确定性：两份独立 load 得同一假名
+    shard_a = MappingStore.loads(empty.dumps())
+    shard_b = MappingStore.loads(empty.dumps())
+    fa = shard_a.get_or_create("PERSON", "王芳", factory)
+    fb = shard_b.get_or_create("PERSON", "王芳", factory)
+    check("r396 空盐跨分片新增实体一致", fa == fb, f"shardA={fa} shardB={fb}")
+
+    # ④ 非空盐透传不变（r334 行为不回退）
+    fixed = MappingStore("", session_salt="salt-A")
+    fixed.get_or_create("PERSON", "张三", factory)
+    fixed_r = MappingStore.loads(fixed.dumps())
+    check("r396 非空盐透传不变",
+          fixed_r.session_salt == "salt-A"
+          and fixed_r.get("PERSON", "张三") == fixed.get("PERSON", "张三"),
+          f"salt={fixed_r.session_salt!r}")
+
+    # ⑤ 历史表无字段兼容：缺字段 → 生成新盐（旧行为），假名本身不变
+    import json
+    old_blob = ("REDACT-MAP-1\n" + json.dumps({
+        "magic": "REDACT-MAP-1", "encrypted": False,
+        "pairs": [{"type": "PERSON", "original": "张三", "pseudonym": "P00001"}],
+    }, ensure_ascii=False))
+    old = MappingStore.loads(old_blob)
+    check("r396 历史表无盐字段兼容",
+          old.get("PERSON", "张三") == "P00001" and bool(old.session_salt),
+          f"salt={old.session_salt!r}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -14034,7 +13734,6 @@ def main() -> int:
     test_r128_pdfium_status()
     test_r235_onnx_status()
     test_r180_origin_provenance()
-    test_r184_golden_candidates()
     test_r131_review_enhance()
     test_r133_atomic_and_progress_limits()
     test_r136_formula_transform()
@@ -14050,7 +13749,6 @@ def main() -> int:
     test_r152_integrity_ui_and_dep_review()
     test_structural_residual()
     test_r161_deep_residual()
-    test_r162_evalkit()
     test_r163_report_json()
     test_r164_presets()
     test_r171_reliability()
@@ -14133,6 +13831,7 @@ def main() -> int:
     test_j0392_docx_field_and_empty_audit()
     test_j0393_evidence_verify()
     test_r394_cli_evidence_passthrough()
+    test_r396_empty_salt_roundtrip()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

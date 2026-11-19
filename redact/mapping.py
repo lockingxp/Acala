@@ -285,7 +285,16 @@ class MappingStore:
                 raise ValueError("该映射表已加密，请用 --password 提供密码")
             payload = _decrypt(base64.b64decode(body.strip()), password)
             data = json.loads(payload.decode("utf-8"))
-        store = cls(password=password, session_salt=data.get("session_salt") or None)
+        # r396：session_salt 必须严格区分三态，不可用 `or None` 折叠——
+        #   * 字段缺失（历史表，r201 前无此字段）→ None → 生成新盐（兼容旧行为）；
+        #   * 字段存在但为空串 ""（r341「明确无盐」= 确定性派生模式）→ 必须原样
+        #     保留 ""，否则 `or None` 会把它吞成 None 并在 __init__ 里生成随机盐；
+        #     后果：确定性批次落盘后重载，盐从 "" 变成随机值，后续 get_or_create
+        #     用带盐 seq 派生，假名与原确定性表分叉——同一批分片各自 load 拿到不同
+        #     随机盐，击穿 r174「分片不改结果」与 r341「确定性假名」承诺。
+        #   * 非空串 → 原样透传（跨分片/历史映射复用指定盐）。
+        raw_salt = data.get("session_salt", None)
+        store = cls(password=password, session_salt=raw_salt)
         for item in data.get("pairs", []):
             key = (item["type"], normalize_for_key(item["original"]))
             store.entries[key] = item["pseudonym"]

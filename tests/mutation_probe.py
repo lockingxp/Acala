@@ -142,6 +142,40 @@ def main() -> int:
         "假地名撞车改选失效", EN, "_geo_alias",
         _geo_no_variant, "test_r395_geo_collision_retry"))
 
+    # 变异 9（r396）：loads 把空盐 "" 折叠成 None（回退 r396 前的 or None 旧版）。
+    # r334 的 test_79 ⑤ 只测非空盐 salt-A 往返 -> SURVIVED；
+    # r396 新增的空盐往返/跨分片断言 -> KILLED。
+    from redact import mapping as MAP
+    from redact.textnorm import normalize_for_key as _norm
+    import base64 as _b64
+    import json as _json
+    _RealStore = MAP.MappingStore
+
+    def _loads_or_none(content, password=""):
+        # 忠实复制 loads 的明文/加密两分支，仅注入唯一变异：salt 用 `or None`。
+        lines = content.split("\n", 1)
+        body = lines[1] if len(lines) > 1 else ""
+        if body.lstrip().startswith("{"):
+            data = _json.loads(body)
+        else:
+            payload = MAP._decrypt(_b64.b64decode(body.strip()), password)
+            data = _json.loads(payload.decode("utf-8"))
+        # ↓↓↓ 唯一变异点：旧版 bug —— 用 `or None` 吞掉明确无盐 ""
+        store = _RealStore(password=password, session_salt=data.get("session_salt") or None)
+        for item in data.get("pairs", []):
+            key = (item["type"], _norm(item["original"]))
+            store.entries[key] = item["pseudonym"]
+            store.order.append(key)
+            if item.get("manual"):
+                store.manual_keys.add(key)
+        return store
+
+    # 通过类访问普通函数不绑定 self，签名与 classmethod 绑定后一致；
+    # 还原时 getattr 取到 bound method，setattr 回类上仍可正常按类调用。
+    results.append(probe(
+        "空盐往返被吞成随机盐", _RealStore, "loads",
+        _loads_or_none, "test_r396_empty_salt_roundtrip"))
+
     # 输出报告（只回摘要，写文件）
     killed = sum(1 for r in results if r["verdict"] == "KILLED")
     survived = [r for r in results if r["verdict"] == "SURVIVED"]

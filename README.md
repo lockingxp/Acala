@@ -220,7 +220,7 @@ GUI 与 CLI 均内置**自动分片**：文件数或总体积超阈值即拆为�
 
 `--json-report <路径>` 额外写出 JSON 报告（默认关），只含计数、状态、固定标识与文件哈希，**零原文口径**：不写实体原文、假名、映射表或低置信明细。
 
-CLI 子命令：`gui` `web` `redact` `restore` `audit` `pseudonym-check` `conflict-check` `mosaic-risk` `identifiability-check` `retention` `watermark` `integrity` `evidence`（`bundle` 组装 / `verify` 校验证据包）`eval` `types` `materials` `presets` `stats` 等，完整参数见 `--help`。**退出码**：`0` = 至少一份成功或输入为空；`1` = 存在失败 / 参数错误 / 报告写出失败。编排请按退出码判定，不要解析中文控制台输出（Windows 控制台为 GBK）。
+CLI 子命令：`gui` `web` `redact` `restore` `audit` `pseudonym-check` `conflict-check` `mosaic-risk` `identifiability-check` `retention` `watermark` `integrity` `evidence`（`bundle` 组装 / `verify` 校验证据包）`types` `materials` `presets` `stats` 等，完整参数见 `--help`。**退出码**：`0` = 至少一份成功或输入为空；`1` = 存在失败 / 参数错误 / 报告写出失败。编排请按退出码判定，不要解析中文控制台输出（Windows 控制台为 GBK）。
 
 网页端本地 HTTP 路由：`/api/redact`、`/api/restore`、`/api/path`、`/api/integrity`、`/api/clipboard`、`/api/ai-restore`、`/api/review_map`、`/api/review_export`、`/api/review_progress_save`、`/api/review_progress_restore`、`/api/download`。全部仅本机可达、零遥测。
 
