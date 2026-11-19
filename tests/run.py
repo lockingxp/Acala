@@ -13795,6 +13795,69 @@ def test_r400_ole_offset_deadcode() -> None:
           f"leaks={leaks} status={st}")
 
 
+def test_r401_audit_ole_offset() -> None:
+    """r401：audit.extract_text 对奇偏移 .doc 必须抽出真实文本（r400 同族）。
+
+    盲区来源：audit._extract_ole_text 与 ole_handler 同样用「padded[offset:]
+    两对齐位」模式，同样有「padded 恒偶 → padded[1:] 恒奇 → UTF-16LE
+    解码恒失败」的死代码。文本落在奇偏移的 .doc 抽取出全乱码 → 残留自检
+    因抽不到真实文本而静默放行（明文残留漏报，r162 verify_output 防线被绕过）。
+
+    覆盖：
+      1) 奇偏移 UTF-16LE 文本能被 extract_text 抽出（含原文片段）；
+      2) 偶偏移既有行为不回退；
+      3) 两个障碍视图都实际可解码（ OleLeakError 路径不含 ERROR 串）。
+    """
+    import tempfile
+    from redact import audit
+    from redact.formats import ole_handler as OH
+
+    print("\n=== 87. 残留自检 OLE 奇偏移文本抽取（r401）===")
+    text = "张伟的电话是13800138000，身份证号510104199001011234。"
+    tmp = tempfile.mkdtemp(prefix="r401_audit_")
+
+    def _extract(name: str, blob: bytes) -> str:
+        p = os.path.join(tmp, name + ".doc")
+        with open(p, "wb") as fh:
+            fh.write(blob)
+        return audit.extract_text(p)
+
+    def _safe(s: str) -> str:
+        # r401：OLE 乱码视图含 surrogate，直接 print 会
+        # UnicodeEncodeError（控制台 stdout 不接受代理字符）。
+        return s.encode("ascii", "replace").decode("ascii")
+
+    odd = _extract("odd", OH.OLE_MAGIC + b"\x00" + text.encode("utf-16-le"))
+    check("r401 奇偏移 .doc 抽出真实文本",
+          "张伟" in odd and "510104199001011234" in odd, _safe(odd[:48]))
+    even = _extract("even", OH.OLE_MAGIC + text.encode("utf-16-le"))
+    check("r401 偶偏移 .doc 抽取不回退", "张伟" in even and "13800138000" in even,
+          _safe(even[:48]))
+    check("r401 抽取无 __ERR__ 标记", "__ERR__" not in odd and "__ERR__" not in even)
+
+    # r401 第二部分：audit_verify 对「文本抽取失败但含明文」的产物不得
+    # 静默判通过（搜索轮实证：旧实现两重扫描 continue，明文在产物里仍
+    # passed=True）。无法判定须登记 unverifiable 且 passed=False。
+    from redact.audit import audit_verify
+    from redact.mapping import MappingStore as _MS
+
+    tmp2 = os.path.join(tmp, "audit_root")
+    os.makedirs(tmp2, exist_ok=True)
+    store = _MS(session_salt="")
+    store.get_or_create("PERSON", "张伟", lambda _t, _p, _s: "李四")
+    store.save(os.path.join(tmp2, "脱敏映射表.map"))
+    plain = "张伟".encode("utf-16-le")
+    noise = b"\x00\xe0" * 3000
+    with open(os.path.join(tmp2, "卷宗_脱敏.doc"), "wb") as fh:
+        fh.write(noise[:2000] + plain + noise[2000:])
+    rep = audit_verify(tmp2)
+    check("r401 抽取失败含明文产物不判通过",
+          not rep.passed and len(rep.unverifiable) >= 1,
+          f"passed={rep.passed} unverifiable={len(rep.unverifiable)}")
+    check("r401 unverifiable 进入渲染与建议",
+          "无法判定" in rep.render() and rep.unverifiable[0] in rep.unverifiable)
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13962,6 +14025,7 @@ def main() -> int:
     test_r396_empty_salt_roundtrip()
     test_r398_date_pseudonym_determinism()
     test_r400_ole_offset_deadcode()
+    test_r401_audit_ole_offset()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 

@@ -98,6 +98,11 @@ class AuditReport:
         self.white_listed: List[AuditHit] = []
         self.leaks: List[AuditHit] = []
         self.re_scan_hits: int = 0
+        # r401：抽取失败/空文本的产物文件——**不可判定 ≠ 通过**。
+        # 旧实现两重扫描都 continue 静默跳过，产物含明文仍判 passed，
+        # 与 output_audit.py「解析失败不假装干净、明确标 error」口径
+        # 自相矛盾。登记后 passed=False（须人工复核），杜绝静默放行。
+        self.unverifiable: List[str] = []
         self.suggestions: List[str] = []
         # 每份输出文件的详细扫描结果
         self.files: Dict[str, Dict[str, object]] = {}
@@ -114,8 +119,9 @@ class AuditReport:
 
     @property
     def passed(self) -> bool:
-        """结论：全部通过（无 true leak、无重扫描遗漏）。"""
-        return self.total_true == 0 and self.re_scan_hits == 0
+        """结论：全部通过（无 true leak、无重扫描遗漏、无不可判定文件）。"""
+        return (self.total_true == 0 and self.re_scan_hits == 0
+                and not self.unverifiable)
 
     @property
     def elapsed(self) -> float:
@@ -138,6 +144,8 @@ class AuditReport:
         lines.append(f"白名单命中：{self.total_white}（按设计保留，非泄漏）")
         lines.append(f"真泄漏：{self.total_true}")
         lines.append(f"引擎重扫描遗漏：{self.re_scan_hits}")
+        if self.unverifiable:
+            lines.append(f"⚠ 无法判定（抽取失败/空文本）：{len(self.unverifiable)} 个文件")
         lines.append("")
         if self.white_listed:
             lines.append("--- 白名单命中（按设计保留） ---")
@@ -159,6 +167,13 @@ class AuditReport:
                 lines.append("  建议：")
                 for s in self.suggestions:
                     lines.append(f"    · {s}")
+            lines.append("")
+        if self.unverifiable:
+            lines.append("--- ⚠ 无法判定（抽取失败/空文本，须人工复核） ---")
+            for fp in self.unverifiable[:50]:
+                lines.append(f"  [无法判定] {os.path.basename(fp)}")
+            if len(self.unverifiable) > 50:
+                lines.append(f"  …… 另有 {len(self.unverifiable) - 50} 个")
             lines.append("")
         if self.suggestions and not self.leaks and not self.re_scan_hits:
             lines.append("--- 建议 ---")
@@ -215,23 +230,20 @@ def _extract_docx_text(path: str) -> str:
 
 
 def _extract_ole_text(path: str) -> str:
-    """二进制 .doc/.wps：按 UTF-16LE 0/1 两个对齐位解码，取文本度高的。"""
+    """二进制 .doc/.wps：按 UTF-16LE 0/1 两个对齐位解码，取文本度高的。
+
+    r401：修复与 ole_handler 同族的奇偏移死代码——padded 恒为偶数长度，
+    旧代码 padded[1:] 恒为奇数长度，UTF-16LE 解码恒抛 truncated data，
+    奇偏移视图从不执行：文本恰落在奇偏移的 .doc 抽取出全乱码，残留
+    自检因抽不到真实文本而静默放行（明文残留漏报）。复用 ole_handler
+    ._utf16_views 的偶长度视图生成，两对齐位都可解码。
+    """
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
     except Exception as exc:
         return f"__ERR__{exc}"
-    padded = raw if len(raw) % 2 == 0 else raw + b"\x00"
-    texts = []
-    for offset in (0, 1):
-        body = padded[offset:]
-        if not body:
-            continue
-        try:
-            text = body.decode("utf-16-le", errors="surrogatepass")
-        except Exception:
-            continue
-        texts.append(text)
+    texts = ole_handler._utf16_views(raw)
     # 只取文本度高于阈值的对齐位（低质文档可能全是乱码）
     kept = []
     for text in texts:
@@ -408,6 +420,12 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
                 continue
             flat = _norm(extract_text(fp))
             if not flat or flat.startswith("__ERR__"):
+                # r401：不可判定 ≠ 通过。登记为 unverifiable，passed 判 False，
+                # 产物含明文也不会被静默放行（旧实现直接 continue）。
+                if fp not in report.unverifiable:
+                    report.unverifiable.append(fp)
+                if log:
+                    log(f"  [无法判定] 抽取失败/空文本：{os.path.basename(fp)}")
                 continue
             for p in plain_keys:
                 if not p:
@@ -421,8 +439,11 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
                         report.white_listed.append(hit)
                     else:
                         report.leaks.append(hit)
+                    # r401：日志按实际 kind 分流（旧代码打印字面量
+                    # " else [leak]"，白名单命中也挂错联，泄漏命中无记录）。
                     if log:
-                        log(f"  [白名单] {p} 在 {os.path.basename(fp)} else [leak]")
+                        tag = "白名单" if kind == "whitelist" else "⚠真泄漏"
+                        log(f"  [{tag}] {p} 在 {os.path.basename(fp)}")
                     # 记录磁盘上的单份文件详细扫描结果
                     report.files.setdefault(fp, {})
                     report.files[fp][p] = kind
@@ -465,6 +486,11 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
             continue
         text = extract_text(fp)
         if not text or text.startswith("__ERR__"):
+            # r401：同第一重——登记不可判定，不静默跳过
+            if fp not in report.unverifiable:
+                report.unverifiable.append(fp)
+            if log:
+                log(f"  [无法判定] 抽取失败/空文本：{os.path.basename(fp)}")
             continue
         try:
             text = _tokenize(text)
@@ -490,11 +516,16 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
         report.suggestions.append("发现原文敏感串残留在脱敏输出中，须人工复核并修复。")
     if report.re_scan_hits > 0:
         report.suggestions.append("引擎重扫描发现未脱敏实体，检查脱敏覆盖范围或重新跑批。")
-    if not report.total_true and not report.re_scan_hits:
+    if not report.total_true and not report.re_scan_hits and not report.unverifiable:
         report.suggestions.append("审计通过。建议仍需人工抽检（map + 输出文件）。")
+    if report.unverifiable:
+        report.suggestions.append(
+            "%d 个产物文件文本抽取失败或为空，无法自动判定是否残留，"
+            "请人工复核（--use-com 转换路径重跑，或改用可抽取格式归档）。"
+            % len(report.unverifiable))
     if log:
         log(f"[audit] 结论：白名单 {report.total_white} / 真泄漏 {report.total_true} / "
-            f"重扫描 {report.re_scan_hits}")
+            f"重扫描 {report.re_scan_hits} / 无法判定 {len(report.unverifiable)}")
     return report
 
 
@@ -555,6 +586,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "total_true": report.total_true,
                 "total_white": report.total_white,
                 "re_scan_hits": report.re_scan_hits,
+                "unverifiable": report.unverifiable,
                 "suggestions": report.suggestions,
                 "leaks": [h.to_dict() for h in report.leaks],
                 "whitelisted": [h.to_dict() for h in report.white_listed],
