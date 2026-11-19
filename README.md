@@ -68,13 +68,26 @@ dist\不动脱敏\
 
 ### 脱敏对象（实体类型）
 
+全部 35 类实体（`CUSTOM` 强制脱敏词除外，它由词库驱动）均可在 GUI
+「实体类型」面板统一勾选配置，无需手改 config.json。默认启用 17 类：
+
 `PERSON` 人名 · `OFFICER_NAME` 执法人员姓名 · `OFFICER_ID` 执法证号 ·
 `ID_CARD` 身份证号 · `PHONE` 电话/手机 · `ADDRESS` 地址 · `ORG` 单位/机构 ·
 `USCC` 统一社会信用代码 · `BANK_CARD` 银行卡号 · `CASE_NO` 案号 ·
-`PLATE` 车牌 · `EMAIL` 邮箱 · `ACCOUNT` 银行账号 · `DATE` 日期 · `AMOUNT` 金额 ·
-`PROPERTY_CERT` 权属证书编号 · `COORD` 经纬度坐标
+`PLATE` 车牌 · `EMAIL` 邮箱 · `URL` 网址 · `IP_ADDR` IP 地址 · `PASSPORT` 护照/通行证号 ·
+`DOC_NO` 文书/证据编号 · `SOCIAL` 微信/QQ/社交账号
 
-> 日期、金额、权属证书、坐标默认**关闭**（脱掉会让脱敏稿失去案情可用性），需要时用 `--entities all` 或 GUI/Web 勾选。
+默认关闭 18 类（按需勾选，或 CLI 用 `--entities all`）：
+
+`ACCOUNT` 银行账号 · `DATE` 日期 · `AMOUNT` 金额 · `PROPERTY_CERT` 权属证书编号 ·
+`COORD` 经纬度坐标 · `DRIVER_LICENSE` 驾驶证号 · `TAX_ID` 纳税人识别号 ·
+`MEDICAL_ID` 医保/社保卡号 · `PROFESSIONAL_ID` 职业资格证号 · `MAC` MAC 地址 ·
+`VIN` 车架号 · `IMEI` 设备识别码 · `MILITARY_ID` 军官证号 · `ORG_CODE` 组织机构代码 ·
+`BUSINESS_REG` 工商注册号 · `HOME_PERMIT` 回乡证号 · `CUSTOMS_NO` 海关编号 ·
+`MED_INST` 医疗机构登记号
+
+> 日期、金额、权属证书、坐标默认**关闭**（脱掉会让脱敏稿失去案情可用性）；
+> 证件类边缘实体同理，需要时再开。
 
 ### 两个刻意的设计
 
@@ -88,6 +101,9 @@ dist\不动脱敏\
 ### 3.1 桌面 GUI
 
 双击 `不动脱敏_GUI.bat`，或把文件/文件夹**拖到 bat 上**。有「脱敏 / 还原 / 审计 / 复核 / 关于」五个标签页，支持拖放添加、策略与类型勾选、OCR/NER 开关、进度显示、按映射表还原。高级开关集中在「高级选项…」对话框。
+
+> 「实体类型」面板默认折叠，展开后**全部 35 类实体一举可勾选**
+> （含驾驶证号、纳税人识别号、MAC 地址等边缘证件类型），面板内自适应滚动、不撑视口；折叠时标题显示「已启用 N/35」。
 
 ### 3.2 命令行
 

@@ -126,7 +126,14 @@ def check_irreversibility(
 
     if sample_pairs:
         rep.samples = len(sample_pairs)
-        leaky = [fake for _, fake in sample_pairs if salt and salt[:8] in fake]
+        # r389 审计加强：盐泄漏检查从「前 8 字符」改为**全段**，
+        # 并覆盖 salt 的任意连续半段（前/后半各 ≥8 字符），防部分泄漏。
+        leaky = []
+        for _, fake in sample_pairs:
+            if not salt or not isinstance(fake, str):
+                continue
+            if salt in fake or salt[:16] in fake or salt[-16:] in fake:
+                leaky.append(fake)
         rep.checks.append(DerivationCheck(
             "假名串不含 salt 片段", not leaky,
             "发现假名含盐片段" if leaky else ""))

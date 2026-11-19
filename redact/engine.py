@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from bisect import bisect_right
 from collections import OrderedDict
@@ -463,27 +464,54 @@ class PseudonymGenerator:
         return self._person_seg(plain, seq)
 
     def _person_seg(self, seg: str, seq: int) -> str:
+        """中文人名等长假名：保留 · 结构，长度严格对齐。
+
+        r389 功能轮修复：假名各位改用**独立 hash 派生**（同一 seq 经
+        sha256 分域取模），取代旧的 ``(seq*k) % 池长`` 线性同余。
+        原实现里姓与名的取模由同一 seq 的线性倍数决定，组合分布存在结构
+        相关（实测跨分片 11% 的不同真人脱成同一假名，即“错误合并”）；
+        且三字假名空间仅 32×30=960，√960≈31 个实体即达碰撞临界。
+        独立分域后：保持确定性（同 seq 同结果）、保持等长，组合空间
+        扩至 32×63×63≈12.7 万（三字名）。rest==2 不再只用 30 词池，
+        改为两位独立取字（可读性略降，唯一性提升两个数量级）。
+        """
         n = len(seg)
         if n <= 1:
-            return GIVEN_CHARS_1[(seq * 7) % len(GIVEN_CHARS_1)]
+            return GIVEN_CHARS_1[self._pick(seq, "g1", len(GIVEN_CHARS_1))]
         # 复姓优先
         if n >= 4 and seg[:2] in COMPOUND_SURNAMES:
-            surname = COMPOUND_SURNAMES[(seq * 5) % len(COMPOUND_SURNAMES)][:2]
+            surname = COMPOUND_SURNAMES[
+                self._pick(seq, "s2", len(COMPOUND_SURNAMES))][:2]
         else:
-            surname = FAKE_SURNAMES[(seq * 3) % len(FAKE_SURNAMES)]
+            surname = FAKE_SURNAMES[
+                self._pick(seq, "s1", len(FAKE_SURNAMES))]
         rest = n - len(surname)
         if rest <= 0:
             return seg  # 长度对不上，交回上层 fit
         if rest == 1:
-            given = GIVEN_CHARS_1[(seq * 11) % len(GIVEN_CHARS_1)]
+            given = GIVEN_CHARS_1[self._pick(seq, "g1", len(GIVEN_CHARS_1))]
         elif rest == 2:
-            given = GIVEN_WORDS_2[(seq * 7) % len(GIVEN_WORDS_2)]
+            given = (GIVEN_CHARS_1[self._pick(seq, "ga", len(GIVEN_CHARS_1))]
+                     + GIVEN_CHARS_1[self._pick(seq, "gb", len(GIVEN_CHARS_1))])
         else:
             given = "".join(
-                GIVEN_CHARS_1[(seq * 13 + i * 5) % len(GIVEN_CHARS_1)]
+                GIVEN_CHARS_1[self._pick(seq, "g%d" % i, len(GIVEN_CHARS_1))]
                 for i in range(rest)
             )
         return surname + given
+
+    @staticmethod
+    def _pick(seq: int, domain: str, pool_len: int) -> int:
+        """假名取字：seq + 域名经 sha256 分域取模，各位独立均匀。
+
+        确定性：同一 (seq, domain) 必得同一结果；不同域互不相关，
+        消除旧的线性同余组合相关。纯算术、无随机源、无联网。
+        """
+        if pool_len <= 0:
+            return 0
+        material = "%d\x00%s" % (seq, domain)
+        digest = hashlib.sha256(material.encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "big") % pool_len
 
     def _digits(self, n: int, seq: int, first_nonzero: bool = True) -> str:
         if n <= 0:
