@@ -768,7 +768,11 @@ def _run_restore(args) -> int:
         return 1
     print()
     print(report.render())
-    return 0
+    # r406：与 redact 命令退出码口径对齐——空输入=0（无事可做），
+    # 有输入但 0 成功=1。旧实现恒返回 0：还原全失败/全 skipped 时
+    # 编排脚本按退出码判定会把「一个都没还原」当成功，进而外发
+    # 未还原的脱敏稿（内部核对用途的还原失败被静默吞掉）。
+    return 0 if report.ok_count > 0 or not report.results else 1
 
 
 if __name__ == "__main__":

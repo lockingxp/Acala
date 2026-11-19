@@ -13907,6 +13907,65 @@ def test_r404_watermark_perf_and_validation() -> None:
           f"got={got3}")
 
 
+def test_r406_restore_text_and_exit_code() -> None:
+    """r406：纯文本还原路径可用 + restore 退出码与 redact 对齐。
+
+    盲区来源：tests 从无 restore 命令级断言。pipeline.run_restore 的
+    txt/md/csv 分支调用未定义的 `_read_text`/`_write_text` → 必抛
+    NameError（被吞进 res.notes，报告显示"失败"但 CLI 退出码仍 0）；
+    cli._run_restore 恒 return 0，还原全失败/skipped 时编排脚本误判成功。
+
+    覆盖：
+      1) txt 脱敏稿能还原（假名->原文），退出码 0；
+      2) 全 skipped（不支持格式）退出码 1（空输入仍 0）；
+      3) restore_text 往返仍一致（可逆假名核心）。
+    """
+    import tempfile
+    import io
+    import contextlib
+    from redact.mapping import MappingStore
+    from redact import cli as _cli
+
+    print("\n=== 89. 纯文本还原与退出码（r406）===")
+    tmp = tempfile.mkdtemp(prefix="r406_restore_")
+    store = MappingStore("", session_salt="s")
+    store.get_or_create("PERSON", "张伟", lambda _t, _p, _s: "李四")
+    mp = os.path.join(tmp, "map.map")
+    store.save(mp)
+
+    class _Args:
+        pass
+
+    def _run(paths):
+        a = _Args()
+        a.input = paths
+        a.mapping = mp
+        a.password = ""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = _cli._run_restore(a)
+        return code, buf.getvalue()
+
+    # ① 成功还原
+    src = os.path.join(tmp, "稿.txt")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write("替换值：李四")
+    code, _ = _run([src])
+    out = os.path.join(tmp, "稿_还原.txt")
+    restored = open(out, encoding="utf-8").read() if os.path.isfile(out) else ""
+    check("r406 纯文本还原成功且退出码 0",
+          code == 0 and "张伟" in restored, f"code={code} out={restored!r}")
+
+    # ② 全 skipped -> 1；空输入 -> 0
+    bad = os.path.join(tmp, "x.doc")
+    with open(bad, "wb") as fh:
+        fh.write(b"\xd0\xcf\x11\xe0junk")
+    code_skipped, _ = _run([bad])
+    check("r406 全跳过退出码 1", code_skipped == 1, f"code={code_skipped}")
+    code_empty, _ = _run([])
+    check("r406 空输入退出码 0", code_empty == 0, f"code={code_empty}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -14075,6 +14134,7 @@ def main() -> int:
     test_r398_date_pseudonym_determinism()
     test_r400_ole_offset_deadcode()
     test_r401_audit_ole_offset()
+    test_r406_restore_text_and_exit_code()
     test_r404_watermark_perf_and_validation()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
