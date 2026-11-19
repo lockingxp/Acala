@@ -832,10 +832,11 @@ class PseudonymGenerator:
             int(m.group(1)), m.group(2), int(m.group(3)),
             m.group(4), int(m.group(5)), m.group(6),
         )
-        # 年：在 [1920, 当前年] 内确定性漂移，保持 4 位。
+        # 年：在 [1920, 2025] 内确定性漂移，保持 4 位。
         # r392（P1，IMA 噪声）：上界原为 2099，假生日会漂出「2094 年出生」
-        # 这类未来值，笔录自述段直接不可用；截到当前年后不再产生未来日期。
-        y_hi = date.today().year
+        # 这类未来值；r398（协作机复核）：上界不得随 date.today() 变化，
+        # 否则同一原文同一 seq 跨日得不同假年，击穿确定性派生。固定常数 2025。
+        y_hi = 2025
         y_span = max(2, y_hi - 1920 + 1)
         y2 = 1920 + (y - 1920 + seq * 37 + 5) % y_span
         # 月：1-12 内漂移，保持原位数（原 1 位则限 1-9，避免补零变长）
@@ -1605,12 +1606,14 @@ class RedactionEngine:
         # r364：证件生日确定性已固化（纯 bug 修复无开关）。种子恒为
         # (证件原文, 盐) 的纯函数——原来是 len(mapping.order)+1（映射规模的
         # 函数），跨分片/跨运行规模不同 → 同一人多个互斥号码；年份上界钳到
-        # 当前年，消除 2056/2098 这类未来出生年。历史映射表已有假名时上面
+        # 固定 2025，消除 2056/2098 这类未来出生年。历史映射表已有假名时上面
         # stored 分支直接读回，不受本算法更换影响。
+        # r398/r399（协作机复核）+ r400（ZJL 复核）：上界不得随
+        # date.today() 变化，否则同一证件跨日得不同假生日，击穿确定性派生。
         from .mapping import _stable_seq
         seed = _stable_seq("ID_CARD", plain,
                            getattr(mapping, "session_salt", ""))
-        y_hi = 1999 if len(plain) == 15 else date.today().year
+        y_hi = 1999 if len(plain) == 15 else 2025
         linked = _birth_drift_ymd(canon_real, seed, y_hi=y_hi)
         self._birth_link[canon_real] = linked
         self._birth_link.setdefault(canon_real[:6], linked[:6])
