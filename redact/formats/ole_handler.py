@@ -42,6 +42,14 @@ _RUN_RE = re.compile(
     r"[一-龥　-〿＀-￯0-9A-Za-z，。、；：？！“”‘’（）【】《》\s\-—·．.,;:?!()\[\]/@]+"
 )
 
+# r400：字节级 ANSI(GBK) 文本区段切分。GBK 中文为双字节（高字节 0x81-0xFE、
+# 低字节 0x40-0xFE 除 0x7F），ASCII 可打印字符为 0x20-0x7E。把两者的连续段
+# 一起切出，即可把「中文 + 夹杂数字/字母的证件号/住址」作为完整区段单独
+# GBK 解码，供 _scan_gbk_leaks 使用（OLE 二进制头因零字节/控制字节被切断）。
+_GBK_SEG_RE = re.compile(
+    rb"(?:[\x81-\xfe][\x40-\x7e\x80-\xfe]|[\x20-\x7e])+"
+)
+
 
 def is_ole(path: str) -> bool:
     try:
@@ -79,15 +87,12 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
             fakes = set()
     leaks: list = []
     seen = set()
-    padded = data if len(data) % 2 == 0 else data + b"\x00"
-    for offset in (0, 1):
-        body = padded[offset:]
-        if not body:
-            continue
-        try:
-            text = body.decode("utf-16-le", errors="surrogatepass")
-        except Exception:
-            continue
+    # r400：offset=1 视图必须截成偶数长度。padded 恒为偶数，旧代码取
+    # padded[1:]（恒为奇数长度）→ UTF-16LE 解码恒抛 truncated data →
+    # 奇偏移分支是**死代码**：文本恰好落在奇偏移的真实 .doc 完全漏扫，
+    # 含明文产物被 shutil.copyfile 原样放行，r392 的 fail-closed 形同
+    # 虚设。用 _utf16_views 统一生成两个可解码视图（主路径同改）。
+    for text in _utf16_views(data):
         for m in _RUN_RE.finditer(text):
             run = m.group(0)
             has_cjk = any("一" <= ch <= "龥" for ch in run)
@@ -108,6 +113,71 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
                 leaks.append("%s「%s」" % (cand.type, snippet[:24]))
                 if len(leaks) >= limit:
                     return leaks
+    # r400：utf-16 两视图无命中时补扫 ANSI(GBK) 文本层。Word 97-2003 中文
+    # 系统的 .doc 可能用 8-bit ANSI 存文本（OLE fComplex 位为 0），此时
+    # utf-16-le 解码出全乱码、上方循环空转。整文档统一 GBK 解码不可行
+    # （OLE 头二进制与文本交错导致解码错位、run 断裂），故按字节切区段
+    # （GBK 双字节 + 可打印 ASCII 连续段），逐段解码后走同一套引擎扫描；
+    # OLE 头等二进制噪声段因不含 CJK 或解码失败被自然过滤。
+    if not leaks:
+        leaks = _scan_gbk_leaks(data, engine, cfg, fakes, seen, limit)
+    return leaks
+
+
+def _utf16_views(data: bytes) -> list:
+    """生成 UTF-16LE 的两种字节对齐视图（r400，均保证偶数长度可解码）。
+
+    Word 文本段可能落在奇偏移，此时整体解码会高低位互换全乱码，需两个
+    对齐各试一遍。**关键**：每个视图的长度必须是偶数，否则 UTF-16LE
+    解码抛 truncated data、视图作废（r392 起旧代码 padded[1:] 恒为奇数
+    长度，奇偏移视图从未真正执行——扫描与主替换路径均受此影响）。
+    """
+    views: list = []
+    padded = data if len(data) % 2 == 0 else data + b"\x00"
+    for offset in (0, 1):
+        body = padded[offset:]
+        # r400：offset=1 时长度为奇数，截断末字节使其可解码（末字节在
+        # offset=0 视图已覆盖；原长奇数时它本就是补齐的 \x00）。
+        if len(body) % 2:
+            body = body[:-1]
+        if body:
+            try:
+                views.append(body.decode("utf-16-le", errors="surrogatepass"))
+            except Exception:
+                continue
+    return views
+
+
+def _scan_gbk_leaks(data: bytes, engine, cfg: RedactConfig,
+                    fakes: set, seen: set, limit: int) -> list:
+    """字节级 ANSI(GBK) 文本层泄露扫描（r400，只读）。
+
+    与 _scan_leaks 的 utf-16 视图同口径：字节级切出 GBK 双字节 / 可打印
+    ASCII 连续段 → 逐段 GBK 解码 → CJK 判定 + 文本度过滤 → 引擎 candidates。
+    """
+    leaks: list = []
+    for seg in _GBK_SEG_RE.findall(data):
+        if len(seg) < 4:
+            continue
+        try:
+            run = seg.decode("gbk")
+        except Exception:
+            continue
+        if not any("一" <= ch <= "龥" for ch in run):
+            continue
+        if _texty_ratio(run, 0, len(run)) < 0.50:
+            continue
+        folded = FoldedText(run)
+        for cand in engine.candidates(folded, cfg):
+            if cand.type == "ID_CARD_SUSPECT":
+                continue
+            snippet = folded.folded[cand.start:cand.end]
+            if snippet in fakes or snippet in seen:
+                continue
+            seen.add(snippet)
+            leaks.append("%s「%s」" % (cand.type, snippet[:24]))
+            if len(leaks) >= limit:
+                return leaks
     return leaks
 
 
@@ -146,6 +216,12 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 
     for offset in (0, 1):
         body = padded[offset:]
+        # r400：offset=1 时 body 长度恒为奇数，UTF-16LE 解码必失败
+        # （truncated data）——旧代码此分支是死代码，奇偏移文本完全不
+        # 被替换也不被扫描。截断末字节使其可解码；末字节在 offset=0
+        # 视图已覆盖（原长为奇数时它本就是补齐的 \x00）。
+        if len(body) % 2:
+            body = body[:-1]
         if not body:
             continue
         try:
