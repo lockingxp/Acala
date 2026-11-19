@@ -26,6 +26,18 @@ _PATTERNS = {
     "性别": re.compile(r"(?:男|女)(?:性)?(?=[\s，,、]|$)"),
 }
 
+# r390：地区匹配常吃掉前缀动词（"住北京市朝阳区"），剥掉常见前缀
+_VERB_PREFIXES = ("住", "在", "于", "至", "到", "去", "来", "居")
+
+
+def _clean(value: str) -> str:
+    v = value.strip()
+    for p in _VERB_PREFIXES:
+        if v.startswith(p) and len(v) > len(p) + 1:
+            v = v[len(p):]
+            break
+    return v.strip()
+
 
 @dataclass
 class IdentifiabilityReport:
@@ -63,6 +75,12 @@ class IdentifiabilityReport:
 def assess_texts(texts: Iterable[tuple[str, str]]) -> IdentifiabilityReport:
     """扫描一组产物文本，统计准标识符组合的唯一性（k=1 检测）。
 
+    r390 修复：准标识符组合只在**同一段（句号/分号/换行分隔的自然段）内
+    共现**时生成——k-匿名的准标识符多元组以"同一记录/同一人"为单位，
+    旧的全文笛卡尔积会把多当事人卷宗里"原告的地区"与"被告的日期"凑成
+    虚假组合，产生假 k=1、系统性高估再识别风险。段内共现是"同一记录"
+    的保守代理：同段共现的属性才可能属于同一人，跨段不凑对。
+
     Args:
         texts: (文件名, 文本) 对的可迭代对象。
 
@@ -73,13 +91,20 @@ def assess_texts(texts: Iterable[tuple[str, str]]) -> IdentifiabilityReport:
     combos: dict[str, list[str]] = defaultdict(list)
     for name, text in texts:
         rep.files += 1
-        found: dict[str, list[str]] = {}
-        for label, pat in _PATTERNS.items():
-            hits = [m.group(0) for m in pat.finditer(text or "")]
-            if hits:
-                found[label] = sorted(set(hits))
-        # 只在同时出现 >=2 类准标识符时才构成可挑出组合（单类不极化）
-        if len(found) >= 2:
+        # r390：按句号/分号/换行切段，逐段提取准标识符
+        segments = re.split(r"[。；;！!？?\n]", text or "")
+        seg_findings: list[dict[str, list[str]]] = []
+        for seg in segments:
+            found: dict[str, list[str]] = {}
+            for label, pat in _PATTERNS.items():
+                hits = [_clean(v) for v in (m.group(0) for m in pat.finditer(seg))]
+                hits = [h for h in hits if h]
+                if hits:
+                    found[label] = sorted(set(hits))
+            if len(found) >= 2:
+                seg_findings.append(found)
+        # 只在段内同时出现 >=2 类准标识符时才构成可挑出组合（单类不极化）
+        for found in seg_findings:
             labels = sorted(found)
             for a in found[labels[0]]:
                 for b in found[labels[1]]:

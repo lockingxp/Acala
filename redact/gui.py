@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .config import ENTITY_LABELS, GUI_HIDDEN_TYPES, OPTIONAL_ENTITIES, RedactConfig
+from .config import ENTITY_LABELS, OPTIONAL_ENTITIES, RedactConfig
 from . import pipeline
 from . import __version__ as _PKG_VERSION
 
@@ -1230,6 +1230,10 @@ class MainWindow(QMainWindow):
 
         复选框按 ENTITY_LABELS 声明顺序排列（默认项在前、可选项在后），
         tooltip 显示类型英文键（配合 CLI --entities 使用）。
+
+        r391：全部实体类型统一进本面板（原 GUI_HIDDEN_TYPES 只配不显示，
+        需手改 config.json）。36 项 6 列占 6 行，grid 包进 QScrollArea 限高
+        200px：展开态不超小屏视口，行多时区域内滚动，折叠态高度不变。
         """
         from .config import DEFAULT_ENABLED
 
@@ -1240,23 +1244,31 @@ class MainWindow(QMainWindow):
         outer = QVBoxLayout()
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(4)
-        grid = QGridLayout()
+        inner = QWidget()
+        grid = QGridLayout(inner)
         grid.setHorizontalSpacing(10)
         # r138：4 行复选框各让 1px，给展开态多留约 3px 纵向余量。
         grid.setVerticalSpacing(1)
         # r90：6 列（整行宽度下 22 项 = 4 行；半栏 3 列需 8 行会被裁）
         # r107：CUSTOM（强制脱敏词）不进类型开关——它由词库驱动而非识别器，
         # 勾选/取消都不影响词库命中，放这里会误导用户。
+        # r391：GUI_HIDDEN_TYPES 其余类型取消隐藏，全部类型统一入口可配置。
         cols = 6
         for i, (type_key, label) in enumerate(ENTITY_LABELS.items()):
-            if type_key in GUI_HIDDEN_TYPES:
+            if type_key == "CUSTOM":
                 continue
             ck = QCheckBox(label)
             ck.setChecked(type_key in DEFAULT_ENABLED)
             ck.setToolTip(type_key)
             self.ck_types[type_key] = ck
             grid.addWidget(ck, i // cols, i % cols)
-        outer.addLayout(grid)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        # 限高保护：6 行 ≈ 145px 自然展开刚显示全；小屏/窄窗时区域内部滚动，
+        # 不把配置区整体撑出视口（r138/r329 零滚动条约束）。
+        scroll.setMaximumHeight(170)
+        outer.addWidget(scroll)
         # 底部一行：全选 / 全不选 / 仅默认（22 个复选框逐个点很费事）
         row = QHBoxLayout()
         row.setContentsMargins(0, 4, 0, 0)

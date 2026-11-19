@@ -201,9 +201,73 @@ def secure_destroy(path: str, password: str, reason: str,
     }
     if log_path:
         os.makedirs(os.path.dirname(os.path.abspath(log_path)) or ".", exist_ok=True)
+        # r392：链式完整性——prev_hash 取留痕文件最后一行的 hash，首条用
+        # 固定 genesis；record 自身 hash 入链，事后删改任意行会断链（verify 可检出）
+        prev_hash = _GENESIS
+        try:
+            with open(log_path, "r", encoding="utf-8") as fh:
+                last = ""
+                for line in fh:
+                    if line.strip():
+                        last = line
+            if last:
+                prev_hash = json.loads(last).get("hash", _GENESIS)
+        except (OSError, ValueError):
+            prev_hash = _GENESIS
+        record["prev_hash"] = prev_hash
+        record["hash"] = _record_hash(record)
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     return record
+
+
+# r392：链式留痕 ----------------------------------------------------------
+
+_GENESIS = "0" * 64
+
+
+def _record_hash(record: Dict[str, Any]) -> str:
+    """record 自身哈希：规范序列化（排除 hash 字段本身）。"""
+    body = {k: v for k, v in record.items() if k != "hash"}
+    return hashlib.sha256(
+        json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def verify_log(log_path: str) -> Dict[str, Any]:
+    """重放留痕链，报告完整性（只读，不联网）。
+
+    Returns:
+        {valid: bool, total: int, broken_at: int|None, detail: str}
+        broken_at = 第一条 prev_hash 断裂或 hash 不符的记录序号（从 1 起）。
+    """
+    prev = _GENESIS
+    total = 0
+    for idx, line in enumerate(
+            open(log_path, "r", encoding="utf-8"), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        total += 1
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            return {"valid": False, "total": total, "broken_at": idx,
+                    "detail": "第 %d 行不是合法 JSON" % idx}
+        if rec.get("prev_hash", _GENESIS) != prev:
+            return {"valid": False, "total": total, "broken_at": idx,
+                    "detail": "第 %d 行 prev_hash 断链（期望 %s…，实际 %s…）"
+                    % (idx, str(prev)[:12], str(rec.get("prev_hash"))[:12])}
+        h = rec.get("hash")
+        if h != _record_hash(rec):
+            return {"valid": False, "total": total, "broken_at": idx,
+                    "detail": "第 %d 行 hash 与内容不符（事后被改写）" % idx}
+        prev = h
+    if total == 0:
+        return {"valid": True, "total": 0, "broken_at": None,
+                "detail": "留痕文件为空"}
+    return {"valid": True, "total": total, "broken_at": None,
+            "detail": "链完整，共 %d 条留痕" % total}
 
 
 # ---------------------------------------------------------------- CLI
@@ -223,16 +287,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prog="retention", description="映射表保管期限与到期安全销毁（J-0201）")
     sub = parser.add_subparsers(dest="action", required=True)
     for name, help_text in (("set", "设置保管期限"), ("check", "检查到期状态"),
-                            ("destroy", "到期安全销毁")):
+                            ("destroy", "到期安全销毁"),
+                            ("verify", "校验留痕链完整性（r392）")):
         p = sub.add_parser(name, help=help_text)
-        p.add_argument("-m", "--mapping", required=True, help="映射表文件路径（.map）")
-        p.add_argument("-p", "--password", default="", help="映射表口令（若加密）")
+        if name != "verify":
+            p.add_argument("-m", "--mapping", required=True, help="映射表文件路径（.map）")
+            p.add_argument("-p", "--password", default="", help="映射表口令（若加密）")
         if name == "set":
             p.add_argument("--days", type=int, required=True, help="保管天数")
         if name == "destroy":
             p.add_argument("--force", action="store_true", help="未到期也强制销毁")
             p.add_argument("--reason", default="到期销毁", help="销毁原因（写入留痕）")
             p.add_argument("--log", default="", help="销毁留痕 JSONL 路径")
+        if name == "verify":
+            p.add_argument("--log", required=True, help="留痕 JSONL 路径")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
@@ -242,12 +310,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                   % (meta["destroy_after"], meta["retain_days"]))
         elif args.action == "check":
             print(_render_check(check_retention(args.mapping, args.password)))
-        else:
+        elif args.action == "destroy":
             rec = secure_destroy(args.mapping, args.password, args.reason,
                                  args.log, force=args.force)
             print("已安全销毁映射表 %s（实体 %d 条），留痕已写入%s"
                   % (rec["file"], rec["entity_count"],
                      args.log if args.log else "调用方"))
+        else:
+            res = verify_log(args.log)
+            print("留痕校验：%s（%d 条）——%s"
+                  % ("通过" if res["valid"] else "未通过", res["total"], res["detail"]))
+            return 0 if res["valid"] else 2
     except (ValueError, RuntimeError, OSError) as exc:
         print("错误：%s" % exc)
         return 2

@@ -1194,8 +1194,9 @@ def test_gui_types_box():
 
     ck = win.ck_types
     # r107：CUSTOM（强制脱敏词）由词库驱动，不进类型开关区
-    check("类型复选框齐全（隐藏项除外）",
-          len(ck) == len(ENTITY_LABELS) - len(GUI_HIDDEN_TYPES), f"count={len(ck)}")
+    # r391：GUI_HIDDEN_TYPES 取消隐藏，除 CUSTOM 外全部类型统一入口可配置
+    check("类型复选框齐全（仅 CUSTOM 除外）",
+          len(ck) == len(ENTITY_LABELS) - 1, f"count={len(ck)}")
     check("CUSTOM 不在类型开关区", "CUSTOM" not in ck)
     check("默认勾选 = DEFAULT_ENABLED",
           [t for t, c in ck.items() if c.isChecked()] == DEFAULT_ENABLED)
