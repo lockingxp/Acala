@@ -813,7 +813,7 @@ class PseudonymGenerator:
         例：烟台市蓬莱区市场监督管理局 -> 江城市某某区某某某某某某局
             XX农业科技有限公司        -> 某某某某某某某有限公司（无省市）
         """
-        return _mask_structure_geo(plain)
+        return _mask_structure_geo(plain, variant)
 
     def _date(self, plain: str, seq: int) -> str:
         """日期：保持 年/月/日 结构与其余分隔符，数字位替换。
