@@ -13721,6 +13721,80 @@ def test_r398_date_pseudonym_determinism() -> None:
     check("r398 等长保版式", len(v1) == len(src), f"{v1} vs {src}")
 
 
+def test_r400_ole_offset_deadcode() -> None:
+    """r400：OLE .doc 奇偏移文本视图必须是活的（非死代码），fail-closed 有效。
+
+    盲区来源：r392 给 redact_ole 加了 fail-closed（_scan_leaks + OleLeakError），
+    但**没补任何测试**。搜索轮实证：padded 恒为偶数长度 → padded[1:] 恒为
+    奇数长度 → UTF-16LE 解码恒抛 truncated data → offset=1 分支是死代码。
+    文本恰好落在奇偏移的真实 .doc：主路径替换不到、_scan_leaks 也扫不到，
+    shutil.copyfile 原样放行含明文产物（r392 要杜绝的二次泄露）。
+
+    覆盖（合成最小 OLE 容器，零依赖、不读真实文件）：
+      1) 奇偏移 UTF-16LE 明文：redact_ole 要么替换、要么拒绝，不得原样落盘；
+      2) 偶偏移视图既有行为不回退（替换数 > 0）；
+      3) _scan_leaks 两视图都可解码（无 truncated data 死分支）；
+      4) _utf16_views 对奇/偶长度输入都返回恰好 2 个偶长度可解码视图；
+      5) GBK（ANSI）文本层补扫有效：_scan_leaks 检出或 redact_ole 拒绝。
+    """
+    import tempfile
+    from redact.formats import ole_handler as OH
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+
+    print("\n=== 86. OLE 奇偏移视图活性与 fail-closed（r400）===")
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg, ner=None)
+    text = "张伟的电话是13800138000，身份证号510104199001011234。"
+    plain_utf16 = text.encode("utf-16-le")
+    tmp = tempfile.mkdtemp(prefix="r400_ole_")
+
+    def _run(name: str, blob: bytes):
+        src = os.path.join(tmp, name + ".doc")
+        dst = os.path.join(tmp, name + "_o.doc")
+        with open(src, "wb") as fh:
+            fh.write(blob)
+        try:
+            n, notes = OH.redact_ole(src, dst, eng, MappingStore(), cfg,
+                                     lambda _s: None)
+        except OH.OleLeakError:
+            return "blocked", None
+        if not os.path.isfile(dst):
+            return "no-output", None
+        with open(dst, "rb") as fh:
+            return n, fh.read()
+
+    # ① 奇偏移：文本起于奇字节偏移（OLE 头 8 字节 + 1 字节填充）
+    n_odd, prod_odd = _run("odd", OH.OLE_MAGIC + b"\x00" + plain_utf16)
+    leaked = prod_odd is not None and plain_utf16 in prod_odd
+    check("r400 奇偏移明文不原样落盘",
+          not leaked, f"n={n_odd} leaked={leaked}")
+
+    # ② 偶偏移既有行为不回退（应替换到实体）
+    n_even, _ = _run("even", OH.OLE_MAGIC + plain_utf16)
+    check("r400 偶偏移替换仍生效", n_even == "blocked" or (n_even or 0) > 0,
+          f"n_even={n_even}")
+
+    # ③④ _utf16_views：两种长度输入都给 2 个可解码视图（解码出的字符串可再编码）
+    for blob in (OH.OLE_MAGIC + plain_utf16,           # 奇总长
+                 OH.OLE_MAGIC + b"\x00" + plain_utf16):  # 偶总长
+        views = OH._utf16_views(blob)
+        check("r400 _utf16_views 恰好 2 视图", len(views) == 2,
+              f"got {len(views)}")
+        for v in views:
+            check("r400 视图为可再编码字符串",
+                  isinstance(v, str) and v.encode("utf-16-le",
+                                                  errors="surrogatepass"))
+
+    # ⑤ GBK 文本层补扫：_scan_leaks 应检出（或 redact_ole 拒绝）
+    gbk_blob = OH.OLE_MAGIC + b"\x00" * 4 + "身份证510104199001011234".encode("gbk")
+    leaks = OH._scan_leaks(gbk_blob, eng, cfg, MappingStore())
+    st, _ = _run("gbk", gbk_blob)
+    check("r400 GBK 文本层泄露被检出/拦截",
+          bool(leaks) or st == "blocked",
+          f"leaks={leaks} status={st}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -13887,6 +13961,7 @@ def main() -> int:
     test_r394_cli_evidence_passthrough()
     test_r396_empty_salt_roundtrip()
     test_r398_date_pseudonym_determinism()
+    test_r400_ole_offset_deadcode()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
 
