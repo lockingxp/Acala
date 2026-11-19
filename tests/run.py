@@ -13889,6 +13889,84 @@ def test_j0390_geo_alias() -> None:
           _addr("山东省") == "汉东省" and _addr("烟台市") == "江城市")
 
 
+def test_r394_cli_evidence_passthrough() -> None:
+    """r394：主 CLI evidence 子命令透传——修复 r393 verify 被 argparse 拦截。
+
+    盲区来源：r226/r393 的 CLI 测试都直接调 evidence.main()，无一走
+    cli.build_parser()/cli.main()。r393 只改 evidence 的解析器，cli.py 里
+    重复的硬编码子解析器只认 bundle，导致桌面 exe 执行 evidence verify
+    报「无效取值：verify」。本测试覆盖：
+      1) cli.build_parser() 解析 evidence verify/bundle 均 rest 原样透传；
+      2) 不再硬编码子命令名（防未来 evidence 增删子命令再次漂移）；
+      3) cli.main() 端到端：evidence verify 到达 evidence 模块（缺包 rc=1）；
+      4) cli.main() 端到端：evidence bundle 正常透传（缺台账 rc=1）；
+      5) evidence 无参数时 help 展示 bundle+verify 双命令。
+    """
+    import contextlib
+    import io
+    from pathlib import Path
+
+    from redact import cli
+    from redact.evidence import main as evidence_main
+
+    p = cli.build_parser()
+
+    # 1) 解析层：verify / bundle 原样进 rest
+    a = p.parse_args(["evidence", "verify", "-o", "X"])
+    check("r394 CLI 解析 evidence verify -> rest 透传",
+          a.cmd == "evidence" and a.rest == ["verify", "-o", "X"],
+          f"cmd={a.cmd} rest={getattr(a, 'rest', None)}")
+    a = p.parse_args(["evidence", "bundle", "-m", "L", "-o", "O",
+                      "--reports-dir", "R"])
+    check("r394 CLI 解析 evidence bundle -> rest 透传",
+          a.cmd == "evidence"
+          and a.rest == ["bundle", "-m", "L", "-o", "O", "--reports-dir", "R"],
+          f"rest={getattr(a, 'rest', None)}")
+
+    # 2) 防漂移：cli.py 源码不得再硬编码 bundle/verify 子解析器
+    cli_src = (Path(__file__).resolve().parent.parent / "redact" / "cli.py").read_text(
+        encoding="utf-8")
+    ev_block = cli_src.split('"evidence",', 1)[1].split("return p", 1)[0] \
+        if '"evidence",' in cli_src and "return p" in cli_src else ""
+    check("r394 CLI 不再硬编码 evidence 子命令（单一真相源）",
+          "add_parser(\"bundle\"" not in ev_block
+          and "add_parser('bundle'" not in ev_block
+          and "add_parser(\"verify\"" not in ev_block
+          and "add_parser('verify'" not in ev_block
+          and "REMAINDER" in ev_block,
+          f"ev_block={ev_block[:200]}")
+
+    # 3) 端到端：cli.main -> evidence.main（verify 缺包 rc=1，不再被拦截）
+    def _run_cli(*argv):
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            rc = cli.main(list(argv))
+        return rc, o.getvalue() + e.getvalue()
+
+    rc, out = _run_cli("evidence", "verify", "-o", "不存在_证据包")
+    check("r394 CLI 端到端 verify 不被拦截（缺包 rc=1）",
+          rc == 1 and "无效取值" not in out and "manifest.json" in out,
+          f"rc={rc} out={out[:160]}")
+
+    # 4) 端到端：bundle 缺台账 rc=1（透传未破坏既有行为）
+    rc, out = _run_cli("evidence", "bundle", "-m", "不存在.jsonl", "-o", "坏包")
+    check("r394 CLI 端到端 bundle 透传（缺台账 rc=1）",
+          rc == 1 and "无效取值" not in out,
+          f"rc={rc} out={out[:160]}")
+
+    # 5) evidence 无参数：evidence 自身 help 展示双命令
+    o, e = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+        try:
+            evidence_main([])
+        except SystemExit:
+            pass
+    help_txt = o.getvalue() + e.getvalue()
+    check("r394 evidence help 含 bundle+verify 双命令",
+          "bundle" in help_txt and "verify" in help_txt,
+          f"help={help_txt[:120]}")
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -14049,8 +14127,472 @@ def main() -> int:
     test_j0017_watermark_traceability()
     test_j0163_competitor_entities()
     test_j0390_geo_alias()
+    test_r395_geo_collision_retry()
+    test_j0391_ole_leak_gate()
+    test_j0392_mapping_reuse_and_dates()
+    test_j0392_docx_field_and_empty_audit()
+    test_j0393_evidence_verify()
+    test_r394_cli_evidence_passthrough()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0
+
+
+def test_r395_geo_collision_retry() -> None:
+
+    """r395：假地名撞车时 generate 重试须生效，不再静默降级成全掩码。
+
+
+
+    盲区来源：r390 的 J-0390 只测「单条地址→固定假名」（seq=1、无撞车），
+
+    从未测两个真实地址省市撞到同一假名时 generate() 的 _used 去重重试。
+
+    根因：_address/_org 忽略 seq 与 attempt，12 次重试产出同一值 → 兜底
+
+    全掩码（＊），可读性崩塌且不同地址脱敏质量不一致。本测试覆盖：
+
+      1) 两个省市撞车的等长真实地址 -> 两个不同假名；
+
+      2) 均非全掩码兜底（保留可读假地名）；
+
+      3) 等长保版式；
+
+      4) r390 既有固定假名断言不回退（variant=0 兼容）；
+
+      5) 零原文（真实地名不残留）。
+
+    """
+
+    from redact.engine import (PseudonymGenerator, _geo_alias,
+                               _PSEUDO_PROVINCES, _PSEUDO_CITIES)
+
+
+
+    # 找两个 crc32 撞到同一假名的 2 字省/市内容字（构造撞车输入）
+
+    def collide_pair(table):
+
+        buckets = {}
+
+        for a in "甲乙丙丁戊己庚辛壬癸":
+
+            for b in "ab":
+
+                s = a + b
+
+                buckets.setdefault(_geo_alias(s, table), []).append(s)
+
+        for names in buckets.values():
+
+            if len(names) >= 2:
+
+                return names[0], names[1]
+
+        check("r395 撞车样本可构造", False, "未找到撞车对")
+
+        return "", ""
+
+
+
+    p1, p2 = collide_pair(_PSEUDO_PROVINCES)
+
+    c1, c2 = collide_pair(_PSEUDO_CITIES)
+
+    addr1 = f"{p1}省{c1}市朝阳区"
+
+    addr2 = f"{p2}省{c2}市海淀区"
+
+
+
+    p = PseudonymGenerator()
+
+    v1 = p.generate("ADDRESS", addr1, 500)
+
+    v2 = p.generate("ADDRESS", addr2, 999)
+
+    check("r395 撞车地址产出不同假名", v1 != v2, f"v1={v1} v2={v2}")
+
+    check("r395 撞车不降级全掩码",
+
+          set(v1) != {"＊"} and set(v2) != {"＊"}, f"v1={v1} v2={v2}")
+
+    check("r395 撞车假名等长", len(v1) == len(addr1) and len(v2) == len(addr2),
+
+          f"len={len(v1)}/{len(addr1)} {len(v2)}/{len(addr2)}")
+
+    check("r395 撞车假名零原文",
+
+          p1 not in v1 and c1 not in v1 and p2 not in v2 and c2 not in v2,
+
+          f"v1={v1} v2={v2}")
+
+
+
+    # r390 固定假名不回退（variant 默认 0）
+
+    q = PseudonymGenerator()
+
+    check("r395 r390 假名兼容不回退",
+
+          q.generate("ADDRESS", "山东省烟台市蓬莱区大辛店镇", 1)
+
+          == "汉东省江城市某某区某某某镇"
+
+          and q.generate("ORG", "山东省财政厅", 1) == "汉东省财政厅", "")
+
+
+def test_j0391_ole_leak_gate() -> None:
+    """r391（P0，IMA 噪声）：二进制 .doc 产物明文硬拦截。
+
+    等长替换路径下识别遗漏/对齐失败会让产物残留明文，旧实现直接写盘
+    （实测残件构成二次泄露）。现 fail-closed：写盘前 rescan，命中明文
+    （且非映射表内假值）即抛 OleLeakError，pipeline 记失败、不产出。
+    """
+    import codecs
+    import tempfile
+
+    print("\n=== J-0391. .doc 产物明文硬拦截（P0） ===")
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.config import RedactConfig
+    from redact.formats import ole_handler
+    from redact.formats.ole_handler import OleLeakError
+
+    cfg = RedactConfig()
+    engine = RedactionEngine(cfg)
+    text = '当事人张三，身份证号 370684198001011234，电话 13800001111。'
+    raw = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
+           + text.encode("utf-16-le") + "数据".encode("utf-16-le") * 2)
+
+    from redact.engine import Span
+    from redact.textnorm import FoldedText
+
+    def _spans_of(eng, t, mapping, keep_types=None):
+        """真实识别后按类型过滤，模拟「识别遗漏 / 部分覆盖」。"""
+        folded = FoldedText(t)
+        out = [s for s in eng.find(folded, mapping)
+               if keep_types is None or s.type in keep_types]
+        return out
+
+    with tempfile.TemporaryDirectory() as d:
+        # 1) 正常路径：替换后产物放行，无 OleLeakError
+        src = os.path.join(d, "a.doc"); open(src, "wb").write(raw)
+        mapping = MappingStore()
+        dst = os.path.join(d, "out.doc")
+        n, _ = ole_handler.redact_ole(src, dst, engine, mapping, cfg)
+        out = open(dst, "rb").read()
+        check("J-0391 正常替换产出", n >= 1 and os.path.isfile(dst), f"n={n}")
+        check("J-0391 产物无原证件号",
+              codecs.encode("370684198001011234", "utf-16-le") not in out)
+        check("J-0391 产物 rescan 无泄露",
+              ole_handler._scan_leaks(out, engine, cfg, mapping) == [])
+
+        # 2) 漏替换场景：产物含明文 → redact_ole 拒绝产出（不写盘）
+        text_leak = text + "另有一人身份证号 61010219800512678X。"
+        raw_leak = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
+                    + text_leak.encode("utf-16-le"))
+        # 构造「只换了电话、证件号未换」的产物字节，直接走写盘前校验
+        mixed = text_leak.replace("13800001111", "24681019357")
+        raw_mixed = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
+                     + mixed.encode("utf-16-le"))
+        leaks = ole_handler._scan_leaks(raw_mixed, engine, cfg, mapping)
+        check("J-0391 rescan 检出明文证件号",
+              any("61010219800512678" in s for s in leaks), str(leaks[:2]))
+
+        # 3) 端到端：识别遗漏（find 全空）→ 复制路径扫描命中 → 拒绝产出
+        src2 = os.path.join(d, "b.doc"); open(src2, "wb").write(raw_leak)
+        dst2 = os.path.join(d, "out2.doc")
+        m2 = MappingStore()
+        raised = False
+        from unittest import mock
+        with mock.patch.object(engine, "find",
+                               side_effect=lambda f, m: []):
+            try:
+                ole_handler.redact_ole(src2, dst2, engine, m2, cfg)
+            except OleLeakError:
+                raised = True
+        check("J-0391 识别遗漏时拒绝产出（复制路径）", raised is True)
+        check("J-0391 拒绝时不写盘", not os.path.isfile(dst2))
+
+        # 4) 端到端：部分覆盖（只换电话，证件号遗漏）→ 写盘前校验拒绝
+        src3 = os.path.join(d, "c.doc"); open(src3, "wb").write(raw)
+        dst3 = os.path.join(d, "out3.doc")
+        m3 = MappingStore()
+        raised2 = False
+        real_find = engine.find
+
+        def _partial(folded, mapping_, _real=real_find, _eng=engine,
+                     _m=m3):
+            return [s for s in _real(folded, mapping_)
+                    if s.type == "PHONE"]
+
+        with mock.patch.object(engine, "find", side_effect=_partial):
+            try:
+                ole_handler.redact_ole(src3, dst3, engine, m3, cfg)
+            except OleLeakError:
+                raised2 = True
+        check("J-0391 部分覆盖时拒绝产出（替换路径）", raised2 is True)
+        check("J-0391 拒绝时不写盘(部分覆盖)", not os.path.isfile(dst3))
+
+        # 5) 无敏感信息文档原样复制且 rescan 无命中
+        plain = "今天的天气不错，适合外出踏青。"
+        raw_plain = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
+                     + plain.encode("utf-16-le"))
+        src4 = os.path.join(d, "d.doc"); open(src4, "wb").write(raw_plain)
+        dst4 = os.path.join(d, "out4.doc")
+        m4 = MappingStore()
+        n4, notes4 = ole_handler.redact_ole(src4, dst4, engine, m4, cfg)
+        check("J-0391 无敏感文档原样放行",
+              n4 == 0 and os.path.isfile(dst4), notes4[:1])
+
+
+def test_j0393_evidence_verify() -> None:
+    """r393：证据包自校验——包级摘要绑定包内文件，篡改/缺件必检出。
+
+    盲区来源：r226 的 test 只断言 bundle_sha256 非空，从未复算；evidence
+    CLI 也只有 bundle 子命令。本测试覆盖：
+      1) 正常包 verify_bundle ok=True，CLI rc=0；
+      2) 篡改包内台账副本（追加伪造记录）-> FAIL；
+      3) 篡改派生记录内容 -> FAIL（逐证据项 + 包级摘要）；
+      4) 删除包内文件 -> FAIL（缺失）；
+      5) 旧版包（无 bundle_files）-> FAIL 且提示 r393 前；
+      6) 校验输出零原文。
+    """
+    import contextlib
+    import io
+    import json as _json
+    import types
+
+    from redact.evidence import build_bundle, verify_bundle
+    from redact.evidence import main as evidence_main
+    from redact.ledger import append_record, build_record, verify
+
+    print("\n=== 81b. 证据包自校验（r393）===")
+    with tempfile.TemporaryDirectory(prefix="r393ev_") as td:
+        inp = os.path.join(td, "输入")
+        os.makedirs(inp)
+        src = os.path.join(inp, "卷宗.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("张三瞿_原文DBG周 在 某机构DBG\n")
+        out = os.path.join(td, "out", "卷宗_脱敏.txt")
+        os.makedirs(os.path.dirname(out))
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("某甲 在 某机构\n")
+        rep = types.SimpleNamespace(
+            results=[types.SimpleNamespace(output=out)],
+            mapping_files=[],
+            detected={"PERSON": ["瞿_原文DBG周", "李四_原文DBG周"],
+                      "ORG": ["某机构DBG"]},
+            review={}, suspect={},
+            replaced_total=4, ok_count=1,
+            audit_pass=1, audit_residual=0, audit_suspect=0, audit_errors=0,
+        )
+        cfg = RedactConfig()
+        ledger = os.path.join(td, "audit", "台账.jsonl")
+        for i in range(2):
+            rec = build_record(rep, cfg, [inp], "1.0.182-20261119")
+            rec["replaced_total"] = 4 + i
+            append_record(ledger, rec)
+        check("r393 前置台账链式校验通过",
+              verify(ledger)["ok"], "")
+
+        bundle = os.path.join(td, "证据包")
+        ok, _info = build_bundle(ledger, bundle)
+        check("r393 证据包组装成功", ok, "")
+
+        # 1) 正常包
+        res = verify_bundle(bundle)
+        check("r393 正常包校验通过", res["ok"] and res["digest_match"]
+              and not res["missing"] and not res["item_mismatch"], str(res))
+        check("r393 台账副本链式完整",
+              res["ledger_chain"].get("ok")
+              and res["ledger_chain"].get("records") == 2, "")
+
+        def _run_ev(*argv):
+            o, e = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+                rc = evidence_main(list(argv))
+            return rc, o.getvalue(), e.getvalue()
+
+        rc, out_txt, _e = _run_ev("verify", "-o", bundle)
+        check("r393 evidence verify rc=0（正常包）", rc == 0,
+              f"rc={rc} {out_txt[:120]}")
+
+        # 2) 篡改台账副本：追加一条伪造记录
+        with open(os.path.join(bundle, "ledger.jsonl"), "a",
+                  encoding="utf-8") as fh:
+            fh.write(_json.dumps({"schema": "acala.ledger.v1",
+                                  "time": "2030-01-01T00:00:00",
+                                  "version": "forged"},
+                                 ensure_ascii=False) + "\n")
+        res = verify_bundle(bundle)
+        check("r393 篡改台账副本被检出",
+              not res["ok"] and not res["ledger_chain"].get("ok"), str(res))
+        rc, _o, _e = _run_ev("verify", "-o", bundle)
+        check("r393 evidence verify rc=1（台账被篡改）", rc == 1, f"rc={rc}")
+
+        # 3) 篡改派生记录
+        build_bundle(ledger, bundle)
+        apath = os.path.join(bundle, "processing_activity_record.json")
+        data = _json.loads(open(apath, encoding="utf-8").read())
+        data["replaced_total"] = 999999
+        with open(apath, "w", encoding="utf-8") as fh:
+            _json.dump(data, fh, ensure_ascii=False, indent=2)
+        res = verify_bundle(bundle)
+        check("r393 篡改派生记录被检出",
+              not res["ok"] and not res["digest_match"]
+              and "processing_activity_record.json" in res["item_mismatch"],
+              str(res))
+
+        # 4) 删除包内文件
+        build_bundle(ledger, bundle)
+        os.remove(os.path.join(bundle, "ledger.jsonl"))
+        res = verify_bundle(bundle)
+        check("r393 缺失文件被检出",
+              not res["ok"] and "ledger.jsonl" in res["missing"], str(res))
+
+        # 5) 旧版包（r393 前的 manifest 无 bundle_files）
+        build_bundle(ledger, bundle)
+        mpath = os.path.join(bundle, "manifest.json")
+        mf = _json.loads(open(mpath, encoding="utf-8").read())
+        del mf["bundle_files"]
+        with open(mpath, "w", encoding="utf-8") as fh:
+            _json.dump(mf, fh, ensure_ascii=False, indent=2)
+        res = verify_bundle(bundle)
+        check("r393 旧版包明确拒绝并提示",
+              not res["ok"] and "r393" in res["error"], str(res))
+
+        # 6) 校验输出零原文（render 文本不得含原文/假名串）
+        build_bundle(ledger, bundle)
+        rc, out_txt, _e = _run_ev("verify", "-o", bundle)
+        leak = [s for s in ("瞿_原文DBG周", "李四_原文DBG周", "某机构DBG",
+                            "张三") if s in out_txt]
+        check("r393 校验输出零原文零假名", not leak, f"leak={leak}")
+
+
+def test_j0392_mapping_reuse_and_dates() -> None:
+    """r392（P1，IMA 噪声）：映射表跨批次复用 + 假日期不漂到未来。
+
+    同案多次跑分批时，各批用同一张历史映射表（--reuse-mapping），同一原文
+    的假值跨批一致，不再出现「同案多版本假证」。假生日年份截到当前年，
+    不再产生 2094 这类未来年份。
+    """
+    import tempfile
+
+    print("\n=== J-0392. 映射复用与假日期上界（P1） ===")
+    from redact.engine import RedactionEngine, PseudonymGenerator
+    from redact.mapping import MappingStore
+    from redact.config import RedactConfig
+    from datetime import date
+
+    cfg = RedactConfig()
+    engine = RedactionEngine(cfg)
+
+    with tempfile.TemporaryDirectory() as d:
+        # 1) 第一批：生成映射表
+        m1 = MappingStore(cfg.password, cfg.session_salt)
+        from redact.textnorm import FoldedText
+        t = '张三身份证号 370684198001011234。'
+        spans = engine.find(FoldedText(t), m1)
+        map_path = os.path.join(d, "脱敏映射表.map")
+        m1.save(map_path)
+        check("J-0392 第一批映射表落盘", os.path.isfile(map_path))
+
+        # 2) 第二批：载入历史映射，同一原文拿到同一假值
+        m2 = MappingStore.load(map_path, cfg.password)
+        engine2 = RedactionEngine(cfg)
+        spans2 = engine2.find(FoldedText(t), m2)
+        def _vals(spans, text):
+            return {(s.type, s.replacement) for s in spans}
+        check("J-0392 跨批假值一致",
+              _vals(spans, t) == _vals(spans2, t),
+              f"{_vals(spans,t)} vs {_vals(spans2,t)}")
+        check("J-0392 载入条目数不变", len(m2) == len(m1), f"{len(m2)}")
+
+        # 3) config.reuse_mapping 字段存在且默认空
+        dcfg = RedactConfig()
+        check("J-0392 reuse_mapping 默认空", dcfg.reuse_mapping == "")
+
+    # 4) 假日期不漂到未来：多年份取样，假年份一律 ≤ 当前年
+    g = PseudonymGenerator()
+    today = date.today().year
+    worst = 0
+    for src_year in (1950, 1978, 2000, 2026):
+        for seq in range(0, 40, 5):
+            fake = g.generate("DATE", "%d年3月5日" % src_year, seq)
+            fy = int(fake[:4])
+            worst = max(worst, fy)
+    check("J-0392 假日期年份不超过当前年", worst <= today, f"worst={worst}")
+    # 确定性经映射表成立：同一原文两次 get_or_create 拿同一假值
+    m3 = MappingStore()
+    f = lambda et, plain, seq: g.generate(et, plain, seq)
+    v1 = m3.get_or_create("DATE", "2020年3月5日", f)
+    v2 = m3.get_or_create("DATE", "2020年3月5日", f)
+    check("J-0392 假日期跨调用一致（映射表口径）", v1 == v2 and v1, str(v1))
+
+
+def test_j0392_docx_field_and_empty_audit() -> None:
+    """r392（P2，IMA 噪声）：docx 域代码剥离 + 空产物审计错误。
+
+    MERGEFIELD 等域指令对文本提取工具可见，残留即噪声（还可能带列名）；
+    OOXML/文本类产物抽不出任何文本（sfz 件空白输出）不再静默记
+    no_text_layer，改为审计 error 暴露。
+    """
+    import tempfile
+    import zipfile as _zip
+
+    print("\n=== J-0392b. 域代码剥离与空产物审计（P2） ===")
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.config import RedactConfig
+    from redact.formats import docx_handler
+    from redact.formats.output_audit import audit_output
+    from redact.formats._common import ensure_dest_dir
+
+    cfg = RedactConfig()
+    engine = RedactionEngine(cfg)
+    doc = ("<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n"
+           '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+           '<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+           '<w:r><w:instrText xml:space="preserve"> MERGEFIELD  </w:instrText></w:r>'
+           '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+           '<w:r><w:t>李建国</w:t></w:r>'
+           '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+           '</w:document>').encode("utf-8")
+
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "a.docx")
+        with _zip.ZipFile(src, "w") as z:
+            z.writestr("[Content_Types].xml", b'<?xml version="1.0"?><Types/>')
+            z.writestr("word/document.xml", doc)
+        dst = os.path.join(d, "a_脱敏.docx")
+        n = docx_handler.redact_docx(src, dst, engine, MappingStore(), cfg)
+        out = _zip.ZipFile(dst).read("word/document.xml").decode("utf-8")
+        check("J-0392b 域内实体已脱敏", n >= 1, f"n={n}")
+        check("J-0392b MERGEFIELD 指令已剥离", "MERGEFIELD" not in out)
+        check("J-0392b instrText 结构保留但文本为空",
+              "<w:instrText" in out, out[:200])
+
+        # 空产物审计：空文本 docx + 有映射键 → error
+        empty_doc = ("<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n"
+                     '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                     '<w:p/></w:document>').encode("utf-8")
+        empty_dst = os.path.join(d, "empty_脱敏.docx")
+        ensure_dest_dir(empty_dst)
+        with _zip.ZipFile(empty_dst, "w") as z:
+            z.writestr("[Content_Types].xml", b'<?xml version="1.0"?><Types/>')
+            z.writestr("word/document.xml", empty_doc)
+        m = MappingStore()
+        from redact.engine import PseudonymGenerator
+        g = PseudonymGenerator()
+        m.get_or_create("PERSON", "李建国",
+                        lambda et, plain, seq: g.generate(et, plain, seq))
+        res = audit_output(empty_dst, "word_zip", m, cfg)
+        check("J-0392b 空产物判审计错误", res.status == "error", res.note)
+        # 正常产物仍 pass
+        res2 = audit_output(dst, "word_zip", m, cfg)
+        check("J-0392b 正常产物不被误判",
+              res2.status in ("pass", "suspect", "skipped"), res2.note)
 
 
 if __name__ == "__main__":

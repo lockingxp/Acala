@@ -205,6 +205,15 @@ def audit_output(dst: str, kind: str, mapping, cfg,
         return AuditResult("error", 0, f"产物文本抽取失败：{type(exc).__name__}")
 
     if not text.strip():
+        # r392（P2，IMA 噪声第六章）：OOXML / OFD 容器类产物的空文本层是异常
+        # （实测整批 sfz_脱敏_docx 只剩文件名一行，静默当「无文本层」放过）。
+        # 这类容器不存在「整页光栅化」的合法理由，改为审计错误暴露出来。
+        # 纯 text 空文件可能来自空输入，仍维持 no_text_layer 不可判定口径；
+        # PDF 光栅化 / 无文字层扫描件同样属设计行为。
+        if kind in ("word_zip", "sheet", "ofd"):
+            return AuditResult(
+                "error", 0,
+                "产物文本层为空：输出疑似空白文件，请人工检查源文件与产物")
         return AuditResult(
             "no_text_layer", 0,
             "产物未抽取到文本层（可能已光栅化），自检无法判定")

@@ -277,6 +277,11 @@ class RedactConfig:
     # 内存里的 MappingStore 不受影响——它负责跨文件「同原文 -> 同假名」
     # 一致性，关掉会改变识别结果。开启后「还原」与原文残留审计才有凭据。
     write_mapping: bool = False
+    # r392（P1，IMA 噪声）：沿用历史映射表（跨批次/跨进程复用同一张表）。
+    # 案卷分批脱敏时，同一当事人的证件号/姓名在第二批里仍用第一批的假值，
+    # 不再出现「同案多版本假证」。须与 --password（该表原密码）同用；
+    # 载入后新条目会写回同一文件。
+    reuse_mapping: str = ""
     # r97：产物写盘后重新抽取文本、比对本批已替换原文是否残留（只读）。
     # 默认开；命中只记数量不记原文；图片/扫描页与 overlay 模式按设计跳过。
     # 关掉它不会改变脱敏结果，只少一层「看似成功但含原文」的防线。
@@ -475,6 +480,7 @@ def save_config_template(path: str) -> None:
         "detect_seals": False,
         "face_mode": "off",
         "write_mapping": False,
+        "reuse_mapping": "",
         "verify_output": True,
         "ocr_sidecar": False,          # 扫描型 PDF 专用
         "ocr_sidecar_images": False,   # 独立图片专用（r125）

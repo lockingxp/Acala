@@ -6,7 +6,7 @@
 
 - **真脱敏**：清除原文并重排，而非只叠遮罩层；
 - **三层识别**：规则 + 词典 + jieba 分词 NER（MIT，纯本地），可关闭；
-- **跨文件一致**：同一批内同原文同假名；自 r334 起**批次间随机**，防止一次映射表被长期反推（可在高级选项关闭，退回确定性）；
+- **跨文件一致**：同一批内同原文同假名；批次间默认随机，防止一张映射表被长期反推（可在高级选项关闭，退回确定性）；
 - **可逆还原**：假名模式凭加密映射表还原原文，供内部核对；
 - **闭环审计**：原文残留扫描 + 引擎重扫描，确认产物真的干净；
 - **人工复核**：低置信度命中单独列出；
@@ -46,7 +46,7 @@ dist\不动脱敏\
 
 | 维度 | 支持情况 |
 |---|---|
-| 格式 | 29 种：`.doc` `.docx` `.wps` `.pdf` `.pptx` `.xlsx/.xlsm` `.txt/.md/.csv`、图片（jpg/jpeg/png/bmp/gif/tif/tiff/webp）、`.ofd`、`.rtf`、`.html/.htm`、`.eml`、`.msg`（r355 起，产物重建为标准 `.eml`）、`.svg`、`.xml`、`.odt/.ods/.odp` |
+| 格式 | 29 种：`.doc` `.docx` `.wps` `.pdf` `.pptx` `.xlsx/.xlsm` `.txt/.md/.csv`、图片（jpg/jpeg/png/bmp/gif/tif/tiff/webp）、`.ofd`、`.rtf`、`.html/.htm`、`.eml`、`.msg`（Outlook 邮件，产物重建为标准 `.eml`）、`.svg`、`.xml`、`.odt/.ods/.odp` |
 | 扫描件 / 图片 | OCR 后词级像素涂黑，含倾斜校正 / 对比度增强 / 去噪（按质量门控触发） |
 | 中文 NER | 词典层（零依赖）+ jieba 分词（MIT）；附小型繁体高频繁体词表，`臺北市`、`買賣契約` 等不切碎。**这是分词词表，非繁体 NER 模型**，繁体案卷仍建议人工复核 |
 | 印章提示 | 可选检测疑似红色印章区域，按圆度给「高/中疑似」分级。**只提示、不自动涂黑**，默认关 |
@@ -57,11 +57,11 @@ dist\不动脱敏\
 | 假名复原自检 | `pseudonym-check` 命令：验证假名派生含随机盐、不可从替换值反推（只读） |
 | 假名冲突检测 | `conflict-check` 命令：不同原文共用假名 / 同人被拆多假名（只读） |
 | 集合风险告知 | `mosaic-risk` 命令：按材料集合评估马赛克效应再识别风险（只读） |
-| 证件号族补全 | `DRIVER_LICENSE`/`TAX_ID`/`MEDICAL_ID`/`PROFESSIONAL_ID` 四类证件号识别（默认关） |
-| 竞品实体字典补齐 | MAC/车架号/IMEI/军官证/组织机构代码/工商注册号/回乡证/海关编号/医疗机构登记号（9 类，默认关+语境守卫） |
+| 边缘证件类型 | 驾驶证号 / 纳税人识别号 / 医保社保卡号 / 职业资格证号 / MAC 地址 / 车架号 / IMEI / 军官证 / 组织机构代码 / 工商注册号 / 回乡证 / 海关编号 / 医疗机构登记号（13 类，默认关，语境词守卫防误报） |
 | 元素级安全标签 | JSON 报告含 `processing_labels`（PSEUDED/MASKED/REDACTED），支撑审计举证 |
 | 映射表保管期限 | `retention` 子命令：设置期限/检查状态/到期安全销毁（默认不启用） |
 | 隐形溯源水印 | `watermark` 子命令：按接收者用零宽字符嵌入/提取/移除（默认不启用） |
+| 假名可读性 | 地址 / 机构 / 案号的假名用虚构地名取代通篇「某」，如汉东省、江城市；其后层级以「某」补位 |
 | 人工复核 | 低置信度命中单独列出；复核台可逐项裁决、采纳 AI 建议 |
 | 大批量 | 文件数或体积超阈值自动分片为短生命周期子进程 |
 | 依赖 | 核心功能零外部办公软件；AI 组件缺失自动降级词典层 |
@@ -124,12 +124,13 @@ python main.py materials        # 材料类型模板
 | `--mask-char` | 遮罩字符，默认 `＊` |
 | `--pdf-mode` | `clean`（默认）/ `raster` / `overlay` |
 | `--pdf-dpi` | 光栅化分辨率，默认 200 |
-| `--ner` | `auto` / `dict` / `jieba` / `off`（旧值自动映射到 jieba） |
+| `--ner` | `auto` / `dict` / `jieba` / `off` |
 | `--no-pseudonym-randomize` | 关闭批次间随机化，退回确定性假名 |
 | `--no-ocr` / `--skip-images` / `--skip-pdf` / `--skip-ofd` | 关闭对应处理（默认都处理） |
 | `--officers` | 执法人员姓名，逗号分隔，任何位置强制脱敏 |
 | `--whitelist` / `--blacklist` / `--blacklist-file` | 豁免词 / 强制脱敏词 / 词库文件 |
 | `-p / --password` | 映射表密码（写映射表时必填，至少 8 位且含字母和数字） |
+| `--reuse-mapping` | 载入历史映射表继续脱敏并写回，跨批次假值一致（须配 `-p`，案卷分批时用） |
 | `--low-conf` | 低置信度阈值（0~1），默认 0.8 |
 
 > **词库**：识别器漏掉的词（本案专有的企业简称、项目代号）写进**强制脱敏词库**——命中一律脱敏、优先于白名单；要保留的词（机关全称）写**豁免词库**。均为本地纯文本（每行一词、`#` 注释），GUI 有对应按钮，命令行用 `--blacklist / --whitelist`。留空即不启用。
@@ -215,13 +216,11 @@ GUI 与 CLI 均内置**自动分片**：文件数或总体积超阈值即拆为�
 
 安装目录 `log/` 下有 `运行心跳.txt`（零原文进度）、`卡死堆栈.log`（全线程栈）、`诊断错误.log`，卡死请一并提交。`RCS_DIAG=0` 可关闭诊断三件套。
 
-测试：`python tests/run.py`（静态契约断言）、`python tests/soak_memory.py`（内存水位曲线，合成假数据、分钟级、零联网）。
-
 ### 机器可读报告与集成契约
 
 `--json-report <路径>` 额外写出 JSON 报告（默认关），只含计数、状态、固定标识与文件哈希，**零原文口径**：不写实体原文、假名、映射表或低置信明细。
 
-CLI 子命令：`gui` `web` `redact` `restore` `audit` `pseudonym-check` `conflict-check` `mosaic-risk` `identifiability-check` `retention` `watermark` `integrity` `eval` `types` `materials` `presets` `stats` 等，完整参数见 `--help`。**退出码**：`0` = 至少一份成功或输入为空；`1` = 存在失败 / 参数错误 / 报告写出失败。编排请按退出码判定，不要解析中文控制台输出（Windows 控制台为 GBK）。
+CLI 子命令：`gui` `web` `redact` `restore` `audit` `pseudonym-check` `conflict-check` `mosaic-risk` `identifiability-check` `retention` `watermark` `integrity` `evidence`（`bundle` 组装 / `verify` 校验证据包）`eval` `types` `materials` `presets` `stats` 等，完整参数见 `--help`。**退出码**：`0` = 至少一份成功或输入为空；`1` = 存在失败 / 参数错误 / 报告写出失败。编排请按退出码判定，不要解析中文控制台输出（Windows 控制台为 GBK）。
 
 网页端本地 HTTP 路由：`/api/redact`、`/api/restore`、`/api/path`、`/api/integrity`、`/api/clipboard`、`/api/ai-restore`、`/api/review_map`、`/api/review_export`、`/api/review_progress_save`、`/api/review_progress_restore`、`/api/download`。全部仅本机可达、零遥测。
 
@@ -241,7 +240,7 @@ CLI 子命令：`gui` `web` `redact` `restore` `audit` `pseudonym-check` `confli
 2. `.doc` / `.wps` 二进制等长替换只在文本区生效，奇数字节偏移处可能漏，务必抽查。
 3. PDF 扫描页依赖 OCR，手写体与低清扫描件识别率明显下降。
 4. 繁体 / 英文案卷的 NER 支持有限（分词词表不等于繁体 NER 模型），建议人工复核。
-5. 映射表是还原唯一凭据，丢密码无法恢复；纯 LLM 直出类做法误报密度高，本工具刻意走分层识别。
+5. 映射表是还原唯一凭据，丢密码无法恢复；本工具刻意走分层识别，导出前务必人工复核。
 
 ## 七、合规提示
 
