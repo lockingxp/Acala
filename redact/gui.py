@@ -1515,9 +1515,12 @@ class MainWindow(QMainWindow):
 
         self.audit_log.append("")
         self.audit_log.append(report.render())
+        # r401/r405：摘要带上「无法判定」计数——passed=False 时用户需要
+        # 区分是真泄漏、重扫描遗漏、还是抽取失败须人工复核。
         QMessageBox.information(self, "审计完成",
                                 f"通过={report.passed}，真泄漏={report.total_true}，"
-                                f"重扫描遗漏={report.re_scan_hits}")
+                                f"重扫描遗漏={report.re_scan_hits}，"
+                                f"无法判定={len(report.unverifiable)}")
         self.btn_audit.setEnabled(True)
 
     # -------------------------------------------------- 离线完整性清单（r152）
