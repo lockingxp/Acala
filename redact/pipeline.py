@@ -1539,6 +1539,22 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
 # ---------------------------------------------------------------- 还原
 
 
+def _read_text(path: str) -> str:
+    """纯文本读取（还原路径用，r406）。
+
+    utf-8 容错解码，避免非 utf-8 字节直接抛异常中断整批还原。
+    """
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def _write_text(path: str, text: str) -> None:
+    """纯文本写入（还原路径用，r406）。父目录由调用方保证存在。"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
 def run_restore(inputs: Sequence[str], cfg: RedactConfig, mapping_path: str,
                 log: Optional[Callable[[str], None]] = None,
                 out_suffix: str = "_还原") -> BatchReport:
