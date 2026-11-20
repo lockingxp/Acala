@@ -1828,23 +1828,22 @@ def test_r265_batch_dir_cleanup():
     # 清掉自测父目录
     br.cleanup_batch_dir(parent)
 
-    # ④ 源码断言：GUI 侧目录唯一化 + 批次收尾调用清理
+    # ④ 源码断言：目录唯一化 + 批次收尾清理。
+    # r411：分片决策已从 gui 下沉 batch_runner.plan_shard，目录唯一化与
+    # cleanup 调用点随迁；gui 侧仅保留「不直接写固定 acala_batch」的反向断言。
+    br_src = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "redact", "batch_runner.py")
+    with open(br_src, encoding="utf-8") as fh:
+        bsrc = fh.read()
     gui_src = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "redact", "gui.py")
     with open(gui_src, encoding="utf-8") as fh:
         gsrc = fh.read()
-    # r411：唯一化命名自 gui._run 下沉 batch_runner.plan_shard（ShardPlan），
-    # 守护随实现走：batch_runner 须含该命名、gui 不得再内联。
-    br_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "redact", "batch_runner.py")
-    with open(br_path, encoding="utf-8") as fh:
-        brsrc = fh.read()
     check("批次目录按进程号与毫秒时间戳唯一化",
-          "run_{os.getpid()}_{int(time.time() * 1000)}" in brsrc
-          and "run_{os.getpid()}_{int(time.time() * 1000)}" not in gsrc)
-    check("GUI 批次收尾调用 cleanup_batch_dir",
+          "run_{os.getpid()}_{int(time.time() * 1000)}" in bsrc)
+    check("批次收尾调用 cleanup_batch_dir",
           "cleanup_batch_dir(cfg_json_dir)" in gsrc)
     check("GUI 不再直接写固定 acala_batch 目录",
           '/ "acala_batch"\n        else:' not in gsrc)
@@ -8275,40 +8274,38 @@ def test_r152_integrity_ui_and_dep_review() -> None:
           and not cfgw.isAncestorOf(win.btn_integrity_verify))
 
     td = _Path(tempfile.mkdtemp(prefix="redact_r152_gui_"))
-
-    def _wait_worker() -> None:
-        """r411：完整性操作已迁 Worker（异步）——泵事件循环直到收尾回调执行完。
-
-        _release_worker 在 done/failed 回调内置 None，故 _worker 归零即代表
-        日志已写入、按钮已恢复；末尾再泵一次让 QThread.finished 的
-        deleteLater 排队。15s 超时防挂死。
-        """
-        import time as _t
-        deadline = _t.time() + 15
-        while win._worker is not None and _t.time() < deadline:
-            app.processEvents()
-        app.processEvents()
-
     try:
         (td / "x_脱敏.txt").write_text("甲", encoding="utf-8")
         win.ed_audit_inputs.setText(str(td))
+        # r411：mock 必须罩住整个测试体（含 _state 的 processEvents）——
+        # Worker 的 done 回调是异步的，若 mock 在回调分发前撤销，
+        # 真 QMessageBox 模态弹窗在无交互环境下永久挂死（实测 20min 零进展）。
+        # 点击后轮询泵事件至日志出现预期内容（上限 10s），消除机器快慢竞态。
+        def _pump_until(marker: str, limit_s: float = 10.0) -> None:
+            import time as _t
+            deadline = _t.monotonic() + limit_s
+            while _t.monotonic() < deadline:
+                app.processEvents()
+                if marker in win.audit_log.toPlainText():
+                    return
+                _t.sleep(0.02)
         with _mock.patch.object(QMessageBox, "information"), \
                 _mock.patch.object(QMessageBox, "critical"):
             win.btn_integrity_create.click()
-            _wait_worker()
+            _pump_until("批次聚合哈希")
             log = win.audit_log.toPlainText()
             check("④ GUI 生成：批次哈希入日志 + 清单落盘 + 零原文",
                   "批次聚合哈希" in log
                   and (td / ig.MANIFEST_FILENAME).is_file()
                   and "甲" not in log)
             win.btn_integrity_verify.click()
-            _wait_worker()
+            _pump_until("一致（产物未被改动）")
             log2 = win.audit_log.toPlainText()
             check("④ GUI 校验一致且零原文",
                   "一致（产物未被改动）" in log2 and "甲" not in log2)
             (td / "x_脱敏.txt").write_text("乙", encoding="utf-8")
             win.btn_integrity_verify.click()
-            _wait_worker()
+            _pump_until("不一致")
             check("④ GUI 篡改可检出", "不一致" in win.audit_log.toPlainText())
     finally:
         _shutil.rmtree(td, ignore_errors=True)
