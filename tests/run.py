@@ -1833,8 +1833,16 @@ def test_r265_batch_dir_cleanup():
         "redact", "gui.py")
     with open(gui_src, encoding="utf-8") as fh:
         gsrc = fh.read()
+    # r411：唯一化命名自 gui._run 下沉 batch_runner.plan_shard（ShardPlan），
+    # 守护随实现走：batch_runner 须含该命名、gui 不得再内联。
+    br_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "redact", "batch_runner.py")
+    with open(br_path, encoding="utf-8") as fh:
+        brsrc = fh.read()
     check("批次目录按进程号与毫秒时间戳唯一化",
-          "run_{os.getpid()}_{int(time.time() * 1000)}" in gsrc)
+          "run_{os.getpid()}_{int(time.time() * 1000)}" in brsrc
+          and "run_{os.getpid()}_{int(time.time() * 1000)}" not in gsrc)
     check("GUI 批次收尾调用 cleanup_batch_dir",
           "cleanup_batch_dir(cfg_json_dir)" in gsrc)
     check("GUI 不再直接写固定 acala_batch 目录",
@@ -8252,26 +8260,40 @@ def test_r152_integrity_ui_and_dep_review() -> None:
           and not cfgw.isAncestorOf(win.btn_integrity_verify))
 
     td = _Path(tempfile.mkdtemp(prefix="redact_r152_gui_"))
+
+    def _wait_worker() -> None:
+        """r411：完整性操作已迁 Worker（异步）——泵事件循环直到收尾回调执行完。
+
+        _release_worker 在 done/failed 回调内置 None，故 _worker 归零即代表
+        日志已写入、按钮已恢复；末尾再泵一次让 QThread.finished 的
+        deleteLater 排队。15s 超时防挂死。
+        """
+        import time as _t
+        deadline = _t.time() + 15
+        while win._worker is not None and _t.time() < deadline:
+            app.processEvents()
+        app.processEvents()
+
     try:
         (td / "x_脱敏.txt").write_text("甲", encoding="utf-8")
         win.ed_audit_inputs.setText(str(td))
         with _mock.patch.object(QMessageBox, "information"), \
                 _mock.patch.object(QMessageBox, "critical"):
             win.btn_integrity_create.click()
-            app.processEvents()
+            _wait_worker()
             log = win.audit_log.toPlainText()
             check("④ GUI 生成：批次哈希入日志 + 清单落盘 + 零原文",
                   "批次聚合哈希" in log
                   and (td / ig.MANIFEST_FILENAME).is_file()
                   and "甲" not in log)
             win.btn_integrity_verify.click()
-            app.processEvents()
+            _wait_worker()
             log2 = win.audit_log.toPlainText()
             check("④ GUI 校验一致且零原文",
                   "一致（产物未被改动）" in log2 and "甲" not in log2)
             (td / "x_脱敏.txt").write_text("乙", encoding="utf-8")
             win.btn_integrity_verify.click()
-            app.processEvents()
+            _wait_worker()
             check("④ GUI 篡改可检出", "不一致" in win.audit_log.toPlainText())
     finally:
         _shutil.rmtree(td, ignore_errors=True)
@@ -10211,19 +10233,22 @@ def test_r356_qthread_and_pdfium_lock() -> None:
 
     # ①-a 四个完成回调全部改走 _release_worker（源码级：回调体内无裸置 None）。
     for cb in ("_on_done", "_on_failed", "_review_on_done", "_review_on_failed"):
-        m = _re.search(r"def %s\(.*?\n(?=    def |\Z)" % cb, gui_src, _re.S)
+        # r411：锚定方法级签名（self）——剪贴板对话框的同名嵌套闭包无 self、
+        # 不持主窗口 _worker，不在本守卫范围。
+        m = _re.search(r"def %s\(self.*?\n(?=    def |\Z)" % cb, gui_src, _re.S)
         check("r356 回调 %s 不直接析构 worker" % cb,
               m is not None and "self._worker = None" not in m.group(0)
               and "_release_worker" in m.group(0))
 
     # ①-b Worker 创建带 parent + finished 连接 + retired 保活。
+    # r411：Worker 站点从 2 处扩到 7 处（审计/完整性×2/还原/剪贴板并入同一范式）。
     creations = _re.findall(r"w = Worker\(fn, self\)", gui_src)
-    check("r356 两处 Worker 均带 parent=self", len(creations) == 2, str(len(creations)))
-    check("r356 两处 Worker 均连 finished",
-          gui_src.count("w.finished.connect(self._on_worker_finished)") == 2)
+    check("r356 七处 Worker 均带 parent=self", len(creations) == 7, str(len(creations)))
+    check("r356 七处 Worker 均连 finished",
+          gui_src.count("w.finished.connect(self._on_worker_finished)") == 7)
     check("r356 retired 保活池已挂载",
           "_retired_workers: List[Worker] = []" in gui_src
-          and gui_src.count("self._retired_workers.append(w)") == 2)
+          and gui_src.count("self._retired_workers.append(w)") == 7)
 
     # ①-c closeEvent 存在，且 wait 超时必须 event.ignore（不许放行析构）。
     ce = _re.search(r"def closeEvent\(self, event\).*?\n(?=    def |\Z)", gui_src, _re.S)
@@ -10332,7 +10357,8 @@ def test_r358_diag_and_button_timing() -> None:
     for cb, btn in (("_on_done", "btn_run"), ("_on_failed", "btn_run"),
                     ("_review_on_done", "btn_review_export"),
                     ("_review_on_failed", "btn_review_export")):
-        m = _re.search(r"def %s\(.*?\n(?=    def |\Z)" % cb, g_src, _re.S)
+        # r411：锚定方法级签名（self），避开剪贴板对话框同名嵌套闭包。
+        m = _re.search(r"def %s\(self.*?\n(?=    def |\Z)" % cb, g_src, _re.S)
         check("r358 %s 的 %s 在 finally 中恢复" % (cb, btn),
               m is not None and "finally:" in m.group(0)
               and "%s.setEnabled(True)" % btn in m.group(0))
@@ -12447,7 +12473,8 @@ def test_r359_zh_and_state_guards() -> None:
     check("r359 page_progress 隐藏保留占位", "setRetainSizeWhenHidden(True)" in gui_src)
     check("r359 三处补同步调用",
           all(("_sync_page_progress_visible()" in _re.search(
-              r"def %s\(.*?\n(?=    def |\Z)" % fn, gui_src, _re.S).group(0))
+              # r411：锚定方法级签名（self），避开剪贴板同名嵌套闭包。
+              r"def %s\(self.*?\n(?=    def |\Z)" % fn, gui_src, _re.S).group(0))
               for fn in ("_remove_selected", "_clear_list", "_on_done")))
 
     # ⑦ webgui _process_review 不吞前端密码（真 bug 修复）。
@@ -14278,6 +14305,8 @@ _TEST_SEQUENCE: List[str] = [
     "test_j0392_docx_field_and_empty_audit", "test_j0393_evidence_verify", "test_r394_cli_evidence_passthrough", "test_r396_empty_salt_roundtrip",
     "test_r410_isolated_date_and_cross_type", "test_r398_date_pseudonym_determinism", "test_r400_ole_offset_deadcode", "test_r401_audit_ole_offset", "test_r406_restore_text_and_exit_code",
     "test_r407_mapping_atomic_and_watchdog", "test_r404_watermark_perf_and_validation",
+    "test_r411_gui_worker_offload",
+    "test_r411_webgui_jobs_eviction",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -14911,6 +14940,155 @@ def test_j0392_docx_field_and_empty_audit() -> None:
         check("J-0392b 正常产物不被误判",
               res2.status in ("pass", "suspect", "skipped"), res2.note)
 
+
+def test_r411_gui_worker_offload() -> None:
+    """r411：GUI 红线修复——主线程阻塞任务迁 Worker + 业务逻辑下沉。
+
+    盲区来源（Z-0214，架构红线审查 r408）：
+      1. _restore / _audit / _integrity_create / _integrity_verify /
+         剪贴板脱敏均在主线程直接跑重 IO/重计算（audit_verify 全目录重扫描、
+         run_restore 逐文件解密回写、create_manifest 全目录哈希、引擎全量
+         扫描），界面冻结无进度；
+      2. per_type 策略 12 项字典内联在 gui._config_from_ui（View 层承载
+         业务映射，CLI/复用方拿不到同一权威）；
+      3. 分片决策 30 行（should_shard + 冻结态兄弟 exe 探测 + 批次临时目录）
+         内联在 gui._run。
+
+    修复：四方法 + 剪贴板 do_redact 全部经既有 Worker(QThread) 范式
+    （r356 保活：parent=self + _retired_workers + finished→deleteLater）；
+    权威映射收敛 config.default_per_type_strategy；分片决策收敛
+    batch_runner.plan_shard（返回 ShardPlan）。
+
+    覆盖：静态守护（View 不再内联）+ 新函数功能断言。
+    """
+    import re
+    import tempfile
+    from pathlib import Path as _P
+
+    from redact import batch_runner as _br
+    from redact.config import RedactConfig, default_per_type_strategy
+
+    print("\n=== 91. GUI 红线修复：Worker 迁移与逻辑下沉（r411）===")
+    root = _P(__file__).resolve().parents[1]
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+
+    # ---- ① per_type 权威映射（config 层）----
+    m = default_per_type_strategy()
+    check("r411 权威映射 12 项", len(m) == 12, str(len(m)))
+    check("r411 姓名类=假名",
+          all(m.get(t) == "pseudonym"
+              for t in ("PERSON", "OFFICER_NAME", "ORG", "ADDRESS")))
+    check("r411 号码类=遮罩",
+          all(m.get(t) == "mask"
+              for t in ("ID_CARD", "OFFICER_ID", "PHONE", "BANK_CARD",
+                        "USCC", "CASE_NO", "PLATE", "EMAIL")))
+    check("r411 View 不再内联业务字典",
+          '"PERSON": "pseudonym"' not in gui_src
+          and "default_per_type_strategy()" in gui_src)
+
+    # ---- ② 分片决策下沉（batch_runner.plan_shard）----
+    check("r411 View 调用 plan_shard", "plan_shard(inputs, cfg)" in gui_src)
+    check("r411 View 不再内联分片决策",
+          "should_shard(inputs," not in gui_src
+          and "acala_batch" not in gui_src)  # 内联拼接已移除（plan_shard 内保留）
+    tmp = tempfile.mkdtemp(prefix="r411_shard_")
+    try:
+        cfg_small = RedactConfig()
+        plan = _br.plan_shard([tmp], cfg_small)
+        check("r411 小输入不分片",
+              plan.use_shard is False and plan.override_exe is None
+              and plan.cfg_json_dir is None, str(plan))
+        # 阈值压到 1：单文件也分片（源码态无 frozen → override_exe=None）
+        ( _P(tmp) / "a.txt").write_text("x", encoding="utf-8")
+        cfg_one = RedactConfig()
+        cfg_one.batch_shard_threshold = 1
+        plan2 = _br.plan_shard([str(_P(tmp) / "a.txt")], cfg_one)
+        check("r411 达阈值即分片", plan2.use_shard is True, str(plan2))
+        check("r411 源码态无 override_exe", plan2.override_exe is None)
+        check("r411 批次临时目录唯一命名",
+              plan2.cfg_json_dir is not None
+              and "acala_batch" in str(plan2.cfg_json_dir)
+              and f"run_{os.getpid()}_" in str(plan2.cfg_json_dir),
+              str(plan2.cfg_json_dir))
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- ③ 四方法 + 剪贴板均经 Worker ----
+    def seg(start: str, end: str) -> str:
+        i = gui_src.find(start)
+        j = gui_src.find(end, i + 1)
+        return gui_src[i:j] if i >= 0 and j > i else ""
+
+    for label, head, nxt in [
+        ("_audit", "def _audit(self)", "def _audit_done"),
+        ("_integrity_create", "def _integrity_create(self)", "def _integrity_create_done"),
+        ("_integrity_verify", "def _integrity_verify(self)", "def _integrity_verify_done"),
+        ("_restore", "def _restore(self)", "def _restore_done"),
+        ("剪贴板 do_redact", "def do_redact", "def _on_done"),
+    ]:
+        body = seg(head, nxt)
+        check(f"r411 {label} 经 Worker 执行",
+              "Worker(fn, self)" in body and "w.start()" in body,
+              f"{label} 段未找到 Worker 范式")
+
+    # 阻塞调用只出现在 Worker 闭包内（方法体一段恰好一次 = 迁移完成）
+    for call in ("audit_verify(", "integrity.create_manifest(",
+                 "integrity.verify_manifest(", "pipeline.run_restore("):
+        check(f"r411 {call} 仅一处（Worker 闭包内）",
+              gui_src.count(call) == 1, f"count={gui_src.count(call)}")
+
+    # ---- ④ 剪贴板 Worker 完成回调的对话框析构防护 ----
+    check("r411 剪贴板回调防对话框析构",
+          "except RuntimeError:" in seg("def _on_done", "def _on_failed")
+          and "except RuntimeError:" in seg("def _on_failed", "b_read.clicked.connect"))
+
+
+def test_r411_webgui_jobs_eviction() -> None:
+    """r411：webgui 任务结果表容量淘汰（搜索轮亲审唯一实锤缺陷）。
+
+    盲区来源：_JOBS 四处写入、零淘汰——网页服务长期挂机时旧任务 zip
+    （单个可达百 MB）永久驻留内存，持续增长。修复为统一 _jobs_put +
+    上限 _JOBS_MAX（32）按登记顺序淘汰最旧。
+
+    说明：本轮曾派代理深审 webgui/report_json/evidence 等，其报告
+    （CGI 分发、_ok_text、TEXT_TIME_RE 等 26 项）经逐一核实全部为
+    幻觉（函数名在当前代码中不存在），已整体作废未据其改码；本缺陷
+    为亲审实锤。
+    """
+    print("\n=== 92. webgui 任务表容量淘汰（r411）===")
+    from pathlib import Path as _P
+    from redact import webgui
+
+    # ① 功能：塞满 + 超限淘汰最旧
+    with webgui._JOBS_LOCK:
+        webgui._JOBS.clear()
+    for i in range(webgui._JOBS_MAX + 5):
+        webgui._jobs_put(f"job{i:03d}", b"x", "rep", None)
+    with webgui._JOBS_LOCK:
+        n = len(webgui._JOBS)
+        keys = list(webgui._JOBS.keys())
+    check("r411 容量上限生效", n == webgui._JOBS_MAX, f"len={n}")
+    check("r411 淘汰的是最旧任务",
+          "job000" not in keys and "job004" not in keys
+          and keys[0] == f"job{webgui._JOBS_MAX + 5 - webgui._JOBS_MAX:03d}",
+          f"first={keys[0]}")
+    check("r411 最新任务保留", keys[-1] == f"job{webgui._JOBS_MAX + 4:03d}")
+
+    # ② 静态：任务表写入全部收敛到 _jobs_put（函数体之外无裸写）
+    src = (_P(__file__).resolve().parents[1] / "redact" / "webgui.py").read_text(
+        encoding="utf-8")
+    put_body = src[src.find("def _jobs_put("):src.find("PAGE = r")]
+    check("r411 任务表无裸写（统一 _jobs_put）",
+          src.count("_JOBS[job_id] =") == 1
+          and "_JOBS[job_id] =" in put_body
+          and src.count("_jobs_put(") == 5,  # 1 定义 + 4 调用
+          f"裸写总数={src.count('_JOBS[job_id] =')}")
+
+    # ③ 清理，不污染其他测试
+    with webgui._JOBS_LOCK:
+        webgui._JOBS.clear()
+    check("r411 测试后任务表已清空", len(webgui._JOBS) == 0)
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -43,7 +43,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -400,6 +400,53 @@ def should_shard(inputs: Sequence[str],
                     limit_bytes and total_bytes >= limit_bytes):
                 return True
     return False
+
+
+@dataclass(frozen=True)
+class ShardPlan:
+    """r409：分片执行计划（自 GUI 下沉的决策结果，View 只消费不决策）。
+
+    use_shard    —— 是否走子进程分片；
+    override_exe —— windowed exe 下 console 兄弟 exe 路径（源码态为 None）；
+    cfg_json_dir —— 本批次临时配置目录（r265 唯一名；进程内模式为 None）。
+    """
+    use_shard: bool
+    override_exe: Optional[str]
+    cfg_json_dir: Optional[Path]
+
+
+def plan_shard(inputs: Sequence[str], cfg) -> ShardPlan:
+    """r409：分片决策收敛（GUI `_run` 内联的 30 行业务逻辑下沉至此）。
+
+    决策链：should_shard（数量/尺寸阈值）→ 冻结态找 console 兄弟 exe
+    （找不到降级进程内，避免 windowed 子进程看门狗失效）→ r265 唯一批次
+    临时目录。GUI 拿到 ShardPlan 后只负责执行与暂停按钮状态。
+    """
+    import sys as _sys
+    import tempfile as _tempfile
+
+    use_shard = should_shard(inputs,
+                             getattr(cfg, "batch_shard_threshold", 100),
+                             getattr(cfg, "batch_shard_size_mb", 1024.0))
+    override_exe: Optional[str] = None
+    cfg_json_dir: Optional[Path] = None
+    if use_shard:
+        frozen = getattr(_sys, "frozen", False) and hasattr(_sys, "_MEIPASS")
+        if frozen:
+            cli_exe = Path(_sys.executable).with_name("不动脱敏_CLI.exe")
+            if cli_exe.exists():
+                override_exe = str(cli_exe)
+            else:
+                # 无 console 兄弟 exe：退化为进程内处理，避免 windowed 子进程
+                # 看门狗失效导致卡死无反馈。
+                use_shard = False
+        # 源码态：子进程走 -m redact.cli，stdout 正常，无需 override_exe。
+        # r265：批次目录按「进程号 + 毫秒时间戳」唯一化，多实例不互踩。
+        if use_shard:
+            cfg_json_dir = (Path(_tempfile.gettempdir()) / "acala_batch"
+                            / f"run_{os.getpid()}_{int(time.time() * 1000)}")
+    return ShardPlan(use_shard=use_shard, override_exe=override_exe,
+                     cfg_json_dir=cfg_json_dir)
 
 
 def cleanup_batch_dir(cfg_json_dir: Optional[Path]) -> bool:

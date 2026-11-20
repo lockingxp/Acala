@@ -38,8 +38,21 @@ from .config import (DEFAULT_ENABLED, ENTITY_LABELS, GUI_HIDDEN_TYPES, OUT_FILE_
                      VALID_FACE_MODES, VALID_STRATEGIES, RedactConfig)
 
 # 任务结果：job_id -> (zip_bytes, report_text, out_dir_or_none)
+# r410：容量淘汰——网页服务长期挂机时，旧任务 zip（单个可达百 MB）永久
+# 驻留会持续吃内存。只保留最近 _JOBS_MAX 个，超限按登记顺序淘汰最旧。
 _JOBS: Dict[str, Tuple[bytes, str, Optional[str]]] = {}
 _JOBS_LOCK = threading.Lock()
+_JOBS_MAX = 32
+
+
+def _jobs_put(job_id: str, zip_bytes: bytes, report_text: str,
+              out_dir: Optional[str]) -> None:
+    """登记任务结果（线程安全；超 _JOBS_MAX 淘汰最旧）。"""
+    with _JOBS_LOCK:
+        _JOBS.pop(job_id, None)  # 重名（几乎不可能）也按最新计
+        _JOBS[job_id] = (zip_bytes, report_text, out_dir)
+        while len(_JOBS) > _JOBS_MAX:
+            _JOBS.pop(next(iter(_JOBS)))
 
 
 PAGE = r"""<!DOCTYPE html>
@@ -1374,8 +1387,7 @@ def _process_local(path: str, opts: dict) -> dict:
         zip_bytes = b""
         display_dir = None
 
-    with _JOBS_LOCK:
-        _JOBS[job_id] = (zip_bytes, report.render(), display_dir)
+    _jobs_put(job_id, zip_bytes, report.render(), display_dir)
     return {"ok": True, "job_id": job_id, "out_dir": display_dir,
             "stats": _stats_of(report),
             "report": report.render(),
@@ -1468,8 +1480,7 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
     out_dir = os.path.join(tmp, "in_脱敏")
     job_id = base64.urlsafe_b64encode(os.urandom(9)).decode("ascii").rstrip("=")
     zip_bytes = _zip_dir(out_dir) if os.path.isdir(out_dir) else b""
-    with _JOBS_LOCK:
-        _JOBS[job_id] = (zip_bytes, report.render(), None)
+    _jobs_put(job_id, zip_bytes, report.render(), None)
     return {"ok": True, "job_id": job_id, "out_dir": None,
             "stats": _stats_of(report),
             "report": report.render(),
@@ -1514,8 +1525,7 @@ def _process_restore(parts: List[Tuple[Optional[str], Optional[str], bytes]], op
     report = pipeline.run_restore([in_dir], cfg, map_path)
     job_id = base64.urlsafe_b64encode(os.urandom(9)).decode("ascii").rstrip("=")
     zip_bytes = _zip_by_suffix(in_dir, "_还原")  # run_restore 产物后缀
-    with _JOBS_LOCK:
-        _JOBS[job_id] = (zip_bytes, report.render(), None)
+    _jobs_put(job_id, zip_bytes, report.render(), None)
     return {"ok": True, "job_id": job_id, "out_dir": None,
             "stats": f"共 {len(report.results)} 个文件，还原 {report.replaced_total} 处",
             "report": report.render(),
@@ -1724,8 +1734,7 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
         return {"ok": False, "error": f"{exc}\n{_tb.format_exc()}"}
     job_id = base64.urlsafe_b64encode(os.urandom(9)).decode("ascii").rstrip("=")
     zip_bytes = _zip_dir(out_root) if os.path.isdir(out_root) else b""
-    with _JOBS_LOCK:
-        _JOBS[job_id] = (zip_bytes, report.render(), out_root)
+    _jobs_put(job_id, zip_bytes, report.render(), out_root)
     return {"ok": True, "job_id": job_id, "out_dir": out_root,
             "stats": _stats_of(report),
             "report": report.render(),
