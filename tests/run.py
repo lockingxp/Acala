@@ -14433,7 +14433,8 @@ def _shard_entry(names: List[str], q: Any) -> None:
                 fn()
             except Exception:
                 check(f"{name} 未抛异常", False, _tb.format_exc()[-300:])
-    q.put((_PASS, _FAIL, _SKIP, buf.getvalue()))
+    # r416：载荷带分片标签——结果按完成序回传，父进程按标签归位（原按启动序 zip 会错位）
+    q.put((names[0], _PASS, _FAIL, _SKIP, buf.getvalue()))
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -14502,12 +14503,37 @@ def main(argv: Optional[List[str]] = None) -> int:
                  for sh in shards]
         for p in procs:
             p.start()
-        results = [q.get() for _ in procs]
+        # r416：q.get 带超时 + exitcode 检查。子分片硬崩（native 段错误/
+        # os._exit/OOM）时 q.put 不执行，原实现父进程 q.get 永久阻塞——
+        # 表现为整轮挂死且无任何输出。现单分片 30 分钟兜底，超时/崩溃
+        # 分片计 FAIL 并提示用 --serial 复现，整轮保证退出。
+        import queue as _queue
+        by_tag: dict = {}
+        for _ in procs:
+            try:
+                tag, p_, f_, s_, out = q.get(timeout=1800)
+                by_tag[tag] = (p_, f_, s_, out)
+            except _queue.Empty:
+                break
         for p in procs:
-            p.join()
+            p.join(timeout=60)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=10)
         acc = [0, 0, 0]
-        for sh, res in zip(shards, results):
+        for sh, p in zip(shards, procs):
+            res = by_tag.get(sh[0])
+            if res is None:
+                print(f"\n----- 分片（头 {sh[0]}）异常终止，未回结果"
+                      f"（exitcode={p.exitcode}）-----")
+                print("  定位：python tests/run.py --only="
+                      f"{sh[0].split('test_')[-1]} --serial")
+                acc[1] += 1
+                continue
             p_, f_, s_, out = res
+            if p.exitcode != 0:
+                print(f"\n[WARN] 分片（头 {sh[0]}）退出码 {p.exitcode}，"
+                      "结果以其自身计数为准")
             print(f"\n----- 分片头 {sh[0]} … 尾 {sh[-1]} -----")
             print(out, end="")
             acc[0] += p_
