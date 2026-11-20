@@ -33,9 +33,11 @@ from .config import (
     OUT_DIR_SUFFIX,
     OUT_FILE_SUFFIX,
     OUTPUT_EXT_MAP,
+    REPORT_DIRNAME,
     REPORT_FILENAME,
     RedactConfig,
     SUPPORTED_EXT,
+    report_path_for,
 )
 from .engine import RedactionEngine
 from .formats import CancelledByUser, FileResult, classify
@@ -737,13 +739,17 @@ def collect_files(root: str, recursive: bool, exclude_dirs: Optional[Sequence[st
     exclude = {_norm(d) for d in (exclude_dirs or [])}
     # 跳过本工具自身的产物文件名（报告 / 映射表），避免把上一轮残留的
     # 脱敏报告（其正文充满假名）当成原文二次脱敏、污染映射表并误报泄漏。
+    # r412：报告移到旁路「脱敏报告」目录后，该目录整层跳过（单文件输入时
+    # 旁路目录就在输入树内，目录内文件名不是 REPORT_FILENAME 不会被名字
+    # 规则覆盖）。
     _skip_names = {REPORT_FILENAME, MAPPING_FILENAME}
     found: List[str] = []
     if recursive:
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames
                            if _norm(os.path.join(dirpath, d)) not in exclude
-                           and OUT_DIR_SUFFIX not in d]
+                           and OUT_DIR_SUFFIX not in d
+                           and d != REPORT_DIRNAME]
             for fn in filenames:
                 if OUT_FILE_SUFFIX in fn or fn in _skip_names:
                     continue
@@ -1524,10 +1530,13 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
 
     # r362：是否落盘报告由 cfg.write_report 控制（默认 True 维持既有行为）。
     # 报告对象本身照常返回并展示在控制台/界面，只是不写文件。
+    # r412（r002 审计 #12）：报告移出产物目录（report_path_for）——开映射表
+    # 时报告含「原文→替换值」明文节选，与脱敏稿同目录会在整目录外发时泄漏。
     if getattr(cfg, "write_report", True):
         for root, grp in per_group.items():
             try:
-                path = os.path.join(root, REPORT_FILENAME)
+                path = report_path_for(root)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "w", encoding="utf-8") as fh:
                     fh.write(grp.render())
                 _log(f"报告已写入：{path}")
