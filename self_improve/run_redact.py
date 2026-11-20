@@ -102,13 +102,23 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026") -> dict[str, An
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", cwd=str(ROOT))
         after_ok = _verify_no_pollution(case)
+        # r410（P2，r002 审计）：manifest 必须记录**实际**落盘路径——
+        # CLI 无 --output，产物写在输入文件旁（staged 内 _脱敏 后缀），
+        # 映射表固定名「脱敏映射表.map」落在 staged 根。旧 manifest 声称
+        # output=../output/<案卷>_脱敏、mapping 为空，审计按图索骥找不到产物。
+        actual_mapping = staged / "脱敏映射表.map"
+        produced = []
+        for tf in staged_files:
+            stem = tf.stem + "_脱敏" + tf.suffix
+            produced.append(str(tf.parent / stem))
         results.append({
             "case": case["name"],
             "src": str(src),
             "staged": str(staged),
             "staged_count": len(staged_files),
-            "output": str(dst),
-            "mapping": str(mapping) if mapping.exists() else "",
+            "output": str(staged),
+            "produced_files": produced,
+            "mapping": str(actual_mapping) if actual_mapping.exists() else "",
             "json_report": str(jreport) if jreport.exists() else "",
             "cmd": " ".join(cmd),
             "rc": proc.returncode,

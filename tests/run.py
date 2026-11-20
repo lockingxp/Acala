@@ -12529,7 +12529,10 @@ def test_r362_noise_fixes_and_controls() -> None:
     # 1) 开关默认值（默认行为不变）
     c = RedactConfig()
     check("r362 报告开关默认开", c.write_report is True)
-    check("r362 文件名脱敏默认关", c.redact_filenames is False)
+    # r410：文件名脱敏默认改为开——r001/r002 真实案卷审计连续确认产物
+    # 文件名沿用源 basename 会泄漏当事人字号/姓名（正文已假名化而文件名
+    # 可反推主体），交付即泄漏，策略默认值随审计结论修正。
+    check("r410 文件名脱敏默认开", c.redact_filenames is True)
     check("r362 线程数默认自动", c.max_workers == 0)
     check("r362 分片并发默认 1", c.batch_workers == 1)
     check("r364 宽松识别默认开", c.loose_detection is True)
@@ -13675,6 +13678,55 @@ def test_r396_empty_salt_roundtrip() -> None:
           f"salt={old.session_salt!r}")
 
 
+def test_r410_isolated_date_and_cross_type() -> None:
+    """r410（r002 审计）：孤立日期块识别 + 人名族跨类型假名一致。
+
+    盲区来源：表格 cell 把出生日期独立成块（w:t 单独一节），语境词
+    「出生日期」落在相邻块 → 出生语境增强失效、通用 DATE（0.55）默认关 →
+    真值残留（实测审批表「出生日期1978.10.28」与同句身份证假值出生段
+    自相矛盾）。同一原文被识别为 PERSON 与 OFFICER_NAME 时按 (type, key)
+    分键各生成假名，同卷同一人两个名字，文书人物一致性被破坏。
+
+    覆盖：
+      1) 孤立完整日期块（use_ner=off 纯规则）识别为 DATE；
+      2) 版本号 1.2.3 / 1.0.195 / 字母前缀不误判为日期；
+      3) PERSON 与 OFFICER_NAME 同原文同假名（复用首个映射）；
+      4) 不同原文假名不互相污染。
+    """
+    print("\n=== r410. 孤立日期块 + 人名族假名一致 ===")
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.config import RedactConfig
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig(use_ner="off")
+    engine = RedactionEngine(cfg, logger=lambda m: None)
+    mapping = MappingStore()
+
+    ft = FoldedText("1978.10.28")
+    spans = engine.find(ft, mapping)
+    got = [(s.type, ft.folded[s.f_start:s.f_end]) for s in spans]
+    check("r410 孤立完整日期块识别为 DATE", got == [("DATE", "1978.10.28")], str(got))
+
+    for probe in ("1.2.3", "1.0.195", "v1978.10.28"):
+        f2 = FoldedText(probe)
+        spans2 = engine.find(f2, mapping)
+        got2 = [(s.type, f2.folded[s.f_start:s.f_end]) for s in spans2]
+        check("r410 版本号形态不误判日期 %s" % probe,
+              all(s.type != "DATE" for s in spans2), str(got2))
+
+    def _fake(t, p, i):
+        return "甲乙丙"[:len(p)] if len(p) <= 3 else "丁" * len(p)
+
+    v_person = mapping.get_or_create("PERSON", "张骏良", _fake)
+    v_officer = mapping.get_or_create("OFFICER_NAME", "张骏良", _fake)
+    check("r410 同人跨类型假名一致", v_person == v_officer,
+          "%s vs %s" % (v_person, v_officer))
+    v_other = mapping.get_or_create("PERSON", "李四", _fake)
+    check("r410 不同原文假名不互相污染", v_other != v_person,
+          "%s vs %s" % (v_other, v_person))
+
+
 def test_r398_date_pseudonym_determinism() -> None:
     """r398：日期假名上界须为固定常数，不得用 date.today()（跨日漂移）。
 
@@ -14224,7 +14276,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_j0201_mapping_retention", "test_j0063_ocr_deskew_coords", "test_j0017_watermark_traceability", "test_j0163_competitor_entities",
     "test_j0390_geo_alias", "test_r395_geo_collision_retry", "test_j0391_ole_leak_gate", "test_j0392_mapping_reuse_and_dates",
     "test_j0392_docx_field_and_empty_audit", "test_j0393_evidence_verify", "test_r394_cli_evidence_passthrough", "test_r396_empty_salt_roundtrip",
-    "test_r398_date_pseudonym_determinism", "test_r400_ole_offset_deadcode", "test_r401_audit_ole_offset", "test_r406_restore_text_and_exit_code",
+    "test_r410_isolated_date_and_cross_type", "test_r398_date_pseudonym_determinism", "test_r400_ole_offset_deadcode", "test_r401_audit_ole_offset", "test_r406_restore_text_and_exit_code",
     "test_r407_mapping_atomic_and_watchdog", "test_r404_watermark_perf_and_validation",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
