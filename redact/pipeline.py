@@ -1446,7 +1446,11 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 report.mapping_files.append(saved)
                 grp.mapping_files.append(saved)
             except Exception as exc:
+                # r407：保存失败不能只记日志——render 首屏「本次已生成映射表」
+                # 会误导用户以为可还原。置 False 后 render 如实显示
+                # 「未成功写出映射表……产物不可还原」。
                 _log(f"映射表保存失败：{exc}")
+                grp.write_mapping = False
 
         grp.degraded_ocr = _degraded_ocr_frames()
         grp.degraded_ner = _ner_degraded_segments()
@@ -1482,6 +1486,10 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         report.groups.append(root)
 
     report.strategy = cfg.strategy
+    # r407：任一输出根映射表保存失败 → 总报告口径同步降级，避免首屏
+    # 「已生成映射表」与实际无可用映射表自相矛盾。
+    if should_write and any(not g.write_mapping for g in per_group.values()):
+        report.write_mapping = False
     # r354：把各输出根计数挂到报告上（cli 标量回传 → 父编排器聚合批次报告）。
     try:
         report.root_stats = {

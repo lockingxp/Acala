@@ -13966,6 +13966,214 @@ def test_r406_restore_text_and_exit_code() -> None:
     check("r406 空输入退出码 0", code_empty == 0, f"code={code_empty}")
 
 
+def test_r407_mapping_atomic_and_watchdog() -> None:
+    """r407：映射表原子落盘 + 批次兜底 fail-closed 修复。
+
+    盲区来源（搜索轮深审）：
+      1. MappingStore.save / retention._write_data 裸 open("w")，写入中途
+         崩溃留下截断半成品并毁掉旧表（映射表是可还原唯一凭据，P0）；
+      2. pipeline 映射表保存失败仅记日志，报告仍称「已生成映射表」；
+      3. 看门狗心跳只认文件级进度行，页级进度（大 PDF/OFD 单件 OCR）
+         不计 → 正常子进程被误杀、最终系统性隔离；
+      4. run_sharded 分片异常吞零计数，未处理文件在批次输出里隐形；
+      5. capability 档位阈值倒置：dict 档恒不可达，512–599MB 低配机
+         被分配更重的 jieba 档；
+      6. unify_move 仍用 src.suffix，.msg 产物（.eml）归位失效；
+      7. rc=0 但无产物静默判 skipped，fail-closed 口径自相矛盾。
+    """
+    import json as _json
+    import shutil
+    import tempfile
+    from pathlib import Path as _P
+
+    from redact import batch_runner as _br
+    from redact import capability as _cap
+    from redact import retention as _ret
+    from redact.mapping import MappingStore
+
+    print("\n=== 90. 映射表原子落盘与批次兜底（r407）===")
+    tmp = tempfile.mkdtemp(prefix="r407_")
+    try:
+        # ---- ① 映射表原子写：正常往返 ----
+        store = MappingStore("", session_salt="s")
+        store.get_or_create("PERSON", "张伟", lambda _t, _p, _s: "李四")
+        mp = os.path.join(tmp, "map.map")
+        store.save(mp)
+        reread = MappingStore.load(mp)
+        check("r407 映射表原子写正常落盘可往返",
+              reread.get("PERSON", "张伟") == "李四")
+
+        # ---- ② 原子性：写中途失败时旧表完整、无残留临时文件 ----
+        old_bytes = open(mp, "rb").read()
+        orig_dumps = MappingStore.dumps
+
+        def _bad_dumps(self):
+            raise RuntimeError("模拟写入中途崩溃")
+
+        MappingStore.dumps = _bad_dumps
+        try:
+            store.save(mp)
+            check("r407 映射表写失败抛出（不静默吞）", False)
+        except RuntimeError:
+            check("r407 映射表写失败抛出（不静默吞）", True)
+        finally:
+            MappingStore.dumps = orig_dumps
+        check("r407 写失败时旧映射表字节完整保留",
+              open(mp, "rb").read() == old_bytes)
+        check("r407 失败后无残留临时文件",
+              not list(_P(tmp).glob(".redact_map_*")))
+
+        # ---- ③ retention._write_data 原子写 ----
+        rmap = os.path.join(tmp, "ret.map")
+        data = {"magic": _ret.MAGIC, "pairs": [{"type": "PERSON",
+                                                 "original": "张伟",
+                                                 "pseudonym": "李四"}]}
+        _ret._write_data(rmap, data, "", False)
+        data2, enc = _ret._read_data(rmap, "")
+        check("r407 retention 写回可读", not enc and len(data2["pairs"]) == 1)
+
+        class _BadJson:
+            def dumps(self, *a, **k):
+                raise RuntimeError("json 炸了")
+
+            def loads(self, *a, **k):  # 不会被调到，仅为稳妥
+                raise RuntimeError("unreachable")
+
+        orig_json = _ret.json
+        _ret.json = _BadJson()
+        try:
+            _ret._write_data(rmap, data, "", False)
+            check("r407 retention 写失败抛出", False)
+        except RuntimeError:
+            check("r407 retention 写失败抛出", True)
+        finally:
+            _ret.json = orig_json
+        data3, _ = _ret._read_data(rmap, "")
+        check("r407 retention 写失败时旧表完整保留",
+              len(data3["pairs"]) == 1)
+
+        # ---- ④ 看门狗心跳计入页级进度 ----
+        log = _P(tmp) / "chunk.log"
+        log.write_text(
+            "  进度 1/10 case\n"
+            "    [页 3/20] OCR 识别中\n"
+            "    [页 4/20] OCR 识别中\n", encoding="utf-8")
+        cnt, last = _br._read_progress_state(log)
+        check("r407 心跳计入页级进度行", cnt == 3, f"cnt={cnt}")
+        check("r407 最近文件级进度仍解析", last == (1, 10, "case"), str(last))
+        log2 = _P(tmp) / "only_pages.log"
+        log2.write_text("    [页 5/20] OCR 识别中\n", encoding="utf-8")
+        cnt2, _ = _br._read_progress_state(log2)
+        check("r407 仅页级进度也视为活着", cnt2 == 1, f"cnt={cnt2}")
+
+        # ---- ⑤ capability 档位阈值纠正 ----
+        def mk(commit_mib, tier="high", threads=8):
+            return _cap.MachineProfile(
+                avail_commit_bytes=commit_mib * 1024 * 1024,
+                avail_phys_bytes=commit_mib * 1024 * 1024,
+                cpu=_cap.CpuInfo(logical_threads=threads,
+                                 physical_cores=max(1, threads // 2),
+                                 model_name="test", mhz=2400, tier=tier,
+                                 source="test"),
+                source="test")
+
+        c_mid = mk(550).recommend()
+        check("r407 512–599MB 选轻档仅词典", c_mid[0] == "dict", str(c_mid))
+        c_hi = mk(700).recommend()
+        check("r407 ≥600MB 才选 jieba+dict", c_hi[0] == "jieba+dict", str(c_hi))
+        c_lo = mk(300).recommend()
+        check("r407 <512MB 强制仅词典", c_lo[0] == "dict", str(c_lo))
+        check("r407 dict 档分支可达（非死代码）",
+              "仅词典档" in c_mid[1], c_mid[1][:60])
+
+        # ---- ⑥ unify_move .msg 产物归位（.eml） ----
+        case = _P(tmp) / "case"
+        case.mkdir()
+        msg = case / "a.msg"
+        msg.write_bytes(b"fake msg")
+        sibling = case / "a_脱敏.eml"
+        sibling.write_text("脱敏稿", encoding="utf-8")
+        out_root = _P(tmp) / "case_脱敏"
+        out_root.mkdir()
+        _br.unify_move(msg)
+        dest = out_root / "a_脱敏.eml"
+        check("r407 .msg 脱敏稿归位到 _脱敏 树", dest.is_file())
+        check("r407 归位后兄弟产物已移走", not sibling.exists())
+        check("r407 归位内容正确", dest.read_text(encoding="utf-8") == "脱敏稿")
+        # 普通扩展名（无映射）不受影响
+        case2 = _P(tmp) / "case2"
+        case2.mkdir()
+        docx = case2 / "b.docx"
+        docx.write_bytes(b"fake docx")
+        sib2 = case2 / "b_脱敏.docx"
+        sib2.write_text("x", encoding="utf-8")
+        root2 = _P(tmp) / "case2_脱敏"
+        root2.mkdir()
+        _br.unify_move(docx)
+        check("r407 无映射扩展名归位不变",
+              (root2 / "b_脱敏.docx").is_file() and not sib2.exists())
+
+        # ---- ⑦ rc=0 但无产物 → 重试后隔离（不再静默 skipped） ----
+        cfg_json = _P(tmp) / "_batch_cfg.json"
+        cfg_json.write_text("{}", encoding="utf-8")
+        logs = _P(tmp) / "logs"
+        logs.mkdir()
+        calls = {"n": 0}
+        orig_run = _br._run_child
+
+        def _fake_run(cmd, cwd, logfile, timeout=None, pause_cb=None,
+                      cancel=None):
+            calls["n"] += 1
+            return 0
+
+        _br._run_child = _fake_run
+        try:
+            outcome, _ = _br._process_file(
+                _P(tmp) / "x.txt", cfg_json, logs)
+        finally:
+            _br._run_child = orig_run
+        check("r407 rc=0 无产物判 hold", outcome == "hold", outcome)
+        check("r407 rc=0 无产物重试了一次（--no-ocr）",
+              calls["n"] == 2, f"calls={calls['n']}")
+
+        # ---- ⑧ 分片异常：未处理文件标记隔离、不再隐形 ----
+        work = _P(tmp) / "shard"
+        work.mkdir()
+        for i in range(3):
+            (work / f"f{i}.txt").write_text(f"file {i}", encoding="utf-8")
+        orig_pf = _br._process_file
+
+        def _boom(src, cfg_j, logs_dir, cancel=None, override_exe=None,
+                  pause_cb=None, skip_images=False):
+            raise RuntimeError("分片级灾难（如 GUI 提前销毁）")
+
+        _br._process_file = _boom
+        logs2 = []
+        try:
+            from redact.config import RedactConfig
+            res = _br.run_sharded(
+                [str(work / f"f{i}.txt") for i in range(3)], RedactConfig(),
+                log=lambda s: logs2.append(s), workers=1,
+                cfg_json_dir=_P(tmp) / "shard_run")
+        finally:
+            _br._process_file = orig_pf
+        check("r407 分片异常不漏计数：未处理文件计 hold",
+              res["hold"] >= 3, str(res))
+        check("r407 异常分片数被记录", res.get("chunk_errors", 0) >= 1,
+              str(res.get("chunk_errors")))
+        state_path = list((_P(tmp) / "shard_run").glob("_batch_state_*.json"))[0]
+        st = _json.loads(state_path.read_text(encoding="utf-8"))
+        held = [v for v in st["files"].values() if v == "hold"]
+        check("r407 状态文件里未处理文件=隔离", len(held) == 3, str(st["files"]))
+        check("r407 异常在最终日志显式提示",
+              any("分片处理异常" in s for s in logs2), "|".join(logs2)[-200:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+
+
 def main() -> int:
     test_core_engine()
     test_docx_e2e()
@@ -14135,6 +14343,7 @@ def main() -> int:
     test_r400_ole_offset_deadcode()
     test_r401_audit_ole_offset()
     test_r406_restore_text_and_exit_code()
+    test_r407_mapping_atomic_and_watchdog()
     test_r404_watermark_perf_and_validation()
     print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
     return 1 if _FAIL else 0

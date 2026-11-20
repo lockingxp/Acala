@@ -69,15 +69,20 @@ def _read_data(path: str, password: str) -> Tuple[Dict[str, Any], bool]:
 
 
 def _write_data(path: str, data: Dict[str, Any], password: str, encrypted: bool) -> None:
-    """按原加密状态写回映射表（加密表仍用 AES-GCM）。"""
+    """按原加密状态写回映射表（加密表仍用 AES-GCM）。
+
+    r407：映射表是可还原的唯一凭据，改走原子写（临时文件 + fsync +
+    原子替换），写入中途崩溃/磁盘满时旧表完整保留而非截断成半成品。
+    """
+    from .atomic import atomic_write
+
     body = json.dumps(data, ensure_ascii=False, indent=2)
     if encrypted:
         blob = _encrypt(body.encode("utf-8"), password)
         content = MAGIC + "\n" + base64.b64encode(blob).decode("ascii")
     else:
         content = MAGIC + "\n" + body
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(content)
+    atomic_write(path, content, prefix=".redact_map_", fsync=True)
 
 
 def set_retention(path: str, password: str, days: int) -> Dict[str, Any]:
