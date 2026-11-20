@@ -22,7 +22,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from redact.config import DEFAULT_ENABLED, ENTITY_LABELS, GUI_HIDDEN_TYPES, RedactConfig
+from redact.config import (DEFAULT_ENABLED, ENTITY_LABELS, GUI_HIDDEN_TYPES,
+                           RedactConfig, report_path_for)
 from redact.engine import RedactionEngine
 from redact.mapping import MappingStore
 from redact.textnorm import FoldedText
@@ -4494,11 +4495,22 @@ def test_blacklist_wordlist() -> None:
         cfgw.use_ner = "off"
         cfgw.whitelist = ["蓬莱"]
         engw = RedactionEngine(cfgw, ner=None)
-        check("r107 白名单单独存在时豁免候选",
-              not engw._allowed("ADDRESS", "蓬莱市"))
+        check("r107 白名单整词相等时豁免候选",
+              not engw._allowed("ADDRESS", "蓬莱"))
+        # r412（r002 审计 #3）：用户词库保持子串豁免（r107 原口径）——
+        # 用户填「蓬莱」的意图是保留含它的完整地址。
+        check("r412 用户白名单子串豁免长候选（原口径不变）",
+              engw._allowed("ADDRESS", "蓬莱市") is False)
         cfgw.blacklist = ["蓬莱"]
         engw2 = RedactionEngine(cfgw, ner=None)
         check("r107 黑名单覆盖白名单豁免", engw2._allowed("ADDRESS", "蓬莱市"))
+        # r412：默认词表（人民法院等通用机构词）收紧为整词/前缀豁免——
+        # 词在尾部的长候选（真实行政区划前缀 + 机构通名）照常脱敏。
+        engd = RedactionEngine(RedactConfig(use_ner="off"), ner=None)
+        check("r412 默认词表裸人民法院仍豁免",
+              engd._allowed("ORG", "人民法院") is False)
+        check("r412 默认词表管辖法院照常脱敏",
+              engd._allowed("ORG", "滨江市城东区人民法院") is True)
 
         # ---- 8) 匹配精度：长词优先 / 大小写敏感 / 分隔符 ----
         cfg3 = RedactConfig()
@@ -4541,7 +4553,8 @@ def test_blacklist_wordlist() -> None:
               "现场检查" not in body and "李四" not in body, body)
         check("r107 e2e 替换数计入 CUSTOM", rep.stats.get("CUSTOM", 0) >= 2,
               str(rep.stats))
-        report_txt = open(os.path.join(tmp, "脱敏报告.txt"), encoding="utf-8").read()
+        # r412：报告移出产物目录（report_path_for）——读旁路「脱敏报告」目录。
+        report_txt = open(report_path_for(tmp), encoding="utf-8").read()
         check("r107 报告含强制脱敏词库小节",
               "强制脱敏词库" in report_txt and "生效词 2 个" in report_txt)
         check("r107 报告含参考标准号",
@@ -5537,7 +5550,7 @@ def test_r119_switch_matrix() -> None:
     from pathlib import Path
 
     print("\n=== 49. 配置开关排列组合矩阵（r119）===")
-    from redact.config import MAPPING_FILENAME, REPORT_FILENAME
+    from redact.config import MAPPING_FILENAME, report_path_for
     from redact.pipeline import out_root_for, run
     from tests._mkdocx import make_docx
 
@@ -5599,7 +5612,9 @@ def test_r119_switch_matrix() -> None:
             map_path = root / MAPPING_FILENAME
             check(f"[{label}] 映射表随开关产出/不产出",
                   map_path.is_file() == cfg.write_mapping)
-            check(f"[{label}] 脱敏报告产出", (root / REPORT_FILENAME).is_file())
+            # r412：报告移出产物目录，落旁路「脱敏报告」目录。
+            check(f"[{label}] 脱敏报告产出",
+                  Path(report_path_for(str(root))).is_file())
             if expect_sidecar:
                 sc = [p for p in root.rglob("*_OCR.txt")]
                 ok_sc = bool(sc) and not any(
@@ -8936,7 +8951,8 @@ def test_r354_batch_report_aggregate() -> None:
             ],
         }
         _write_batch_reports(summary, logs, lambda m: None)
-        rpt = outroot / "脱敏报告.txt"
+        # r412：报告移出产物目录，聚合报告写旁路「脱敏报告」目录。
+        rpt = _P(report_path_for(str(outroot)))
         check("r354 混合贡献：聚合报告已写出", rpt.is_file())
         if rpt.is_file():
             text = rpt.read_text(encoding="utf-8")
@@ -8949,14 +8965,15 @@ def test_r354_batch_report_aggregate() -> None:
 
         outroot2 = tmp / "case2_脱敏"
         outroot2.mkdir()
-        (outroot2 / "脱敏报告.txt").write_text("CHILD_REPORT", encoding="utf-8")
+        child_rpt = _P(report_path_for(str(outroot2)))
+        child_rpt.parent.mkdir(parents=True, exist_ok=True)
+        child_rpt.write_text("CHILD_REPORT", encoding="utf-8")
         summary2 = {"root_stats": {str(outroot2): {
             "files": 2, "ok": 2, "skipped": 0, "replaced": 1,
             "modes": {"dir"}, "contribs": 1}}, "file_lines": []}
         _write_batch_reports(summary2, logs, lambda m: None)
         check("r354 单目录贡献：子报告完整保留不覆盖",
-              (outroot2 / "脱敏报告.txt").read_text(encoding="utf-8")
-              == "CHILD_REPORT")
+              child_rpt.read_text(encoding="utf-8") == "CHILD_REPORT")
 
         jpg = tmp / "x.jpg"
         jpg.write_bytes(b"fake")
@@ -11793,8 +11810,12 @@ def test_r301_whitelist_separator_normalization() -> None:
     check("默认白名单词归一后仍为原样",
           "人民法院" in eng3._whitelist_all,
           str(eng3._whitelist_all))
-    check("默认白名单仍生效",
-          eng3._allowed("ORG", "某某人民法院") is False, "")
+    check("默认白名单仍生效（整词相等）",
+          eng3._allowed("ORG", "人民法院") is False, "")
+    # r412（r002 审计 #3）：默认词表整词/前缀豁免——「某某人民法院」
+    # 这类带前缀的管辖法院照常脱敏（原子串口径整条豁免致真实地名泄漏）。
+    check("r412 默认白名单词在尾部的长候选不再豁免",
+          eng3._allowed("ORG", "某某人民法院") is True, "")
 
     # 4) 黑名单优先逻辑不回退：白名单词同时在黑名单里 → 不豁免
     cfg4 = RedactConfig(use_ner="dict", whitelist=["测试公司"],
@@ -14307,6 +14328,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r407_mapping_atomic_and_watchdog", "test_r404_watermark_perf_and_validation",
     "test_r411_gui_worker_offload",
     "test_r411_webgui_jobs_eviction",
+    "test_r412_noise_iteration_r003",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -15089,6 +15111,141 @@ def test_r411_webgui_jobs_eviction() -> None:
     with webgui._JOBS_LOCK:
         webgui._JOBS.clear()
     check("r411 测试后任务表已清空", len(webgui._JOBS) == 0)
+
+
+def test_r412_noise_iteration_r003() -> None:
+    """r412（r003 噪声迭代）：人名边界 / ORG 覆盖 / 案号族 / 报告旁路。
+
+    盲区来源（r002 审计 24 条中复核确认的 6 条）：
+      #2 人名截断——NER 分词把 3 字名切成「姓」+「2 字名」，0.80 碎片按
+         分数吃掉 0.58 规则全名，真姓残留（戚余波→「戚吴桂」15+ 处）；
+         另「郝寿青」尾字「青」不在 GIVEN_TAIL 被拒，扫描器回退 2 字。
+      #3/#8 ORG 覆盖——综合行政执法局/人民法院后缀缺失；白名单子串豁免
+         把「烟台市蓬莱区人民法院」整条豁免；个体户「商行」被当人名。
+      #4 ORG 过度延伸——惰性 RE_ORG 卷入「询问举报人鲍长林和」「戚余波
+         陈述」前缀，输给 NER 碎片后公司名裸奔。
+      #7 案号缺日变体——「8-？号」源文以？占位，正则整体漏识别。
+      #10 案号代字——假值保留真实机关代字「烟蓬综执」。
+      #12 报告明文混放——脱敏报告.txt 与产物同目录（用户决策：移出）。
+
+    覆盖：四类修复的功能断言 + 静态守护 + 报告旁路位置。
+    """
+    print("\n=== 93. r003 噪声迭代：人名边界/ORG 覆盖/案号族/报告旁路 ===")
+    import os as _os
+    import tempfile as _tf
+    import shutil as _sh
+    from pathlib import Path as _P
+
+    from redact.config import RedactConfig, report_path_for
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    # ---- ① 人名边界（#2）----
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg, ner=None, logger=lambda m: None)
+    mapping = MappingStore()
+    for name in ("郝寿青", "戚余波", "迟尚龙", "杨淑敏"):
+        ft = FoldedText("当事人%s陈述：" % name)
+        spans = eng.find(ft, mapping)
+        got = [ft.folded[s.f_start:s.f_end] for s in spans if s.type == "PERSON"]
+        check("r412 3 字人名完整识别 %s" % name, got == [name], str(got))
+
+    # NER 分词碎片延展：jieba 把「戚余波」切成「戚」+「余波」时须吸收回全名
+    from redact.ner import get_ner
+    eng_ner = RedactionEngine(cfg, ner=get_ner("jieba", logger=lambda m: None),
+                              logger=lambda m: None)
+    ft2 = FoldedText("委托代理人戚余波，戚余波陈述涉案肥料产品。")
+    spans2 = eng_ner.find(ft2, mapping)
+    got2 = [ft2.folded[s.f_start:s.f_end] for s in spans2 if s.type == "PERSON"]
+    check("r412 NER 碎片吸收为全名（无 2 字残片）",
+          "戚余波" in got2 and "余波" not in got2, str(got2))
+
+    # ---- ② ORG 覆盖（#3/#8）----
+    ft3 = FoldedText("滨江市城东区综合行政执法局对当事人作出处罚决定。")
+    spans3 = eng.find(ft3, mapping)
+    got3 = [(s.type, ft3.folded[s.f_start:s.f_end]) for s in spans3]
+    check("r412 综合行政执法局识别为 ORG",
+          ("ORG", "滨江市城东区综合行政执法局") in got3, str(got3))
+
+    # 白名单整词相等口径：裸「人民法院」豁免，带前缀管辖法院照常脱敏
+    check("r412 裸人民法院仍豁免",
+          eng._allowed("ORG", "人民法院") is False)
+    check("r412 带前缀人民法院不再豁免",
+          eng._allowed("ORG", "滨江市城东区人民法院") is True)
+
+    ft4 = FoldedText("钱志远农资商行销售劣质种子。")
+    spans4 = eng.find(ft4, mapping)
+    got4 = [(s.type, ft4.folded[s.f_start:s.f_end]) for s in spans4]
+    check("r412 个体户商行识别为 ORG（不再被当人名）",
+          ("ORG", "钱志远农资商行") in got4
+          and all(t != "PERSON" or n != "商行" for t, n in got4), str(got4))
+
+    # ---- ③ ORG 过度延伸修剪（#4）----
+    text5 = ("经询问举报人鲍长林和滨江市城东区佳果缘果品有限公司的委托代理人"
+             "戚余波，戚余波陈述滨江市城东区佳果缘果品有限公司销售给鲍长林10套商标。")
+    ft5 = FoldedText(text5)
+    spans5 = eng_ner.find(ft5, mapping)
+    chars = list(text5)
+    from redact.formats.ooxml_text import apply_spans_to_chars
+    apply_spans_to_chars(ft5, spans5, chars)
+    out5 = "".join(chars)
+    check("r412 公司名两处均替换（过度延伸修剪）",
+          "佳果缘" not in out5, out5)
+    check("r412 人名完整替换无真姓残留",
+          "戚余波" not in out5 and "戚" not in out5, out5)
+
+    # ---- ④ 案号族（#7/#10）----
+    eng_off = RedactionEngine(RedactConfig(use_ner="off"), ner=None,
+                              logger=lambda m: None)
+    ft6 = FoldedText("（农业）烟蓬综执〔2023〕8-？号")
+    spans6 = eng_off.find(ft6, mapping)
+    got6 = [ft6.folded[s.f_start:s.f_end] for s in spans6 if s.type == "CASE_NO"]
+    check("r412 缺日占位变体识别", got6 == ["（农业）烟蓬综执〔2023〕8-？号"], str(got6))
+
+    ft7 = FoldedText("星海产品案（农业）烟蓬综执〔2023〕54号")
+    spans7 = eng_off.find(ft7, mapping)
+    fake7 = ""
+    for s in spans7:
+        if s.type == "CASE_NO":
+            fake7 = mapping.get_or_create(
+                "CASE_NO", ft7.folded[s.f_start:s.f_end],
+                lambda t, p, i: eng_off._resolve_value(t, p, mapping))
+    check("r412 案号假值不含真实代字",
+          bool(fake7) and "烟蓬" not in fake7, fake7)
+
+    ft8 = FoldedText("烟蓬农（种子）罚告听〔2026〕33号")
+    spans8 = eng_off.find(ft8, mapping)
+    fake8 = ""
+    for s in spans8:
+        if s.type == "CASE_NO":
+            fake8 = mapping.get_or_create(
+                "CASE_NO", ft8.folded[s.f_start:s.f_end],
+                lambda t, p, i: eng_off._resolve_value(t, p, mapping))
+    check("r412 程序类别词罚告听保留可读",
+          "罚告听" in fake8, fake8)
+
+    # ---- ⑤ 报告旁路（#12）----
+    check("r412 报告路径在输出根旁路脱敏报告目录",
+          report_path_for("D:/案卷/X_脱敏")
+          == os.path.join("D:/案卷", "脱敏报告", "X_脱敏.txt")
+          if _os.name == "nt" else
+          report_path_for("/案卷/X_脱敏")
+          == os.path.join("/案卷", "脱敏报告", "X_脱敏.txt"))
+    tmp = _tf.mkdtemp(prefix="r412_report_")
+    try:
+        src = _os.path.join(tmp, "报告位置.txt")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write("当事人张三，身份证11010119900307239X。")
+        from redact import pipeline as _pipeline
+        _pipeline.run([src], RedactConfig(use_ner="off"),
+                      log=lambda m: None)
+        check("r412 报告写在旁路目录",
+              _os.path.isfile(report_path_for(tmp)))
+        check("r412 产物目录内无报告残留",
+              not _os.path.isfile(_os.path.join(tmp, "脱敏报告.txt")))
+    finally:
+        _sh.rmtree(tmp, ignore_errors=True)
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -48,7 +48,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .atomic import atomic_write
-from .config import IMAGE_EXT, OUT_DIR_SUFFIX, OUTPUT_EXT_MAP, REPORT_FILENAME
+from .config import (IMAGE_EXT, OUT_DIR_SUFFIX, OUTPUT_EXT_MAP,
+                     REPORT_FILENAME, report_path_for)
 
 # ---------- 常量（r171 实战标定）----------
 WATCHDOG_STALL = 600          # 目录子进程多久无新进度行视为挂死（秒）
@@ -263,7 +264,8 @@ def _snapshot_dir_report(root_stats: Dict[str, object], logs_dir: Path) -> None:
     防止同输出根后续文件分片子进程覆盖它（聚合时按需恢复）。"""
     for root in (root_stats or {}):
         try:
-            rp = Path(root) / REPORT_FILENAME
+            # r412：报告移出产物目录（report_path_for），快照读新路径。
+            rp = Path(report_path_for(str(root)))
             if rp.is_file():
                 dst = logs_dir / (
                     "dir_report_" + hashlib.md5(root.encode("utf-8")).hexdigest()[:10]
@@ -348,13 +350,15 @@ def _write_batch_reports(summary: Dict[str, object], logs_dir: Path,
                 out.append(f"  {rel} —— {mark}")
             out.append("")
         try:
-            (rootp / REPORT_FILENAME).write_text(
-                "\n".join(out) + "\n", encoding="utf-8")
+            # r412：报告移出产物目录，汇总报告写旁路「脱敏报告」目录。
+            rp = Path(report_path_for(str(rootp)))
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text("\n".join(out) + "\n", encoding="utf-8")
             written += 1
         except OSError as exc:
             log(f"[RPT] 聚合报告写入失败 {rootp}: {exc}")
     if written:
-        log(f"[RPT] 已写 {written} 份批次汇总报告（覆盖各输出根的脱敏报告.txt）")
+        log(f"[RPT] 已写 {written} 份批次汇总报告（各输出根旁路脱敏报告目录）")
 
 
 def should_shard(inputs: Sequence[str],

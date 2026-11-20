@@ -227,6 +227,20 @@ OUT_DIR_SUFFIX = "_脱敏"
 OUT_FILE_SUFFIX = "_脱敏"
 MAPPING_FILENAME = "脱敏映射表.map"
 REPORT_FILENAME = "脱敏报告.txt"
+# r412：报告旁路目录名（report_path_for 的落点，collect_files 同名跳过）。
+REPORT_DIRNAME = "脱敏报告"
+
+
+def report_path_for(root: str) -> str:
+    """r412（r002 审计 #12）：报告的落盘路径——输出根**旁路**的「脱敏报告」目录。
+
+    开映射表时报告含「原文→替换值」明文节选，原实现与脱敏稿同目录，
+    整目录外发时报告即全量泄漏。物理隔离后产物目录只含脱敏稿，可直接
+    整体外发；报告实际位置由日志明示（「报告已写入：<路径>」）。
+    """
+    parent = os.path.dirname(root) or "."
+    base = os.path.basename(root.rstrip(os.sep)) or REPORT_DIRNAME
+    return os.path.join(parent, REPORT_DIRNAME, base + ".txt")
 
 # ---------------------------------------------------------------- 配置对象
 

@@ -316,11 +316,33 @@ class JiebaNER:
                         and all("\u4e00" <= c <= "\u9fff" for c in w)
                         and is_plausible_person_name(w)):
                     continue
+                # r412（r002 审计 #2）：分词把 3 字名切成「姓」+「2 字名」
+                # （「戚余波」→「戚」+「余波」）时，2 字碎片 span 会在产物
+                # 残留真姓（实测「戚吴桂」15+ 处）。向两侧逐字吸收紧邻汉字，
+                # 组合后仍是合理人名才延展（「戚」+余波 / 郝寿+「青」）；
+                # 组合不成立（「人戚余波」）即停，不改变分词本身。
+                s0, e0 = start, end
+                if len(w) == 2:
+                    for _ in range(2):
+                        if (s0 > 0 and "\u4e00" <= seg_text[s0 - 1] <= "\u9fff"
+                                and is_plausible_person_name(
+                                    seg_text[s0 - 1:e0])):
+                            s0 -= 1
+                        else:
+                            break
+                    for _ in range(2):
+                        if (e0 < len(seg_text)
+                                and "\u4e00" <= seg_text[e0] <= "\u9fff"
+                                and is_plausible_person_name(
+                                    seg_text[s0:e0 + 1])):
+                            e0 += 1
+                        else:
+                            break
                 if idx_map is None:
-                    res.append(("PERSON", seg_start + start, seg_start + end, 0.80))
+                    res.append(("PERSON", seg_start + s0, seg_start + e0, 0.80))
                 else:
-                    res.append(("PERSON", idx_map[seg_start + start],
-                                idx_map[seg_start + end - 1] + 1, 0.80))
+                    res.append(("PERSON", idx_map[seg_start + s0],
+                                idx_map[seg_start + e0 - 1] + 1, 0.80))
         return res
 
 

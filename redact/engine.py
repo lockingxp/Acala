@@ -112,6 +112,30 @@ class Candidate:
     source: str
 
 
+def _drop_contained_fragments(cands: Sequence[Candidate]) -> List[Candidate]:
+    """丢弃被同类型更长候选**包含**的碎片候选（r412 / r002 审计 #2）。
+
+    NER 分词把 3 字人名切成「姓」+「2 字名」时，2 字碎片按分数（0.80）
+    优先于规则全名（0.58）胜出，真姓残留。包含关系下碎片没有独立信息量，
+    一律让位给包含它的长候选——与分数、来源无关。
+    """
+    if len(cands) < 2:
+        return list(cands)
+    kept: List[Candidate] = []
+    for c in cands:
+        contained = False
+        for d in cands:
+            if d is c or d.type != c.type:
+                continue
+            if d.start <= c.start and c.end <= d.end \
+                    and (d.start, d.end) != (c.start, c.end):
+                contained = True
+                break
+        if not contained:
+            kept.append(c)
+    return kept
+
+
 def merge_same_type_intersections(cands: Sequence[Candidate],
                                   text_len: int = 0) -> List[Candidate]:
     """把**同类型**相交或相邻的候选并集合并（r293 / Z-0026）。
@@ -180,6 +204,11 @@ def merge_same_type_intersections(cands: Sequence[Candidate],
 _CASE_FAKE_CHARS = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
 # 案号骨架虚词（号/字/第）零辨别力、决定文体可读性，保留不换。
 _CASE_KEEP = frozenset("号字第")
+# r412（r002 审计 #10）：案号程序类别字——年份段之前的中间 cjk 段若逐字
+# 皆此类用字（罚告听/民终/刑初/执异…），是案件程序代字而非机关地域，
+# 保留不假名化（与 r390「类别词保留」口径一致）。整段判定防误伤：
+# 「烟蓬综执」含非类别字「烟蓬」照常假名化地域。
+_CASE_PROC_CHARS = frozenset("民刑行商执破赔认监再初终申强清止督促请诉议复和调罚告听决保")
 
 # 假地名库（r390）：虚构行政区划，用于地址/机构假名的省、市两级与案号机关
 # 代字的**地域段**。口径——仅收录「XX 省 / XX 市」形态在现实县级以上行政区
@@ -701,6 +730,16 @@ class PseudonymGenerator:
                           if segs[k][0] == "cjk" and not _is_skeleton(segs[k][1])), None)
             if after is not None:
                 geo_idx.add(after)
+            # r412（r002 审计 #10）：年份段之前的中间 cjk 段（机关代字段）
+            # 同样假名化地域——「星海产品案（农业）烟蓬综执〔2023〕54号」
+            # 里代字「烟蓬」居于案由名与年份之间，原逻辑只覆盖首段与
+            # 年份后段，真实代字残留（15 处实测泄漏）。纯程序类别词整段
+            # 跳过（罚告听/民终等，保可读性）。
+            for k in range(year_seg):
+                t, tx = segs[k]
+                if (t == "cjk" and not _is_skeleton(tx)
+                        and not _CASE_PROC_CHARS.issuperset(tx)):
+                    geo_idx.add(k)
 
         out = []
         for k, (t, tx) in enumerate(segs):
@@ -1088,6 +1127,16 @@ class RedactionEngine:
             for w in (tuple(DEFAULT_WHITELIST) + tuple(self.cfg.whitelist or ()))
             if w
         )
+        # r412（r002 审计 #3）：两套豁免口径按来源分工——
+        #   默认词表（人民法院等通用机构词）：整词或前缀命中才豁免。原子串
+        #   口径把「烟台市蓬莱区人民法院」整条豁免，管辖法院真实地名泄漏。
+        #   词在尾部的长候选（真实行政区划前缀 + 机构通名）照常脱敏。
+        #   用户词库：保持子串豁免（r107 原口径）——用户填「青年路」的意图
+        #   是保留该路上的完整地址（「北京市朝阳区青年路12号」）。
+        self._whitelist_default = tuple(
+            strip_separators(w) for w in DEFAULT_WHITELIST if w)
+        self._whitelist_user = tuple(
+            strip_separators(w) for w in (self.cfg.whitelist or ()) if w)
         # r107：强制脱敏词库（黑名单）——清洗后的生效词表。默认空 tuple →
         # _allowed 中一次真值检查即返回，find() 中 if 直接短路，
         # 不进任何默认热路径（默认产物逐字节不变红线的延续）。
@@ -1265,15 +1314,17 @@ class RedactionEngine:
         plain = strip_separators(text)
         if not plain:
             return False
-        # 白名单合并表在构造时算好（性能：原实现每次调用都 list()+list() 重建，
-        # 一篇文档要调用上千次，纯浪费）。
-        for w in self._whitelist_all:
-            if w and w in plain:
-                # r107：黑名单优先于白名单——用户明确要求必脱的词不再豁免
-                # （白名单是防误伤的被动豁免，黑名单是主动强制，后者后生效）。
-                if self._blacklist_all and any(b in plain for b in self._blacklist_all):
-                    break
-                return False
+        # r412（r002 审计 #3）：豁免口径按白名单来源分工（见构造函数注释）。
+        # 黑名单优先于白名单（r107）：任一口径命中且黑名单也命中 → 不豁免。
+        blocked = bool(self._blacklist_all) and any(
+            b in plain for b in self._blacklist_all)
+        if not blocked:
+            for w in self._whitelist_user:
+                if w and w in plain:
+                    return False
+            for w in self._whitelist_default:
+                if w and (plain == w or plain.startswith(w)):
+                    return False
         # 过短的数字串不脱敏（避免把"2026年"里的年份、序号误伤）
         if entity_type in ("PHONE", "BANK_CARD", "ACCOUNT", "OFFICER_ID", "ID_CARD", "USCC"):
             # r113：中文数字（一三八…）计位——纯人名/白名单路径不受影响
@@ -1322,6 +1373,13 @@ class RedactionEngine:
         # r293 / Z-0026：同类型相交/相邻候选先并集合并（默认关闭，产物不变）
         if getattr(self.cfg, "merge_same_type", False) and len(cands) > 1:
             cands = merge_same_type_intersections(cands)
+
+        # r412（r002 审计 #2）：同类型包含候选先收敛——短候选是长候选的
+        # 碎片时，若按分数仲裁（NER 碎片 0.80 > 规则全名 0.58），碎片胜出、
+        # 全名被丢，真姓残留（「戚余波」→「戚钱学」实测 15+ 处）。包含
+        # 关系下长者胜出，与分数无关。
+        if len(cands) > 1:
+            cands = _drop_contained_fragments(cands)
 
         ordered = sorted(
             cands,
