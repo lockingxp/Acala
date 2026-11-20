@@ -28,6 +28,11 @@ from .textnorm import normalize_for_key, rebuild_with_blank_pattern
 MAGIC = "REDACT-MAP-1"
 SALT = b"redaction-tool-mapping-v1"
 
+# r410：人名族类型——同一原文在这些类型间共享假名（同人同卷同假名）。
+# OFFICER_NAME（执法人员）与 PERSON（当事人）是同一自然人的两种识别口径，
+# 语义上必然指向同一人，假名必须一致。
+_SAME_PSEUDO_TYPES = frozenset({"PERSON", "OFFICER_NAME"})
+
 # r339：映射表密码强度规则。映射表是可重识别的核心敏感资产，落盘 AES 加密
 # 的密钥由密码 scrypt 派生，弱密码可离线爆破。规则刻意克制：
 #   - 至少 8 位（短密码扛不住离线爆破）；
@@ -237,6 +242,20 @@ class MappingStore:
         key = (entity_type, normalize_for_key(original))
         if key in self.entries:
             return self.entries[key]
+        # r410（P1，r002 审计）：同人跨类型假名一致。同一原文会被识别为
+        # PERSON（当事人）与 OFFICER_NAME（执法人员）两种类型（如「张骏良」
+        # 在「执法人员张骏良」与普通语境下分别命中两类），映射表按
+        # (type, key) 分键 → 同卷同一人两个假名，文书人物一致性被破坏。
+        # 生成前先查人名族其他类型的同原文映射，有则直接复用：类型保留
+        # 供报告区分，假名统一。仅限人名族——地址/机构同串异型有不同语义，
+        # 不做跨类型合并。遍历 O(n) 仅发生在新实体生成时，案卷级映射表
+        # （数百条）实测微秒级，不在热路径。
+        if entity_type in _SAME_PSEUDO_TYPES:
+            for (t, k), v in self.entries.items():
+                if k == key[1] and t in _SAME_PSEUDO_TYPES and t != entity_type:
+                    self.entries[key] = v
+                    self.order.append(key)
+                    return v
         plain = "".join(ch for ch in original if not ch.isspace())
         # r198：seq 改为「按实体确定性派生」（见 _stable_seq），取代原
         # len(self.order)+1 的进程本地发现顺序计数器。同一实体（含归一化等价
