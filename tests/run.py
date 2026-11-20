@@ -1931,8 +1931,10 @@ def test_r269_state_write_concurrency():
           "atomic_write(str(state_path)" in src)
     check("旧的 with_suffix 固定临时名已从代码移除",
           "tmp = state_path.with_suffix" not in src)
-    check("四处状态落盘调用均传入 state_lock",
-          src.count("_save_state(state_path, state, state_lock, _log)") == 4)
+    check("状态落盘调用均传入 state_lock",
+          src.count("_save_state(state_path, state, state_lock, _log)") == 5,
+          "调用点数：%d（r407 分片异常兜底新增 1 处，同样传 state_lock）"
+          % src.count("_save_state(state_path, state, state_lock, _log)"))
 
 
 def test_r239_ner_degraded_notice():
