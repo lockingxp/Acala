@@ -14284,6 +14284,21 @@ _TEST_COST: dict = {
     "test_r199_shard_crossproc": 37.92, "test_r197_shard_split_equality": 24.31, "test_r174_shard_byte_equality": 12.05, "test_r364_dual_machine_owner": 7.91, "test_pdf_restore": 7.0, "test_manual_fill": 6.81, "test_r404_watermark_perf_and_validation": 6.18, "test_neg_fuzz_ner": 5.45, "test_audit_e2e": 4.51, "test_r94_speed_round_fixes": 4.5, "test_j0201_mapping_retention": 4.13, "test_scan_pollution_skip": 3.58, "test_review_edge_cases": 3.55, "test_review_workbench": 2.98, "test_ner_layering_and_offsets": 2.9, "test_r269_state_write_concurrency": 2.66, "test_r171_reliability": 2.36, "test_webgui_review": 2.31, "test_r99_sync_desktop": 2.25, "test_r100_cnfont": 1.83, "test_docx_e2e": 1.79, "test_r359_zh_and_state_guards": 1.73, "test_zh_output": 1.7, "test_r117_amount_and_dates": 1.68, "test_r131_review_enhance": 1.62, "test_gui_types_box": 1.6, "test_r365_todo_input_handwritten_zone": 1.1, "test_manual_suspect_no_contradiction": 1.04, "test_r201_seq_collision_resistance": 1.02,
 }
 
+# r410：重测试名单（分层门禁，数据来自逐测试实测 profile：dist/_test_ner_profile.py）。
+# 实测串行全量 283.8s 中这 20 个占 255s（90%）——分片跨进程（r199/r197/r174
+# 子进程反复启停）、OCR 真实推理（ocr_advanced/ocr_low_quality/r119_switch_matrix
+# 的 rapidocr 全链路）、多页位图（tiff/gif 逐帧 OCR）、OCR 边车与水印性能。
+# 这些测试守护的是格式/OCR/分片链路，与规则识别层正交；低配机器（协作机
+# 8GB+2012 双核）日常验证用 --tier fast 只跑其余 151 个（实测 28.7s），
+# 发版/合并前再跑完整层。
+_HEAVY_TESTS: frozenset = frozenset({
+    "test_gif_multipage", "test_neg_fuzz_ner", "test_ocr_advanced_preprocess", "test_ocr_low_quality_gate",
+    "test_ofd_image", "test_pdf_restore", "test_r115_watermark_filter", "test_r119_ocr_sidecar",
+    "test_r119_switch_matrix", "test_r124_image_ocr_sidecar", "test_r125_split_ocr_sidecar", "test_r171_reliability",
+    "test_r174_shard_byte_equality", "test_r197_shard_split_equality", "test_r199_shard_crossproc", "test_r269_state_write_concurrency",
+    "test_r364_dual_machine_owner", "test_r404_watermark_perf_and_validation", "test_tiff_multipage", "test_xlsx_image",
+})
+
 
 
 def _balanced_split(seq: List[str]) -> int:
@@ -14326,15 +14341,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     """回归入口。
 
     用法：
-        python tests/run.py                # 2 分片并行（默认）
+        python tests/run.py                # 2 分片并行（默认，完整层）
         python tests/run.py --serial       # 原串行模式（调试用）
         python tests/run.py --only=r407    # 聚焦回归：只跑名字含 r407 的测试
+        python tests/run.py --tier fast    # 快速层：跳过 20 个重测试（分片
+                                          # 跨进程/OCR 真实推理/多页位图），
+                                          # 低配机日常验证约 30s，发版前跑完整层
         python tests/run.py --list         # 列出全部测试名
     """
     global _PASS, _FAIL, _SKIP
     args = list(sys.argv[1:] if argv is None else argv)
     only = None
     serial = False
+    tier = "full"
     for a in args:
         if a == "--serial":
             serial = True
@@ -14344,8 +14363,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             for n in _TEST_SEQUENCE:
                 print(n)
             return 0
+        elif a.startswith("--tier="):
+            tier = a.split("=", 1)[1].strip().lower()
+            if tier not in ("fast", "full"):
+                print(f"未知层级：{tier}（支持 fast / full）")
+                return 2
         else:
-            print(f"未知参数：{a}（支持 --serial / --only=关键词 / --list）")
+            print(f"未知参数：{a}（支持 --serial / --only=关键词 / --tier=fast / --list）")
             return 2
     seq = list(_TEST_SEQUENCE)
     if only:
@@ -14353,6 +14377,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not seq:
             print(f"--only={only} 无匹配测试")
             return 2
+    if tier == "fast":
+        skipped = [n for n in seq if n in _HEAVY_TESTS]
+        seq = [n for n in seq if n not in _HEAVY_TESTS]
+        print("----- fast 层：跳过 %d 个重测试（分片跨进程/OCR/多页位图）-----"
+              % len(skipped))
 
     import time
     t0 = time.perf_counter()
