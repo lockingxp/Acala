@@ -14176,179 +14176,161 @@ def test_r407_mapping_atomic_and_watchdog() -> None:
 
 
 
-def main() -> int:
-    test_core_engine()
-    test_docx_e2e()
-    test_docx_formula()
-    test_pdf_restore()
-    test_low_confidence_review()
-    test_low_confidence_review_e2e()
-    test_ner_layering_and_offsets()
-    test_reclassify_and_tiebreak()
-    test_webgui_pure()
-    test_neg_fuzz()
-    test_neg_fuzz_ner()
-    test_fake_audit()
-    test_perf_budget()
-    test_ocr_enhance()
-    test_ocr_advanced_preprocess()
-    test_ocr_repair()
-    test_ocr_normalize()
-    test_ocr_low_quality_gate()
-    test_context_enhance()
-    test_optional_cert_coord()
-    test_gui_types_box()
-    test_scan_pollution_skip()
-    test_audit_e2e()
-    test_id_card_suspect()
-    test_ocr_degraded_notice()
-    test_adaptive_ner_tier()
-    test_ofd_support()
-    test_ofd_image()
-    test_xlsx_image()
-    test_tiff_multipage()
-    test_rtf()
-    test_ner_tier_labels_unique()
-    test_format_switch_defaults()
-    test_gui_layout_structure()
-    test_surname_strategy()
-    test_report_disclosure_notice()
-    test_seal_detection()
-    test_no_mapping_by_default()
-    test_r94_speed_round_fixes()
-    test_r95_ofd_and_faces()
-    test_r97_output_audit()
-    test_r98_audit_index()
-    test_r99_sync_desktop()
-    test_r100_cnfont()
-    test_review_workbench()
-    test_webgui_review()
-    test_review_edge_cases()
-    test_manual_fill()
-    test_manual_suspect_no_contradiction()
-    test_blacklist_wordlist()
-    test_r109_gui_wordlist_ui()
-    test_about_and_strategy()
-    test_r110_adaptive_workers()
-    test_r111_pdf_threadsafe_cancel()
-    test_r113_unicode_hardening()
-    test_r115_watermark_filter()
-    test_r117_amount_and_dates()
-    test_r119_birthday_link()
-    test_r119_ocr_sidecar()
-    test_r119_switch_matrix()
-    test_r121_material_routing()
-    test_r124_image_ocr_sidecar()
-    test_r125_split_ocr_sidecar()
-    test_r128_pdfium_status()
-    test_r235_onnx_status()
-    test_r180_origin_provenance()
-    test_r131_review_enhance()
-    test_r133_atomic_and_progress_limits()
-    test_r136_formula_transform()
-    test_r137_formula_hardening()
-    test_r328_gui_advanced_switches()
-    test_r329_gui_theme()
-    test_r330_overlaps_optimized_equivalence()
-    test_r331_jieba_backend()
-    test_r138_no_scrollbars_and_readme()
-    test_r139_cross_industry_materials()
-    test_r140_material_profile_ui()
-    test_r151_offline_integrity()
-    test_r152_integrity_ui_and_dep_review()
-    test_structural_residual()
-    test_r161_deep_residual()
-    test_r163_report_json()
-    test_r164_presets()
-    test_r171_reliability()
-    test_r173_sharded_batch()
-    test_r353_selection_mark()
-    test_r354_batch_report_aggregate()
-    test_r174_shard_byte_equality()
-    test_r197_shard_split_equality()
-    test_r199_shard_crossproc()
-    test_r201_seq_collision_resistance()
-    test_r176_folder_naming()
-    test_pptx()
-    test_gif_multipage()
-    test_odf()
-    test_html()
-    test_eml()
-    test_r355_msg()
-    test_r356_qthread_and_pdfium_lock()
-    test_r357_embedded_image_fail_closed()
-    test_r358_diag_and_button_timing()
-    test_svg()
-    test_xml()
-    test_svg_harden()
-    test_html_harden()
-    test_r204_prune_stale()
-    test_r205_pdf_full_rewrite()
-    test_r205_ocr_models_pinned()
-    test_r205_nfkc_pre_detection()
-    test_r209_strip_link_annotations()
-    test_r213_strip_dangerous_annotations()
-    test_r218_map_stats()
-    test_r222_audit_ledger()
-    test_r226_evidence_bundle()
-    test_r239_ner_degraded_notice()
-    test_r244_residual_count_bars()
-    test_r259_pypdf_floor()
-    test_r261_tmp_cleanup()
-    test_r265_batch_dir_cleanup()
-    test_r269_state_write_concurrency()
-    test_r273_overlap_trim()
-    test_r277_image_metadata_strip()
-    test_r279_cpu_tier_arm()
-    test_r284_ner_label_guard_removed()
-    test_r289_six_entity_assertions()
-    test_r293_merge_same_type()
-    test_r297_birth_date_validation()
-    test_r301_whitelist_separator_normalization()
-    test_r305_invisible_chars()
-    test_r307_address_person_false_positive()
-    test_r334_pseudonym_randomization()
-    test_r335_mapping_requires_password()
-    test_r336_ai_restoration()
-    test_r337_seal_grading_and_trad_dict()
-    test_r339_password_strength()
-    test_r341_pseudonym_randomize_switch()
-    test_r359_zh_and_state_guards()
-    test_zh_output()
-    test_r362_noise_fixes_and_controls()
-    test_r364_dual_machine_owner()
-    test_r365_todo_input_handwritten_zone()
-    test_j0177_pseudonym_irreversibility()
-    test_j0175_pseudonym_conflict()
-    test_j0176_mosaic_risk()
-    test_j0004_pdf_signature_warning()
-    test_j0043_xlsx_pivot_cache()
-    test_j0008_ofd_signature_warning()
-    test_j0033_identifiability()
-    test_j0204_ocr_confusable_id()
-    test_j0198_minority_translit_name()
-    test_j0205_j0192_document_ids()
-    test_j0208_processing_labels()
-    test_j0201_mapping_retention()
-    test_j0063_ocr_deskew_coords()
-    test_j0017_watermark_traceability()
-    test_j0163_competitor_entities()
-    test_j0390_geo_alias()
-    test_r395_geo_collision_retry()
-    test_j0391_ole_leak_gate()
-    test_j0392_mapping_reuse_and_dates()
-    test_j0392_docx_field_and_empty_audit()
-    test_j0393_evidence_verify()
-    test_r394_cli_evidence_passthrough()
-    test_r396_empty_salt_roundtrip()
-    test_r398_date_pseudonym_determinism()
-    test_r400_ole_offset_deadcode()
-    test_r401_audit_ole_offset()
-    test_r406_restore_text_and_exit_code()
-    test_r407_mapping_atomic_and_watchdog()
-    test_r404_watermark_perf_and_validation()
-    print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过 ====")
+_TEST_SEQUENCE: List[str] = [
+    "test_core_engine", "test_docx_e2e", "test_docx_formula", "test_pdf_restore",
+    "test_low_confidence_review", "test_low_confidence_review_e2e", "test_ner_layering_and_offsets", "test_reclassify_and_tiebreak",
+    "test_webgui_pure", "test_neg_fuzz", "test_neg_fuzz_ner", "test_fake_audit",
+    "test_perf_budget", "test_ocr_enhance", "test_ocr_advanced_preprocess", "test_ocr_repair",
+    "test_ocr_normalize", "test_ocr_low_quality_gate", "test_context_enhance", "test_optional_cert_coord",
+    "test_gui_types_box", "test_scan_pollution_skip", "test_audit_e2e", "test_id_card_suspect",
+    "test_ocr_degraded_notice", "test_adaptive_ner_tier", "test_ofd_support", "test_ofd_image",
+    "test_xlsx_image", "test_tiff_multipage", "test_rtf", "test_ner_tier_labels_unique",
+    "test_format_switch_defaults", "test_gui_layout_structure", "test_surname_strategy", "test_report_disclosure_notice",
+    "test_seal_detection", "test_no_mapping_by_default", "test_r94_speed_round_fixes", "test_r95_ofd_and_faces",
+    "test_r97_output_audit", "test_r98_audit_index", "test_r99_sync_desktop", "test_r100_cnfont",
+    "test_review_workbench", "test_webgui_review", "test_review_edge_cases", "test_manual_fill",
+    "test_manual_suspect_no_contradiction", "test_blacklist_wordlist", "test_r109_gui_wordlist_ui", "test_about_and_strategy",
+    "test_r110_adaptive_workers", "test_r111_pdf_threadsafe_cancel", "test_r113_unicode_hardening", "test_r115_watermark_filter",
+    "test_r117_amount_and_dates", "test_r119_birthday_link", "test_r119_ocr_sidecar", "test_r119_switch_matrix",
+    "test_r121_material_routing", "test_r124_image_ocr_sidecar", "test_r125_split_ocr_sidecar", "test_r128_pdfium_status",
+    "test_r235_onnx_status", "test_r180_origin_provenance", "test_r131_review_enhance", "test_r133_atomic_and_progress_limits",
+    "test_r136_formula_transform", "test_r137_formula_hardening", "test_r328_gui_advanced_switches", "test_r329_gui_theme",
+    "test_r330_overlaps_optimized_equivalence", "test_r331_jieba_backend", "test_r138_no_scrollbars_and_readme", "test_r139_cross_industry_materials",
+    "test_r140_material_profile_ui", "test_r151_offline_integrity", "test_r152_integrity_ui_and_dep_review", "test_structural_residual",
+    "test_r161_deep_residual", "test_r163_report_json", "test_r164_presets", "test_r171_reliability",
+    "test_r173_sharded_batch", "test_r353_selection_mark", "test_r354_batch_report_aggregate", "test_r174_shard_byte_equality",
+    "test_r197_shard_split_equality", "test_r199_shard_crossproc", "test_r201_seq_collision_resistance", "test_r176_folder_naming",
+    "test_pptx", "test_gif_multipage", "test_odf", "test_html",
+    "test_eml", "test_r355_msg", "test_r356_qthread_and_pdfium_lock", "test_r357_embedded_image_fail_closed",
+    "test_r358_diag_and_button_timing", "test_svg", "test_xml", "test_svg_harden",
+    "test_html_harden", "test_r204_prune_stale", "test_r205_pdf_full_rewrite", "test_r205_ocr_models_pinned",
+    "test_r205_nfkc_pre_detection", "test_r209_strip_link_annotations", "test_r213_strip_dangerous_annotations", "test_r218_map_stats",
+    "test_r222_audit_ledger", "test_r226_evidence_bundle", "test_r239_ner_degraded_notice", "test_r244_residual_count_bars",
+    "test_r259_pypdf_floor", "test_r261_tmp_cleanup", "test_r265_batch_dir_cleanup", "test_r269_state_write_concurrency",
+    "test_r273_overlap_trim", "test_r277_image_metadata_strip", "test_r279_cpu_tier_arm", "test_r284_ner_label_guard_removed",
+    "test_r289_six_entity_assertions", "test_r293_merge_same_type", "test_r297_birth_date_validation", "test_r301_whitelist_separator_normalization",
+    "test_r305_invisible_chars", "test_r307_address_person_false_positive", "test_r334_pseudonym_randomization", "test_r335_mapping_requires_password",
+    "test_r336_ai_restoration", "test_r337_seal_grading_and_trad_dict", "test_r339_password_strength", "test_r341_pseudonym_randomize_switch",
+    "test_r359_zh_and_state_guards", "test_zh_output", "test_r362_noise_fixes_and_controls", "test_r364_dual_machine_owner",
+    "test_r365_todo_input_handwritten_zone", "test_j0177_pseudonym_irreversibility", "test_j0175_pseudonym_conflict", "test_j0176_mosaic_risk",
+    "test_j0004_pdf_signature_warning", "test_j0043_xlsx_pivot_cache", "test_j0008_ofd_signature_warning", "test_j0033_identifiability",
+    "test_j0204_ocr_confusable_id", "test_j0198_minority_translit_name", "test_j0205_j0192_document_ids", "test_j0208_processing_labels",
+    "test_j0201_mapping_retention", "test_j0063_ocr_deskew_coords", "test_j0017_watermark_traceability", "test_j0163_competitor_entities",
+    "test_j0390_geo_alias", "test_r395_geo_collision_retry", "test_j0391_ole_leak_gate", "test_j0392_mapping_reuse_and_dates",
+    "test_j0392_docx_field_and_empty_audit", "test_j0393_evidence_verify", "test_r394_cli_evidence_passthrough", "test_r396_empty_salt_roundtrip",
+    "test_r398_date_pseudonym_determinism", "test_r400_ole_offset_deadcode", "test_r401_audit_ole_offset", "test_r406_restore_text_and_exit_code",
+    "test_r407_mapping_atomic_and_watchdog", "test_r404_watermark_perf_and_validation",
+]
+# 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
+_TEST_COST: dict = {
+    "test_r199_shard_crossproc": 37.92, "test_r197_shard_split_equality": 24.31, "test_r174_shard_byte_equality": 12.05, "test_r364_dual_machine_owner": 7.91, "test_pdf_restore": 7.0, "test_manual_fill": 6.81, "test_r404_watermark_perf_and_validation": 6.18, "test_neg_fuzz_ner": 5.45, "test_audit_e2e": 4.51, "test_r94_speed_round_fixes": 4.5, "test_j0201_mapping_retention": 4.13, "test_scan_pollution_skip": 3.58, "test_review_edge_cases": 3.55, "test_review_workbench": 2.98, "test_ner_layering_and_offsets": 2.9, "test_r269_state_write_concurrency": 2.66, "test_r171_reliability": 2.36, "test_webgui_review": 2.31, "test_r99_sync_desktop": 2.25, "test_r100_cnfont": 1.83, "test_docx_e2e": 1.79, "test_r359_zh_and_state_guards": 1.73, "test_zh_output": 1.7, "test_r117_amount_and_dates": 1.68, "test_r131_review_enhance": 1.62, "test_gui_types_box": 1.6, "test_r365_todo_input_handwritten_zone": 1.1, "test_manual_suspect_no_contradiction": 1.04, "test_r201_seq_collision_resistance": 1.02,
+}
+
+
+
+def _balanced_split(seq: List[str]) -> int:
+    """按 _TEST_COST 前缀和找两段耗时最接近的分割点（保持原顺序）。"""
+    costs = [_TEST_COST.get(n, 1.0) for n in seq]
+    total = sum(costs)
+    acc, best_mid, best_diff = 0.0, 1, float("inf")
+    for i in range(1, len(seq)):
+        acc += costs[i - 1]
+        diff = abs(acc - (total - acc))
+        if diff < best_diff:
+            best_diff, best_mid = diff, i
+    return best_mid
+
+
+def _shard_entry(names: List[str], q: Any) -> None:
+    """子进程入口：按名执行测试分片，计数与输出经队列回传主进程。
+
+    单测试抛异常不再中断整轮（原串行模式会崩掉全部后续测试），
+    统一记 FAIL 并继续——fail-closed 语义不变，定位信息更完整。
+    """
+    import contextlib
+    import io
+    import traceback as _tb
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        for name in names:
+            fn = globals().get(name)
+            if fn is None:
+                check(f"{name} 存在", False, "main 序列引用了未定义的测试函数")
+                continue
+            try:
+                fn()
+            except Exception:
+                check(f"{name} 未抛异常", False, _tb.format_exc()[-300:])
+    q.put((_PASS, _FAIL, _SKIP, buf.getvalue()))
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """回归入口。
+
+    用法：
+        python tests/run.py                # 2 分片并行（默认）
+        python tests/run.py --serial       # 原串行模式（调试用）
+        python tests/run.py --only=r407    # 聚焦回归：只跑名字含 r407 的测试
+        python tests/run.py --list         # 列出全部测试名
+    """
+    global _PASS, _FAIL, _SKIP
+    args = list(sys.argv[1:] if argv is None else argv)
+    only = None
+    serial = False
+    for a in args:
+        if a == "--serial":
+            serial = True
+        elif a.startswith("--only="):
+            only = a.split("=", 1)[1].strip()
+        elif a == "--list":
+            for n in _TEST_SEQUENCE:
+                print(n)
+            return 0
+        else:
+            print(f"未知参数：{a}（支持 --serial / --only=关键词 / --list）")
+            return 2
+    seq = list(_TEST_SEQUENCE)
+    if only:
+        seq = [n for n in seq if only in n]
+        if not seq:
+            print(f"--only={only} 无匹配测试")
+            return 2
+
+    import time
+    t0 = time.perf_counter()
+    if serial or len(seq) < 30:
+        for name in seq:
+            fn = globals().get(name)
+            if fn is None:
+                check(f"{name} 存在", False, "main 序列引用了未定义的测试函数")
+                continue
+            fn()
+    else:
+        mid = _balanced_split(seq)
+        shards = [seq[:mid], seq[mid:]]
+        import multiprocessing as _mp
+        q = _mp.Queue()
+        procs = [_mp.Process(target=_shard_entry, args=(sh, q))
+                 for sh in shards]
+        for p in procs:
+            p.start()
+        results = [q.get() for _ in procs]
+        for p in procs:
+            p.join()
+        acc = [0, 0, 0]
+        for sh, res in zip(shards, results):
+            p_, f_, s_, out = res
+            print(f"\n----- 分片头 {sh[0]} … 尾 {sh[-1]} -----")
+            print(out, end="")
+            acc[0] += p_
+            acc[1] += f_
+            acc[2] += s_
+        _PASS, _FAIL, _SKIP = acc
+
+    dt = time.perf_counter() - t0
+    print(f"\n==== 结果：{_PASS} 通过 / {_FAIL} 失败 / {_SKIP} 跳过（{dt:.0f}s） ====")
     return 1 if _FAIL else 0
+
 
 
 def test_r395_geo_collision_retry() -> None:
