@@ -15,7 +15,11 @@ import sys
 from typing import List, Optional, Sequence
 
 from .config import ENTITY_LABELS, OPTIONAL_ENTITIES, RedactConfig
-from . import pipeline
+# r415：pipeline 不在顶层导入——types/help/presets 等只读命令此前被动加载
+# 整条 pipeline 链（engine/formats/mapping/jieba/Qt），实测冷启动 3.02s 中
+# 1.24s（41%）是这份无用加载。仅在 redact/restore 两个函数内部局部导入，
+# 主命令行为与产物逐字节不变。Qt 预加载（redact/__init__.py）属 DLL 冲突
+# 红线，不在本次优化范围。
 
 
 class ChineseArgumentParser(argparse.ArgumentParser):
@@ -535,6 +539,8 @@ def _should_shard(inputs: Sequence[str], threshold: int = 100,
 
 
 def _run_redact(args) -> int:
+    from . import pipeline  # r415：延迟导入，仅主命令承担加载成本
+
     # r173：子进程分片路径——配置由 --config-json 提供，直接进程内跑 pipeline.run。
     # 父编排器对每个分片启动的子进程走这里（不重解析其他 CLI 选项，避免冲突）。
     if getattr(args, "config_json", ""):
@@ -756,6 +762,8 @@ def _run_redact(args) -> int:
 
 
 def _run_restore(args) -> int:
+    from . import pipeline  # r415：延迟导入，仅主命令承担加载成本
+
     cfg = RedactConfig(password=args.password)
 
     def log(msg: str) -> None:
