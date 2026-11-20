@@ -442,6 +442,29 @@ class RedactConfig:
         return MASK_KEEP.get(entity_type, (0, 0))
 
 
+def default_per_type_strategy() -> dict:
+    """per_type 混合策略的权威映射（r409 自 GUI 下沉至配置层）。
+
+    姓名类用假名（可还原叙事）、号码类用等长遮罩（保版式）。
+    此前这 12 项字典内联在 gui._config_from_ui 里——View 层承载业务映射，
+    违反分层红线且 CLI/复用方拿不到同一权威。现收敛到此，View 只调用。
+    """
+    return {
+        "PERSON": "pseudonym",
+        "OFFICER_NAME": "pseudonym",
+        "ORG": "pseudonym",
+        "ADDRESS": "pseudonym",
+        "ID_CARD": "mask",
+        "OFFICER_ID": "mask",
+        "PHONE": "mask",
+        "BANK_CARD": "mask",
+        "USCC": "mask",
+        "CASE_NO": "mask",
+        "PLATE": "mask",
+        "EMAIL": "mask",
+    }
+
+
 def load_config(path: str | None = None) -> RedactConfig:
     """从 config.json 载入（缺失则用默认值）。"""
     if not path:

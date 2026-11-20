@@ -1491,28 +1491,37 @@ class MainWindow(QMainWindow):
         if not d or not os.path.isdir(d):
             QMessageBox.information(self, "提示", "请填写脱敏输出的根目录")
             return
+        if self._worker is not None:
+            return
+        # r409：audit_verify 含全目录重扫描（IO+引擎），主线程跑会冻结 UI——
+        # 迁入 Worker；参数在主线程取快照，日志经 logLine 信号回传。
+        if hasattr(self, "btn_integrity_create"):
+            self.btn_integrity_create.setEnabled(False)
+            self.btn_integrity_verify.setEnabled(False)
         self.btn_audit.setEnabled(False)
         self.audit_log.clear()
         self.audit_log.append(f"[audit] 审计目录：{d}")
+        password = self.ed_audit_password.text()
+        whitelist = [w.strip() for w in self.ed_audit_whitelist.text().split(",")
+                     if w.strip()]
 
-        def log(msg):
-            self.audit_log.append(msg)
-
-        try:
-            report = audit_verify(
-                d,
-                password=self.ed_audit_password.text(),
-                whitelist_words=[w.strip() for w in self.ed_audit_whitelist.text().split(",")
-                                 if w.strip()],
-                no_run=True,
-                log=log,
+        def fn(log, progress, cancel, page_progress=None):
+            return audit_verify(
+                d, password=password, whitelist_words=whitelist,
+                no_run=True, log=log,
             )
-        except Exception as exc:
-            self.audit_log.append(traceback.format_exc())
-            QMessageBox.critical(self, "审计出错", str(exc))
-            self.btn_audit.setEnabled(True)
-            return
 
+        w = Worker(fn, self)
+        w.finished.connect(self._on_worker_finished)
+        w.logLine.connect(self.audit_log.append)
+        w.finishedWith.connect(self._audit_done)
+        w.failed.connect(self._audit_failed)
+        self._worker = w
+        self._retired_workers.append(w)
+        w.start()
+
+    def _audit_done(self, report) -> None:
+        self._release_worker()
         self.audit_log.append("")
         self.audit_log.append(report.render())
         # r401/r405：摘要带上「无法判定」计数——passed=False 时用户需要
@@ -1522,6 +1531,19 @@ class MainWindow(QMainWindow):
                                 f"重扫描遗漏={report.re_scan_hits}，"
                                 f"无法判定={len(report.unverifiable)}")
         self.btn_audit.setEnabled(True)
+        if hasattr(self, "btn_integrity_create"):
+            self.btn_integrity_create.setEnabled(True)
+            self.btn_integrity_verify.setEnabled(True)
+
+    def _audit_failed(self, tb: str) -> None:
+        self._release_worker()
+        self.audit_log.append(tb)
+        last = tb.splitlines()[-1] if tb.splitlines() else "未知错误"
+        QMessageBox.critical(self, "审计出错", last)
+        self.btn_audit.setEnabled(True)
+        if hasattr(self, "btn_integrity_create"):
+            self.btn_integrity_create.setEnabled(True)
+            self.btn_integrity_verify.setEnabled(True)
 
     # -------------------------------------------------- 离线完整性清单（r152）
 
@@ -1534,18 +1556,38 @@ class MainWindow(QMainWindow):
         return d
 
     def _integrity_create(self) -> None:
-        """生成离线完整性清单（显式点击才执行，默认零行为）。"""
+        """生成离线完整性清单（显式点击才执行，默认零行为）。
+
+        r409：create_manifest 遍历全目录逐文件哈希，主线程跑会冻结 UI——迁 Worker。
+        """
         from . import integrity
 
         d = self._integrity_dir()
         if not d:
             return
-        try:
-            target, manifest = integrity.create_manifest(d)
-        except (OSError, ValueError, TypeError) as exc:
-            self.audit_log.append(f"[integrity] 生成失败：{type(exc).__name__}: {exc}")
-            QMessageBox.critical(self, "生成失败", str(exc))
+        if self._worker is not None:
             return
+        self.btn_integrity_create.setEnabled(False)
+        self.btn_integrity_verify.setEnabled(False)
+        self.audit_log.append(f"[integrity] 正在生成清单：{d}")
+
+        def fn(log, progress, cancel, page_progress=None):
+            return integrity.create_manifest(d)
+
+        w = Worker(fn, self)
+        w.finished.connect(self._on_worker_finished)
+        w.logLine.connect(self.audit_log.append)
+        w.finishedWith.connect(self._integrity_create_done)
+        w.failed.connect(self._integrity_failed)
+        self._worker = w
+        self._retired_workers.append(w)
+        w.start()
+
+    def _integrity_create_done(self, result) -> None:
+        from . import integrity
+
+        self._release_worker()
+        target, manifest = result
         s = manifest["summary"]  # type: ignore[index]
         self.audit_log.append("")
         self.audit_log.append("[integrity] 完整性清单已生成")
@@ -1560,24 +1602,39 @@ class MainWindow(QMainWindow):
             f"已生成 {integrity.MANIFEST_FILENAME}\n"
             f"纳入 {s['file_count']} 个文件"  # type: ignore[index]
         )
+        self.btn_integrity_create.setEnabled(True)
+        self.btn_integrity_verify.setEnabled(True)
 
     def _integrity_verify(self) -> None:
-        """复算校验完整性清单（显式点击才执行）。"""
+        """复算校验完整性清单（显式点击才执行）。
+
+        r409：verify_manifest 同样全目录重算哈希，迁 Worker。
+        """
         from . import integrity
 
         d = self._integrity_dir()
         if not d:
             return
-        try:
-            report = integrity.verify_manifest(d)
-        except FileNotFoundError:
-            self.audit_log.append("[integrity] 清单文件不存在，请先点「生成完整性清单」。")
-            QMessageBox.information(self, "提示", "清单文件不存在，请先生成。")
+        if self._worker is not None:
             return
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            self.audit_log.append(f"[integrity] 校验失败：{type(exc).__name__}: {exc}")
-            QMessageBox.critical(self, "校验失败", str(exc))
-            return
+        self.btn_integrity_create.setEnabled(False)
+        self.btn_integrity_verify.setEnabled(False)
+        self.audit_log.append(f"[integrity] 正在校验清单：{d}")
+
+        def fn(log, progress, cancel, page_progress=None):
+            return integrity.verify_manifest(d)
+
+        w = Worker(fn, self)
+        w.finished.connect(self._on_worker_finished)
+        w.logLine.connect(self.audit_log.append)
+        w.finishedWith.connect(self._integrity_verify_done)
+        w.failed.connect(self._integrity_failed)
+        self._worker = w
+        self._retired_workers.append(w)
+        w.start()
+
+    def _integrity_verify_done(self, report) -> None:
+        self._release_worker()
         self.audit_log.append("")
         self.audit_log.append(report.render())
         QMessageBox.information(
@@ -1586,6 +1643,20 @@ class MainWindow(QMainWindow):
             f"发现差异：改动 {len(report.changed)} / 新增 {len(report.added)}"
             f" / 缺失 {len(report.missing)}"
         )
+        self.btn_integrity_create.setEnabled(True)
+        self.btn_integrity_verify.setEnabled(True)
+
+    def _integrity_failed(self, tb: str) -> None:
+        self._release_worker()
+        last = tb.splitlines()[-1] if tb.splitlines() else "未知错误"
+        if "FileNotFoundError" in tb:
+            self.audit_log.append("[integrity] 清单文件不存在，请先点「生成完整性清单」。")
+            QMessageBox.information(self, "提示", "清单文件不存在，请先生成。")
+        else:
+            self.audit_log.append(f"[integrity] 失败：{last}")
+            QMessageBox.critical(self, "完整性操作失败", last)
+        self.btn_integrity_create.setEnabled(True)
+        self.btn_integrity_verify.setEnabled(True)
 
     # ------------------------------------------------------------ 复核页（r102）
 
@@ -2700,45 +2771,80 @@ class MainWindow(QMainWindow):
                 src_lbl.setText("来源：纯文本")
 
         def do_redact() -> None:
-            try:
-                if clip_state["html"] is not None:
-                    out_html, out_plain, count = redact_rich_html(
-                        clip_state["html"], engine, mapping)
-                    md = QMimeData()
-                    md.setHtml(out_html)
-                    md.setText(out_plain)
-                    QApplication.clipboard().setMimeData(md)
-                    te_out.setPlainText(out_plain)
-                    result, kind = out_plain, "HTML"
-                elif clip_state["rtf"] is not None:
-                    out_rtf, out_plain, count = redact_rich_rtf(
-                        clip_state["rtf"].decode("utf-8", "ignore"), engine, mapping)
-                    md = QMimeData()
-                    md.setData("application/rtf", out_rtf.encode("utf-8", "ignore"))
-                    md.setText(out_plain)
-                    QApplication.clipboard().setMimeData(md)
-                    te_out.setPlainText(out_plain)
-                    result, kind = out_plain, "RTF"
-                else:
-                    raw = te_in.toPlainText()
-                    if not raw.strip():
-                        status.setText("输入为空，无需脱敏。")
-                        status.setStyleSheet("color:#f0b45b;font-size:11px;")
-                        return
-                    result, count = self._redact_clipboard_text(raw, engine, mapping)
-                    QApplication.clipboard().setText(result)
-                    te_out.setPlainText(result)
-                    kind = "纯文本"
-            except (RuntimeError, ValueError, MemoryError) as exc:
-                status.setText(f"脱敏失败：{exc}")
-                status.setStyleSheet("color:#ff7b7b;font-size:11px;")
-                self._log(f"剪贴板脱敏失败：{exc!r}")
+            # r409：引擎脱敏（长文本 NER+规则全量扫描）是重计算，主线程跑
+            # 会冻结对话框——迁 Worker；剪贴板写回与 UI 更新留在主线程回调。
+            if getattr(dlg, "_working", False):
                 return
-            size_kb = len(result.encode("utf-8", "ignore")) / 1024.0
-            status.setText(
-                f"已脱敏并复制到剪贴板（{kind}）：替换 {count} 处，结果约 {size_kb:.1f} KB。"
-                f"注意：本次未生成映射表，脱敏稿不可还原。")
-            status.setStyleSheet("color:#5fd49a;font-size:11px;")
+            html_snap = clip_state["html"]
+            rtf_snap = clip_state["rtf"]
+            raw = te_in.toPlainText()
+            if html_snap is None and rtf_snap is None and not raw.strip():
+                status.setText("输入为空，无需脱敏。")
+                status.setStyleSheet("color:#f0b45b;font-size:11px;")
+                return
+            dlg._working = True
+            b_redact.setEnabled(False)
+            status.setText("脱敏中…")
+            status.setStyleSheet("color:#8b98ab;font-size:11px;")
+
+            def fn(log, progress, cancel, page_progress=None):
+                if html_snap is not None:
+                    out_html, out_plain, count = redact_rich_html(
+                        html_snap, engine, mapping)
+                    return ("HTML", out_html, out_plain, count)
+                if rtf_snap is not None:
+                    out_rtf, out_plain, count = redact_rich_rtf(
+                        rtf_snap.decode("utf-8", "ignore"), engine, mapping)
+                    return ("RTF", out_rtf, out_plain, count)
+                result, count = self._redact_clipboard_text(raw, engine, mapping)
+                return ("纯文本", None, result, count)
+
+            w = Worker(fn, self)
+            w.finished.connect(self._on_worker_finished)
+            self._retired_workers.append(w)
+            w.finishedWith.connect(_on_done)
+            w.failed.connect(_on_failed)
+            w.start()
+
+        def _on_done(result) -> None:
+            kind, rich, out_plain, count = result
+            try:
+                if kind == "HTML":
+                    md = QMimeData()
+                    md.setHtml(rich)
+                    md.setText(out_plain)
+                    QApplication.clipboard().setMimeData(md)
+                elif kind == "RTF":
+                    md = QMimeData()
+                    md.setData("application/rtf", rich.encode("utf-8", "ignore"))
+                    md.setText(out_plain)
+                    QApplication.clipboard().setMimeData(md)
+                else:
+                    QApplication.clipboard().setText(out_plain)
+                te_out.setPlainText(out_plain)
+                size_kb = len(out_plain.encode("utf-8", "ignore")) / 1024.0
+                status.setText(
+                    f"已脱敏并复制到剪贴板（{kind}）：替换 {count} 处，"
+                    f"结果约 {size_kb:.1f} KB。"
+                    f"注意：本次未生成映射表，脱敏稿不可还原。")
+                status.setStyleSheet("color:#5fd49a;font-size:11px;")
+            except RuntimeError:
+                return  # 对话框已被用户关闭：仅丢弃结果，剪贴板不回写
+            finally:
+                dlg._working = False
+                b_redact.setEnabled(True)
+
+        def _on_failed(tb: str) -> None:
+            try:
+                last = tb.splitlines()[-1] if tb.splitlines() else "未知错误"
+                status.setText(f"脱敏失败：{last}")
+                status.setStyleSheet("color:#ff7b7b;font-size:11px;")
+                self._log(f"剪贴板脱敏失败：{last!r}")
+            except RuntimeError:
+                return
+            finally:
+                dlg._working = False
+                b_redact.setEnabled(True)
 
         b_read.clicked.connect(read_clipboard)
         b_redact.clicked.connect(do_redact)
@@ -2824,20 +2930,10 @@ class MainWindow(QMainWindow):
             cfg.whitelist = []
         cfg.password = self.ed_password.text()
         if cfg.strategy == "per_type":
-            cfg.per_type_strategy = {
-                "PERSON": "pseudonym",
-                "OFFICER_NAME": "pseudonym",
-                "ORG": "pseudonym",
-                "ADDRESS": "pseudonym",
-                "ID_CARD": "mask",
-                "OFFICER_ID": "mask",
-                "PHONE": "mask",
-                "BANK_CARD": "mask",
-                "USCC": "mask",
-                "CASE_NO": "mask",
-                "PLATE": "mask",
-                "EMAIL": "mask",
-            }
+            # r409：权威映射在 config 层（default_per_type_strategy），
+            # View 不再内联业务字典。
+            from .config import default_per_type_strategy
+            cfg.per_type_strategy = default_per_type_strategy()
         return cfg
 
     # ------------------------------------------------------------ 执行
@@ -2887,36 +2983,16 @@ class MainWindow(QMainWindow):
         # pipeline.run（字节级产物逐字节不变）。GUI 是 windowed exe，分片子进程
         # 必须改用同目录 console 兄弟 exe（不动脱敏_CLI.exe），否则 stdout→devnull
         # 会让看门狗/进度心跳失效。
-        from pathlib import Path as _P
-        import sys as _sys
-        import tempfile as _tempfile
+        # r409：分片决策（阈值判定 / 兄弟 exe 探测 / 批次临时目录）下沉
+        # batch_runner.plan_shard，View 只消费 ShardPlan。
         from .batch_runner import (
-            should_shard, run_sharded, ShardedReport, cleanup_batch_dir,
+            plan_shard, run_sharded, ShardedReport, cleanup_batch_dir,
         )
 
-        use_shard = should_shard(inputs,
-                                 getattr(cfg, "batch_shard_threshold", 100),
-                                 getattr(cfg, "batch_shard_size_mb", 1024.0))
-        override_exe = None
-        if use_shard:
-            frozen = getattr(_sys, "frozen", False) and hasattr(_sys, "_MEIPASS")
-            if frozen:
-                cli_exe = _P(_sys.executable).with_name("不动脱敏_CLI.exe")
-                if cli_exe.exists():
-                    override_exe = str(cli_exe)
-                else:
-                    # 无 console 兄弟 exe：退化为进程内处理，避免 windowed 子进程
-                    # 看门狗失效导致卡死无反馈。
-                    use_shard = False
-            # 源码态：子进程走 -m redact.cli，stdout 正常，无需 override_exe。
-            # r265：批次目录按「进程号 + 毫秒时间戳」唯一化。原固定 acala_batch
-            # 目录会被多实例共用、状态文件互相覆盖；该目录下落的配置 JSON 含
-            # 输入输出路径与 officers 黑名单等配置，批次结束即整目录清理（见下面
-            # fn 的 finally），不在系统临时目录长期残留。
-            cfg_json_dir = (_P(_tempfile.gettempdir()) / "acala_batch"
-                            / f"run_{os.getpid()}_{int(time.time() * 1000)}")
-        else:
-            cfg_json_dir = None
+        plan = plan_shard(inputs, cfg)
+        use_shard = plan.use_shard
+        override_exe = plan.override_exe
+        cfg_json_dir = plan.cfg_json_dir
 
         # r352：暂停按钮仅分片模式（大批量）可用——含 exe 缺失降级后的最终判定；
         # 小批量进程内 pipeline.run 不支持挂起，保持禁用。
@@ -3154,19 +3230,38 @@ class MainWindow(QMainWindow):
         if not raw or not mapping:
             QMessageBox.information(self, "提示", "请填写待还原路径与映射表路径")
             return
+        if self._worker is not None:
+            return
         inputs = [p.strip() for p in raw.replace(";", "|").split("|") if p.strip()]
         cfg = RedactConfig(password=self.ed_restore_pwd.text())
+        # r409：run_restore 逐文件解密+回写，主线程跑会冻结 UI——迁 Worker。
         self.btn_restore.setEnabled(False)
-        try:
-            report = pipeline.run_restore(inputs, cfg, mapping, log=self.restore_log.append)
-            self.restore_log.append("")
-            self.restore_log.append(report.render())
-            QMessageBox.information(self, "完成", "还原结束，详见日志。")
-        except Exception as exc:
-            self.restore_log.append(traceback.format_exc())
-            QMessageBox.critical(self, "出错", str(exc))
-        finally:
-            self.btn_restore.setEnabled(True)
+
+        def fn(log, progress, cancel, page_progress=None):
+            return pipeline.run_restore(inputs, cfg, mapping, log=log)
+
+        w = Worker(fn, self)
+        w.finished.connect(self._on_worker_finished)
+        w.logLine.connect(self.restore_log.append)
+        w.finishedWith.connect(self._restore_done)
+        w.failed.connect(self._restore_failed)
+        self._worker = w
+        self._retired_workers.append(w)
+        w.start()
+
+    def _restore_done(self, report) -> None:
+        self._release_worker()
+        self.restore_log.append("")
+        self.restore_log.append(report.render())
+        QMessageBox.information(self, "完成", "还原结束，详见日志。")
+        self.btn_restore.setEnabled(True)
+
+    def _restore_failed(self, tb: str) -> None:
+        self._release_worker()
+        self.restore_log.append(tb)
+        last = tb.splitlines()[-1] if tb.splitlines() else "未知错误"
+        QMessageBox.critical(self, "出错", last)
+        self.btn_restore.setEnabled(True)
 
     def _open_ai_restore_dialog(self) -> None:
         """r336 / Z-0044：AI 回稿回填对话框。
