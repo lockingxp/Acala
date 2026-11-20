@@ -4266,7 +4266,10 @@ def test_manual_fill() -> None:
     out_with = open(rep_with_manual.results[0].output, encoding="utf-8").read()
     check("r104 重叠补录安全跳过（结果与无补录一致）", out_no == out_with,
           f"{out_no!r} vs {out_with!r}")
-    check("r104 重叠补录不泄漏原文", "张伟" not in out_with and "伟" not in out_with)
+    # r401：断言只查「原文张伟」不残留即可——单字「伟」是合法假名用字
+    # （假名池含「许雪嘉伟」「卫伟天超」等），旧断言「伟 not in out_with」
+    # 在生成器恰好产出含伟的假名时误 FAIL（偶发，与被测行为无关）。
+    check("r104 重叠补录不泄漏原文", "张伟" not in out_with)
 
     # ---- 7) 补录文本不存在于源：不崩、输出不变 ----
     rep_phantom = review_mod.apply_review(
@@ -10917,10 +10920,13 @@ def test_r205_nfkc_pre_detection() -> None:
     check("r205 全角电话被识别为 PHONE", "PHONE" in {s.type for s in spans},
           str({s.type for s in spans}))
 
-    # 零宽连接符注入姓名：归一后移除，姓名连成可识别串
+    # 零宽连接符注入姓名：归一后移除，姓名连成可识别串。
     zw = "当\u200b事\u200b人"
-    # r392：evalkit 已移除，零宽折叠改用产品实际实现 FoldedText（哨兵 \x00 = 已剔除）
-    norm = FoldedText(zw).folded.replace("\x00", "")
+    # r406：原依赖金集 evalkit.normalize_for_detection，金集删除后改用
+    # 主链路 textnorm.strip_separators（等价去零宽，且始终随包提供）——
+    # 同一防护能力、零 SKIP，不因金集移除丢失覆盖。
+    from redact.textnorm import strip_separators as _strip_sep
+    norm = _strip_sep(zw)
     check("r205 零宽连接符被移除", "\u200b" not in norm and "当事人" in norm, repr(norm))
 
 
