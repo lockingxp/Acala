@@ -69,6 +69,23 @@ class OleLeakError(RuntimeError):
     """
 
 
+def _fake_hit(snippet: str, fakes: set, digit_fakes: list) -> bool:
+    """snippet 是否为映射表内假值（r409：数字子串口径）。
+
+    精确匹配覆盖全部类型；纯数字 snippet 额外允许「某数字假值的子串」——
+    规则/NER 对相邻数字的 span 边界可能偏移 1 位（18 位假证号被识别成
+    17 位 OFFICER_ID），精确匹配会把正常产物误判为泄露、fail-closed
+    误杀（r409 全量实测偶发）。只对纯数字 snippet 放开：真实数字明文
+    恰为某假值子串的概率可忽略；汉字 snippet 保持精确匹配，防止
+    「真实人名恰为假人名子串」被漏排（漏报比误报危害大）。
+    """
+    if snippet in fakes:
+        return True
+    if snippet.isdigit():
+        return any(snippet in f for f in digit_fakes)
+    return False
+
+
 def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
                 limit: int = 3) -> list:
     """扫描二进制串的可读文本层，返回仍命中的**明文**敏感信息样例（至多 limit 条）。
@@ -80,9 +97,13 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
     证件号正则，必须按映射簿白名单过滤，否则正常产物也会误判。
     """
     fakes = set()
+    digit_fakes: list = []
     if mapping is not None:
         try:
             fakes = {mapping.entries[k] for k in mapping.order}
+            # r409：数字假值单独缓存，子串排除只比对数字假值，
+            # 避免每个数字候选遍历全部假值（人名/地址不含数字）。
+            digit_fakes = [f for f in fakes if f.isdigit()]
         except Exception:
             fakes = set()
     leaks: list = []
@@ -107,7 +128,7 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
                 if cand.type == "ID_CARD_SUSPECT":
                     continue
                 snippet = folded.folded[cand.start:cand.end]
-                if snippet in fakes or snippet in seen:
+                if _fake_hit(snippet, fakes, digit_fakes) or snippet in seen:
                     continue
                 seen.add(snippet)
                 leaks.append("%s「%s」" % (cand.type, snippet[:24]))
@@ -120,7 +141,8 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
     # （GBK 双字节 + 可打印 ASCII 连续段），逐段解码后走同一套引擎扫描；
     # OLE 头等二进制噪声段因不含 CJK 或解码失败被自然过滤。
     if not leaks:
-        leaks = _scan_gbk_leaks(data, engine, cfg, fakes, seen, limit)
+        leaks = _scan_gbk_leaks(data, engine, cfg, fakes, digit_fakes,
+                                seen, limit)
     return leaks
 
 
@@ -149,7 +171,8 @@ def _utf16_views(data: bytes) -> list:
 
 
 def _scan_gbk_leaks(data: bytes, engine, cfg: RedactConfig,
-                    fakes: set, seen: set, limit: int) -> list:
+                    fakes: set, digit_fakes: list, seen: set,
+                    limit: int) -> list:
     """字节级 ANSI(GBK) 文本层泄露扫描（r400，只读）。
 
     与 _scan_leaks 的 utf-16 视图同口径：字节级切出 GBK 双字节 / 可打印
@@ -172,7 +195,7 @@ def _scan_gbk_leaks(data: bytes, engine, cfg: RedactConfig,
             if cand.type == "ID_CARD_SUSPECT":
                 continue
             snippet = folded.folded[cand.start:cand.end]
-            if snippet in fakes or snippet in seen:
+            if _fake_hit(snippet, fakes, digit_fakes) or snippet in seen:
                 continue
             seen.add(snippet)
             leaks.append("%s「%s」" % (cand.type, snippet[:24]))

@@ -14489,6 +14489,40 @@ def test_j0391_ole_leak_gate() -> None:
         check("J-0391 产物 rescan 无泄露",
               ole_handler._scan_leaks(out, engine, cfg, mapping) == [])
 
+        # 1b) r409：数字假值「子串」不算泄露——规则/NER 对相邻数字 span
+        # 边界可能偏移 1 位（18 位假证号被识别成 17 位 OFFICER_ID），
+        # 精确匹配会把正常产物误判为泄露、fail-closed 误杀（r409 全量
+        # 实测偶发）。取产物里的真实假证号，截掉首尾各 1 位构造 16/17 位
+        # 子串，断言 _scan_leaks 不误报；汉字 snippet 无此豁免（防止
+        # 「真实人名恰为假人名子串」被漏排，漏报比误报危害大）。
+        digit_fakes = [mapping.entries[k] for k in mapping.order
+                       if mapping.entries[k].isdigit()]
+        if digit_fakes:
+            fake_id = digit_fakes[0]
+            sub16 = fake_id[1:-1]
+            raw_sub = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
+                       + ("证件号" + sub16 + "。").encode("utf-16-le"))
+            check("J-0391 数字假值子串不误报（span 偏移容错）",
+                  ole_handler._scan_leaks(raw_sub, engine, cfg, mapping) == [],
+                  sub16)
+            raw_fake_full = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
+                             + ("证件号" + fake_id + "。").encode("utf-16-le"))
+            check("J-0391 完整假值仍不误报（精确匹配不回退）",
+                  ole_handler._scan_leaks(raw_fake_full, engine, cfg,
+                                          mapping) == [])
+            # 汉字 snippet 不享受子串豁免：真实人名即使是假人名子串也须检出
+            person_fakes = [mapping.entries[k] for k in mapping.order
+                            if not mapping.entries[k].isdigit()
+                            and len(mapping.entries[k]) >= 2]
+            if person_fakes:
+                pf = person_fakes[0]
+                sub_name = pf[:-1]  # 去尾字的人类名片段
+                raw_name = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
+                            + ("当事人" + sub_name + "，").encode("utf-16-le"))
+                check("J-0391 汉字 snippet 不享受子串豁免（防漏报）",
+                      ole_handler._scan_leaks(raw_name, engine, cfg,
+                                              mapping) != [])
+
         # 2) 漏替换场景：产物含明文 → redact_ole 拒绝产出（不写盘）
         text_leak = text + "另有一人身份证号 61010219800512678X。"
         raw_leak = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
