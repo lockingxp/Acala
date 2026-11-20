@@ -1116,7 +1116,7 @@ class RedactionEngine:
         # 同一段文本的识别结果是确定的（工程实践：可缓存重复计算）。
         # 只缓存「候选集合」，替换值仍由映射表逐次生成，保证映射表完整。
         self._cand_cache: "OrderedDict[str, List[Candidate]]" = OrderedDict()
-        self._cand_cache_max = 32
+        self._cand_cache_max = 256
         # 白名单合并表（默认 + 用户自定义），构造时算一次。
         # r293 / Z-0034：匹配时 text 侧做 strip_separators，白名单词必须
         # **同样归一**，否则用户词库里带分隔符的词（如「烟台市-蓬莱区」）

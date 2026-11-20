@@ -91,6 +91,9 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     continue
 
                 if low.endswith(".xml") and _looks_like_wordprocessingml(data):
+                    # r416：process_xml 解析失败会抛 XMLSyntaxError（fail-closed），
+                    # 冒泡到 redact_docx 上层把该文件标失败——绝不把解析失败的
+                    # 原部件（可能含明文 PII）静默写进产物。
                     new_data, count = process_xml(data, TEXT_TAGS, BLOCK_TAGS, engine, mapping)
                     # r392（P2，IMA 噪声）：剥离域代码指令（w:instrText）。
                     # 域内 PII 已随 process_xml 替换，但 MERGEFIELD / 引用类

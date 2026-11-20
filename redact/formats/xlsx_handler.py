@@ -94,6 +94,8 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 
                 if low.endswith(".xml"):
                     if low.startswith("xl/sharedstrings"):
+                        # r416：解析失败抛 XMLSyntaxError 冒泡（fail-closed），
+                        # 同 docx_handler 口径。
                         data, count = process_xml(data, (_T,), (_SI,), engine, mapping)
                         total += count
                     elif low.startswith("xl/worksheets/") or low.startswith("xl/chartsheets/"):
