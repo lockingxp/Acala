@@ -58,6 +58,11 @@ CHUNK_DIR_AUTO = 200          # 文件总数 ≥ 此值且含目录输入时自�
 CHUNK_SIZE_AUTO_MB = 1024      # 总字节 ≥ 此值（MB）也自动启用分片（尺寸维度，r197）
 MB = 1024 * 1024               # r197：MB 换算字节
 PROGRESS_PREFIX = "  进度 "   # 来自 cli._run_redact 的 progress 回调
+# r407：cli 逐页进度行（「    [页 d/t] …」，cli.py 的 pdf/ofd 页级回调）。
+# 大 PDF/OFD 单件 OCR 超过 WATCHDOG_STALL 很常见，文件级完成行迟迟不出现，
+# 但页级行持续刷新——心跳必须计入，否则正常子进程被误杀、降级后再次
+# 超时、最终隔离，扫描件系统性产不出脱敏稿。
+PAGE_PROGRESS_PREFIX = "    [页 "
 
 SKIP_NAMES = {"脱敏报告.txt", "脱敏映射表.map"}
 OUT_FILE_SUFFIX = "_脱敏"
@@ -452,12 +457,16 @@ _PROG_RE = re.compile(r"  进度 (\d+)/(\d+)\s*(.*)")
 
 
 def _read_progress_state(logfile: Path):
-    """返回 (心跳行数, 最近一条进度元组 or None)，供看门狗与进度回传。"""
+    """返回 (心跳行数, 最近一条进度元组 or None)，供看门狗与进度回传。
+
+    r407：心跳行数同时计文件级「  进度 d/t」与页级「    [页 d/t」——
+    后者是大单件（扫描件 PDF/OFD）处理时唯一持续刷新的进度信号。
+    """
     try:
         data = logfile.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return 0, None
-    count = data.count(PROGRESS_PREFIX)
+    count = data.count(PROGRESS_PREFIX) + data.count(PAGE_PROGRESS_PREFIX)
     last = None
     for m in _PROG_RE.finditer(data):
         last = (int(m.group(1)), int(m.group(2)), m.group(3).strip())
@@ -469,7 +478,7 @@ def _count_progress(logfile: Path) -> int:
         data = logfile.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return 0
-    return data.count(PROGRESS_PREFIX)
+    return data.count(PROGRESS_PREFIX) + data.count(PAGE_PROGRESS_PREFIX)
 
 
 def _run_child(cmd: List[str], cwd: Path, logfile: Path,
@@ -678,10 +687,21 @@ def find_output(src: Path) -> Optional[Path]:
 
 
 def unify_move(src: Path) -> None:
-    """把文件模式产生的兄弟产物移入规范文件夹产物树对应相对位置（r176）。"""
-    name = f"{src.stem}{OUT_FILE_SUFFIX}{src.suffix}"
-    out = src.parent / name
-    if not out.exists():
+    """把文件模式产生的兄弟产物移入规范文件夹产物树对应相对位置（r176）。
+
+    r407：产物扩展名与 find_output/_canonical_dir_output 同口径走
+    OUTPUT_EXT_MAP（.msg -> .eml）——旧实现仍用 src.suffix 拼
+    ``x_脱敏.msg``，.msg 产物实际叫 ``x_脱敏.eml``，out.exists() 恒
+    False、静默 return，.msg 脱敏稿滞留原件同级目录、不进 _脱敏 树。
+    """
+    out_ext = OUTPUT_EXT_MAP.get(src.suffix.lower(), src.suffix)
+    out: Optional[Path] = None
+    for ext in dict.fromkeys((out_ext, src.suffix)):   # 去重保序
+        cand = src.parent / f"{src.stem}{OUT_FILE_SUFFIX}{ext}"
+        if cand.exists():
+            out = cand
+            break
+    if out is None:
         return
     canon = _canonical_dir_output(src)
     if canon is None:
@@ -851,9 +871,14 @@ def _process_file(src: Path, cfg_json: Path, logs_dir: Path,
             print(f"[FILE] 非零退出 rc={rc} ({dt:.0f}s, attempt={attempts})：{src.name}",
                   flush=True)
             continue
-        print(f"[FILE] 退出0但无产物，视为跳过：{src.name}", flush=True)
-        return "skipped", {}
-    print(f"[FILE] 隔离（多次尝试失败）：{src.name}", flush=True)
+        # r407：「rc=0 但无产物」不再静默判 skipped——子进程声称成功却没产出
+        # 脱敏稿（内部静默跳过/异常被吞/未来回归），fail-closed 口径下须重试
+        # 一次（--no-ocr），仍无产物则隔离待人工确认，绝不混进「工具跳过」
+        # 列表无声放过。
+        print(f"[FILE] 退出0但无产物，将重试（{dt:.0f}s, attempt={attempts}）"
+              f"：{src.name}", flush=True)
+        continue
+    print(f"[FILE] 隔离（多次尝试均无产物）：{src.name}", flush=True)
     return "hold", {}
 
 
@@ -985,6 +1010,9 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
     # 独立于 summary 的 state_lock：summary 只在汇总循环里短临界区内改，把两者
     # 分开可避免长耗时的状态序列化阻塞汇总统计。
     state_lock = threading.Lock()
+    # r407：累计「分片级异常」次数，供最终日志显式提示（旧实现异常分片
+    # 计数全置 0，用户只看到「全部分片处理完毕」）。
+    chunk_errors = 0
 
     def _state_mark(key: str, value: str) -> None:
         """线程安全地写入单个源文件的处理结果。"""
@@ -1153,8 +1181,27 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 r = fut.result()
             except Exception as exc:  # noqa: BLE001
                 _log(f"[ERR] 分片处理异常 {c}: {exc}")
-                r = {"done": 0, "hold": 0, "skipped": 0, "total": 0,
+                # r407：分片内尚未登记结果的文件一律标 hold（隔离）——
+                # 旧实现把该分片计数全置 0，未处理文件既不进状态文件也不
+                # 进汇总，最终日志仍打印「全部分片处理完毕」，静默漏脱敏
+                # 且在批次输出里完全隐形（违反 fail-closed）。
+                held = 0
+                with state_lock:
+                    for e in c:
+                        ep = Path(e)
+                        targets = (sorted(p for p in ep.rglob("*") if p.is_file())
+                                   if ep.is_dir() else [ep])
+                        for f in targets:
+                            fs = str(f)
+                            if fs not in state["files"]:
+                                state["files"][fs] = "hold"
+                                held += 1
+                if held:
+                    _save_state(state_path, state, state_lock, _log)
+                    _log(f"[ERR] 分片异常兜底：{held} 个未处理文件已标记隔离")
+                r = {"done": 0, "hold": held, "skipped": 0, "total": held,
                      "replaced_total": 0, "ok_count": 0, "mapping_files": []}
+                chunk_errors += 1
             with lock:
                 summary["done"] += r["done"]
                 summary["hold"] += r["hold"]
@@ -1176,6 +1223,10 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
     cnt = _tally(state)
     elapsed = time.time() - t_start
     _log("=" * 60)
+    # r407：异常分片显式提示，不再只报「全部分片处理完毕」。
+    if chunk_errors:
+        _log(f"⚠ 有 {chunk_errors} 个分片处理异常（其中未处理文件已标记隔离，"
+             f"见「隔离」合计与需人工确认清单）")
     _log(f"全部分片处理完毕。总用时 {elapsed/60:.1f}min")
     _log(f"累计（状态文件权威值）：完成 {cnt['done']}  隔离 {cnt['hold']}  "
          f"工具跳过 {cnt['skipped']}  替换实体 {summary['replaced_total']}")
@@ -1183,6 +1234,7 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
         progress(total, total, "完成")
     summary.update(cnt)
     summary["chunks"] = len(chunks)
+    summary["chunk_errors"] = chunk_errors
     summary["elapsed"] = elapsed
     # r354 核心修复：按输出根写聚合版脱敏报告（否则文件模式下报告互相
     # 覆盖，只剩最后一个文件的统计）。异常不阻断主流程。

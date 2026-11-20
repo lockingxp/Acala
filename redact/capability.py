@@ -24,8 +24,12 @@ from typing import Callable, Literal, Optional
 _MIB = 1024 * 1024
 
 # 各档位的实测资源需求（r87/r88 真实案卷实测值 + 安全余量）
-NEED_DICT_MIB = 600        # 仅词典档：实测 257MB 提交，留 2 倍余量
-NEED_JIEBA_MIB = 512      # 词典+jieba：词典约 60MB，留充足余量
+# r407：原值 dict=600 / jieba=512 与「档位越轻门槛越低」的表序语义冲突——
+# commit≥512 永远先命中表首的 jieba+dict，循环内 dict 分支恒不可达（死代码），
+# 且 512–599MB 的低配机被分配更重的 jieba 档。修正后：≥600 → jieba+dict，
+# 512–599 → 仅词典档（循环内 dict 分支可达），<512 → 强制仅词典（末尾兜底）。
+NEED_DICT_MIB = 512        # 仅词典档：实测 257MB 提交，留 2 倍余量（257×2≈514）
+NEED_JIEBA_MIB = 600       # 词典+jieba：词典约 60MB 常驻，门槛须高于仅词典档
 
 # CPU 档次分档阈值（逻辑线程数）
 CPU_LOW_THREADS = 4        # ≤4 线程视为算力偏弱

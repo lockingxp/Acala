@@ -21,6 +21,7 @@ import secrets
 from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .atomic import atomic_write
 from .rules import build_loose_pattern
 from .textnorm import normalize_for_key, rebuild_with_blank_pattern
 
@@ -263,10 +264,11 @@ class MappingStore:
         return MAGIC + "\n" + json.dumps(data, ensure_ascii=False, indent=2)
 
     def save(self, path: str) -> str:
+        # r407：映射表是可还原的唯一凭据，裸 open("w") 写入中途崩溃/
+        # 磁盘满/杀软占用会留下截断半成品并毁掉旧表——改走原子写
+        # （临时文件 + fsync + 原子替换），失败时旧表完整保留。
         os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-        content = self.dumps()
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        atomic_write(path, self.dumps(), prefix=".redact_map_", fsync=True)
         return path
 
     # ------------------------------------------------------------ 反序列化
