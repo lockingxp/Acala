@@ -162,6 +162,7 @@ def restore_ai_text(text: str, mapping: "MappingStore",
     return result, count
 
 
+@lru_cache(maxsize=8)
 def _derive_key(password: str, salt: bytes,
                 kdf: str = KDF_SCRYPT) -> bytes:
     """按**指定** KDF 派生 32 字节密钥（r94：写路径禁止隐式降级）。
@@ -169,6 +170,15 @@ def _derive_key(password: str, salt: bytes,
     scrypt 与 PBKDF2 派生结果不同。r93 起映射表是唯一还原凭据，宁可明确
     失败，也不能静默产出一个跨机器解不开的文件。写路径只用 scrypt 且失败
     即抛；读路径按 scrypt -> legacy 依次尝试，以兼容历史降级文件。
+
+    r409：进程级缓存（maxsize=8）。scrypt(n=2^14) 单次约 50ms，而同一进程
+    内 (password, salt, kdf) 几乎恒定——分片批处理每个子进程 loads+dumps 各
+    派生一次，历史映射复核回填再派生，实测占全量测试墙钟 11%（43s/379s）。
+    缓存键含 password，不同密码自然隔离；派生结果是 bytes 不可变，调用方
+    无法污染缓存。安全边界：派生密钥驻留进程内存至退出——与 AESGCM 对象
+    持有 key 的既有行为一致，不新增泄露面。maxsize 上限防大量不同密码撑爆
+    内存。注意：抛异常的派生不进缓存，patch hashlib.scrypt 的故障注入测试
+    不受影响。
     """
     pwd = password.encode("utf-8")
     if kdf == KDF_PBKDF2_LEGACY:
