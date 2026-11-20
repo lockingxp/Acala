@@ -760,7 +760,12 @@ def unify_move(src: Path) -> None:
     dest = canon
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
-        dest.unlink()
+        # r416：产物树里同名路径意外是目录时 unlink 抛 IsADirectoryError
+        # 穿出 _process_file 整分片标异常——目录用 rmtree、文件用 unlink。
+        if dest.is_dir():
+            shutil.rmtree(dest)
+        else:
+            dest.unlink()
     shutil.move(str(out), str(dest))
 
 
@@ -1083,7 +1088,12 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
 
     def _emit(name: str = "") -> None:
         if progress:
-            d = _state_processed(state)
+            # r416：_state_processed 迭代 state["files"].values()，与
+            # _state_mark 的持锁写并发时抛 "dictionary changed size during
+            # iteration"（workers>1 时真实发生，异常穿出 process_chunk
+            # 整分片标异常）。读侧同锁。
+            with state_lock:
+                d = _state_processed(state)
             progress(min(d, total) if total else 0, total, name)
 
     def process_chunk(chunk: List[str]) -> Dict[str, object]:
@@ -1119,7 +1129,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
             # 跑文件夹模式子进程（模型只加载一次）；进度回传以 base+局部进度映射。
             _log(f"[CHUNK] 目录分片开始：{ds}")
             logfile = logs_dir / f"chunk_{_input_key([ds])}.log"
-            base = _state_processed(state)
+            with state_lock:  # r416：与 _emit 同口径，读侧持锁
+                base = _state_processed(state)
 
             def _chunk_prog(ld: int, lt: int, nm: str) -> None:
                 if progress:

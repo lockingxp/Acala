@@ -114,14 +114,14 @@ def redact_blocks(blocks: Iterable[Sequence], engine, mapping) -> int:
 
 def process_xml(data: bytes, text_tags: Sequence[str], block_tags: Sequence[str],
                 engine, mapping) -> tuple:
-    """解析 XML -> 处理 -> 序列化。返回 (new_bytes, replaced_count)。"""
-    try:
-        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
-        root = etree.fromstring(data, parser)
-    except etree.XMLSyntaxError:
-        # docx/xlsx 的部件解析失败：保留原部件由调用方决定是否重试。
-        # OFD 走 _process_ofd_xml 的严格路径，不经过这里。
-        return data, 0
+    """解析 XML -> 处理 -> 序列化。返回 (new_bytes, replaced_count)。
+
+    r416：解析失败不再静默返回原文（原 fail-open 会把含明文 PII 的部件
+    原样写进产物、报告仍显示成功——击穿「无残留明文」承诺）。改抛
+    XMLSyntaxError，由调用方 fail-closed 把该文件标失败/隔离。
+    """
+    parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+    root = etree.fromstring(data, parser)
 
     blocks = collect_blocks(root, text_tags, block_tags)
     if not blocks:

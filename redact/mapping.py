@@ -117,7 +117,7 @@ def restore_text(text: str, mapping: "MappingStore") -> str:
     这里同样用「允许字符间有空白」的宽松模式去匹配，
     再按匹配到的实际文本重建原文 —— 于是 "李  洋" 会还原成 "张  伟"。
     """
-    pairs = sorted(mapping.entries.items(), key=lambda kv: -len(kv[1]))
+    pairs = mapping.sorted_pairs()  # r416：缓存排序（写路径失效）
     for (_etype, key), value in pairs:
         if not value:
             continue
@@ -156,8 +156,7 @@ def restore_ai_text(text: str, mapping: "MappingStore",
     result = text
     count = 0
     seen = set()
-    for (_etype, key), value in sorted(mapping.entries.items(),
-                                       key=lambda kv: -len(kv[1])):
+    for (_etype, key), value in mapping.sorted_pairs():
         if not value or value in seen:
             continue
         seen.add(value)
@@ -223,8 +222,22 @@ class MappingStore:
         # 序列化时以 "manual": 1 标记随 pair 落盘，往返无损。
         self.manual_keys: set = set()
         self._meta: Dict[str, str] = {}
+        # r416 提速：restore_text 每次调用全表 sorted（数百条×逐文本块），
+        # 写入点（get_or_create / load）置 None 失效，读侧惰性重建。
+        self._sorted_pairs_cache: Optional[list] = None
 
     # ------------------------------------------------------------ 查询/创建
+
+    def sorted_pairs(self) -> list:
+        """按假名长度降序的条目表（restore 宽松匹配要求长假名优先）。
+
+        r416 提速：restore_text/restore_ai_text 逐文本块调用，原实现每次
+        全表 sorted；缓存后大映射还原 O(n) 一次排序。
+        """
+        if self._sorted_pairs_cache is None:
+            self._sorted_pairs_cache = sorted(
+                self.entries.items(), key=lambda kv: -len(kv[1]))
+        return self._sorted_pairs_cache
 
     def get(self, entity_type: str, original: str) -> Optional[str]:
         return self.entries.get((entity_type, normalize_for_key(original)))
@@ -255,6 +268,7 @@ class MappingStore:
                 if k == key[1] and t in _SAME_PSEUDO_TYPES and t != entity_type:
                     self.entries[key] = v
                     self.order.append(key)
+                    self._sorted_pairs_cache = None  # r416：写路径失效
                     return v
         plain = "".join(ch for ch in original if not ch.isspace())
         # r198：seq 改为「按实体确定性派生」（见 _stable_seq），取代原
@@ -265,6 +279,7 @@ class MappingStore:
         value = factory(entity_type, plain, _stable_seq(key[0], key[1], self.session_salt))
         self.entries[key] = value
         self.order.append(key)
+        self._sorted_pairs_cache = None  # r416：写路径失效
         return value
 
     # ------------------------------------------------------------ 序列化
@@ -364,7 +379,14 @@ def _encrypt(payload: bytes, password: str) -> bytes:
         nonce = os.urandom(12)
         return nonce + AESGCM(key).encrypt(nonce, payload, None)
     except ImportError:
-        # 未装 cryptography：退化为密钥流混淆（弱保护，仅防误读）
+        # 未装 cryptography：退化为密钥流混淆（弱保护，仅防误读）。
+        # r416：映射表是可还原的唯一凭据，弱混淆必须显式告警——
+        # 不能让用户误以为得到了与 AESGCM 同级的保护。
+        import warnings
+        warnings.warn(
+            "cryptography 未安装：映射表以弱混淆（XOR）保存，仅防误读、"
+            "不抗蓄意还原。请安装 cryptography 后重新脱敏以获得 AESGCM 加密。",
+            stacklevel=2)
         key = _derive_key(password, SALT)
         stream = _keystream(key, len(payload))
         return b"XOR1" + bytes(a ^ b for a, b in zip(payload, stream))

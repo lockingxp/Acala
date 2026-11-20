@@ -1343,13 +1343,25 @@ def _parse_multipart(raw: bytes, boundary: bytes) -> List[Tuple[Optional[str], O
 
 def _relative_path_from_part(name: Optional[str], filename: str, body: bytes) -> str:
     """webkitdirectory 上传时，filename 字段可能含相对路径；否则取基名。
-    并做路径穿越防护（去掉前导 / 、把 .. 替换为 _）。"""
+    并做路径穿越防护（去掉前导 / 、把 .. 替换为 _）。
+
+    r416：盘符/UNC 逃逸防护。原实现只挡前导 `/` 与 `..`——filename 形如
+    "C:/Users/x/evil.exe" 时 rel 保留盘符，os.path.join(in_dir, rel) 在
+    Windows 遇带盘符参数直接返回绝对路径 → 任意路径写。修法：剥掉盘符
+    前缀（"C:"）与 UNC 前缀，保留其余相对层级（webkitdirectory 的目录
+    结构功能不受影响）；落盘位置恒在 in_dir 内。
+    """
     if filename and ("/" in filename or "\\" in filename):
         rel = filename.replace("\\", "/")
+        # 剥盘符（"C:"）与 UNC（"//server/share"）前缀，其余层级保留
+        if len(rel) >= 2 and rel[1] == ":":
+            rel = rel[2:]
+        rel = rel.lstrip("/")
     else:
         rel = os.path.basename(filename or (name or "file"))
-    rel = rel.lstrip("/").replace("..", "_")
-    return rel
+        rel = rel.lstrip("/")
+    rel = rel.replace("..", "_").replace(":", "_")
+    return rel or "file"
 
 
 def _stats_of(report) -> str:
@@ -1871,7 +1883,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # r416：移除 ACAO:*。本机单用户服务无跨域需求；保留 * 时任意网页
+        # 可读响应（配合 /api/path 的 write_mapping 可 CSRF 抽取本机原文）。
+        # 同源页面不受影响；预检请求由 do_OPTIONS 统一 403。
         self.end_headers()
         self.wfile.write(body)
 

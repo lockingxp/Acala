@@ -1060,6 +1060,12 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                         layer = _make_text_layer(src_page, runs, cfg, draw_plain=False)
                         if layer:
                             src_page.merge_page(PdfReader(layer).pages[0])
+                        else:
+                            # r416：layer 生成失败（reportlab 缺失/畸形页面）时
+                            # 原文本未遮盖，必须告警——不能静默当成功。
+                            notes.append(
+                                f"第 {page_index + 1} 页遮罩层生成失败，"
+                                f"原文本未覆盖，需人工确认")
                         n_overlay += 1
                         page_note = "文字页 覆盖层遮罩"
                     else:
@@ -1068,6 +1074,12 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                             layer = _make_text_layer(src_page, runs, cfg, draw_plain=True)
                             if layer:
                                 src_page.merge_page(PdfReader(layer).pages[0])
+                            else:
+                                # r416：原文已删但新文本未画上——页面内容缺失，
+                                # fail-closed 告警（不冒充成功）。
+                                notes.append(
+                                    f"第 {page_index + 1} 页重绘层生成失败，"
+                                    f"该页内容缺失，需人工确认")
                             n_clean += 1
                             page_note = "文字页 真清洗（删原文本并重绘）"
                         else:

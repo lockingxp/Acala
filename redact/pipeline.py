@@ -268,8 +268,11 @@ def _attach_output_audit(grp: "BatchReport", mapping,
         try:
             outcome = audit_output(res.output, classify(res.source),
                                    mapping, cfg, context=context)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:
             # 自检自身异常也是可见失败，绝不静默算「通过」。
+            # r416：收窄到三类异常与「任何异常都算 error」的目标矛盾——
+            # 解析不可信产物时 KeyError/zlib.error/struct.error 同样可能，
+            # 漏捕会让异常掀翻整批（文件已写盘、报告/映射表收尾全丢）。
             outcome = AuditResult("error", 0,
                                   f"自检异常：{type(exc).__name__}")
         res.audit_status = outcome.status
@@ -677,11 +680,14 @@ def out_name_for(filename: str, suffix: str = OUT_FILE_SUFFIX) -> str:
     return stem + suffix + OUTPUT_EXT_MAP.get(ext.lower(), ext)
 
 
-def _redact_name_segment(seg: str, engine, mapping) -> str:
+def _redact_name_segment(seg: str, engine, mapping, log=None) -> str:
     """r362：对文件名主体/目录段做实体脱敏，与正文共用 engine+mapping。
 
     用引擎识别 + 映射表生成假名，保证「文件名里的张三」与「正文里的张三」
     得到同一个假名（跨文件一致）。识别不到实体时原样返回。
+
+    r416：失败不再静默——redact_filenames 默认 True 后，回退原名等于
+    文件名明文外泄，必须显式告警让人工核查。
     """
     if not seg:
         return seg
@@ -695,12 +701,14 @@ def _redact_name_segment(seg: str, engine, mapping) -> str:
         chars = list(seg)
         apply_spans_to_chars(folded, spans, chars)
         return "".join(chars)
-    except Exception:
-        # 文件名脱敏是增强项，失败不影响产物生成（保守回退原名）。
+    except Exception as exc:
+        if log:
+            log(f"⚠ 文件名脱敏失败，已回退原名（请人工核查该文件名是否含敏感信息）："
+                f"{seg!r}（{type(exc).__name__}: {exc})")
         return seg
 
 
-def _redact_output_path(dst: str, root: str, engine, mapping) -> str:
+def _redact_output_path(dst: str, root: str, engine, mapping, log=None) -> str:
     """r362：对输出路径的相对段（含文件名主体）逐段脱敏，保留扩展名与后缀。"""
     if not dst or not root:
         return dst
@@ -713,17 +721,17 @@ def _redact_output_path(dst: str, root: str, engine, mapping) -> str:
             # 保留末尾 _脱敏 后缀，只脱敏它之前的主体
             if stem.endswith(OUT_FILE_SUFFIX):
                 core = stem[:-len(OUT_FILE_SUFFIX)]
-                new_parts.append(_redact_name_segment(core, engine, mapping)
+                new_parts.append(_redact_name_segment(core, engine, mapping, log)
                                  + OUT_FILE_SUFFIX + ext)
             else:
-                new_parts.append(_redact_name_segment(stem, engine, mapping) + ext)
+                new_parts.append(_redact_name_segment(stem, engine, mapping, log) + ext)
         else:
             if part.endswith(OUT_DIR_SUFFIX):
                 core = part[:-len(OUT_DIR_SUFFIX)]
-                new_parts.append(_redact_name_segment(core, engine, mapping)
+                new_parts.append(_redact_name_segment(core, engine, mapping, log)
                                  + OUT_DIR_SUFFIX)
             else:
-                new_parts.append(_redact_name_segment(part, engine, mapping))
+                new_parts.append(_redact_name_segment(part, engine, mapping, log))
     return os.path.join(root, *new_parts)
 
 
@@ -780,6 +788,13 @@ def plan(inputs: Sequence[str], recursive: bool = True) -> List[Tuple[str, str, 
     for raw in inputs:
         src = os.path.abspath(raw)
         if os.path.isfile(src):
+            # r416（P2）：单文件路径绕过了 collect_files 的「_脱敏」排除——
+            # 用户手选已脱敏产物再跑一遍会把假名当原文二次脱敏、污染映射表
+            # （目录路径有排除、单文件没有的不对称）。这里同样拒绝。
+            if OUT_FILE_SUFFIX in os.path.basename(src):
+                raise ValueError(
+                    f"输入已是脱敏产物（文件名含「{OUT_FILE_SUFFIX}」），"
+                    f"拒绝二次脱敏：{src}")
             # 单文件：输出在源文件同目录，命名为 `<名>_脱敏.<ext>`（r80：保持原地）
             parent = os.path.dirname(src)
             dst = os.path.join(parent, out_name_for(os.path.basename(src)))
@@ -1287,8 +1302,6 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
 
     total_files = sum(len(v) for v in groups.values())
     done = 0
-    ext_stats: Dict[str, int] = {}
-
     for root, items in groups.items():
         # 每个输出根一份映射表 —— 同一案件全卷一致
         if mapping_override is not None:
@@ -1299,9 +1312,15 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 mapping = MappingStore.load(mapping_path, cfg.password)
                 _log(f"已载入历史映射表：{mapping_path}（{len(mapping)} 条）")
             except Exception as exc:
-                _log(f"映射表载入失败，改用新建：{exc}")
+                # r416：静默改用新建会让「沿用历史编号」的意图无声落空，
+                # 全批假名体系更换——必须显著告警让人工决断（重试/换表）。
+                _log(f"⚠ 历史映射表载入失败，本批已改用全新映射表（假名编号"
+                     f"将与历史批次不一致）：{mapping_path}（{exc}）")
                 mapping = MappingStore(cfg.password, cfg.session_salt)
         else:
+            if mapping_path:
+                _log(f"⚠ 指定的映射表不存在：{mapping_path}——本批已改用全新"
+                     f"映射表（假名编号将与历史批次不一致）")
             mapping = MappingStore(cfg.password, cfg.session_salt)
 
         ner = None
@@ -1360,8 +1379,6 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             with _state_lock:
                 done += 1
                 cur = done
-                ext = os.path.splitext(src)[1].lower()
-                ext_stats[ext] = ext_stats.get(ext, 0) + 1
             if progress:
                 progress(cur, total_files, os.path.basename(src))
             # r171：零原文进度心跳（只写时间戳/计数/阶段）。未启用时
@@ -1591,7 +1608,22 @@ def run_restore(inputs: Sequence[str], cfg: RedactConfig, mapping_path: str,
 
     for raw in inputs:
         root = os.path.abspath(raw)
-        files = [root] if os.path.isfile(root) else collect_files(root, True)
+        if os.path.isfile(root):
+            files = [root]
+        else:
+            # r416（P1）：目录还原不能用 collect_files——它按「脱敏输出」口径
+            # 排除 _脱敏 后缀产物/映射表/报告，而还原的输入恰是产物目录，
+            # 会被排成空列表 → 静默返回 0（r406 只测了单文件输入，盲区）。
+            # 还原口径：目录内全部受支持文件，仅排除映射表与报告。
+            files = []
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for fn in filenames:
+                    if fn in (MAPPING_FILENAME, REPORT_FILENAME):
+                        continue
+                    p = os.path.join(dirpath, fn)
+                    if os.path.splitext(p)[1].lower() in SUPPORTED_EXT:
+                        files.append(p)
+            files.sort()
 
         for f in files:
             ext = os.path.splitext(f)[1].lower()

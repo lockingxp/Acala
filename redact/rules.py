@@ -379,9 +379,10 @@ _STRICT_ADDR_TRIM = True
 def configure_noise_fixes(*, protect_business_terms: bool = True,
                           strict_addr_trim: bool = True) -> None:
     """r364：规则层噪声守卫设置（默认常开，仅测试对照时可关）。"""
-    global _PROTECT_BUSINESS_TERMS, _STRICT_ADDR_TRIM
+    global _PROTECT_BUSINESS_TERMS, _STRICT_ADDR_TRIM, _ACTIVE_WORDS_CACHE
     _PROTECT_BUSINESS_TERMS = bool(protect_business_terms)
     _STRICT_ADDR_TRIM = bool(strict_addr_trim)
+    _ACTIVE_WORDS_CACHE = None  # r416：开关改变，词表缓存同步失效
     # 开关改变会影响人名判定结果，必须清掉 is_plausible_person_name 的 LRU，
     # 否则同进程内先关后开（或反之）会命中旧缓存、修复不生效。
     try:
@@ -390,10 +391,22 @@ def configure_noise_fixes(*, protect_business_terms: bool = True,
         pass
 
 
+_ACTIVE_WORDS_CACHE: Optional[frozenset] = None
+
+
 def _common_words_active() -> frozenset:
-    """当前生效的跨界守卫词表（开启保护时并入业务词）。"""
-    return (frozenset(COMMON_WORDS | _EXTRA_BUSINESS_WORDS)
+    """当前生效的跨界守卫词表（开启保护时并入业务词）。
+
+    r416 提速：热路径（每个候选词的 is_plausible 判断）调用，原实现每次
+    frozenset union（数百词 O(n)）。开关仅在 configure_noise_fixes 变更，
+    故模块级缓存、同处失效。
+    """
+    global _ACTIVE_WORDS_CACHE
+    if _ACTIVE_WORDS_CACHE is None:
+        _ACTIVE_WORDS_CACHE = (
+            frozenset(COMMON_WORDS | _EXTRA_BUSINESS_WORDS)
             if _PROTECT_BUSINESS_TERMS else frozenset(COMMON_WORDS))
+    return _ACTIVE_WORDS_CACHE
 
 
 def _is_business_prefix(core: str) -> bool:
