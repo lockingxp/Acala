@@ -14329,7 +14329,51 @@ _TEST_SEQUENCE: List[str] = [
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
-    "test_r199_shard_crossproc": 37.92, "test_r197_shard_split_equality": 24.31, "test_r174_shard_byte_equality": 12.05, "test_r364_dual_machine_owner": 7.91, "test_pdf_restore": 7.0, "test_manual_fill": 6.81, "test_r404_watermark_perf_and_validation": 6.18, "test_neg_fuzz_ner": 5.45, "test_audit_e2e": 4.51, "test_r94_speed_round_fixes": 4.5, "test_j0201_mapping_retention": 4.13, "test_scan_pollution_skip": 3.58, "test_review_edge_cases": 3.55, "test_review_workbench": 2.98, "test_ner_layering_and_offsets": 2.9, "test_r269_state_write_concurrency": 2.66, "test_r171_reliability": 2.36, "test_webgui_review": 2.31, "test_r99_sync_desktop": 2.25, "test_r100_cnfont": 1.83, "test_docx_e2e": 1.79, "test_r359_zh_and_state_guards": 1.73, "test_zh_output": 1.7, "test_r117_amount_and_dates": 1.68, "test_r131_review_enhance": 1.62, "test_gui_types_box": 1.6, "test_r365_todo_input_handwritten_zone": 1.1, "test_manual_suspect_no_contradiction": 1.04, "test_r201_seq_collision_resistance": 1.02,
+    "test_core_engine": 0.02, "test_docx_e2e": 2.86, "test_docx_formula": 0.18, "test_pdf_restore": 3.18,
+    "test_low_confidence_review": 0.00, "test_low_confidence_review_e2e": 0.15, "test_ner_layering_and_offsets": 1.32, "test_reclassify_and_tiebreak": 0.00,
+    "test_webgui_pure": 0.21, "test_neg_fuzz": 0.17, "test_neg_fuzz_ner": 1.19, "test_fake_audit": 0.02,
+    "test_perf_budget": 0.17, "test_ocr_enhance": 0.23, "test_ocr_advanced_preprocess": 36.10, "test_ocr_repair": 0.00,
+    "test_ocr_normalize": 0.08, "test_ocr_low_quality_gate": 21.92, "test_context_enhance": 0.00, "test_optional_cert_coord": 0.01,
+    "test_gui_types_box": 0.93, "test_scan_pollution_skip": 0.67, "test_audit_e2e": 0.42, "test_id_card_suspect": 0.20,
+    "test_ocr_degraded_notice": 0.00, "test_adaptive_ner_tier": 0.00, "test_ofd_support": 0.25, "test_ofd_image": 7.60,
+    "test_xlsx_image": 6.58, "test_tiff_multipage": 15.10, "test_rtf": 0.16, "test_ner_tier_labels_unique": 0.01,
+    "test_format_switch_defaults": 0.01, "test_gui_layout_structure": 0.00, "test_surname_strategy": 0.05, "test_report_disclosure_notice": 0.00,
+    "test_seal_detection": 0.13, "test_no_mapping_by_default": 0.22, "test_r94_speed_round_fixes": 3.13, "test_r95_ofd_and_faces": 0.67,
+    "test_r97_output_audit": 0.22, "test_r98_audit_index": 0.07, "test_r99_sync_desktop": 2.90, "test_r100_cnfont": 0.77,
+    "test_review_workbench": 0.41, "test_webgui_review": 0.46, "test_review_edge_cases": 1.87, "test_manual_fill": 1.13,
+    "test_manual_suspect_no_contradiction": 0.29, "test_blacklist_wordlist": 0.22, "test_r109_gui_wordlist_ui": 0.26, "test_about_and_strategy": 0.26,
+    "test_r110_adaptive_workers": 0.22, "test_r111_pdf_threadsafe_cancel": 0.32, "test_r113_unicode_hardening": 0.01, "test_r115_watermark_filter": 3.56,
+    "test_r117_amount_and_dates": 2.43, "test_r119_birthday_link": 0.01, "test_r119_ocr_sidecar": 5.46, "test_r119_switch_matrix": 47.71,
+    "test_r121_material_routing": 0.99, "test_r124_image_ocr_sidecar": 4.81, "test_r125_split_ocr_sidecar": 12.51, "test_r128_pdfium_status": 0.27,
+    "test_r235_onnx_status": 0.03, "test_r180_origin_provenance": 0.07, "test_r131_review_enhance": 0.56, "test_r133_atomic_and_progress_limits": 0.57,
+    "test_r136_formula_transform": 0.09, "test_r137_formula_hardening": 0.01, "test_r328_gui_advanced_switches": 0.36, "test_r329_gui_theme": 0.34,
+    "test_r330_overlaps_optimized_equivalence": 0.16, "test_r331_jieba_backend": 0.03, "test_r138_no_scrollbars_and_readme": 0.35, "test_r139_cross_industry_materials": 0.34,
+    "test_r140_material_profile_ui": 0.32, "test_r151_offline_integrity": 0.27, "test_r152_integrity_ui_and_dep_review": 0.55, "test_structural_residual": 0.13,
+    "test_r161_deep_residual": 0.18, "test_r163_report_json": 0.10, "test_r164_presets": 0.03, "test_r171_reliability": 6.10,
+    "test_r173_sharded_batch": 0.06, "test_r353_selection_mark": 0.07, "test_r354_batch_report_aggregate": 0.09, "test_r174_shard_byte_equality": 19.46,
+    "test_r197_shard_split_equality": 40.38, "test_r199_shard_crossproc": 56.12, "test_r201_seq_collision_resistance": 0.67, "test_r176_folder_naming": 0.27,
+    "test_pptx": 0.13, "test_gif_multipage": 14.84, "test_odf": 0.16, "test_html": 0.18,
+    "test_eml": 0.26, "test_r355_msg": 0.28, "test_r356_qthread_and_pdfium_lock": 0.09, "test_r357_embedded_image_fail_closed": 0.13,
+    "test_r358_diag_and_button_timing": 0.08, "test_svg": 0.16, "test_xml": 0.18, "test_svg_harden": 0.34,
+    "test_html_harden": 0.34, "test_r204_prune_stale": 0.02, "test_r205_pdf_full_rewrite": 0.18, "test_r205_ocr_models_pinned": 0.01,
+    "test_r205_nfkc_pre_detection": 0.00, "test_r209_strip_link_annotations": 0.18, "test_r213_strip_dangerous_annotations": 0.17, "test_r218_map_stats": 0.95,
+    "test_r222_audit_ledger": 0.26, "test_r226_evidence_bundle": 0.36, "test_r239_ner_degraded_notice": 0.00, "test_r244_residual_count_bars": 0.00,
+    "test_r259_pypdf_floor": 0.00, "test_r261_tmp_cleanup": 0.13, "test_r265_batch_dir_cleanup": 0.13, "test_r269_state_write_concurrency": 6.32,
+    "test_r273_overlap_trim": 0.00, "test_r277_image_metadata_strip": 0.29, "test_r279_cpu_tier_arm": 0.00, "test_r284_ner_label_guard_removed": 0.00,
+    "test_r289_six_entity_assertions": 0.00, "test_r293_merge_same_type": 0.00, "test_r297_birth_date_validation": 0.00, "test_r301_whitelist_separator_normalization": 0.00,
+    "test_r305_invisible_chars": 0.00, "test_r307_address_person_false_positive": 0.00, "test_r334_pseudonym_randomization": 0.00, "test_r335_mapping_requires_password": 0.78,
+    "test_r336_ai_restoration": 0.00, "test_r337_seal_grading_and_trad_dict": 0.01, "test_r339_password_strength": 0.05, "test_r341_pseudonym_randomize_switch": 0.54,
+    "test_r359_zh_and_state_guards": 1.33, "test_zh_output": 0.96, "test_r362_noise_fixes_and_controls": 0.01, "test_r364_dual_machine_owner": 25.00,
+    "test_r365_todo_input_handwritten_zone": 1.93, "test_j0177_pseudonym_irreversibility": 0.01, "test_j0175_pseudonym_conflict": 0.01, "test_j0176_mosaic_risk": 0.01,
+    "test_j0004_pdf_signature_warning": 0.04, "test_j0043_xlsx_pivot_cache": 0.12, "test_j0008_ofd_signature_warning": 0.00, "test_j0033_identifiability": 0.01,
+    "test_j0204_ocr_confusable_id": 0.00, "test_j0198_minority_translit_name": 0.00, "test_j0205_j0192_document_ids": 0.00, "test_j0208_processing_labels": 0.00,
+    "test_j0201_mapping_retention": 2.12, "test_j0063_ocr_deskew_coords": 0.19, "test_j0017_watermark_traceability": 0.04, "test_j0163_competitor_entities": 0.00,
+    "test_j0390_geo_alias": 0.00, "test_r395_geo_collision_retry": 0.00, "test_j0391_ole_leak_gate": 0.14, "test_j0392_mapping_reuse_and_dates": 0.04,
+    "test_j0392_docx_field_and_empty_audit": 0.11, "test_j0393_evidence_verify": 0.57, "test_r394_cli_evidence_passthrough": 0.14, "test_r396_empty_salt_roundtrip": 0.00,
+    "test_r410_isolated_date_and_cross_type": 0.00, "test_r398_date_pseudonym_determinism": 0.00, "test_r400_ole_offset_deadcode": 0.10, "test_r401_audit_ole_offset": 0.08,
+    "test_r406_restore_text_and_exit_code": 0.05, "test_r407_mapping_atomic_and_watchdog": 0.32, "test_r404_watermark_perf_and_validation": 2.59, "test_r411_gui_worker_offload": 0.03,
+    "test_r411_webgui_jobs_eviction": 0.01,
+    "test_r412_noise_iteration_r003": 0.5,
 }
 
 # r410：重测试名单（分层门禁，数据来自逐测试实测 profile：dist/_test_ner_profile.py）。
@@ -14349,18 +14393,25 @@ _HEAVY_TESTS: frozenset = frozenset({
 
 
 
-def _balanced_split(seq: List[str]) -> int:
-    """按 _TEST_COST 前缀和找两段耗时最接近的分割点（保持原顺序）。"""
-    costs = [_TEST_COST.get(n, 1.0) for n in seq]
-    total = sum(costs)
-    acc, best_mid, best_diff = 0.0, 1, float("inf")
-    for i in range(1, len(seq)):
-        acc += costs[i - 1]
-        diff = abs(acc - (total - acc))
-        if diff < best_diff:
-            best_diff, best_mid = diff, i
-    return best_mid
+def _balance_shards(seq: List[str], jobs: int) -> List[List[str]]:
+    """LPT 贪心分片：按实测成本降序放入当前最轻的分片，片内保持原顺序。
 
+    r412：实测重标 _TEST_COST（173 项全量 cProfile 计时，总 382s）后，
+    旧「前缀和切连续两段」改为多片 LPT——2 核 4 线程实测 3 片最优
+    （337s vs 2 片 353s vs 串行 415s）。
+    """
+    if jobs <= 1:
+        return [list(seq)]
+    costs = {n: _TEST_COST.get(n, 1.0) for n in seq}
+    order = sorted(range(len(seq)), key=lambda i: -costs[seq[i]])
+    loads = [0.0] * jobs
+    assign: List[List[str]] = [[] for _ in range(jobs)]
+    for i in order:
+        k = loads.index(min(loads))
+        assign[k].append(seq[i])
+        loads[k] += costs[seq[i]]
+    pos = {n: i for i, n in enumerate(seq)}
+    return [sorted(a, key=lambda x: pos[x]) for a in assign]
 
 def _shard_entry(names: List[str], q: Any) -> None:
     """子进程入口：按名执行测试分片，计数与输出经队列回传主进程。
@@ -14389,7 +14440,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     """回归入口。
 
     用法：
-        python tests/run.py                # 2 分片并行（默认，完整层）
+        python tests/run.py                # 3 分片并行（默认，LPT 按实测成本均衡）
         python tests/run.py --serial       # 原串行模式（调试用）
         python tests/run.py --only=r407    # 聚焦回归：只跑名字含 r407 的测试
         python tests/run.py --tier fast    # 快速层：跳过 20 个重测试（分片
@@ -14402,9 +14453,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     only = None
     serial = False
     tier = "full"
+    jobs = 3
     for a in args:
         if a == "--serial":
             serial = True
+        elif a.startswith("--jobs="):
+            jobs = max(1, int(a.split("=", 1)[1]))
         elif a.startswith("--only="):
             only = a.split("=", 1)[1].strip()
         elif a == "--list":
@@ -14417,7 +14471,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"未知层级：{tier}（支持 fast / full）")
                 return 2
         else:
-            print(f"未知参数：{a}（支持 --serial / --only=关键词 / --tier=fast / --list）")
+            print(f"未知参数：{a}（支持 --serial / --jobs=N / --only=关键词 / --tier=fast / --list）")
             return 2
     seq = list(_TEST_SEQUENCE)
     if only:
@@ -14441,8 +14495,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
             fn()
     else:
-        mid = _balanced_split(seq)
-        shards = [seq[:mid], seq[mid:]]
+        shards = _balance_shards(seq, jobs)
         import multiprocessing as _mp
         q = _mp.Queue()
         procs = [_mp.Process(target=_shard_entry, args=(sh, q))
