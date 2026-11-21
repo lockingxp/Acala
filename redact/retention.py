@@ -129,7 +129,7 @@ def check_retention(path: str, password: str) -> Dict[str, Any]:
     today = date.today()
     remaining = (deadline - today).days
     return {
-        "status": "expired" if remaining < 0 else "active",
+        "status": "expired" if remaining <= 0 else "active",  # r418：到期当天即可销毁
         "encrypted": encrypted,
         "created_at": meta.get("created_at", ""),
         "retain_days": int(meta.get("retain_days", 0) or 0),
