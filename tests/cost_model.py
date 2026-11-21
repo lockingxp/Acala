@@ -102,7 +102,12 @@ def load_costs(defaults: Dict[str, float] | None = None,
 
 def missing_measured(costs: Dict[str, float], seq: Sequence[str],
                      local: Dict[str, float] | None = None) -> List[str]:
-    """列出「本机尚未实测过」的测试（本地成本表里没有的）。"""
+    """列出「本机尚未实测过」的测试（本地成本表里没有的）。
+
+    r427 修复：不能只看传入的 merged costs——那里面含内置默认值，
+    对「_TEST_COST 已登记但本机没测过」的测试会误判为已测，导致
+    --measure-costs 永远跳过它们，本地表永远补不全。
+    """
     loc = _read_local() if local is None else local
     return [n for n in seq if n not in loc]
 

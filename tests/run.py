@@ -12599,8 +12599,10 @@ def test_r362_noise_fixes_and_controls() -> None:
     # r427：CLI 文件名脱敏默认值必须与产品 RedactConfig 一致（默认 True）。
     # r004 真实语料审计 P0：旧 CLI store_true 默认 False 覆盖产品默认值 True，
     # 导致 CLI 路径产物文件名明文泄漏。本断言锁死两者一致，防回退。
+    # （r428 合并 协作机 tests 0.5 时拒收其对此块的删除——该删除系对方工作
+    #  副本早于我方 r427 所致，非有意回退；CLI 互斥组断言继续有效。）
     check("r427 CLI 文件名脱敏默认与产品一致",
-          "action=\"store_true\", default=True" in cli_src
+          'action="store_true", default=True' in cli_src
           and "--no-redact-filenames" in cli_src,
           "CLI 默认值未对齐产品 RedactConfig.redact_filenames=True")
     for key in ("write_report", "redact_filenames", "max_workers",
@@ -14507,9 +14509,13 @@ def test_r423_toolchain_subprocess_timeout() -> None:
     from pathlib import Path as _P
 
     tools = _P(__file__).resolve().parents[2] / "工程工具链"
-    # 双机协作高频/关键路径脚本（挂住会阻塞流程或留痕）
-    guards = ["_dual_machine_guard.py", "_sync_toolchain.py",
-              "_sync_tests_bundle.py", "patch_ledger.py", "append_iter_log.py"]
+    # r427：从「5 个硬编码脚本」扩到「全目录扫描」——r423 白名单漏了
+    # audit_cloud_patches.py（4 处网络 subprocess 无 timeout），同类缺陷复发。
+    guards = [p.name for p in sorted(tools.glob("*.py"))]
+    # 原有 5 个关键脚本必须仍在（防止目录结构变更导致静默漏扫）
+    for must in ("_dual_machine_guard.py", "_sync_toolchain.py",
+                 "_sync_tests_bundle.py", "patch_ledger.py", "append_iter_log.py"):
+        check(f"r423 关键工具脚本仍在扫描范围 {must}", must in guards)
     for g in guards:
         path = tools / g
         if not path.is_file():
@@ -14521,9 +14527,10 @@ def test_r423_toolchain_subprocess_timeout() -> None:
             if not isinstance(node, _ast.Call):
                 continue
             fn = node.func
-            # subprocess.run(...)（含 subprocess.check_output / run）
+            # subprocess.run(...)（含 check_output / Popen / call / check_call）
             is_run = ((isinstance(fn, _ast.Attribute)
-                       and fn.attr in ("run", "check_output")
+                       and fn.attr in ("run", "check_output", "Popen",
+                                       "call", "check_call")
                        and isinstance(fn.value, _ast.Name)
                        and fn.value.id == "subprocess"))
             if not is_run:
@@ -14609,6 +14616,218 @@ def test_r424_cost_model_localized() -> None:
     check("r424 CPU 密集集合非空且小于半数",
           0 < len(_CPU_BOUND) < len(_TEST_SEQUENCE) // 2,
           str(len(_CPU_BOUND)))
+
+
+def test_r427_measure_cpu_bound_entry() -> None:
+    """r427：CPU 密集测试必须有本地化测量入口。
+
+    问题来源：--measure-costs 永久 skip 全部 _CPU_BOUND（占本机成本 84.6%），
+    一次性脚本 dist/_measure_cpu_bound.py 不随 tests 包发布 → 新机器永远
+    无法本地化这 20 项，只能靠内置 ZJL 4 核机数据（本机实测偏差 1.1–2.1×）。
+    修法：run.py 增加 --measure-cpu-bound 开关，串行实测 CPU 项并写回本地表。
+    """
+    from pathlib import Path as _P
+
+    src = _P(__file__).read_text(encoding="utf-8")
+    # 行为断言（r427 审计轮：纯字符串断言是恒真的，源码变异 SURVIVED——
+    # 变异会同步改掉断言字符串本身。改为实际调用 main 验证开关生效）。
+    import contextlib as _cl
+    import io as _io
+    buf = _io.StringIO()
+    try:
+        with _cl.redirect_stdout(buf):
+            main(["--measure-cpu-bound"])
+        out = buf.getvalue()
+    except Exception as exc:
+        out = f"EXC:{exc}"
+    check("r427 --measure-cpu-bound 行为生效（打印 CPU 测量模式）",
+          "CPU 密集项测量模式" in out, out[:120])
+    check("r427 CPU 测量模式不误报轻项测量",
+          "内嵌并发测试跳过" not in out, out[:120])
+    # 全量成本表覆盖：本机 181 项均有实测（r426 重建后）
+    try:
+        import cost_model as _CM
+        loc = _CM._read_local()
+        missing = [n for n in _TEST_SEQUENCE if n not in loc]
+        check("r427 本地成本表覆盖全部序列项（含 CPU 密集）",
+              not missing, "缺 %d 项：%s" % (len(missing), missing[:4]))
+    except ImportError:
+        check("r427 cost_model 模块存在", False, "缺失")
+
+
+def test_r427_toolchain_fail_closed() -> None:
+    """r427：双机闸门网络故障 fail-closed + 记忆 pull 只拉不写。
+
+    问题来源（r427 搜索轮）：
+      * preflight 云端探测异常被当「首个发布」放行，R2/R3/R7 全静默跳过
+        ——owner 机网络抖动时会用本地旧版覆盖云端；
+      * --pull-mechanism 名义「拉新版」，实为闸门豁免后继续跑完整同步，
+        用旧脚本的旧逻辑先写云端、再拉机制文件（r424 墓碑误删入口）。
+    """
+    import ast as _ast
+    from pathlib import Path as _P
+
+    tools = _P(__file__).resolve().parents[2] / "工程工具链"
+
+    # ① preflight：把 cloud_latest 打桩为抛异常，断言返回 False（阻断）
+    code = (
+        "import sys;sys.path.insert(0,r'%s');"
+        "import _dual_machine_guard as G;"
+        "G.cloud_latest=lambda d:(_ for _ in ()).throw(ConnectionError('MUTANT-NET'));"
+        "ok,lines=G.preflight('tools',(1,46),(1,47),{'tools/a.py':'abc'},mode='temp',base_ver=(1,46));"
+        "print('RESULT='+str(ok));print('\\n'.join(lines))" % tools
+    )
+    import subprocess as _sp
+    r = _sp.run([sys.executable, "-c", code], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=120)
+    out = (r.stdout or "") + (r.stderr or "")
+    check("r427 云端探测失败时 preflight 阻断（fail-closed）",
+          "RESULT=False" in out, out[:150])
+    check("r427 阻断原因明确标注 R2'", "[阻断-R2']" in out, out[:200])
+
+    # ② pull 只拉不写：AST 断言早退分支在闸门/写操作之前
+    msrc = (tools / "_memory_sync.py").read_text(encoding="utf-8")
+    tree = _ast.parse(msrc)
+    fns = [n.name for n in _ast.walk(tree)
+           if isinstance(n, _ast.FunctionDef)]
+    check("r427 _pull_mechanism_only 函数存在",
+          "_pull_mechanism_only" in fns)
+    main_fn = next((n for n in _ast.walk(tree)
+                    if isinstance(n, _ast.FunctionDef) and n.name == "main"), None)
+    check("r427 main 函数可定位", main_fn is not None)
+    if main_fn:
+        pull_ret = None
+        gate_pos = None
+        for node in _ast.walk(main_fn):
+            if (isinstance(node, _ast.If) and isinstance(node.test, _ast.Attribute)
+                    and node.test.attr == "pull_mechanism"):
+                for st in node.body:
+                    if (isinstance(st, _ast.Return) and isinstance(st.value, _ast.Call)
+                            and isinstance(st.value.func, _ast.Name)
+                            and st.value.func.id == "_pull_mechanism_only"):
+                        pull_ret = node.lineno
+            if ("enforce_mechanism_version" in _ast.dump(node)
+                    and isinstance(node, _ast.Call)):
+                gate_pos = node.lineno
+    check("r427 pull 早退先于闸门且直接返回（零云端写）",
+          pull_ret is not None and gate_pos is not None and pull_ret < gate_pos,
+          f"pull={pull_ret} gate={gate_pos}")
+
+    # r428：pull-only 必须是真只读——不能调 _ensure_folders(False) 建云端目录
+    pull_fn = next((n for n in _ast.walk(tree)
+                    if isinstance(n, _ast.FunctionDef)
+                    and n.name == "_pull_mechanism_only"), None)
+    check("r428 pull-only 函数可定位", pull_fn is not None)
+    if pull_fn:
+        calls = [n for n in _ast.walk(pull_fn)
+                 if isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name)]
+        names = [c.func.id for c in calls]
+        check("r428 pull-only 不调用 _ensure_folders（零云端写）",
+              "_ensure_folders" not in names, str(set(names)))
+        check("r428 pull-only 用只读 _list_nodes 找总集",
+              "_list_nodes" in names, str(set(names)))
+        # 函数体内不能出现 create_folder 相关调用（即使间接）
+        check("r428 pull-only 无 create_folder 副作用",
+              "create_folder" not in _ast.dump(pull_fn))
+
+    # ③ R3 fail-closed（r430）：MANIFEST 读取失败必须阻断，不得静默跳过。
+    # 用 release_authorized + authorization 绕过 R1（本机非 owner），
+    # 专测 R3：版本探测成功、R7 一致、仅 MANIFEST 下载失败。
+    code = (
+        "import sys;sys.path.insert(0,r'%s');"
+        "import _dual_machine_guard as G;"
+        "G.cloud_latest=lambda d:((1,48),'node_x','t');"
+        "G.remote_owner_version=lambda cid:'v1.48';"
+        "G.remote_manifest=lambda d,cid:(_ for _ in ()).throw(ConnectionError('MUTANT-NET'));"
+        "ok,lines=G.preflight('tools',(1,48),(1,49),{'a.py':'x'},"
+        "mode='release_authorized',authorization='r430-test');"
+        "print('RESULT='+str(ok));print('\\n'.join(lines))" % tools
+    )
+    r2 = _sp.run([sys.executable, "-c", code], capture_output=True, text=True,
+                 encoding="utf-8", errors="replace", timeout=120)
+    out2 = (r2.stdout or "") + (r2.stderr or "")
+    check("r430 云端 MANIFEST 读取失败时 preflight 阻断（R3 fail-closed）",
+          "RESULT=False" in out2 and "[阻断-R3]" in out2, out2[:200])
+
+
+def test_r431_gui_default_labels() -> None:
+    """r431：GUI 高级开关标签的「默认开/关」必须与 config 实际默认一致。
+
+    问题来源：RedactConfig.redact_filenames 在 r002 改为默认 True，但
+    gui.py 高级设置标签仍写「默认关，r362」——复选框实际勾选、文案却说
+    默认关，安全相关默认被错误描述（ZJL v1.0.203 刚修了 CLI 同类默认
+    翻转，GUI 标签是同源死角）。
+    本测试解析 gui.py 的 (key, label) specs，与 RedactConfig 逐项比对方向。
+    """
+    import re as _re
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    specs = _re.findall(r'\("(\w+)",\s*"([^"]*默认(?:开|关)[^"]*)"', gui_src)
+    check("r431 GUI 默认值标签解析到 7 项（格式漂移会被此断言抓住）",
+          len(specs) >= 7, str(len(specs)))
+
+    _sys.path.insert(0, str(root / "redact"))
+    try:
+        import config as _cfg
+        dc = _cfg.RedactConfig()
+    finally:
+        _sys.path.pop(0)
+
+    bad = []
+    for key, label in specs:
+        want_open = "默认开" in label
+        actual = bool(getattr(dc, key, None))
+        if actual != want_open:
+            bad.append("%s: 标签=%s 实际=%s" % (key, "开" if want_open else "关", actual))
+    check("r431 全部 GUI 默认标签与 config 默认方向一致",
+          not bad, "；".join(bad) if bad else "OK")
+    check("r431 redact_filenames 标签已纠正为默认开",
+          any(k == "redact_filenames" and "默认开" in v for k, v in specs))
+
+
+def test_r434_config_malformed_safe() -> None:
+    """r434：畸形 config.json 不得裸崩 traceback。
+
+    问题来源：load_config 的 except 只兜 JSON 解码错误；顶层非对象
+    （[]/null/字符串/数字）走到 data.items() 抛 AttributeError，
+    per_type_strategy 写成 list/str 也在归一化时崩——用户手改配置
+    写错结构时 CLI 直接裸崩。修复后与解码失败同待：回退默认值。
+    """
+    import json as _json
+    import sys as _sys
+    import tempfile as _tmp
+    import shutil as _sh
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root / "redact"))
+    try:
+        import config as _cfg
+    finally:
+        _sys.path.pop(0)
+
+    bodies = [b"", b"not json", b"[]", b"null", b'"str"', b"123",
+              b'{"per_type_strategy": []}', b'{"per_type_strategy": "x"}',
+              b'{"strategy": 123}', b'{"max_workers": -5}']
+    tdd = _tmp.mkdtemp(prefix="r434_cfg_")
+    try:
+        bad = []
+        for i, body in enumerate(bodies):
+            p = _P(tdd) / ("c%d.json" % i)
+            p.write_bytes(body)
+            try:
+                c = _cfg.load_config(str(p))
+                if not isinstance(c.per_type_strategy, dict):
+                    bad.append("case%d per_type_strategy 非 dict" % i)
+            except Exception as exc:  # noqa: BLE001
+                bad.append("case%d %s: %s" % (i, type(exc).__name__, str(exc)[:60]))
+        check("r434 畸形 config.json 全部安全回退默认（10 例）",
+              not bad, "；".join(bad) if bad else "OK")
+    finally:
+        _sh.rmtree(tdd, ignore_errors=True)
 
 
 def test_r424_memory_sync_toolchain() -> None:
@@ -14838,6 +15057,10 @@ _TEST_SEQUENCE: List[str] = [
     "test_r423_toolchain_subprocess_timeout",
     "test_r424_cost_model_localized",
     "test_r424_memory_sync_toolchain",
+    "test_r427_measure_cpu_bound_entry",
+    "test_r427_toolchain_fail_closed",
+    "test_r431_gui_default_labels",
+    "test_r434_config_malformed_safe",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -14892,6 +15115,10 @@ _TEST_COST: dict = {
     "test_r423_toolchain_subprocess_timeout": 0.0,
     "test_r424_cost_model_localized": 0.0,
     "test_r424_memory_sync_toolchain": 0.3,
+    "test_r427_measure_cpu_bound_entry": 0.0,
+    "test_r427_toolchain_fail_closed": 0.3,
+    "test_r431_gui_default_labels": 0.0,
+    "test_r434_config_malformed_safe": 0.05,
 }
 
 
@@ -14993,6 +15220,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         python tests/run.py --tier fast    # 快速层：跳过 20 个重测试（分片
                                           # 跨进程/OCR 真实推理/多页位图），
                                           # 低配机日常验证约 30s，发版前跑完整层
+        python tests/run.py --measure-costs   # 测轻测试成本（本机未测的）
+        python tests/run.py --measure-cpu-bound  # r427：测 CPU 密集项成本（串行）
         python tests/run.py --list         # 列出全部测试名
     """
     global _PASS, _FAIL, _SKIP
@@ -15002,11 +15231,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     tier = "full"
     jobs = 3
     measure_costs = False
+    measure_cpu_bound = False
     for a in args:
         if a == "--serial":
             serial = True
         elif a == "--measure-costs":
             measure_costs = True
+        elif a == "--measure-cpu-bound":
+            # r427：CPU 密集项本地化入口（原 --measure-costs 永久跳过这 20 项，
+            # 新机器无法本地化占 84.6% 成本的重测试）。串行实测，与 Phase 1 同构。
+            measure_cpu_bound = True
         elif a.startswith("--jobs="):
             jobs = max(1, int(a.split("=", 1)[1]))
         elif a.startswith("--only="):
@@ -15021,7 +15255,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"未知层级：{tier}（支持 fast / full）")
                 return 2
         else:
-            print(f"未知参数：{a}（支持 --serial / --jobs=N / --only=关键词 / --tier=fast / --list）")
+            print(f"未知参数：{a}（支持 --serial / --jobs=N / --only=关键词 / "
+                  f"--tier=fast / --list / --measure-costs / --measure-cpu-bound）")
             return 2
     seq = list(_TEST_SEQUENCE)
     if only:
@@ -15054,10 +15289,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if _CM is not None:
         costs = _CM.load_costs(_TEST_COST, seq)
 
-    if measure_costs:
+    if measure_costs or measure_cpu_bound:
         # 独立测量模式：只测本机未记录的测试并写回本地表，不做回归。
+        # r427：--measure-cpu-bound 专测 CPU 密集项（串行），补齐 --measure-costs
+        # 永久跳过这 20 项的缺口；两者可组合（等价于测全部 181 项）。
         unmeasured = _CM.missing_measured(costs, seq) if _CM else []
-        print("----- r424：测量模式，本机待测 %d 项（内嵌并发测试跳过）-----" % len(unmeasured))
+        if measure_cpu_bound:
+            targets = [n for n in unmeasured if n in _CPU_BOUND]
+            print("----- r427：CPU 密集项测量模式，本机待测 %d 项（串行）-----" % len(targets))
+        else:
+            targets = [n for n in unmeasured if n not in _CPU_BOUND]
+            print("----- r424：测量模式，本机待测 %d 项（内嵌并发测试跳过）-----" % len(targets))
 
         def _measure_one(n: str) -> None:
             fn = globals().get(n)
@@ -15068,9 +15310,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("  [测量] %-52s %7.2fs" % (n, dt), flush=True)
 
         if _CM is not None:
-            _CM.measure_missing(seq, _measure_one,
-                               skip=[x for x in unmeasured if x in _CPU_BOUND],
-                               progress=_progress)
+            # r427 修正：skip 集合由开关组合唯一决定，一次调用到位。
+            #   --measure-costs 单用       -> 只测轻项（跳过 CPU）
+            #   --measure-cpu-bound 单用   -> 只测 CPU 项（跳过轻项）
+            #   两者都给                   -> 全测（skip 为空）
+            # 切勿在 if targets 内无条件再调一次 CPU 测量——会让单用
+            # --measure-costs 时轻项永远测不到（r427 审计轮自查抓到）。
+            if measure_costs and measure_cpu_bound:
+                skip: list[str] = []
+            elif measure_cpu_bound:
+                skip = [n for n in seq if n not in _CPU_BOUND]
+            else:
+                skip = [n for n in seq if n in _CPU_BOUND]
+            _CM.measure_missing(seq, _measure_one, skip=skip, progress=_progress)
             print("----- 本地成本表已更新：%s -----" % _CM.COST_FILE)
         return 0
 
