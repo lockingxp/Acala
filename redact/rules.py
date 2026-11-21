@@ -425,6 +425,10 @@ GIVEN_TAIL = set(GIVEN_CHARS_1) | set(PERSON_TAIL_OK) | set(
     # 扫描器由长到短回退取 2 字「郝寿」→ 产物「钱志青」残留真名尾字。
     # 补齐常见现代名用字（青/希/茜/倩/媛/嫣/岚/蕊/朗/弘/延/立/梵/昱/焱/懿/霏）。
     "青希梵昱岚蕊焱懿茜倩媛嫣霏朗弘延立"
+    # r005（r428 P1 定向复现）：「周晓芬」3 字候选因尾字「芬」不在白名单被拒，
+    # 扫描器由长到短回退取 2 字「周晓」→ 产物残留真名尾字「芬」（法院公告
+    # 类 10 处全漏，半脱敏）。
+    "芬"
 )
 
 # GIVEN_WORDS_2 的集合镜像（engine.py 仍需按索引取原 list 生成假名，故保留原序；
@@ -2107,10 +2111,119 @@ def _tail_gate(name: str) -> bool:
         or (len(core) >= 3 and core[1:] in _GIVEN_WORDS_2_SET)
 
 
+# ---------------------------------------------------------------- 角色锚定召回
+# r005（r428 P1 定向复现，法院公告语料）：识别层对「原告万良富」「被告陈碧珍」
+# 「万良富诉吴建」这类角色词锚定的人名存在系统性漏召回——
+#   * 「万」既是人名禁用字（防「三万元」切出「万」）又是真实姓氏，
+#     is_plausible 的按字禁用守卫把「万良富」整体拒绝（NER 也未召回）；
+#   * 标题「X诉Y」的原告位无任何角色词前缀，主扫描器缺乏起跳依据。
+# 本路只在角色词（原告/被告/上诉人/被执行人…）或「X诉」锚点后补召人名，
+# 锚点语境本身排除了「三万元」「万里长城」这类禁用字 FP 场景，故允许
+# 首字「万」豁免（中尾字禁用字照常拒绝）。分数低于主路（0.56），仅补缺。
+
+_ROLE_ANCHOR_RE = re.compile(
+    r"(?:被上诉人|被执行人|再审申请人|被申请人|委托代理人|辩护人|犯罪嫌疑人"
+    r"|受送达人|被询问人|直接责任人|法定代表人|案件名称|原告人|上诉人|被告人"
+    r"|申诉人|自诉人|起诉人|第三人|被害人|嫌疑人|受委托人|询问人|记录人|申请人"
+    r"|经营者|员工|证人|当事人|姓名|原告|被告|代理人|委托人|负责人)"
+    # 分隔符仅认字段符（冒号/竖线/空白）与「数字+字段符」（当事人2：张三）；
+    # 逗号/顿号是子句边界不是字段边界——「项目负责人，费尽心机」类若容忍
+    # 逗号会把后续子句头切成人名（neg_fuzz 实测 FP）。姓名/案件名称是
+    # 字段表标签（被询问人：姓名王为民 / 案件名称王为民涉嫌），标签与
+    # 字段符的先后两种顺序均容忍。
+    r"(?:\d)?[：:|\s]{0,2}(?:姓名|案件名称)?[：:|\s]{0,2}"
+    r"([一-鿿]{2,3})"
+)
+_SU_ANCHOR_RE = re.compile(r"(?:^|[^一-鿿])([一-鿿]{2,3})(?=诉)")
+
+
+def _role_anchored_name_ok(name: str) -> bool:
+    """角色锚定路的放宽校验（首字豁免「万」、中字豁免「为」、3 字放开尾字）。
+
+    与 is_plausible_person_name 的差异：
+      * 首字「万」豁免——万既是禁用字（防「三万元」切「万」）又是真实姓氏，
+        锚点语境排除「三万元」场景；
+      * 中字「为」豁免——王为民/李为民类真实人名被按字禁用误杀；连词
+        「与/和/及」仍拒（被告王与李类误切由中字守卫拦截）；
+      * 3 字候选放开尾字白名单——「张铧镔」「王宏章」类罕见名尾字不在
+        GIVEN_TAIL，但法定代表人/当事人锚点下「姓氏+2字」几乎必为人名；
+        2 字候选无中字结构可用，尾字白名单照常（守卫更紧）。
+    禁用字首/中/尾分层后，禁用字尾（王与/马到）与 2 字非常用尾仍被拒；
+    「张某某」类已掩码占位名不二次脱敏。"""
+    if not (2 <= len(name) <= 4) or NAME_DOT in name:
+        return False
+    if _JUDICIAL_STOPWORDS_RE.search(name) or _PERSON_DENY_RE.search(name):
+        return False
+    if _PERSON_BLOCK_WORDS_RE.search(name):
+        return False
+    if name in _common_words_active() or name[:2] in _common_words_active():
+        return False
+    if "某" in name:
+        return False
+    # 禁用字分层：首字仅豁免「万」；中字仅豁免「为」；尾字一律拒绝
+    if name[0] in PERSON_FORBIDDEN_CHARS and name[0] != "万":
+        return False
+    if name[-1] in PERSON_FORBIDDEN_CHARS:
+        return False
+    if len(name) >= 3:
+        middle = set(name[1:-1]) & PERSON_FORBIDDEN_CHARS
+        if middle - {"为"}:
+            return False
+    # 2 字候选仍守尾字白名单
+    if len(name) == 2 and name[-1] not in GIVEN_TAIL and name not in _GIVEN_WORDS_2_SET:
+        return False
+    if name[0] not in SURNAMES and name[:2] not in COMPOUND_SURNAMES:
+        return False
+    return True
+
+
+def _scan_role_anchored(folded: str, masked: str,
+                        exclude, protected) -> List[RuleHit]:
+    """角色词锚定 / X诉 锚定的人名补召回（r005 P1）。
+
+    folded 与 masked 等长（停用词掩码为等长占位符），锚点在 folded 上匹配、
+    候选在 masked 上复核未被掩码，位置两相通用。
+    """
+    hits: List[RuleHit] = []
+    for rx in (_ROLE_ANCHOR_RE, _SU_ANCHOR_RE):
+        for m in rx.finditer(folded):
+            a = m.start(1)
+            for length in (3, 2):
+                b = a + length
+                if b > len(folded):
+                    continue
+                seg = folded[a:b]
+                if masked[a:b] != seg:
+                    continue  # 候选含停用词掩码，非人名
+                if not _role_anchored_name_ok(seg):
+                    continue
+                if _overlaps_any(a, b, protected):
+                    continue
+                if exclude is not None and _overlaps_any(a, b, exclude):
+                    continue
+                hits.append(RuleHit("PERSON", a, b, seg, 0.56))
+                break  # 该锚点取最长合理解即止
+    # r005：锚定名同文传播——结构化字段（当事人/法定代表人等）命中的高置信
+    # 人名，其在同文其余位置的叙述性出现（「王为民陈述」「对王为民进行调查」）
+    # 一并收治；与主路命中的去重由 _scan_persons 收尾统一处理。
+    for h in list(hits):
+        for m in re.finditer(re.escape(h.text), folded):
+            a, b = m.start(), m.end()
+            if a == h.start:
+                continue
+            if masked[a:b] != h.text:
+                continue
+            if _overlaps_any(a, b, protected):
+                continue
+            if exclude is not None and _overlaps_any(a, b, exclude):
+                continue
+            hits.append(RuleHit("PERSON", a, b, h.text, 0.56))
+    return hits
+
+
 def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> List[RuleHit]:
     """
     逐位置扫描人名。
-
     为什么不用 finditer 一把梭：re.finditer 命中后会把游标直接推到匹配末尾，
     于是 "被询问人张伟" 这种长串一旦整体校验失败，里面的 "张伟" 就被跳过了。
     这里每个起点都试一次，失配只前进一个字符，保证不漏。
@@ -2204,6 +2317,11 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
             break
         if not matched:
             i += 1
+    # r005：角色锚定补召回（原告X/被告X/X诉Y），仅补主路漏检、不与已有命中重叠。
+    for h in _scan_role_anchored(folded, masked, exclude, protected):
+        if not _overlaps_any(h.start, h.end, prepare_ranges(
+                [(x.start, x.end) for x in hits])):
+            hits.append(h)
     return hits
 
 
