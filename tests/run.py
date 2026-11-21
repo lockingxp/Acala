@@ -14830,6 +14830,71 @@ def test_r434_config_malformed_safe() -> None:
         _sh.rmtree(tdd, ignore_errors=True)
 
 
+def test_r005_role_anchored_person() -> None:
+    """r005：法院公告角色锚定人名召回（原告X/被告X/X诉Y）+ 尾字芬。
+
+    问题来源（r428 P1 定向复现，网络资料法院公告语料）：
+      * 「周晓芬」3 字候选因尾字「芬」不在 GIVEN_TAIL 被拒，扫描器回退
+        取 2 字「周晓」→ 产物残留真名尾字（10 处全漏，半脱敏）；
+      * 「万良富」含禁用字「万」（防「三万元」切「万」）被整体拒绝，
+        NER 也未召回——原告位 8 处全漏。
+    修复：GIVEN_TAIL 补「芬」；新增角色锚定补召回（原告/被告/上诉人/
+    被执行人等角色词后、以及「X诉」锚点），首字「万」仅在该路豁免。
+    本测试在纯规则层验证（不注入 NER，锚定路与 NER 无关）。
+    """
+    try:
+        from redact import rules as _R
+    except ImportError as exc:
+        check("r005 rules 可导入", False, str(exc))
+        return
+
+    def names(text):
+        hits = _R._scan_persons(text, exclude=[])
+        return sorted({h.text for h in hits})
+
+    # 召回：三种锚定形态
+    check("r005 原告X 召回", names("原告万良富") == ["万良富"],
+          str(names("原告万良富")))
+    check("r005 被告X 召回", names("被告陈碧珍") == ["陈碧珍"],
+          str(names("被告陈碧珍")))
+    check("r005 X诉Y 标题锚定", names("万良富诉吴建案") == ["万良富", "吴建"],
+          str(names("万良富诉吴建案")))
+    # r005 扩展（第二批复现）：字段锚点 + 分隔符 + 罕见尾字 + 禁用字中字
+    check("r005 法定代表人冒号锚点", names("法定代表人：张铧镔") == ["张铧镔"],
+          str(names("法定代表人：张铧镔")))
+    check("r005 数字加冒号分隔（当事人2）", names("当事人2：张铧镔") == ["张铧镔"],
+          str(names("当事人2：张铧镔")))
+    check("r005 直接责任人锚点", names("对直接责任人张铧镔") == ["张铧镔"],
+          str(names("对直接责任人张铧镔")))
+    check("r005 员工锚点破万禁用字", names("四川协力员工万东") == ["万东"],
+          str(names("四川协力员工万东")))
+    check("r005 受送达人锚点破为中字禁用", names("受送达人王为民") == ["王为民"],
+          str(names("受送达人王为民")))
+    check("r005 少数民族名锚点", names("法定代表人：麦合木") == ["麦合木"],
+          str(names("法定代表人：麦合木")))
+    # 尾字芬：3 字全名整体召回，不回退 2 字
+    check("r005 周晓芬全名召回（芬已入名尾白名单）",
+          names("被告周晓芬") == ["周晓芬"], str(names("被告周晓芬")))
+    check("r005 周晓芬正文全名无残留",
+          names("原告万良富与被告吴建、周晓芬房屋租赁合同纠纷")
+          == ["万良富", "吴建", "周晓芬"],
+          str(names("原告万良富与被告吴建、周晓芬房屋租赁合同纠纷")))
+    # FP 守卫：无角色锚定时禁用字/常用词场景不得误报
+    for t in ("涉案金额达三万元", "万里长城永不倒", "万元户",
+              "三万元诉", "被告人", "提起上诉", "行政之诉", "向法院起诉"):
+        check("r005 FP 守卫 %s" % t, names(t) == [], str(names(t)))
+    # FP 守卫（第二批）：连词中字、禁用字尾、数字分隔、已掩码名
+    for t, expect in [("被告王与李", []), ("负责人：马到成功", []),
+                      ("原告3人到庭", []), ("当事人陈述", []),
+                      ("原告2025年", []), ("被告张某某", [])]:
+        check("r005 FP 守卫 %s" % t, names(t) == expect, str(names(t)))
+    # 被告人角色词本身不被当成名字（长词优先匹配角色）
+    check("r005 被告人角色词不切名", names("被告人张某") == [],
+          str(names("被告人张某")))
+    # GIVEN_TAIL 含芬
+    check("r005 芬已入 GIVEN_TAIL", "芬" in _R.GIVEN_TAIL)
+
+
 def test_r424_memory_sync_toolchain() -> None:
     """r424：记忆同步脚本收编工程工具链 + 审计修复守护。
 
@@ -15061,6 +15126,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r427_toolchain_fail_closed",
     "test_r431_gui_default_labels",
     "test_r434_config_malformed_safe",
+    "test_r005_role_anchored_person",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -15119,6 +15185,7 @@ _TEST_COST: dict = {
     "test_r427_toolchain_fail_closed": 0.3,
     "test_r431_gui_default_labels": 0.0,
     "test_r434_config_malformed_safe": 0.05,
+    "test_r005_role_anchored_person": 0.0,
 }
 
 
