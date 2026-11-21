@@ -16,11 +16,17 @@
 
 ### ① 抽样（`sample_cases.py`）
 
-- 源：`./Desktop/案卷`（2020-2026 各年度，164+ 案卷目录）
-- 每轮随机抽 10 个**案卷目录**（不是散文件），种子 = 轮次号，可复现
+- **语料源（2026-11-22 用户扩充，默认 all）**：
+  - `case`：真实执法案卷 `./Desktop/案卷`（年度目录/案卷目录两级）
+  - `web`：桌面「网络资料」`./Desktop/网络资料`——公开真实语料，
+    含 人名数据 / 机构名录 / 地址数据 / 执法案卷 / 合同 / 常见脱敏对象分类 六类，
+    按「一级分类/二级子目录」取样（纯 .md/.csv 文本，README 明确「真实完整未脱敏」）
+  - `all`：两源合并（默认），每轮种子=轮次号，可复现
+  - 命令：`--source case|web|all`（默认 all）
+- 每轮随机抽 10 个**目录**（不是散文件），种子 = 轮次号，可复现
 - 排除：已在本轮之前抽过的目录（读 `runs/_sampled_history.json`）、照片子目录、
-  已带 `_脱敏` 的输出目录
-- 产物：`runs/rNNN/sampled.json`（案卷路径 + 文件数 + 采样种子 + sha256 清单）
+  已带 `_脱敏` 的输出目录；`索引`/元数据不取样
+- 产物：`runs/rNNN/sampled.json`（目录路径 + 文件数 + 采样种子 + sha256 清单 + source 字段）
 
 ### ② 脱敏（`run_redact.py`）
 
@@ -28,6 +34,14 @@
 - **规则层聚焦（用户 2026-11-19 口径）**：迭代只检验规则识别层，不跑 OCR、
   不处理图片/PDF/OFD（太慢且与规则噪声无关）；只让文本 / docx / xlsx 的
   文本层过引擎。每轮分钟级。
+- **全实体类型开关（2026-11-22 用户明令，默认开）**：迭代脱敏一律加 CLI `--all-entities`，
+  把 DATE / AMOUNT / ACCOUNT / PROPERTY_CERT / COORD 及边缘证件等**产品默认关的类型全部打开**，
+  让审计暴露全类型噪声。`run_redact.py` 默认 `--all-entities`，仅对照实验用 `--no-all-entities` 关。
+  manifest 记 `all_entities` 字段。审计复核须区分「全开导致的案情要素过度脱敏」（设计使然，
+  记 P2 说明、不驱动改码）与「真 bug 噪声」（驱动修复）；产品默认链路行为不受迭代影响。
+- **性能护栏**：网络资料存在上千文件的巨型目录（如「信披与公司文件」），
+  `run_redact.py` 单目录最多喂 `MAX_FILES_PER_CASE=30` 个文本文件（按文件名排序取前 30），
+  保证每轮分钟级——这是采样口径，不追求全量覆盖该目录。
 - 先把文本类文件镜像复制到 `runs/rNNN/staged/<案卷名>/`（CLI 无 --output，
   直接跑会写入源目录），再对副本跑——**源案卷全程只读**
 - 输出到 `runs/rNNN/staged/<案卷名>/*_脱敏/`，映射表与 JSON 报告一并留存
@@ -82,10 +96,10 @@ UTF-16LE 解码 + candidates 双遍扫描（每份数秒），10 案卷混合目
 
 ```bash
 cd desensitizer
-.venv/Scripts/python self_improve/sample_cases.py --round 1     # ① 抽样
-.venv/Scripts/python self_improve/run_redact.py --round 1      # ② 脱敏
+.venv/Scripts/python self_improve/sample_cases.py --round 4                  # ① 抽样（默认 all 双源；可 --source web 只抽网络资料）
+.venv/Scripts/python self_improve/run_redact.py --round 4                   # ② 脱敏（默认 --all-entities 全类型开）
 # ③ 由主代理派子代理，提示词见 self_improve/agent_prompt.md
-.venv/Scripts/python self_improve/verify.py --round 1          # ⑤ 测试
+.venv/Scripts/python self_improve/verify.py --round 4                       # ⑤ 测试
 ```
 
 ## 产物目录

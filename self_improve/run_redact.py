@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "self_improve" / "runs"
 MAIN = ROOT / "main.py"
 PY = ROOT / ".venv" / "Scripts" / "python.exe"
+MAX_FILES_PER_CASE = 30  # 单目录最多喂 30 个文本文件（网络资料大目录可上千文件，全量喂会超时）
 
 
 def _sha256(path: Path, chunk: int = 1 << 20) -> str:
@@ -41,12 +42,17 @@ def _verify_no_pollution(case: dict[str, Any]) -> bool:
     return True
 
 
-def run_round(round_no: int, password: str = "AcalaSelfImp2026") -> dict[str, Any]:
-    """对本轮全部抽样案卷跑脱敏，返回 manifest。
+def run_round(round_no: int, password: str = "AcalaSelfImp2026",
+              all_entities: bool = True) -> dict[str, Any]:
+    """对本轮全部抽样语料跑脱敏，返回 manifest。
 
     Args:
         round_no: 轮次号
         password: 映射表密码（本地自迭代固定值，仅内部用）
+        all_entities: 是否打开全部实体类型开关（2026-11-22 用户约定，默认 True）。
+            迭代审计要让 DATE/AMOUNT/ACCOUNT/边缘证件等默认关的类型也暴露噪声，
+            才能发现全类型的识别/替换问题；审计复核时须区分「设计使然的过度脱敏」
+            与「真 bug」。
 
     Returns:
         manifest dict，含每个案卷的命令/rc/产物路径/零污染结果
@@ -70,6 +76,10 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026") -> dict[str, An
         text_files = [src / f["path"] for f in case["files"]
                       if Path(f["path"]).suffix.lower() in text_exts
                       and (src / f["path"]).is_file()]
+        # 网络资料大目录（如「信披与公司文件」上千文件）全量喂会超时；
+        # 按文件名排序取前 MAX_FILES_PER_CASE 个，保证迭代分钟级。
+        if len(text_files) > MAX_FILES_PER_CASE:
+            text_files = sorted(text_files)[:MAX_FILES_PER_CASE]
         if not text_files:
             results.append({"case": case["name"], "src": str(src),
                             "rc": 0, "skipped": "无文本类文件", "zero_pollution": True})
@@ -98,6 +108,10 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026") -> dict[str, An
                "--strategy", "pseudonym", "--write-mapping", "-p", password,
                "--json-report", str(jreport), "--no-ocr",
                "--skip-images", "--skip-pdf", "--skip-ofd"]
+        # 2026-11-22 用户约定：迭代全开实体类型开关（含默认关的日期/金额/
+        # 账号/边缘证件），让审计暴露全类型噪声；产品默认行为不受影响。
+        if all_entities:
+            cmd += ["--all-entities"]
         before_ok = _verify_no_pollution(case)
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", cwd=str(ROOT))
@@ -128,7 +142,8 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026") -> dict[str, An
         })
         print(f"[case] {case['name']} rc={proc.returncode} 零污染={before_ok and after_ok}")
 
-    manifest = {"round": round_no, "password_hint": "内部固定", "results": results}
+    manifest = {"round": round_no, "password_hint": "内部固定",
+                "all_entities": all_entities, "results": results}
     (rdir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest
@@ -140,11 +155,13 @@ def main() -> int:
     Returns:
         0 全部案卷 rc=0 且零污染 / 1 存在失败
     """
-    ap = argparse.ArgumentParser(description="自我迭代②：真实案卷脱敏执行")
+    ap = argparse.ArgumentParser(description="自我迭代②：真实语料脱敏执行")
     ap.add_argument("--round", type=int, required=True, help="轮次号")
     ap.add_argument("--password", default="AcalaSelfImp2026", help="映射表密码")
+    ap.add_argument("--no-all-entities", action="store_true",
+                    help="关闭全实体类型（默认全开；仅对照实验用）")
     args = ap.parse_args()
-    m = run_round(args.round, args.password)
+    m = run_round(args.round, args.password, all_entities=not args.no_all_entities)
     bad = [r for r in m["results"] if r["rc"] != 0 or not r["zero_pollution"]]
     print(f"[{'OK' if not bad else 'FAIL'}] 第 {args.round} 轮 {len(m['results'])} 案卷，"
           f"异常 {len(bad)}")

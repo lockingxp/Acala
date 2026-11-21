@@ -10,10 +10,23 @@
 
 ## 输入
 
-- 轮次清单：`{RUNS_DIR}/r{ROUND:03d}/sampled.json`
-- 脱敏清单：`{RUNS_DIR}/r{ROUND:03d}/manifest.json`
-- 源案卷根目录：`./Desktop/案卷`
+- 轮次清单：`{RUNS_DIR}/r{ROUND:03d}/sampled.json`（含 source 字段：case/web/all）
+- 脱敏清单：`{RUNS_DIR}/r{ROUND:03d}/manifest.json`（含 all_entities 字段）
+- 真实案卷根：`./Desktop/案卷`
+- 网络资料根：`./Desktop/网络资料`（公开真实语料，按 source 字段判定本轮来源）
 - 脱敏产物根目录：`{RUNS_DIR}/r{ROUND:03d}/output/`
+
+## 全实体类型开关（2026-11-22 用户约定）
+
+本轮脱敏执行**打开了全部实体类型开关**（manifest.all_entities=true，CLI --all-entities），
+包括产品默认的 DATE / AMOUNT / ACCOUNT / PROPERTY_CERT / COORD 及边缘证件类型。
+审计注意：
+- 日期/金额/案号案情要素被替换，是**本轮迭代口径使然**，不是产品 bug；
+  只有当「同类实体在同批文书间不一致」「被误替成无关实体（如业务词变人名）」
+  「替换导致可读性无法接受」时才记为噪声。
+- 复核结论里要显式区分「设计使然的过度脱敏」（记 P2 说明、不驱动改码）
+  与「真 bug 噪声」（驱动修复）。
+- 产品默认行为（不开全类型）不受本轮影响——不要把全开结果当成默认链路缺陷。
 
 ## 审计步骤（逐案卷）
 

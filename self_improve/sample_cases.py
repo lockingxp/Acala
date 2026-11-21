@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""自我迭代①：从真实案卷随机抽样 10 个案卷目录（可复现、零污染）。
+"""自我迭代①：从真实语料随机抽样 10 个目录（可复现、零污染）。
 
-源固定为 ./Desktop/案卷。排除已抽过的目录（历史
-清单 runs/_sampled_history.json）、照片子目录、_脱敏 输出目录。每轮种子
-= 轮次号，同一轮次重跑得到相同样本。
+语料源（2026-11-22 用户扩充，默认 all）：
+  - case：真实执法案卷 ./Desktop/案卷（年度/案名两级）
+  - web ：网络资料 ./Desktop/网络资料（真实公开语料：
+          人名数据/机构名录/地址数据/执法案卷/合同/常见脱敏对象分类，
+          按「一级分类/二级子目录」取样，纯 .md/.csv 文本）
+  - all ：两源合并取样（默认）
+
+排除已抽过的目录（历史清单 runs/_sampled_history.json）、照片子目录、
+已带 _脱敏 的输出目录。每轮种子=轮次号，同一轮次重跑得到相同样本。
 """
 from __future__ import annotations
 
@@ -18,9 +24,13 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "self_improve" / "runs"
 CASE_ROOT = Path("./Desktop/案卷")
+WEB_ROOT = Path("./Desktop/网络资料")
 HISTORY = RUNS / "_sampled_history.json"
 SAMPLE_N = 10
 EXCLUDE_PARTS = ("照片", "_DELETED", "_脱敏", "新建文件夹")
+# 网络资料取样的一级分类：真实公开语料目录（排除索引/元数据）
+WEB_CATEGORIES = ("人名数据", "机构名录", "地址数据", "执法案卷", "合同",
+                  "常见脱敏对象分类")
 
 
 def _sha256(path: Path, chunk: int = 1 << 20) -> str:
@@ -44,29 +54,72 @@ def _is_case_dir(p: Path) -> bool:
     return True
 
 
-def sample(round_no: int, n: int = SAMPLE_N) -> dict[str, Any]:
-    """按轮次种子抽样 n 个案卷，返回清单 dict。
+def _is_web_dir(p: Path) -> bool:
+    """判断是否为网络资料可取样目录：一级分类下的二级子目录。
+
+    网络资料结构：网络资料/<一级分类>/<二级子目录>/<文件>。
+    少量一级分类（地址数据/机构名录）直接平铺文件，取其一级目录本身。
+    """
+    if not p.is_dir() or WEB_ROOT not in p.parents:
+        return False
+    if any(x in p.name for x in EXCLUDE_PARTS):
+        return False
+    rel = p.relative_to(WEB_ROOT)
+    if rel.parts and rel.parts[0] not in WEB_CATEGORIES:
+        return False
+    # 二级子目录（如 网络资料/执法案卷/01-市场监管）或分类根本身
+    return len(rel.parts) == 2 or (len(rel.parts) == 1 and rel.parts[0] in
+                                   ("地址数据", "机构名录"))
+
+
+def _collect_dirs(source: str) -> tuple[list[Path], Path]:
+    """按语料源收集候选目录，返回 (目录列表, 源根路径)。"""
+    if source in ("case", "all"):
+        if not CASE_ROOT.is_dir():
+            if source == "case":
+                raise FileNotFoundError(f"案卷根目录不存在：{CASE_ROOT}")
+        else:
+            cases = sorted(p for p in CASE_ROOT.glob("*/*") if _is_case_dir(p))
+    else:
+        cases = []
+    if source in ("web", "all"):
+        if not WEB_ROOT.is_dir():
+            if source == "web":
+                raise FileNotFoundError(f"网络资料根目录不存在：{WEB_ROOT}")
+        else:
+            web_dirs = sorted(p for p in WEB_ROOT.glob("*/*") if _is_web_dir(p))
+            # 平铺文件的分类根（地址数据/机构名录）也纳入
+            web_dirs += sorted(cat for cat in WEB_ROOT.iterdir()
+                               if cat.is_dir() and cat.name in ("地址数据", "机构名录"))
+            cases += sorted(set(web_dirs))
+    if not cases:
+        raise FileNotFoundError(f"语料源 {source} 未找到任何候选目录")
+    return cases, CASE_ROOT if source == "case" else (WEB_ROOT if source == "web" else ROOT)
+
+
+def sample(round_no: int, n: int = SAMPLE_N, source: str = "all") -> dict[str, Any]:
+    """按轮次种子抽样 n 个语料目录，返回清单 dict。
 
     Args:
         round_no: 轮次号（作为随机种子，保证可复现）
         n: 抽样数量，默认 10
+        source: 语料源 case/web/all（默认 all）
 
     Returns:
         清单 dict，含 seed / cases（路径、文件数、sha256 清单）/ excluded_count
     """
-    if not CASE_ROOT.is_dir():
-        raise FileNotFoundError(f"案卷根目录不存在：{CASE_ROOT}")
+    all_dirs, _ = _collect_dirs(source)
 
     used: list[str] = []
     if HISTORY.is_file():
         used = json.loads(HISTORY.read_text(encoding="utf-8")).get("sampled", [])
 
-    all_cases = sorted(p for p in CASE_ROOT.glob("*/*") if _is_case_dir(p))
+    all_cases = all_dirs
     candidates = [p for p in all_cases if str(p) not in used]
     if len(candidates) < n:
         # 历史用尽：重置（从头再抽，但提示）
         candidates = all_cases[:]
-        print("[警告] 未抽案卷不足，已重置历史")
+        print("[警告] 未抽语料不足，已重置历史")
 
     rng = random.Random(round_no)
     picked = rng.sample(candidates, min(n, len(candidates)))
@@ -86,7 +139,9 @@ def sample(round_no: int, n: int = SAMPLE_N) -> dict[str, Any]:
     manifest = {
         "round": round_no,
         "seed": round_no,
+        "source": source,
         "case_root": str(CASE_ROOT),
+        "web_root": str(WEB_ROOT),
         "total_cases": len(all_cases),
         "excluded_history": len(used),
         "cases": cases,
@@ -107,12 +162,14 @@ def main() -> int:
     Returns:
         0 成功 / 1 参数或抽样失败
     """
-    ap = argparse.ArgumentParser(description="自我迭代①：随机抽样真实案卷")
+    ap = argparse.ArgumentParser(description="自我迭代①：随机抽样真实语料目录")
     ap.add_argument("--round", type=int, required=True, help="轮次号（作为随机种子）")
-    ap.add_argument("--n", type=int, default=SAMPLE_N, help="抽样案卷数，默认 10")
+    ap.add_argument("--n", type=int, default=SAMPLE_N, help="抽样数量，默认 10")
+    ap.add_argument("--source", choices=("case", "web", "all"), default="all",
+                    help="语料源：case=真实案卷 / web=桌面网络资料 / all=两源合并（默认）")
     args = ap.parse_args()
-    m = sample(args.round, args.n)
-    print(f"[OK] 第 {args.round} 轮抽样 {len(m['cases'])} 个案卷 "
+    m = sample(args.round, args.n, args.source)
+    print(f"[OK] 第 {args.round} 轮从 {args.source} 抽样 {len(m['cases'])} 个语料目录 "
           f"（总候选 {m['total_cases']}，历史排除 {m['excluded_history']}）")
     for c in m["cases"]:
         print(f"  - {c['name']}（{c['file_count']} 文件）")
