@@ -490,8 +490,16 @@ def load_config(path: str | None = None) -> RedactConfig:
             data = json.load(fh)
     except Exception:
         return RedactConfig()
+    if not isinstance(data, dict):
+        # r434：顶层非对象（[]/null/字符串等合法 JSON）与解码失败同待——
+        # 回退默认值，不让 .items() 的 AttributeError 裸奔成 traceback。
+        return RedactConfig()
     known = set(RedactConfig().__dict__.keys())
     cfg = RedactConfig(**{k: v for k, v in data.items() if k in known})
+    if not isinstance(cfg.per_type_strategy, dict):
+        # r434：config.json 把 per_type_strategy 写成 list/str 时同样会崩，
+        # 回退默认空映射（后续 _parse_entities 会按默认策略处理）。
+        cfg.per_type_strategy = {}
     # 外部 config.json 可能写错策略名：回退到默认而不是静默走错分支。
     if cfg.strategy not in VALID_STRATEGIES:
         cfg.strategy = "pseudonym"
