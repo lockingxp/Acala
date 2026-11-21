@@ -53,10 +53,16 @@ class DirEntry:
 class OleFile:
     """只读打开一个 CFB 文件；entry_by_path 与 read 是唯一对外消费面。"""
 
+    @staticmethod
+    def _read_source(path: str) -> bytes:
+        """整读文件（with 守夜，读完即关闭，避免文件长期锁定/句柄泄露）。"""
+        with open(path, "rb") as fh:
+            return fh.read()
+
     def __init__(self, source: Union[str, bytes]) -> None:
         self._data: bytes = (
             source if isinstance(source, bytes)
-            else open(source, "rb").read())
+            else self._read_source(source))
         if self._data[:8] != _SIGNATURE:
             raise OSError("不是有效的 OLE/CFB 文件（MSG 头部签名不符）")
         if len(self._data) < _HEADER_SIZE:

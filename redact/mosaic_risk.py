@@ -139,7 +139,8 @@ def assess_files(paths: Sequence[str], encoding: str = "utf-8",
     import os
     for p in paths:
         try:
-            text = open(p, encoding=encoding, errors="replace").read()
+            with open(p, encoding=encoding, errors="replace") as fh:
+                text = fh.read()
             pairs.append((os.path.basename(p), text))
         except Exception:  # noqa: BLE001
             continue

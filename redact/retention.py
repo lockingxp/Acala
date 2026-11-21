@@ -248,26 +248,26 @@ def verify_log(log_path: str) -> Dict[str, Any]:
     """
     prev = _GENESIS
     total = 0
-    for idx, line in enumerate(
-            open(log_path, "r", encoding="utf-8"), start=1):
-        line = line.strip()
-        if not line:
-            continue
-        total += 1
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            return {"valid": False, "total": total, "broken_at": idx,
-                    "detail": "第 %d 行不是合法 JSON" % idx}
-        if rec.get("prev_hash", _GENESIS) != prev:
-            return {"valid": False, "total": total, "broken_at": idx,
-                    "detail": "第 %d 行 prev_hash 断链（期望 %s…，实际 %s…）"
-                    % (idx, str(prev)[:12], str(rec.get("prev_hash"))[:12])}
-        h = rec.get("hash")
-        if h != _record_hash(rec):
-            return {"valid": False, "total": total, "broken_at": idx,
-                    "detail": "第 %d 行 hash 与内容不符（事后被改写）" % idx}
-        prev = h
+    with open(log_path, "r", encoding="utf-8") as fh:
+        for idx, line in enumerate(fh, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            total += 1
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                return {"valid": False, "total": total, "broken_at": idx,
+                        "detail": "第 %d 行不是合法 JSON" % idx}
+            if rec.get("prev_hash", _GENESIS) != prev:
+                return {"valid": False, "total": total, "broken_at": idx,
+                        "detail": "第 %d 行 prev_hash 断链（期望 %s…，实际 %s…）"
+                        % (idx, str(prev)[:12], str(rec.get("prev_hash"))[:12])}
+            h = rec.get("hash")
+            if h != _record_hash(rec):
+                return {"valid": False, "total": total, "broken_at": idx,
+                        "detail": "第 %d 行 hash 与内容不符（事后被改写）" % idx}
+            prev = h
     if total == 0:
         return {"valid": True, "total": 0, "broken_at": None,
                 "detail": "留痕文件为空"}
