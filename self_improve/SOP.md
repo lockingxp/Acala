@@ -69,9 +69,12 @@ UTF-16LE 解码 + candidates 双遍扫描（每份数秒），10 案卷混合目
 
 ### ⑤ 测试（`verify.py`）
 
-- 全量 `tests/run.py` 必须 0 FAIL
+- 三关：全量 `tests/run.py` / 变异探针 / e2e digest。
+- **fast 模式（2026-11-22 用户「减少全量回归」铁律）**：纯迭代工具链改动（产品代码零改）时跑
+  `verify.py --round N --fast`（只跑 `--tier=fast` 快层 + 变异 + e2e，分钟级）；
+  **凡涉及产品代码改动必须全量**（不带 --fast）。result.json 记 tier 字段。
 - e2e digest 若变，检查是预期改动 → 更新基线（两次稳定）
-- 变异探针 8/8 KILLED
+- 变异探针 8/8 KILLED（9/0 当前）
 - 通过后写 `runs/rNNN/result.json` + 追加云端迭代日志，轮次 +1
 
 ## 工具自身先验证（首轮实证）

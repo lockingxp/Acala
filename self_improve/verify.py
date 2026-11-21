@@ -28,11 +28,14 @@ def _run(cmd: list[str], timeout: int = 900) -> tuple[int, str]:
     return p.returncode, (p.stdout or "")[-2000:] + (p.stderr or "")[-500:]
 
 
-def verify(round_no: int) -> dict[str, Any]:
-    """执行三关测试，返回 result dict。
+def verify(round_no: int, fast: bool = False) -> dict[str, Any]:
+    """执行测试门禁，返回 result dict。
 
     Args:
         round_no: 轮次号
+        fast: True=只跑快层（--tier=fast）。2026-11-22 用户「减少全量回归」
+            铁律：纯迭代工具链改动（产品代码零改）时只跑快层；有产品代码
+            改动仍须全量。默认 False 保持全量门禁不变。
 
     Returns:
         result dict，含三关 rc 与摘要、总判定 pass/fail
@@ -40,7 +43,8 @@ def verify(round_no: int) -> dict[str, Any]:
     checks: dict[str, Any] = {}
 
     def _full_tests() -> tuple[int, str]:
-        rc_, out_ = _run([str(PY), "tests/run.py"])
+        cmd = [str(PY), "tests/run.py"] + (["--tier=fast"] if fast else [])
+        rc_, out_ = _run(cmd)
         return rc_, out_
 
     rc, out = _full_tests()
@@ -76,6 +80,7 @@ def verify(round_no: int) -> dict[str, Any]:
                and checks["mutation"]["survived"] == 0
                and checks["e2e"]["rc"] == 0)
     result = {"round": round_no, "checks": checks,
+              "tier": "fast" if fast else "full",
               "overall": "PASS" if overall else "FAIL"}
     rdir = RUNS / f"r{round_no:03d}"
     rdir.mkdir(parents=True, exist_ok=True)
@@ -92,8 +97,10 @@ def main() -> int:
     """
     ap = argparse.ArgumentParser(description="自我迭代⑤：测试门禁")
     ap.add_argument("--round", type=int, required=True)
+    ap.add_argument("--fast", action="store_true",
+                    help="只跑快层（纯迭代工具链改动、产品零改时用；有产品改动必须全量）")
     args = ap.parse_args()
-    r = verify(args.round)
+    r = verify(args.round, fast=args.fast)
     c = r["checks"]
     print(f"[{'PASS' if r['overall']=='PASS' else 'FAIL'}] 第 {args.round} 轮门禁："
           f"全量 {c['full_tests']['pass']}/{c['full_tests']['fail']} | "
