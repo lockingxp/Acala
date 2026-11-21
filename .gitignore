@@ -1,1 +1,4 @@
 self_improve/runs/
+
+# r424：成本表为各机私有实测数据，不入库（不入 tests 包，也不入 git）
+tests/_cost_local.json
