@@ -224,8 +224,15 @@ def build_parser() -> argparse.ArgumentParser:
     # r362：新增配置入口（全部中文文案，遵守输出中文硬约束）
     r.add_argument("--no-report", action="store_true",
                    help="不生成落盘的脱敏报告文件（命令行仍显示报告，默认生成）")
-    r.add_argument("--redact-filenames", action="store_true",
-                   help="对文件名与文件夹名中的敏感实体一并脱敏（默认只加后缀不改名）")
+    # r427：与产品默认值对齐——RedactConfig.redact_filenames 默认 True（r002 修），
+    # 旧 CLI 用 store_true 默认 False 直接覆盖，导致 CLI 路径文件名明文泄漏。
+    # 改为正向默认 True + 反向 --no-redact-filenames，互斥组保证不同时传。
+    fn_g = r.add_mutually_exclusive_group()
+    fn_g.add_argument("--redact-filenames", action="store_true", default=True,
+                      help="对文件名与文件夹名中的敏感实体一并脱敏（默认开）")
+    fn_g.add_argument("--no-redact-filenames", action="store_false",
+                      dest="redact_filenames",
+                      help="不脱敏文件名（仅加后缀保留原名；文件名含敏感信息时有泄漏风险）")
     r.add_argument("--max-workers", type=int, default=0,
                    help="单进程内文件级并发线程数，0 为自动按机器分档（默认 0）")
     r.add_argument("--batch-workers", type=int, default=1,
