@@ -173,7 +173,7 @@ def _bump_version(date: str) -> str:
             content,
         )
         if n:
-            with open(init_path, "w", encoding="utf-8") as fh:
+            with open(init_path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(content)
     return new_ver
 
@@ -184,7 +184,7 @@ def _write_baseline() -> None:
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "files": _collect_sources(),
     }
-    with open(BASELINE_META, "w", encoding="utf-8") as fh:
+    with open(BASELINE_META, "w", encoding="utf-8", newline="\n") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=2)
     # 另存一份源码副本，便于「回滚到基线」
     snap = os.path.join(BASELINE_DIR, "snapshot")
@@ -303,7 +303,7 @@ def _write_meta(cur_files: dict, changed: list, added: list, removed: list,
         "cloud_title": f"{PATCH_STEM}{version}__{tag}",
     }
     path = os.path.join(ROOT, "_patch_meta.json")
-    with open(path, "w", encoding="utf-8") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
         json.dump(payload, fh, ensure_ascii=False, indent=2)
     return path
 
@@ -349,7 +349,7 @@ def refresh_about_docs() -> None:
     if not blocks:
         return
     src = src[:i] + _DOC_BEGIN + "\n" + "\n\n".join(blocks) + "\n" + src[j:]
-    with open(_ABOUT_PATH, "w", encoding="utf-8") as fh:
+    with open(_ABOUT_PATH, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(src)
     print(f"已内嵌文档至 redact/about.py：{', '.join(b.split(' = ')[0] for b in blocks)}")
 

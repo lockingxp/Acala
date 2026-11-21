@@ -12648,7 +12648,8 @@ def test_r364_dual_machine_owner() -> None:
 
     合并 john 机 v1.31 双机机制后，角色已对调；本测试确保：
       1) guard 常量指向正确（本机=ZJL，对方=John）；
-      2) tests/patches owner = 本机（可发正式包），tools 为双机共写；
+      2) tests/patches/tools 三域 owner = 本机（可发正式包）；
+         r420 起 tools 不再是双机共写——非 owner 机改工具链须走临时包通道；
       3) registry.json 的 self/peer 与常量一致；
       4) 本机对 tests 域 release 预检放行（owner 闸门不阻断）。
     """
@@ -12675,7 +12676,8 @@ def test_r364_dual_machine_owner() -> None:
     # 不硬编码某一台机的 id。同一份包拷到任意协作机都应成立：
     #   ① 本机 id 与对方 id 必须不同且都能在 registry 中找到；
     #   ② tests / patches 域 owner 必须是**某台**协作机（可为对方），不是空；
-    #   ③ tools 域 owner 为空（双机共写）；
+    #   ③ tools 域 r420 起 owner 非空且为已知协作机（原为双机共写；现非 owner
+    #      机改工具链须走临时包，guard 用 R1 阻断直发）；
     #   ④ owner 机身份被模拟为本机时，owner 判定随之切换（认领生效）。
     reg0 = _js.loads((tools / "_dual_machine_registry.json").read_text(encoding="utf-8"))
     all_ids = {m.get("id") for m in reg0.get("machines", [])}
@@ -12685,7 +12687,8 @@ def test_r364_dual_machine_owner() -> None:
           out[2] in all_ids, out[2])
     check("r364 patches owner 非空且为已知协作机",
           out[3] in all_ids, out[3])
-    check("r364 tools 双机共写（owner 为空）", out[4] == "None", out[4])
+    # r420：tools 域改为 owner 明确（ZJL 机）+ 非 owner 走临时包，与 tests/patches 同构。
+    check("r420 tools owner 非空且为已知协作机", out[4] in all_ids, out[4])
 
     regp = tools / "_dual_machine_registry.json"
     if regp.is_file():
