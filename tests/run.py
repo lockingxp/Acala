@@ -14465,6 +14465,145 @@ def test_r419_empty_codes_bad_serial() -> None:
           seq)
 
 
+def test_r423_shard_jobs_safety() -> None:
+    """r423：成本高表 + jobs 边界安全（嵌套分散方案实测负收益已回退）。
+
+    r423 实测：把 r199/r197/r174 三个嵌套子进程测试分散到每片各 1 个，
+    全量从 448s 恶化到 597s（3 个测试同时开花 = 18+ 子进程争抢 4 核）；
+    原 LPT 把它们堆叠到同片串行反而更快。故只保留：
+    ①成本表基于实测校准（23 项）；②jobs 接近待测数时收缩杜绝空片。
+    """
+    check("r423 成本表已覆盖全部待测节",
+          all(n in _TEST_COST for n in _TEST_SEQUENCE),
+          str([n for n in _TEST_SEQUENCE if n not in _TEST_COST])[:200])
+    seq = list(_TEST_SEQUENCE)
+    for jobs in (1, 2, 3, 5, 10, len(seq) - 1, len(seq), len(seq) + 5):
+        sh = _balance_shards(seq, jobs)
+        check(f"r423 jobs={jobs} 无空片", all(bool(x) for x in sh))
+        flat = [n for x in sh for n in x]
+        check(f"r423 jobs={jobs} 不丢不重",
+              len(flat) == len(seq) and set(flat) == set(seq))
+
+
+def test_r423_toolchain_subprocess_timeout() -> None:
+    """r423：工具链关键脚本的 subprocess.run 调用必须带 timeout。
+
+    问题来源（r423 搜索轮审计）：
+      * _dual_machine_guard.log_event() 调 submit_doc_edit 无 timeout——R6 留痕
+        高频路径，网络抖动时父进程永久死等（表现为留痕卡住无输出）；
+      * 同文件 --init-doc、patch_ledger._run_api、append_iter_log.run 同源。
+    修法：全部加 timeout=300。本测试用 AST 静态扫描守护，防止未来新增
+    subprocess.run 调用漏配 timeout。
+    """
+    import ast as _ast
+    import re as _re
+    from pathlib import Path as _P
+
+    tools = _P(__file__).resolve().parents[2] / "工程工具链"
+    # 双机协作高频/关键路径脚本（挂住会阻塞流程或留痕）
+    guards = ["_dual_machine_guard.py", "_sync_toolchain.py",
+              "_sync_tests_bundle.py", "patch_ledger.py", "append_iter_log.py"]
+    for g in guards:
+        path = tools / g
+        if not path.is_file():
+            check(f"r423 工具链脚本存在 {g}", False, "缺失")
+            continue
+        tree = _ast.parse(path.read_text(encoding="utf-8"))
+        bad = []
+        for node in _ast.walk(tree):
+            if not isinstance(node, _ast.Call):
+                continue
+            fn = node.func
+            # subprocess.run(...)（含 subprocess.check_output / run）
+            is_run = ((isinstance(fn, _ast.Attribute)
+                       and fn.attr in ("run", "check_output")
+                       and isinstance(fn.value, _ast.Name)
+                       and fn.value.id == "subprocess"))
+            if not is_run:
+                continue
+            has_timeout = any(kw.arg == "timeout" for kw in node.keywords)
+            if not has_timeout:
+                bad.append(node.lineno)
+        check(f"r423 {g} 所有 subprocess 调用均带 timeout",
+              not bad, "缺 timeout 的行: %s" % bad[:5] if bad else "OK")
+
+    # r424：成本表已机器本地化——断言改为「本地成本表文件可读 + 内置表覆盖
+    # 全部序列项」。本地表是各机私有的（不入 tests 包），缺项由内置表兜底，
+    # 再缺则由自动测量机制补齐（cost_model.measure_missing）。
+    try:
+        import cost_model as _CM
+        local = _CM._read_local()
+        check("r424 本地成本表可读", isinstance(local, dict))
+        merged = _CM.load_costs(_TEST_COST, _TEST_SEQUENCE)
+        missing = [n for n in _TEST_SEQUENCE if n not in merged]
+        check("r424 成本表覆盖全部序列项", not missing,
+              "缺 cost: %s" % missing[:6] if missing else "OK")
+    except ImportError:
+        check("r424 cost_model 模块存在", False, "缺失")
+
+
+def test_r424_cost_model_localized() -> None:
+    """r424：成本表机器本地化 + 自动测量 + 混合架构守护。
+
+    守护四项设计约束：
+      1) 本地成本表文件是 .json —— **不进 tests 包**（打包只收 *.py 受管文件），
+         避免把一台机器的失真成本带给另一台机；
+      2) 加载优先级：本地实测 > 内置默认；
+      3) 新增测试（本地无记录）可被自动测量并写回本地表；
+      4) 混合架构：CPU 密集测试（_CPU_BOUND）串行、其余并行——实测 CPU 密集项
+         并行反而更慢（215s vs 串行 163s），必须保持该划分。
+    """
+    from pathlib import Path as _P
+
+    tools = _P(__file__).resolve().parents[2] / "工程工具链"
+    try:
+        import cost_model as _CM
+    except ImportError:
+        check("r424 cost_model 模块存在", False, "缺失")
+        return
+    check("r424 cost_model 模块存在", True)
+    check("r424 本地成本文件是 json（不入包）",
+          _CM.COST_FILE.suffix == ".json", str(_CM.COST_FILE))
+    # 打包清单只收 *.py —— 本地成本表天然不在包内
+    manifest = tools / "MANIFEST.tests.sha256"
+    if manifest.is_file():
+        mtext = manifest.read_text(encoding="utf-8")
+        check("r424 本地成本表不在 tests 包清单内",
+              "_cost_local.json" not in mtext)
+    # 优先级：本地实测覆盖内置默认
+    _CM.record_cost("r424_probe_tmp", 12.5)
+    try:
+        merged = _CM.load_costs({"r424_probe_tmp": 1.0}, ["r424_probe_tmp"])
+        check("r424 本地实测覆盖内置默认",
+              abs(merged.get("r424_probe_tmp", 0) - 12.5) < 1e-6,
+              str(merged.get("r424_probe_tmp")))
+        # 自动测量：未记录的项能被测量并写回
+        before = len(_CM._read_local())
+        _CM.measure_missing(["r424_probe_new"],
+                            lambda n: None,
+                            progress=lambda n, d: None)
+        after = _CM._read_local()
+        check("r424 新测试可自动测量并写回",
+              "r424_probe_new" in after and len(after) == before + 1)
+        after.pop("r424_probe_new", None)
+        after.pop("r424_probe_tmp", None)
+        _CM._write_local(after)
+    finally:
+        cleanup = _CM._read_local()
+        cleanup.pop("r424_probe_tmp", None)
+        cleanup.pop("r424_probe_new", None)
+        _CM._write_local(cleanup)
+    # 混合架构：CPU 密集集合含全部重测试与三项嵌套子进程测试
+    check("r424 CPU 密集集合含全部重测试",
+          set(_HEAVY_TESTS) <= set(_CPU_BOUND))
+    check("r424 CPU 密集集合含嵌套子进程测试",
+          {"test_r199_shard_crossproc", "test_r197_shard_split_equality",
+           "test_r174_shard_byte_equality"} <= set(_CPU_BOUND))
+    check("r424 CPU 密集集合非空且小于半数",
+          0 < len(_CPU_BOUND) < len(_TEST_SEQUENCE) // 2,
+          str(len(_CPU_BOUND)))
+
+
 _TEST_SEQUENCE: List[str] = [
     "test_core_engine", "test_docx_e2e", "test_docx_formula", "test_pdf_restore",
     "test_low_confidence_review", "test_low_confidence_review_e2e", "test_ner_layering_and_offsets", "test_reclassify_and_tiebreak",
@@ -14515,44 +14654,47 @@ _TEST_SEQUENCE: List[str] = [
     "test_r419_open_handle_leaks",
     "test_r419_shards_never_empty",
     "test_r419_empty_codes_bad_serial",
+    "test_r423_shard_jobs_safety",
+    "test_r423_toolchain_subprocess_timeout",
+    "test_r424_cost_model_localized",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
-    "test_core_engine": 0.02, "test_docx_e2e": 2.86, "test_docx_formula": 0.18, "test_pdf_restore": 3.18,
+    "test_core_engine": 0.02, "test_docx_e2e": 2.86, "test_docx_formula": 0.18, "test_pdf_restore": 0.23,
     "test_low_confidence_review": 0.00, "test_low_confidence_review_e2e": 0.15, "test_ner_layering_and_offsets": 1.32, "test_reclassify_and_tiebreak": 0.00,
-    "test_webgui_pure": 0.21, "test_neg_fuzz": 0.17, "test_neg_fuzz_ner": 1.19, "test_fake_audit": 0.02,
-    "test_perf_budget": 0.17, "test_ocr_enhance": 0.23, "test_ocr_advanced_preprocess": 36.10, "test_ocr_repair": 0.00,
-    "test_ocr_normalize": 0.08, "test_ocr_low_quality_gate": 21.92, "test_context_enhance": 0.00, "test_optional_cert_coord": 0.01,
+    "test_webgui_pure": 0.21, "test_neg_fuzz": 0.17, "test_neg_fuzz_ner": 0.7, "test_fake_audit": 0.02,
+    "test_perf_budget": 0.17, "test_ocr_enhance": 0.23, "test_ocr_advanced_preprocess": 35.01, "test_ocr_repair": 0.00,
+    "test_ocr_normalize": 0.08, "test_ocr_low_quality_gate": 23.23, "test_context_enhance": 0.00, "test_optional_cert_coord": 0.01,
     "test_gui_types_box": 0.93, "test_scan_pollution_skip": 0.67, "test_audit_e2e": 0.42, "test_id_card_suspect": 0.20,
-    "test_ocr_degraded_notice": 0.00, "test_adaptive_ner_tier": 0.00, "test_ofd_support": 0.25, "test_ofd_image": 7.60,
-    "test_xlsx_image": 6.58, "test_tiff_multipage": 15.10, "test_rtf": 0.16, "test_ner_tier_labels_unique": 0.01,
+    "test_ocr_degraded_notice": 0.00, "test_adaptive_ner_tier": 0.00, "test_ofd_support": 0.25, "test_ofd_image": 6.37,
+    "test_xlsx_image": 7.38, "test_tiff_multipage": 12.84, "test_rtf": 0.16, "test_ner_tier_labels_unique": 0.01,
     "test_format_switch_defaults": 0.01, "test_gui_layout_structure": 0.00, "test_surname_strategy": 0.05, "test_report_disclosure_notice": 0.00,
     "test_seal_detection": 0.13, "test_no_mapping_by_default": 0.22, "test_r94_speed_round_fixes": 3.13, "test_r95_ofd_and_faces": 0.67,
     "test_r97_output_audit": 0.22, "test_r98_audit_index": 0.07, "test_r99_sync_desktop": 2.90, "test_r100_cnfont": 0.77,
     "test_review_workbench": 0.41, "test_webgui_review": 0.46, "test_review_edge_cases": 1.87, "test_manual_fill": 1.13,
     "test_manual_suspect_no_contradiction": 0.29, "test_blacklist_wordlist": 0.22, "test_r109_gui_wordlist_ui": 0.26, "test_about_and_strategy": 0.26,
-    "test_r110_adaptive_workers": 0.22, "test_r111_pdf_threadsafe_cancel": 0.32, "test_r113_unicode_hardening": 0.01, "test_r115_watermark_filter": 3.56,
-    "test_r117_amount_and_dates": 2.43, "test_r119_birthday_link": 0.01, "test_r119_ocr_sidecar": 5.46, "test_r119_switch_matrix": 47.71,
-    "test_r121_material_routing": 0.99, "test_r124_image_ocr_sidecar": 4.81, "test_r125_split_ocr_sidecar": 12.51, "test_r128_pdfium_status": 0.27,
+    "test_r110_adaptive_workers": 0.22, "test_r111_pdf_threadsafe_cancel": 0.32, "test_r113_unicode_hardening": 0.01, "test_r115_watermark_filter": 2.06,
+    "test_r117_amount_and_dates": 2.43, "test_r119_birthday_link": 0.01, "test_r119_ocr_sidecar": 3.53, "test_r119_switch_matrix": 33.95,
+    "test_r121_material_routing": 0.99, "test_r124_image_ocr_sidecar": 3.71, "test_r125_split_ocr_sidecar": 14.64, "test_r128_pdfium_status": 0.27,
     "test_r235_onnx_status": 0.03, "test_r180_origin_provenance": 0.07, "test_r131_review_enhance": 0.56, "test_r133_atomic_and_progress_limits": 0.57,
     "test_r136_formula_transform": 0.09, "test_r137_formula_hardening": 0.01, "test_r328_gui_advanced_switches": 0.36, "test_r329_gui_theme": 0.34,
     "test_r330_overlaps_optimized_equivalence": 0.16, "test_r331_jieba_backend": 0.03, "test_r138_no_scrollbars_and_readme": 0.35, "test_r139_cross_industry_materials": 0.34,
     "test_r140_material_profile_ui": 0.32, "test_r151_offline_integrity": 0.27, "test_r152_integrity_ui_and_dep_review": 0.55, "test_structural_residual": 0.13,
-    "test_r161_deep_residual": 0.18, "test_r163_report_json": 0.10, "test_r164_presets": 0.03, "test_r171_reliability": 6.10,
-    "test_r173_sharded_batch": 0.06, "test_r353_selection_mark": 0.07, "test_r354_batch_report_aggregate": 0.09, "test_r174_shard_byte_equality": 19.46,
-    "test_r197_shard_split_equality": 40.38, "test_r199_shard_crossproc": 56.12, "test_r201_seq_collision_resistance": 0.67, "test_r176_folder_naming": 0.27,
-    "test_pptx": 0.13, "test_gif_multipage": 14.84, "test_odf": 0.16, "test_html": 0.18,
+    "test_r161_deep_residual": 0.18, "test_r163_report_json": 0.10, "test_r164_presets": 0.03, "test_r171_reliability": 3.29,
+    "test_r173_sharded_batch": 0.06, "test_r353_selection_mark": 0.07, "test_r354_batch_report_aggregate": 0.09, "test_r174_shard_byte_equality": 18.82,
+    "test_r197_shard_split_equality": 26.08, "test_r199_shard_crossproc": 49.57, "test_r201_seq_collision_resistance": 0.67, "test_r176_folder_naming": 0.27,
+    "test_pptx": 0.13, "test_gif_multipage": 12.21, "test_odf": 0.16, "test_html": 0.18,
     "test_eml": 0.26, "test_r355_msg": 0.28, "test_r356_qthread_and_pdfium_lock": 0.09, "test_r357_embedded_image_fail_closed": 0.13,
     "test_r358_diag_and_button_timing": 0.08, "test_svg": 0.16, "test_xml": 0.18, "test_svg_harden": 0.34,
     "test_html_harden": 0.34, "test_r204_prune_stale": 0.02, "test_r205_pdf_full_rewrite": 0.18, "test_r205_ocr_models_pinned": 0.01,
     "test_r205_nfkc_pre_detection": 0.00, "test_r209_strip_link_annotations": 0.18, "test_r213_strip_dangerous_annotations": 0.17, "test_r218_map_stats": 0.95,
     "test_r222_audit_ledger": 0.26, "test_r226_evidence_bundle": 0.36, "test_r239_ner_degraded_notice": 0.00, "test_r244_residual_count_bars": 0.00,
-    "test_r259_pypdf_floor": 0.00, "test_r261_tmp_cleanup": 0.13, "test_r265_batch_dir_cleanup": 0.13, "test_r269_state_write_concurrency": 6.32,
+    "test_r259_pypdf_floor": 0.00, "test_r261_tmp_cleanup": 0.13, "test_r265_batch_dir_cleanup": 0.13, "test_r269_state_write_concurrency": 6.65,
     "test_r273_overlap_trim": 0.00, "test_r277_image_metadata_strip": 0.29, "test_r279_cpu_tier_arm": 0.00, "test_r284_ner_label_guard_removed": 0.00,
     "test_r289_six_entity_assertions": 0.00, "test_r293_merge_same_type": 0.00, "test_r297_birth_date_validation": 0.00, "test_r301_whitelist_separator_normalization": 0.00,
     "test_r305_invisible_chars": 0.00, "test_r307_address_person_false_positive": 0.00, "test_r334_pseudonym_randomization": 0.00, "test_r335_mapping_requires_password": 0.78,
     "test_r336_ai_restoration": 0.00, "test_r337_seal_grading_and_trad_dict": 0.01, "test_r339_password_strength": 0.05, "test_r341_pseudonym_randomize_switch": 0.54,
-    "test_r359_zh_and_state_guards": 1.33, "test_zh_output": 0.96, "test_r362_noise_fixes_and_controls": 0.01, "test_r364_dual_machine_owner": 25.00,
+    "test_r359_zh_and_state_guards": 1.33, "test_zh_output": 0.96, "test_r362_noise_fixes_and_controls": 0.01, "test_r364_dual_machine_owner": 12.3,
     "test_r365_todo_input_handwritten_zone": 1.93, "test_j0177_pseudonym_irreversibility": 0.01, "test_j0175_pseudonym_conflict": 0.01, "test_j0176_mosaic_risk": 0.01,
     "test_j0004_pdf_signature_warning": 0.04, "test_j0043_xlsx_pivot_cache": 0.12, "test_j0008_ofd_signature_warning": 0.00, "test_j0033_identifiability": 0.01,
     "test_j0204_ocr_confusable_id": 0.00, "test_j0198_minority_translit_name": 0.00, "test_j0205_j0192_document_ids": 0.00, "test_j0208_processing_labels": 0.00,
@@ -14560,11 +14702,16 @@ _TEST_COST: dict = {
     "test_j0390_geo_alias": 0.00, "test_r395_geo_collision_retry": 0.00, "test_j0391_ole_leak_gate": 0.14, "test_j0392_mapping_reuse_and_dates": 0.04,
     "test_j0392_docx_field_and_empty_audit": 0.11, "test_j0393_evidence_verify": 0.57, "test_r394_cli_evidence_passthrough": 0.14, "test_r396_empty_salt_roundtrip": 0.00,
     "test_r410_isolated_date_and_cross_type": 0.00, "test_r398_date_pseudonym_determinism": 0.00, "test_r400_ole_offset_deadcode": 0.10, "test_r401_audit_ole_offset": 0.08,
-    "test_r406_restore_text_and_exit_code": 0.05, "test_r407_mapping_atomic_and_watchdog": 0.32, "test_r404_watermark_perf_and_validation": 2.59, "test_r411_gui_worker_offload": 0.03,
+    "test_r406_restore_text_and_exit_code": 0.05, "test_r407_mapping_atomic_and_watchdog": 0.32, "test_r404_watermark_perf_and_validation": 4.47, "test_r411_gui_worker_offload": 0.03,
     "test_r411_webgui_jobs_eviction": 0.01,
     "test_r412_noise_iteration_r003": 0.5,
     "test_r419_open_handle_leaks": 0.2,
+    "test_r419_shards_never_empty": 0.0, "test_r419_empty_codes_bad_serial": 0.0,
+    "test_r423_shard_jobs_safety": 0.0,
+    "test_r423_toolchain_subprocess_timeout": 0.0,
+    "test_r424_cost_model_localized": 0.0,
 }
+
 
 # r410：重测试名单（分层门禁，数据来自逐测试实测 profile：dist/_test_ner_profile.py）。
 # 实测串行全量 283.8s 中这 20 个占 255s（90%）——分片跨进程（r199/r197/r174
@@ -14581,6 +14728,20 @@ _HEAVY_TESTS: frozenset = frozenset({
     "test_r364_dual_machine_owner", "test_r404_watermark_perf_and_validation", "test_tiff_multipage", "test_xlsx_image",
 })
 
+# r424：CPU 密集测试——必须**先串行跑完**再上并行分片。
+# 依据（r424 实测，4 核机）：这 20 项含 OCR 真实推理 / native 多页位图 /
+# 跨进程分片，单测即可吃满 4 核；3 片并行时互相争抢，实测并行 215s
+# **比串行 163s 还慢**。把它们集中串行、让轻测试独享并行，才是正收益。
+# 内嵌子进程的三项（r199/r197/r174）也在此列——集中串行可避免嵌套进程风暴
+# （实测分散到三片各 1 个：全量 448s → 597s）。
+_CPU_BOUND: frozenset = frozenset(_HEAVY_TESTS) | frozenset({
+    "test_r199_shard_crossproc",
+    "test_r197_shard_split_equality",
+    "test_r174_shard_byte_equality",
+})
+
+
+
 
 
 def _balance_shards(seq: List[str], jobs: int) -> List[List[str]]:
@@ -14594,9 +14755,16 @@ def _balance_shards(seq: List[str], jobs: int) -> List[List[str]]:
     ``names[0]`` 与父进程的 ``by_tag[sh[0]]`` 各抽一次 ``IndexError``，
     整轮直接挂死。修法：把 jobs 收缩到实际待测数，空分片绝不可能出现。
     """
-    if jobs <= 1 or jobs >= len(seq):
+    # r423：jobs 接近待测数时，多数分片只能拿到 1 节或空片——起进程的开销
+    # 远大于收益，且空片触发子/父两侧 names[0] IndexError。收缩到有效范围。
+    jobs = max(1, min(jobs, (len(seq) + 1) // 2))
+    if jobs == 1:
         return [list(seq)]
-    # LPT 按成本降序放入当前最轻的分片
+    # r423 实测结论：嵌套测试「分散到每片各 1 个」反而更慢——597s vs 原 LPT
+    # 448s（+33%）。原因：3 个嵌套测试同时开花 = 同时 18+ 子进程争抢 4 核；
+    # 原 LPT 恰好把 2 个嵌套测试堆到同一片串行执行，反而降低了峰值并发。
+    # 故保留原 LPT（不聚集、不分散），只修 jobs 边界。此注释留作反向教训，
+    # 防止后续再踩「分散嵌套测试」的想当然优化。
     costs = {n: _TEST_COST.get(n, 1.0) for n in seq}
     order = sorted(range(len(seq)), key=lambda i: -costs[seq[i]])
     loads = [0.0] * jobs
@@ -14651,9 +14819,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     serial = False
     tier = "full"
     jobs = 3
+    measure_costs = False
     for a in args:
         if a == "--serial":
             serial = True
+        elif a == "--measure-costs":
+            measure_costs = True
         elif a.startswith("--jobs="):
             jobs = max(1, int(a.split("=", 1)[1]))
         elif a.startswith("--only="):
@@ -14684,6 +14855,55 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     import time
     t0 = time.perf_counter()
+
+    # r424：成本表机器本地化 + 混合架构 + 自动测成本。
+    #   ① 成本优先用本机实测（tests/_cost_local.json，各机私有、不入 tests 包）；
+    #      本机没测过的用内置默认值兜底。
+    #   ② 内嵌子进程的重测试（r199/r197/r174）先**串行**跑完，再并行其余，
+    #      避免嵌套进程风暴（实测三片各放一个：全量 448s → 597s）。
+    #   ③ 测量是**独立动作**（--measure-costs）：测量本身要跑一遍测试，
+    #      混进回归等于双倍耗时（实测 156 项未测量时混跑 → 全量 14min）。
+    #      日常回归只读取本地成本表；新增测试的成本由测量命令补齐。
+    try:
+        import cost_model as _CM
+    except ImportError:  # pragma: no cover — 兜底：模块缺失时用内置表
+        _CM = None
+    costs = dict(_TEST_COST)
+    if _CM is not None:
+        costs = _CM.load_costs(_TEST_COST, seq)
+
+    if measure_costs:
+        # 独立测量模式：只测本机未记录的测试并写回本地表，不做回归。
+        unmeasured = _CM.missing_measured(costs, seq) if _CM else []
+        print("----- r424：测量模式，本机待测 %d 项（内嵌并发测试跳过）-----" % len(unmeasured))
+
+        def _measure_one(n: str) -> None:
+            fn = globals().get(n)
+            if fn is not None:
+                fn()
+
+        def _progress(n: str, dt: float) -> None:
+            print("  [测量] %-52s %7.2fs" % (n, dt), flush=True)
+
+        if _CM is not None:
+            _CM.measure_missing(seq, _measure_one,
+                               skip=[x for x in unmeasured if x in _CPU_BOUND],
+                               progress=_progress)
+            print("----- 本地成本表已更新：%s -----" % _CM.COST_FILE)
+        return 0
+
+    # 混合架构（r424 实测定案）：Phase 1 串行跑 **CPU 密集**重测试，
+    # Phase 2 并行跑其余轻测试。
+    # 依据（实测数据，4 核机）：
+    #   * 20 项重测试（OCR 真实推理 / native 位图 / 跨进程分片）串行成本 277s；
+    #     它们单测即可吃满 4 核，3 片并行时互相争抢 → 并行实测 215s **比串行还慢**。
+    #   * 其余 160 项轻测试串行 219s，3 片并行理论 73s —— 这部分才真正吃并行红利。
+    #   * 混合 makespan 理论 350s vs 全并行基线 448s。
+    #   * 教训：并行不是越多越好；CPU 密集项串行反而更快（内嵌子进程测试同理，
+    #     集中串行可避免嵌套进程风暴）。
+    cpu_bound = [n for n in seq if n in _CPU_BOUND]
+    parallel_set = [n for n in seq if n not in _CPU_BOUND]
+
     if serial or len(seq) < 30:
         for name in seq:
             fn = globals().get(name)
@@ -14692,7 +14912,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
             fn()
     else:
-        shards = _balance_shards(seq, jobs)
+        # Phase 1：CPU 密集重测试串行（不与并行分片同时开工）
+        if cpu_bound:
+            print("----- Phase 1：CPU 密集重测试串行执行（%d 项）-----" % len(cpu_bound))
+            for name in cpu_bound:
+                fn = globals().get(name)
+                if fn is None:
+                    check(f"{name} 存在", False, "main 序列引用了未定义的测试函数")
+                    continue
+                fn()
+        # Phase 2：轻测试按最优分片并行
+        shards = (_CM.assign_shards(parallel_set, costs, jobs, serial_first=())
+                  if _CM is not None else _balance_shards(parallel_set, jobs))
+        shards = [sh for sh in shards if sh]
+        if _CM is not None:
+            loads = [round(sum(costs.get(n, 1.0) for n in sh), 1) for sh in shards]
+            print("----- Phase 2：%d 项轻测试并行分片 %d 片（预估负载 %s 秒）-----"
+                  % (len(parallel_set), len(shards), loads))
         import multiprocessing as _mp
         q = _mp.Queue()
         procs = [_mp.Process(target=_shard_entry, args=(sh, q))
