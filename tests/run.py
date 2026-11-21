@@ -14604,6 +14604,179 @@ def test_r424_cost_model_localized() -> None:
           str(len(_CPU_BOUND)))
 
 
+def test_r424_memory_sync_toolchain() -> None:
+    """r424：记忆同步脚本收编工程工具链 + 审计修复守护。
+
+    问题来源（r424 审计）：
+      * _memory_sync.py 原先散落在 .workbuddy/memory/，不受版本管理——收编进
+        工具链包（CORE_FILES 注册），主本体随包版本化，记忆目录内只留运行副本；
+      * mirror 决策里「云端读取失败（C=None）」被误判成「云端缺失」→ 用本地
+        覆盖云端，瞬时网络错误可能盖掉对方刚推的修复版（数据风险）——现抽
+        _mirror_action 纯函数并单列 cloud_unreadable 分支；
+      * 多处 open() 不带 with（句柄泄漏）、urlopen 不关响应；
+      * _compact 串行全量重拉全部分片（性能）——与 _read_shards 共用
+        _fetch_shard_bytes（并行 + 永久缓存）；
+      * _dual_machine_guard.list_temp_packages 仍扫组件目录而 publish_temp 传
+        交接包文件夹（r421 遗留），交接通道版本序失灵、重跑重复发 0.1 同名节点。
+    本测试全部离线（AST + 纯函数 + 临时目录），不访问网络。
+    """
+    import ast as _ast
+    import importlib.util as _ilu
+    import os as _os
+    import shutil as _sh
+    import subprocess as _sp
+    import tempfile as _tmp
+    from pathlib import Path as _P
+
+    tools = _P(__file__).resolve().parents[2] / "工程工具链"
+    ms_path = tools / "_memory_sync.py"
+
+    # ① 收编：文件存在 + 已注册 CORE_FILES + 被纳管（随工具链包版本化）
+    check("r424 工具链 _memory_sync.py 存在", ms_path.is_file())
+    code = (
+        "import sys;sys.path.insert(0,r'%s');"
+        "import _sync_toolchain as T;"
+        "print('_memory_sync.py' in T.CORE_FILES);"
+        "print(T.managed_files())" % tools
+    )
+    out = _sp.check_output([sys.executable, "-c", code], text=True).splitlines()
+    check("r424 _memory_sync.py 已注册 CORE_FILES", out[0] == "True", out[0])
+    check("r424 _memory_sync.py 已被纳管（managed_files）",
+          len(out) > 1 and "tools/_memory_sync.py" in out[1],
+          out[1][:120] if len(out) > 1 else "无输出")
+
+    # ② AST 守护：subprocess 全带 timeout（r423 同款）+ open 全在 with 内（r419 同款）
+    tree = _ast.parse(ms_path.read_text(encoding="utf-8"))
+    bad = []
+    for node in _ast.walk(tree):
+        if not isinstance(node, _ast.Call):
+            continue
+        fn = node.func
+        if (isinstance(fn, _ast.Attribute) and fn.attr in ("run", "check_output")
+                and isinstance(fn.value, _ast.Name) and fn.value.id == "subprocess"):
+            if not any(kw.arg == "timeout" for kw in node.keywords):
+                bad.append(node.lineno)
+    check("r424 _memory_sync.py 所有 subprocess 调用均带 timeout",
+          not bad, "缺 timeout 的行: %s" % bad[:5] if bad else "OK")
+
+    with_lines = set()
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.With):
+            for item in node.items:
+                for n in _ast.walk(item.context_expr):
+                    if (isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name)
+                            and n.func.id == "open"):
+                        with_lines.add(n.lineno)
+    bare = [n.lineno for n in _ast.walk(tree)
+            if isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name)
+            and n.func.id == "open" and n.lineno not in with_lines]
+    check("r424 _memory_sync.py 所有 open() 均在 with 中（句柄不泄漏）",
+          not bare, "裸 open 的行: %s" % bare[:5] if bare else "OK")
+
+    # ③ 纯函数语义：importlib 加载工具链主本体直接测
+    spec = _ilu.spec_from_file_location("memsync_r424", str(ms_path))
+    assert spec.loader is not None
+    M = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(M)
+
+    a = M._parse_topic("2026-11-21.md", "## A\r\nbody1\r\n")
+    b = M._parse_topic("2026-11-21.md", "## A\nbody1\n")
+    check("r424 CRLF/LF 解析得到同一 id（防重复段）", a[0]["id"] == b[0]["id"])
+    check("r424 解析后 key 无 \\r 残留", "\r" not in a[0]["key"], repr(a[0]["key"]))
+
+    check("r424 章节别名归并（当前版本状态->当前状态）",
+          M._canon_key("MEMORY.md", "## 当前版本状态") == "## 当前状态")
+    check("r424 历史摘要章节 __DROP__",
+          M._canon_key("MEMORY.md", "## r198 进度（速度轮，已收口 ✅）") == "__DROP__")
+    check("r424 非 MEMORY topic 原样归一",
+          M._canon_key("2026-11-21.md", "## 10:00:00 条目") == "## 10:00:00 条目")
+
+    def _mk(machine: str, ts: str, body: str) -> dict:
+        return {"v": 2, "machine": machine, "ts": ts,
+                "topic": "MEMORY.md", "key": "## 当前状态",
+                "order": 0, "body": body,
+                "id": M._entry_id("MEMORY.md", "## 当前状态", body)}
+
+    e1 = _mk("A", "2026-11-21T10:00:00+08:00", "ver1")
+    e2 = _mk("B", "2026-11-21T11:00:00+08:00", "ver2")
+    canon, conflicts = M._merge([e1, e2])
+    check("r424 跨机冲突取 ts 最大者为权威",
+          canon["MEMORY.md"][0]["body"] == "ver2")
+    check("r424 落选版本留痕 1 条", len(conflicts) == 1)
+    e3 = _mk("A", "2026-11-21T12:00:00+08:00", M.TOMBSTONE)
+    canon2, _ = M._merge([e1, e3])
+    check("r424 墓碑为最新则该 key 删除", "MEMORY.md" not in canon2)
+    canon3, conf3 = M._merge([e1, _mk("A", "2026-11-21T10:30:00+08:00", "ver1b")])
+    check("r424 同机迭代取最新且不计冲突",
+          canon3["MEMORY.md"][0]["body"] == "ver1b" and not conf3)
+
+    r = M._render([{"key": "## 当前状态", "order": 0,
+                    "body": "## 旧标题\n内容", "first_ts": "t"}])
+    check("r424 渲染用规范 key 覆盖首行标题", r.startswith("## 当前状态\n"))
+
+    # ④ mirror 决策表（含 r424 新增 cloud_unreadable：读取失败绝不盲推）
+    A = M._mirror_action
+    cases = [
+        ("x", "x", "x", True, True, False, False, "skip"),
+        ("x", None, None, False, False, False, False, "publish"),          # 云端无节点首发
+        ("x", None, "x", True, False, False, False, "cloud_unreadable"),   # 读取失败不盲推
+        ("x", None, "x", True, False, True, False, "cloud_unreadable"),   # push 也不盲推
+        ("x", "y", "x", True, True, False, False, "hold"),
+        ("x", "y", "x", True, True, False, True, "pull"),
+        ("x", "y", None, True, True, False, False, "publish"),
+        ("x", "y", "z", True, True, False, False, "conflict"),
+        ("x", "y", "z", True, True, True, False, "publish"),               # push 强推
+    ]
+    ok_all = True
+    for c in cases:
+        act = A(c[0], c[1], c[2], c[3], c[4], c[5], c[6])[0]
+        if act != c[7]:
+            ok_all = False
+            print(f"    mirror 决策偏差: {c[:7]} -> {act} (期望 {c[7]})")
+    check("r424 _mirror_action 决策表 9 分支全对", ok_all)
+
+    # ⑤ 默认记忆目录探测：env > 工作区 .workbuddy/memory > HERE
+    d = M._default_memory_dir()
+    check("r424 工具链副本默认探测到工作区记忆目录",
+          _os.path.basename(_os.path.dirname(d)) == ".workbuddy", d)
+    _os.environ["MEMORY_SYNC_DIR"] = r"C:\r424_nonexistent_dir__"
+    check("r424 env 指向不存在目录时忽略", M._default_memory_dir() == d)
+    tdd = _tmp.mkdtemp(prefix="r424_memdir_")
+    _os.environ["MEMORY_SYNC_DIR"] = tdd
+    try:
+        check("r424 env 显式指定生效", M._default_memory_dir() == _os.path.abspath(tdd))
+    finally:
+        _os.environ.pop("MEMORY_SYNC_DIR", None)
+        _sh.rmtree(tdd, ignore_errors=True)
+
+    # ⑥ 句柄释放（r419 同款：读完立即可改写，Windows 上句柄未关会锁文件）
+    tdd2 = _tmp.mkdtemp(prefix="r424_topics_")
+    try:
+        f = _P(tdd2) / "MEMORY.md"
+        f.write_text("# 头\n\n## A\n内容\n", encoding="utf-8")
+        M._local_topics(tdd2)
+        try:
+            with open(f, "a", encoding="utf-8"):
+                pass
+            check("r424 _local_topics 读完句柄已释放（可立即改写）", True)
+        except OSError as exc:
+            check("r424 _local_topics 读完句柄已释放（可立即改写）", False, str(exc))
+    finally:
+        _sh.rmtree(tdd2, ignore_errors=True)
+
+    # ⑦ guard.list_temp_packages 必须扫交接包文件夹（R8：与 publish_temp 目标一致）
+    guard_path = tools / "_dual_machine_guard.py"
+    gtree = _ast.parse(guard_path.read_text(encoding="utf-8"))
+    scans_handoff = False
+    for node in _ast.walk(gtree):
+        if isinstance(node, _ast.FunctionDef) and node.name == "list_temp_packages":
+            for n in _ast.walk(node):
+                if isinstance(n, _ast.Name) and n.id == "HANDOFF_PARENT":
+                    scans_handoff = True
+    check("r424 guard.list_temp_packages 扫描交接包文件夹（R8 版本序一致）",
+          scans_handoff)
+
+
 _TEST_SEQUENCE: List[str] = [
     "test_core_engine", "test_docx_e2e", "test_docx_formula", "test_pdf_restore",
     "test_low_confidence_review", "test_low_confidence_review_e2e", "test_ner_layering_and_offsets", "test_reclassify_and_tiebreak",
@@ -14657,6 +14830,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r423_shard_jobs_safety",
     "test_r423_toolchain_subprocess_timeout",
     "test_r424_cost_model_localized",
+    "test_r424_memory_sync_toolchain",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -14710,6 +14884,7 @@ _TEST_COST: dict = {
     "test_r423_shard_jobs_safety": 0.0,
     "test_r423_toolchain_subprocess_timeout": 0.0,
     "test_r424_cost_model_localized": 0.0,
+    "test_r424_memory_sync_toolchain": 0.3,
 }
 
 
