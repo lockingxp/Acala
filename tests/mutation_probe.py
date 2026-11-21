@@ -176,23 +176,21 @@ def main() -> int:
         "空盐往返被吞成随机盐", _RealStore, "loads",
         _loads_or_none, "test_r396_empty_salt_roundtrip"))
 
-    # ── r423 审计轮：新增 3 个变异 ──────────────────────────────
-    # 变异 10：cost 表被清空（缺项 → LPT 权重失真）→ r423 cost 完整性断言拦截
+    # ── r423 审计轮：新增 3 个变异（r427 修正目标错配）──────────
+    # 变异 10：成本表本地化后，权威是 cost_model.load_costs（本地实测>内置默认）。
+    # 旧探针 monkeypatch T._TEST_COST 却指向 AST 静态扫描测试，必然存活——
+    # r427 改为变异 cost_model.load_costs 返回空，由 r424 本地化测试捕获。
+    import cost_model as _CM
     results.append(probe(
-        "cost 表清空", T, "_TEST_COST",
-        {}, "test_r423_toolchain_subprocess_timeout"))
+        "成本本地加载失效", _CM, "load_costs",
+        lambda defaults, seq: {}, "test_r424_cost_model_localized"))
 
-    # 变异 11：subprocess.run 被替换成忽略 timeout 的版本 → AST 扫描应拦截
-    # （AST 扫描读的是源码文本，monkeypatch 不影响它；改为直接变异扫描逻辑的
-    #  断言目标：让 check 恒通过 → r423 测试的 [FAIL] 判定应失效被捕获）
-    import subprocess as _sp
-    _orig_run = _sp.run
-    def _run_no_timeout(*a, **k):
-        k.pop("timeout", None)
-        return _orig_run(*a, **k)
+    # 变异 11：混合架构的 CPU 密集集被清空 → r424 守护应拦截。
+    # 旧探针 monkeypatch subprocess.run 却指向 AST 源码扫描测试（运行时
+    # monkeypatch 不影响静态扫描），必然存活——r427 改为变异 _CPU_BOUND。
     results.append(probe(
-        "subprocess timeout 被剥离", _sp, "run",
-        _run_no_timeout, "test_r423_toolchain_subprocess_timeout"))
+        "CPU 密集集合被清空", T, "_CPU_BOUND",
+        frozenset(), "test_r424_cost_model_localized"))
 
     # 变异 12：分片函数变成全部塞进第 0 片（空片出现）→ r419 空片断言拦截
     results.append(probe(

@@ -12593,9 +12593,16 @@ def test_r362_noise_fixes_and_controls() -> None:
               not hasattr(c, gone) and gone not in cfg_src)
 
     # 2) CLI/GUI 入口齐备
-    for flag in ("--no-report", "--redact-filenames", "--max-workers",
-                 "--batch-workers", "--no-loose-detection"):
+    for flag in ("--no-report", "--redact-filenames", "--no-redact-filenames",
+                 "--max-workers", "--batch-workers", "--no-loose-detection"):
         check("r362 CLI 参数 %s" % flag, '"%s"' % flag in cli_src)
+    # r427：CLI 文件名脱敏默认值必须与产品 RedactConfig 一致（默认 True）。
+    # r004 真实语料审计 P0：旧 CLI store_true 默认 False 覆盖产品默认值 True，
+    # 导致 CLI 路径产物文件名明文泄漏。本断言锁死两者一致，防回退。
+    check("r427 CLI 文件名脱敏默认与产品一致",
+          "action=\"store_true\", default=True" in cli_src
+          and "--no-redact-filenames" in cli_src,
+          "CLI 默认值未对齐产品 RedactConfig.redact_filenames=True")
     for key in ("write_report", "redact_filenames", "max_workers",
                 "batch_workers", "loose_detection"):
         check("r362 GUI 高级项 %s" % key, '"%s"' % key in gui_src)
