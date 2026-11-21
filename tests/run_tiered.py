@@ -114,7 +114,11 @@ def changed_files() -> List[str]:
 
 def all_test_names() -> List[str]:
     src = open(os.path.join(TESTS_DIR, "run.py"), encoding="utf-8").read()
-    return re.findall(r"^    (test_\w+)\(\)", src, re.M)
+    # r419：run.py 里测试全是 `def test_xxx():`（0 缩进），序列表是常量
+    # 字符串；原正则 `^    (test_\w+)\(\)` 要求 4 空格+函数调用，每层
+    # --all/--tier fast/--tier heavy/--changed/--list 都选出 0 节，
+    # 门禁静默误通过。改成扫描 def 定义行，与 _TEST_SEQUENCE 实时更新。
+    return re.findall(r"^\s*def (test_\w+)\(", src, re.M)
 
 
 def select(tier: str, changed: List[str]) -> Tuple[List[str], str]:
@@ -138,32 +142,37 @@ def select(tier: str, changed: List[str]) -> Tuple[List[str], str]:
     return picked, "按变更选层：%s" % ",".join(sorted(need))
 
 
-def run_sections(sections: List[str], quiet: bool = False) -> Tuple[int, int]:
-    """执行指定节，返回 (通过数, 失败数)。"""
+def run_sections(sections: List[str], quiet: bool = False) -> Tuple[int, int, int]:
+    """执行指定节，返回 (通过数, 失败数, 跳过数)。
+
+    r419：静默模式下 `buf` 截断的是 fn() 中 check() 的 print 输出，非
+    静默模式下 `body` 恒空 → npass/nfail 恒 0（假象：0 通过 0 失败）。
+    修法：始终接管 sys.stdout → buf，两态都可用 [PASS]/[FAIL]/[SKIP] 计数；
+    run_tiered 自己的 main() 通过 run_sections() 执行业务逻辑，
+    不再各自重复一段无计数的调用循环。
+    """
     import run as t
-    npass = nfail = 0
+    npass = nfail = nskip = 0
     for name in sections:
         fn = getattr(t, name, None)
         if fn is None:
             continue
         buf = io.StringIO()
         real = sys.stdout
-        if quiet:
-            sys.stdout = buf
+        sys.stdout = buf
         try:
             fn()
         finally:
-            if quiet:
-                sys.stdout = real
-        body = buf.getvalue() if quiet else ""
-        npass += body.count("[PASS]") + (0 if quiet else 0)
+            sys.stdout = real
+        body = buf.getvalue()
+        npass += body.count("[PASS]")
         nfail += body.count("[FAIL]")
+        nskip += body.count("[SKIP]")
         if quiet:
             for ln in body.splitlines():
                 if "[FAIL]" in ln:
                     print(ln)
-    # 汇总：quiet 模式下自行计数，交给调用方打印
-    return npass, nfail
+    return npass, nfail, nskip
 
 
 def main() -> int:
@@ -190,15 +199,11 @@ def main() -> int:
         return 0
 
     t0 = time.time()
-    import run as t
-    for name in sections:
-        fn = getattr(t, name, None)
-        if fn is None:
-            continue
-        fn()
+    npass, nfail, nskip = run_sections(sections, quiet=not args.all)
     dt = time.time() - t0
-    print("\n==== 本层耗时 %.1fs（%d 节）====" % (dt, len(sections)))
-    return 0
+    print("\n==== 结果：%d 通过 / %d 失败 / %d 跳过（%s） 本层耗时 %.1fs（%d 节）===="
+          % (npass, nfail, nskip, "全量" if args.all else "默认层", dt, len(sections)))
+    return 1 if nfail else 0
 
 
 if __name__ == "__main__":

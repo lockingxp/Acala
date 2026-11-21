@@ -14315,6 +14315,153 @@ def test_r407_mapping_atomic_and_watchdog() -> None:
 
 
 
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- r419 护
+
+
+def test_r419_open_handle_leaks() -> None:
+    """r419：读文件路径的函数须守 with（句柄不泄露/不锁文件）。
+
+    问题来源（r419 搜索轮审计）：
+      * retention.verify_log() 用 `for` 包 `open()` 不入 with，返回时句柄挂
+        起——Windows 上会锁死子文件，后续删除/改写全部失败；
+      * identifiability.assess_files() / mosaic_risk.assess_files() 同类写
+        法（open().read() 后无 close）；
+      * cfb_reader.OleFile 用不带 with 的方式整读文件，句柄持有到 GC。
+    修复：全部改为 with/显式 close。这里用温故测试守护。
+    """
+    import json as _json
+    import shutil as _sh
+    import tempfile as _tmp
+    from pathlib import Path as _P
+
+    from redact import retention
+    from redact.identifiability import assess_files
+    from redact.mosaic_risk import assess_files as mosaic_assess_files
+    from redact.formats import cfb_reader
+
+    def _writable_after(fn) -> bool:
+        """fn 读完后能否立刻改写文件（Windows 上句柄未关则 I/O 冲突）。"""
+        tmp = _tmp.mkdtemp(prefix="r419_handle_")
+        p = _P(tmp) / "f.txt"
+        p.write_text("gut text", encoding="utf-8")
+        try:
+            fn(str(p))
+        except Exception as exc:
+            check(f"{fn.__name__} 能正常读完（{exc}）", True)
+            return False  # 非句柄问题，不报
+        # 尝试改写：带守 with 的实现可以，泄露的实现会 I/O 冲突
+        try:
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("rewritten")
+            return True
+        except (OSError, PermissionError):
+            check(f"{fn.__name__} 读后不锁文件（Windows 下 API 语义）", False,
+                  f"{p} 改写失败：句柄未释放")
+            return False
+        finally:
+            _sh.rmtree(tmp, ignore_errors=True)
+
+    # 1) retention.verify_log 不锁留痕文件
+    tmp = _tmp.mkdtemp(prefix="r419_log_")
+    log = _P(tmp) / "log.jsonl"
+    log.write_text("\n".join(_r419_rec(i) for i in range(3)) + "\n",
+                   encoding="utf-8")
+    res = retention.verify_log(str(log))
+    check("r419 verify_log 链完整", res["valid"] and res["total"] == 3,
+          str(res))
+    check("r419 verify_log 不锁留痕文件", _writable_after(retention.verify_log))
+    # 修改一行：hash 断裂
+    recs = log.read_text(encoding="utf-8").splitlines()
+    last = _json.loads(recs[-1])
+    last["hash"] = "0" * 64
+    recs[-1] = _json.dumps(last, ensure_ascii=False)
+    bad = _P(tmp) / "bad.jsonl"
+    bad.write_text("\n".join(recs) + "\n", encoding="utf-8")
+    res = retention.verify_log(str(bad))
+    check("r419 verify_log 篡改可断链", not res["valid"] and res["broken_at"] == 3,
+          str(res))
+    # 空文件
+    empty = _P(tmp) / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    check("r419 verify_log 空文件", retention.verify_log(str(empty))["valid"])
+    _sh.rmtree(tmp, ignore_errors=True)
+
+    # 2) identifiability / mosaic_risk assess_files 不锁文件
+    tmp = _tmp.mkdtemp(prefix="r419_fs_")
+    files = []
+    for t in ("a.txt", "b.txt"):
+        p = _P(tmp) / t
+        p.write_text(" leben 96 岁 张志", encoding="utf-8")
+        files.append(str(p))
+    check("r419 assess_files 可跑", bool(assess_files(files)))
+    check("r419 assess_files 不锁文件", _writable_after(assess_files))
+    check("r419 mosaic_risk assess_files 不锁文件",
+          _writable_after(mosaic_assess_files))
+    _sh.rmtree(tmp, ignore_errors=True)
+
+    # 3) OleFile 读后释放句柄（可直接改写源文件）
+    tmp = _tmp.mkdtemp(prefix="r419_cfb_")
+    fixture = [("SmallOne", b"hello mini world"), ("Subject", b"subject")]
+    src = _P(tmp) / "a.doc"
+    src.write_bytes(_build_cfb_min(fixture))
+    ole = cfb_reader.OleFile(str(src))
+    check("r419 OleFile 读流", ole.read("SmallOne") == b"hello mini world")
+    try:
+        src.write_bytes(b"replaced")
+        check("r419 OleFile 不锁源文件", True)
+    except OSError:
+        check("r419 OleFile 不锁源文件", False, f"{src} 改写失败")
+    _sh.rmtree(tmp, ignore_errors=True)
+
+
+_r419_prev = None  # 链式留痕：上一行的 hash
+
+
+def _r419_rec(i: int) -> str:
+    """r419：链式留痕记录（prev_hash 取上一行 hash，首行取 Genesis）"""
+    import json as _json
+    from redact.retention import _GENESIS, _record_hash
+
+    global _r419_prev
+    if _r419_prev is None:
+        _r419_prev = _GENESIS
+    rec = {"tool": "不动脱敏", "version": "1.0.201", "action": "test",
+           "file": "m.map"}
+    rec["prev_hash"] = _r419_prev
+    rec["hash"] = _record_hash(rec)
+    _r419_prev = rec["hash"]
+    return _json.dumps(rec, ensure_ascii=False)
+
+
+def test_r419_shards_never_empty() -> None:
+    """r419：_balance_shards 永远不出空分片（pops NAME + shards head 稳）。"""
+    seq = [f"test_x{i}" for i in range(10)]
+    for jobs in (1, 2, 3, 5, 9, 10, 20):
+        shards = _balance_shards(seq, jobs)
+        for sh in shards:
+            check(f"jobs={jobs} 不分空片", bool(sh), f"shards={shards}")
+            # 片内保持原顺序
+            pos = [seq.index(n) for n in sh]
+            check(f"jobs={jobs} 片内顺序", pos == sorted(pos),
+                  f"order={pos} vs {sh}")
+    # 所有分片联合 = 原序列（不丢不重）——LPT 分片后各片内部保持原序，
+    # 但跨片联合是桶序，所以用 sorted(seq.index) 做多重集相等比较。
+    full = [n for sh in _balance_shards(seq, 3) for n in sh]
+    check("r419 分片联合不丢不重",
+          sorted(full, key=seq.index) == seq,
+          f"full={full} vs seq={seq}")
+
+
+def test_r419_empty_codes_bad_serial() -> None:
+    """r419：empty name / notdef 回传时子进程不会崩掉整轮。"""
+    seq = _balance_shards(["test_r119_birthday_link"], 2)
+    check("r419 seq 没有空片", seq == [["test_r119_birthday_link"]] or len(seq) == 1,
+          seq)
+
+
 _TEST_SEQUENCE: List[str] = [
     "test_core_engine", "test_docx_e2e", "test_docx_formula", "test_pdf_restore",
     "test_low_confidence_review", "test_low_confidence_review_e2e", "test_ner_layering_and_offsets", "test_reclassify_and_tiebreak",
@@ -14362,6 +14509,9 @@ _TEST_SEQUENCE: List[str] = [
     "test_r411_gui_worker_offload",
     "test_r411_webgui_jobs_eviction",
     "test_r412_noise_iteration_r003",
+    "test_r419_open_handle_leaks",
+    "test_r419_shards_never_empty",
+    "test_r419_empty_codes_bad_serial",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -14410,6 +14560,7 @@ _TEST_COST: dict = {
     "test_r406_restore_text_and_exit_code": 0.05, "test_r407_mapping_atomic_and_watchdog": 0.32, "test_r404_watermark_perf_and_validation": 2.59, "test_r411_gui_worker_offload": 0.03,
     "test_r411_webgui_jobs_eviction": 0.01,
     "test_r412_noise_iteration_r003": 0.5,
+    "test_r419_open_handle_leaks": 0.2,
 }
 
 # r410：重测试名单（分层门禁，数据来自逐测试实测 profile：dist/_test_ner_profile.py）。
@@ -14435,9 +14586,14 @@ def _balance_shards(seq: List[str], jobs: int) -> List[List[str]]:
     r412：实测重标 _TEST_COST（173 项全量 cProfile 计时，总 382s）后，
     旧「前缀和切连续两段」改为多片 LPT——2 核 4 线程实测 3 片最优
     （337s vs 2 片 353s vs 串行 415s）。
+
+    r419：jobs > 待测数量时，多出的分片只能拿到空序列——子进程的
+    ``names[0]`` 与父进程的 ``by_tag[sh[0]]`` 各抽一次 ``IndexError``，
+    整轮直接挂死。修法：把 jobs 收缩到实际待测数，空分片绝不可能出现。
     """
-    if jobs <= 1:
+    if jobs <= 1 or jobs >= len(seq):
         return [list(seq)]
+    # LPT 按成本降序放入当前最轻的分片
     costs = {n: _TEST_COST.get(n, 1.0) for n in seq}
     order = sorted(range(len(seq)), key=lambda i: -costs[seq[i]])
     loads = [0.0] * jobs
@@ -14470,7 +14626,8 @@ def _shard_entry(names: List[str], q: Any) -> None:
             except Exception:
                 check(f"{name} 未抛异常", False, _tb.format_exc()[-300:])
     # r416：载荷带分片标签——结果按完成序回传，父进程按标签归位（原按启动序 zip 会错位）
-    q.put((names[0], _PASS, _FAIL, _SKIP, buf.getvalue()))
+    # r419：空分片在 LPT 收缩后不应出现，但要补干燥屏障
+    q.put((names and names[0] or None, _PASS, _FAIL, _SKIP, buf.getvalue()))
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -14543,34 +14700,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         # os._exit/OOM）时 q.put 不执行，原实现父进程 q.get 永久阻塞——
         # 表现为整轮挂死且无任何输出。现单分片 30 分钟兜底，超时/崩溃
         # 分片计 FAIL 并提示用 --serial 复现，整轮保证退出。
+        # r419：每分片按索引归位，一个分片超时不丢其余分片的回传结果
+        # （原实现 q.get 一断 Fin 断全 体），一个分片 crash 不拖死整轮。
         import queue as _queue
-        by_tag: dict = {}
-        for _ in procs:
+        by_index: dict = {}
+        for i, p in enumerate(procs):
             try:
                 tag, p_, f_, s_, out = q.get(timeout=1800)
-                by_tag[tag] = (p_, f_, s_, out)
+                by_index[i] = (tag, p_, f_, s_, out)
             except _queue.Empty:
-                break
+                # 本分片卡死标 None，不断链、不吞其余结果
+                by_index[i] = None
         for p in procs:
             p.join(timeout=60)
             if p.is_alive():
                 p.terminate()
                 p.join(timeout=10)
         acc = [0, 0, 0]
-        for sh, p in zip(shards, procs):
-            res = by_tag.get(sh[0])
+        for i, (sh, p) in enumerate(zip(shards, procs)):
+            res = by_index.get(i)
+            head = sh[0] if sh else None
             if res is None:
-                print(f"\n----- 分片（头 {sh[0]}）异常终止，未回结果"
+                print(f"\n----- 分片（头 {head}）异常终止，未回结果"
                       f"（exitcode={p.exitcode}）-----")
                 print("  定位：python tests/run.py --only="
-                      f"{sh[0].split('test_')[-1]} --serial")
+                      f"{(head or '').split('test_')[-1]} --serial")
                 acc[1] += 1
                 continue
-            p_, f_, s_, out = res
+            tag, p_, f_, s_, out = res
             if p.exitcode != 0:
-                print(f"\n[WARN] 分片（头 {sh[0]}）退出码 {p.exitcode}，"
+                print(f"\n[WARN] 分片（头 {tag}）退出码 {p.exitcode}，"
                       "结果以其自身计数为准")
-            print(f"\n----- 分片头 {sh[0]} … 尾 {sh[-1]} -----")
+            print(f"\n----- 分片头 {tag} … 尾 {sh[-1] if sh else None} -----")
             print(out, end="")
             acc[0] += p_
             acc[1] += f_

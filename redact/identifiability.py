@@ -146,8 +146,8 @@ def assess_files(paths: Sequence[str], encoding: str = "utf-8") -> Identifiabili
     pairs: list[tuple[str, str]] = []
     for p in paths:
         try:
-            pairs.append((os.path.basename(p),
-                          open(p, encoding=encoding, errors="replace").read()))
+            with open(p, encoding=encoding, errors="replace") as fh:
+                pairs.append((os.path.basename(p), fh.read()))
         except Exception:  # noqa: BLE001
             continue
     return assess_texts(pairs)
