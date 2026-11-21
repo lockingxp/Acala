@@ -917,8 +917,17 @@ def _process_file(src: Path, cfg_json: Path, logs_dir: Path,
             unify_move(src)
             print(f"[FILE] 完成 ({dt:.0f}s, rc={rc}, attempt={attempts})：{src.name}",
                   flush=True)
-            return "done", _read_child_report(
+            report = _read_child_report(
                 report_path_for_inputs([str(src)], cfg_json))
+            if attempts > 1:
+                # r417：超时/卡死后重试走 --no-ocr 秒级产出——扫描页被跳过、
+                # 可能残留未脱敏敏感信息。文件级计 done 但必须强披露，
+                # 不能让用户误以为整件已干净。
+                warn = (f"⚠ [FILE] {src.name} 经第 {attempts} 次尝试（--no-ocr）"
+                        f"才产出：扫描件页可能未脱敏，禁止外发，需人工复核")
+                print(warn, flush=True)
+                report["no_ocr_retry"] = True
+            return "done", report
         if rc == -9:
             print(f"[FILE] 超时杀掉 ({dt:.0f}s, attempt={attempts})：{src.name}",
                   flush=True)
@@ -1100,6 +1109,21 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
         result = {"done": 0, "hold": 0, "skipped": 0, "total": 0,
                   "replaced_total": 0, "ok_count": 0, "mapping_files": [],
                   "root_stats": {}, "file_lines": []}
+        # r417 提速：批状态原子落盘含 fsync + 全量 json.dumps，逐文件调用
+        # n 个文件 = n 次全量序列化 + n 次磁盘同步（O(n²) 写放大）。
+        # 状态文件只是进度辅助件，重启有产物存在检查兜底，故逐文件节流到
+        # 每 16 个落盘一次；所有边界（目录结束/分片结束/异常/函数返回）
+        # 仍强制落盘——崩溃最多丢 15 个进度标记，重启重处理有幂等兜底，
+        # 不会重演 r269 的「界面完成实际漏脱敏」。
+        _since_save = 0
+        _SAVE_EVERY = 16
+
+        def _save_throttled(force: bool = False) -> None:
+            nonlocal _since_save
+            _since_save += 1
+            if force or _since_save >= _SAVE_EVERY:
+                _save_state(state_path, state, state_lock, _log)
+                _since_save = 0
         # 拆分目录目标与文件目标（_enumerate_chunks 已保证二者在输入上不重叠：
         # 目录输入各成一目录分片，文件输入按父目录聚成文件分片）。
         dir_targets = [Path(c) for c in chunk if Path(c).is_dir()]
@@ -1158,7 +1182,7 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 _state_mark_dir(ds)
                 result["done"] += cnt
                 result["total"] += cnt
-                _save_state(state_path, state, state_lock, _log)
+                _save_throttled(force=True)  # r417：目录边界强制落盘
                 _emit(d.name)
                 _log(f"[CHUNK] 目录分片完成：{ds}  done={cnt}  rc={rc}")
                 continue
@@ -1194,10 +1218,10 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 else:
                     result["skipped"] += 1
                 result["total"] += 1
-                _save_state(state_path, state, state_lock, _log)
+                _save_throttled()
                 _emit(f.name)
             _state_mark_dir(ds)
-            _save_state(state_path, state, state_lock, _log)
+            _save_throttled(force=True)  # r417：目录边界强制落盘
 
         # ---- 文件目标：逐文件模式 ----
         for f in file_targets:
@@ -1228,9 +1252,10 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
             else:
                 result["skipped"] += 1
             result["total"] += 1
-            _save_state(state_path, state, state_lock, _log)
+            _save_throttled()
             _emit(f.name)
 
+        _save_throttled(force=True)  # r417：文件目标循环收尾强制落盘
         _log(f"[CHUNK] 结束：{chunk}  done={result['done']} hold={result['hold']} "
              f"skip={result['skipped']} / {result['total']}")
         return result

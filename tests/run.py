@@ -1939,10 +1939,15 @@ def test_r269_state_write_concurrency():
           "atomic_write(str(state_path)" in src)
     check("旧的 with_suffix 固定临时名已从代码移除",
           "tmp = state_path.with_suffix" not in src)
+    # r417：逐文件落盘改走 _save_throttled 包装（每 16 个节流 + 边界
+    # force=True），唯一实际 _save_state 调用点在包装内、仍传 state_lock。
+    # 断言语义不变——所有落盘都带锁——只是调用形态从 5 处直接调用收敛为
+    # 1 处包装内调用 + N 处 _save_throttled 边界调用。
     check("状态落盘调用均传入 state_lock",
-          src.count("_save_state(state_path, state, state_lock, _log)") == 5,
-          "调用点数：%d（r407 分片异常兜底新增 1 处，同样传 state_lock）"
-          % src.count("_save_state(state_path, state, state_lock, _log)"))
+          "_save_state(state_path, state, state_lock, _log)" in src
+          and "def _save_throttled(" in src
+          and "_save_throttled(force=True)" in src,
+          "落盘入口：_save_throttled 内 _save_state 带锁 + 边界强制落盘")
 
 
 def test_r239_ner_degraded_notice():
@@ -13318,6 +13323,37 @@ def test_j0201_mapping_retention() -> None:
                              str(tmp / "log3.jsonl"), force=True)
     check("J-0201 口令遗失 force 可销毁（审计轮）",
           not _P(p3).exists() and rec3["entity_count"] == -1)
+
+    # r418 搜索轮：到期日当天 off-by-one——destroy_after 语义是「这一天起
+    # 可销毁」，remaining==0 必须判 expired。原实现 <0 才 expired，到期当天
+    # 销毁被拒且 force 留痕会错记 forced=True（合规证据失真）。
+    # 用 fake today 移动到到期日当天，验证 expired 判定与留痕非强制。
+    import datetime as _dt
+
+    _orig_date = _R.date
+    p4 = str(tmp / "expire.map")
+    m4 = MappingStore("", session_salt="d" * 32)
+    m4.entries[("PERSON", "到期甲")] = "李某"
+    m4.order.append(("PERSON", "到期甲"))
+    m4.save(p4)
+    _R.set_retention(p4, "", 10)  # destroy_after = today_real + 10
+    _expire_day = _R.check_retention(p4, "")["destroy_after"]
+
+    class _FakeDate(_dt.date):
+        @classmethod
+        def today(cls):
+            return cls.fromisoformat(_expire_day)
+
+    _R.date = _FakeDate
+    try:
+        st_due = _R.check_retention(p4, "")
+        check("J-0201 到期当天判 expired（r418）",
+              st_due["status"] == "expired" and st_due["remaining_days"] == 0)
+        rec_due = _R.secure_destroy(p4, "", "到期当天销毁", str(tmp / "log4.jsonl"))
+        check("J-0201 到期当天无需 force 且留痕非强制（r418）",
+              rec_due["expired"] is True and rec_due["forced"] is False)
+    finally:
+        _R.date = _orig_date
 
 
 def test_j0063_ocr_deskew_coords() -> None:

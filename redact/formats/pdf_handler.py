@@ -960,12 +960,19 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
         pages_out = [reader.pages[i] for i in range(n_pages)]
 
         # ---- 预分类：哪些页是文字页（供预取窗口判断；~0.02s/页，成本可忽略）----
+        # r417 提速：预分类已 get_text_range() 抽取全文，主循环文字页还要再
+        # 取一遍（文字型大 PDF 等于全量抽取两遍）。这里把文本缓存下来供主
+        # 循环复用，扫描页缓存空串（其文本无用且省内存）。
         is_text_pages: List[bool] = []
+        page_text_cache: List[str] = []
         with _pdfium_section():
             for _i in range(n_pages):
                 _fp = pdf[_i]
                 _tp = _fp.get_textpage()
-                is_text_pages.append(_has_text(_tp.get_text_range()))
+                _text = _tp.get_text_range()
+                is_text = _has_text(_text)
+                is_text_pages.append(is_text)
+                page_text_cache.append(_text if is_text else "")
                 _tp.close()
                 _fp.close()
         scan_indices = [i for i in range(n_pages) if not is_text_pages[i]]
@@ -1025,9 +1032,12 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
 
                 if is_text_pages[page_index]:
                     # ---- 文字页：串行查 span + 装配（调用 engine.find）----
+                    # r417：文本在预分类阶段已抽取并缓存，直接复用，避免
+                    # 文字型大 PDF 全文抽取两遍。textpage 仍需获取——字符框
+                    # boxes（_all_char_boxes）与末尾 close 依赖它。
+                    page_text = page_text_cache[page_index]
                     with _pdfium_section():
                         tp = fpage.get_textpage()
-                        page_text = tp.get_text_range()
                     folded = FoldedText(page_text)
                     spans = _find_spans_in_text(page_text, engine, mapping)
                     cover: List = [None] * len(page_text)
@@ -1128,14 +1138,31 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                                 f"（扫描件）已涂黑 {n} 处")
                         if n:
                             pg = _image_to_pdf_page(img, src_page)
+                            if pg is None:
+                                # r417：光栅化失败绝不保留含 PII 像素的原页。
+                                # 构造同尺寸全黑图再转一次——纯色 JPEG/PNG 编码
+                                # 极小、几乎不会二次失败（reportlab 已在此路径
+                                # 可用）。黑图无明文，符合 fail-closed。
+                                try:
+                                    from PIL import Image as _PILImage
+                                    black = _PILImage.new(
+                                        "RGB", img.size, (0, 0, 0))
+                                    pg = _image_to_pdf_page(black, src_page)
+                                except Exception:
+                                    pg = None
                             if pg is not None:
                                 pages_out[page_index] = pg
                                 n_raster += 1
                                 if note:
                                     notes.append(f"第 {page_index + 1} 页：{note}")
                             else:
-                                notes.append(f"第 {page_index + 1} 页："
-                                             f"{note or '处理失败'}，需人工确认")
+                                # 连黑图都转不出（reportlab 彻底不可用等），
+                                # 只能保留原页——必须最高级别告警，明确告知
+                                # 该页含未脱敏原文、禁止外发。
+                                notes.append(
+                                    f"⚠ 第 {page_index + 1} 页光栅化彻底失败，"
+                                    f"原扫描页含未脱敏敏感信息已保留，"
+                                    f"禁止外发，需人工处理")
                         else:
                             # r73：0 命中且低质量 -> 留 ⚠ 备注，别让低质量扫描件静默漏脱
                             if note:

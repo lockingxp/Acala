@@ -1920,9 +1920,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length) if length else b""
+        # r417：Content-Length 解析放进 try 并设上限。原实现 int(...) 在
+        # try 之外——畸形/缺失头抛 ValueError 直接炸掉连接线程；且无上限，
+        # 超大上传会把整个进程读爆内存。上限 1GB（离线政务文书场景足够）。
         try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            self._send_error(400, "Content-Length 头无效")
+            return
+        if length < 0 or length > 1024 * 1024 * 1024:
+            self._send_error(413, "请求体过大（上限 1GB）")
+            return
+        try:
+            raw = self.rfile.read(length) if length else b""
             if parsed.path == "/api/redact":
                 ctype = self.headers.get("Content-Type", "")
                 m = re.search(r"boundary=([^;]+)", ctype)
