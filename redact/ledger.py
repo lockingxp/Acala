@@ -181,6 +181,10 @@ def _last_hash(ledger_path: str) -> str:
                     prev = str(json.loads(line).get("hash", "") or "")
                 except (ValueError, UnicodeDecodeError):
                     prev = ""
+                except AttributeError:
+                    # r435：顶层非对象（null/list）行——下一条从空链重算，
+                    # 与损坏行同待（verify 会对该行报 break）。
+                    prev = ""
     except OSError:
         return ""
     return prev
@@ -228,6 +232,11 @@ def verify(ledger_path: str) -> dict:
                 try:
                     obj = json.loads(s)
                 except ValueError:
+                    breaks.append(idx)
+                    continue
+                if not isinstance(obj, dict):
+                    # r435：顶层非对象（null/list）与解码失败同待——verify 是
+                    # 防篡改取证工具，对损坏/被篡改输入只能报 break，绝不能裸崩。
                     breaks.append(idx)
                     continue
                 stored_prev = str(obj.pop("prev_hash", "") or "")

@@ -98,6 +98,10 @@ VALID_STRATEGIES = ("pseudonym", "mask", "per_type", "surname")
 # 肖像属《生态环境行政处罚办法》第 64 条要求公示时隐去的内容。
 VALID_FACE_MODES = ("off", "report", "mask")
 
+# r436：PDF 处理三态（与 cli --pdf-mode choices、GUI 下拉同源）。
+# clean=真清洗；raster=整页光栅化；overlay=仅覆盖层。
+VALID_PDF_MODES = ("clean", "raster", "overlay")
+
 # 哪些实体属于「姓名类」——surname 策略只对这两类生效，其余类型仍走假名。
 NAME_ENTITY_TYPES = ("PERSON", "OFFICER_NAME")
 
@@ -506,6 +510,12 @@ def load_config(path: str | None = None) -> RedactConfig:
     # r95：非法人脸模式一律回退「关闭」，绝不静默走到不可逆打码分支。
     if getattr(cfg, "face_mode", "off") not in VALID_FACE_MODES:
         cfg.face_mode = "off"
+    # r436：pdf_mode 手写成非枚举值（如数字/列表）时，下游
+    # pdf_handler/output_audit 的 .lower() 会 AttributeError 裸崩——
+    # 与 strategy/face_mode 同款白名单回退，不让 config.json 拼写错误
+    # 变成 traceback。
+    if getattr(cfg, "pdf_mode", "clean") not in VALID_PDF_MODES:
+        cfg.pdf_mode = "clean"
     cfg.per_type_strategy = {
         k: v for k, v in cfg.per_type_strategy.items() if v in VALID_STRATEGIES
     }
