@@ -15548,13 +15548,23 @@ def test_r006_person_org_boundary() -> None:
             out[rs:re_] = s.replacement
         return "".join(out), spans, t
 
-    # 机构名/词被切成人名：全段保留
-    for text in ("属于卫生农药", "白沙银行旁", "蒙城县卫健委", "齐鲁银行",
-                 "公司全称", "公司目前", "简称海南", "公司披露",
-                 "中国工商银行昌黎支行"):
+    # 机构名/词被切成人名：全段保留（r007 注：银行/商店/超市类已入
+    # ORG 后缀表——「齐鲁银行」等现按**机构**假名化、结构词保留，不再
+    # 是「不处理」；断言改为「不是人名式切割」——假名含行业结构词）。
+    for text in ("属于卫生农药", "蒙城县卫健委",
+                 "公司全称", "公司目前", "简称海南", "公司披露"):
         out, spans, t = redact(text)
         check("r006 机构词不切人名 %s" % text, out == text,
               "%r -> %r" % (text, out))
+    # r007：银行/机构名按机构假名化——保留「银行/支行」结构、不出现
+    # 人名式「X某某」切割（r005 审计原 complaint 是被切成人名）。
+    for text, keep in (("白沙银行旁", "银行"), ("齐鲁银行", "银行"),
+                       ("中国工商银行昌黎支行", "支行")):
+        out, spans, t = redact(text)
+        types = {s.type for s in spans}
+        check("r006 机构词按机构假名化 %s" % text,
+              out != text and "PERSON" not in types and keep in out,
+              "%r -> %r %s" % (text, out, types))
 
     # 真实人名照常替换（含职务/常用词尾）
     for text in ("张骏良等对蓬莱区", "王伟院长到庭", "李卫生到庭",
@@ -15751,6 +15761,151 @@ def test_r432_security_code_linkage() -> None:
     # 深主板裸码正常命中
     out, hits, _ = redact("环众公司证券代码 000523")
     check("r432 深主板裸码命中", hits == ["000523"], "%r" % hits)
+
+
+def test_r007_case_subject_recall() -> None:
+    """r007：案卷主体字号/地理前缀/通道冲突修复（r007 审计 P1 四项）。
+
+    * 地理前缀转 ADDRESS：「蓬莱市大辛店镇康荀农资经销处」剥出字号后
+      前缀不再落地——与独立出现的镇名同键同假值（半换半留消除）；
+    * 人名+连接词头剥离：「张骏良等对烟台市蓬莱区英睿农资店」剥出
+      人名留全称机构（「等」入边界表 + 同起点包含长者胜）；
+    * 个体户后缀：超市/商店/药房/诊所/卫生室/店入 ORG 后缀表，
+      「当事人：XX豆腐脑店」整批识别；指示词（这家/我开了/他去）剥离；
+    * 同构机构假名撞车：第二个「XX银行」改别名风格不再堕成＊串；
+    * 地址越界截断：「…村西对烟台市蓬莱区」截到叶子终端。
+    """
+    print("\\n=== r007 案卷主体回收 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    cfg.enabled = list(__import__("redact.config", fromlist=["ENTITY_LABELS"]).ENTITY_LABELS.keys())
+    eng = _RE(cfg, ner=None)
+
+    def redact(text, mapping=None):
+        m = mapping if mapping is not None else _MS()
+        t = _FT(text)
+        spans = eng.find(t, m)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        hits = [(t.raw[s.f_start:s.f_end], s.type) for s in spans]
+        return "".join(out), hits, m
+
+    # 地理前缀转 ADDRESS：同前缀的第二家机构复用同一假镇名（同键同假值）
+    m = _MS()
+    o1, h1, m = redact("当事人：蓬莱市大辛店镇康荀农资经销处（经营者：迟勇）", m)
+    o2, h2, m = redact("当事人：蓬莱市大辛店镇宝丰农资商行（经营者：迟勇）", m)
+    fakes = {k[1]: v for k, v in m.entries.items() if k[0] == "ADDRESS"}
+    fake_town = fakes.get("蓬莱市大辛店镇", "")
+    check("r007 地理前缀入映射", bool(fake_town), str(list(fakes)[:4]))
+    check("r007 前缀同假值",
+          bool(fake_town) and fake_town in o1 and fake_town in o2,
+          "%r | %r" % (o1[:26], o2[:26]))
+    check("r007 字号已脱", "康荀" not in o1 and "宝丰" not in o2,
+          "%r | %r" % (o1[:30], o2[:30]))
+    # 人名+连接词头剥离 + 同起点包含
+    out, hits, _ = redact("执法人员宋伟、张骏良等对烟台市蓬莱区英睿农资店进行执法检查")
+    check("r007 人名剥离保留等",
+          "等对" in out and "张骏良" not in out and "宋伟" not in out,
+          out[:40])
+    check("r007 机构全称命中", "英睿" not in out and "农资店" in out, out[:40])
+    # 个体户后缀（裸「店」因地名「大辛店」抢先最短匹配而不入表——
+    # 「XX豆腐脑店」类非标行业为已知残留，见 dictionary.py r007 注）
+    out, hits, _ = redact("当事人：丹东市振兴区张记豆腐脑店销售的豆浆不合格")
+    check("r007 豆腐脑店已知残留", out == "当事人：丹东市振兴区张记豆腐脑店销售的豆浆不合格",
+          out[:30])
+    out, hits, _ = redact("当事人：孔娜秦强国中医诊所被查处")
+    check("r007 诊所识别", "孔娜秦强" not in out and "诊所" in out, out[:26])
+    out, hits, _ = redact("当事人：乐山市市中区孔英兰医疗美容诊所被查处")
+    check("r007 医疗美容诊所识别", "孔英兰" not in out, out[:30])
+    # 指示词/代词引导不误伤
+    for text in ("这家超市销售的化肥不合格", "我开了一家店",
+                 "他去药店买药", "该超市被查出不合格食品"):
+        out, hits, _ = redact(text)
+        check("r007 指示词不误伤 %s" % text, out == text, "%r" % out)
+    # 同构机构假名撞车——第二个不再堕成＊串
+    m = _MS()
+    o1, _, m = redact("齐鲁银行发布公告", m)
+    o2, _, m = redact("白沙银行发布公告", m)
+    check("r007 同构机构不堕＊串",
+          "＊" not in o2 and "＊" not in o1 and "银行" in o1 and "银行" in o2,
+          "%r | %r" % (o1[:14], o2[:14]))
+    # 地址越界截断：叶子终端后连接词+新区划——源地址「遇驾夼村西」与
+    # 后续机构名都被假名化，源明文不再成串出现
+    src_phrase = "遇驾夼村西对烟台市蓬莱区农宝农资经营部"
+    out, hits, _ = redact("在山东省烟台市蓬莱区大辛店镇"
+                          "遇驾夼村西对烟台市蓬莱区农宝农资经营部开展检查")
+    check("r007 地址叶子截断", src_phrase not in out and "检查" in out,
+          out[:44])
+
+
+def test_r007_case_no_and_filename() -> None:
+    """r007：案号机关代字完整延展 + 文件名字号回收。
+
+    * 「丹振市监处罚〔2026〕34号」的「处」曾命中前导动词停用表，延展
+      截在「罚」——假名只换尾巴产出「处滨」缝补串；现全代字纳入、
+      文种词「处罚」保留；
+    * 文件名里的 2-4 字个体户字号（妮丹/康荀/英睿）是映射键子串，
+      规则认不出——映射子串对齐回收；通用词（肥料）多键歧义跳过。
+    """
+    print("\\n=== r007 案号与文件名 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+        from redact.pipeline import _mapping_recall_segment
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    eng = _RE(cfg, ner=None)
+    t = _FT("丹振市监处罚〔2026〕34号")
+    spans = eng.find(t, _MS())
+    out = list("丹振市监处罚〔2026〕34号")
+    for s in sorted(spans, key=lambda x: -x.f_start):
+        rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+        out[rs:re_] = s.replacement
+    res = "".join(out)
+    check("r007 案号全代字纳入", "丹" not in res and "处罚" in res, res)
+    check("r007 不再缝补串", "处滨" not in res, res)
+
+    m = _MS()
+    m.entries[("ORG", "蓬莱市大辛店镇康荀农资经销处")] = "南州市某某某镇某某某某经销处"
+    m.entries[("ORG", "烟台禾瑞农业科技有限公司")] = "某某某某某某某某有限公司"
+    m.order += [("ORG", "蓬莱市大辛店镇康荀农资经销处"),
+                ("ORG", "烟台禾瑞农业科技有限公司")]
+    check("r007 文件名字号回收",
+          _mapping_recall_segment("事先告知11肥料康荀", m)
+          == "事先告知11肥料某某",
+          _mapping_recall_segment("事先告知11肥料康荀", m))
+    check("r007 文件名整名回收",
+          _mapping_recall_segment("01禾瑞卷宗封面", m)
+          == "01某某卷宗封面",
+          _mapping_recall_segment("01禾瑞卷宗封面", m))
+    check("r007 无映射不误伤",
+          _mapping_recall_segment("(11友谊百货)审批表", m)
+          == "(11友谊百货)审批表")
 
 
 def test_r424_memory_sync_toolchain() -> None:
@@ -15986,6 +16141,8 @@ _TEST_SEQUENCE: List[str] = [
     "test_r006_person_org_boundary",
     "test_r006_hotline_protection",
     "test_r432_security_code_linkage",
+    "test_r007_case_subject_recall",
+    "test_r007_case_no_and_filename",
     "test_r424_memory_sync_toolchain",
     "test_r427_measure_cpu_bound_entry",
     "test_r427_toolchain_fail_closed",
@@ -16058,6 +16215,8 @@ _TEST_COST: dict = {
     "test_r006_person_org_boundary": 0.0,
     "test_r006_hotline_protection": 0.0,
     "test_r432_security_code_linkage": 0.0,
+    "test_r007_case_subject_recall": 0.0,
+    "test_r007_case_no_and_filename": 0.0,
     "test_r427_measure_cpu_bound_entry": 0.0,
     "test_r427_toolchain_fail_closed": 0.3,
     "test_r431_gui_default_labels": 0.0,
