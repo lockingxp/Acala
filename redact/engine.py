@@ -41,6 +41,7 @@ from .textnorm import (
     is_blank,
     reapply_thousands,
     rebuild_with_blank_pattern,
+    rebuild_with_separator_pattern,
     strip_blanks,
     strip_separators,
 )
@@ -448,6 +449,10 @@ class PseudonymGenerator:
                      else self._build(entity_type, plain, seq + attempt * 17))
             if len(value) != len(plain):
                 value = self._fit(value, len(plain))
+            # r008（r007 审计 P2 复核）：人名假名不得与原文同姓——
+            # 「蒋红波→蒋磊云」假名恰好复用真姓，单字部分泄漏；重试改选。
+            if entity_type == "PERSON" and value[:1] == plain[:1]:
+                continue
             if value not in self._used and value != plain:
                 self._used.add(value)
                 return value
@@ -881,6 +886,18 @@ class PseudonymGenerator:
         """
         m = re.match(r"^(\d{4})\s*(\D{1,2})\s*(\d{1,2})\s*(\D{1,2})\s*(\d{1,2})(日?)$", plain)
         if m is None:
+            # r008：年月形态（无日）——「自2025年4月至…」的起始年月。
+            # 逐位替换兜底会产出 9792 年这类非法年份，年月分支走同一条
+            # 确定性漂移（年 1920-2025、月 1-12、保持原位数）。
+            m_ym = re.match(r"^(\d{4})\s*(\D{1,2})\s*(\d{1,2})\s*月$", plain)
+            if m_ym is not None:
+                y, sep1, mo = (int(m_ym.group(1)), m_ym.group(2),
+                               int(m_ym.group(3)))
+                y_span = max(2, 2025 - 1920 + 1)
+                y2 = 1920 + (y - 1920 + seq * 37 + 5) % y_span
+                mo2 = (mo - 1 + seq * 5 + 2) % min(
+                    12, 10 ** len(m_ym.group(3)) - 1) + 1
+                return f"{y2:04d}{sep1}{mo2:0{len(m_ym.group(3))}d}月"
             return re.sub(r"\d", lambda c: str((int(c.group(0)) + 3 + seq) % 10), plain)
         y, sep1, mo, sep2, d, tail = (
             int(m.group(1)), m.group(2), int(m.group(3)),
@@ -975,6 +992,11 @@ _STRONG_STRUCTURED_TYPES = frozenset({
 _NUMERIC_TYPES = frozenset({
     "PHONE", "BANK_CARD", "ACCOUNT", "OFFICER_ID", "ID_CARD", "USCC",
 })
+
+# r008：写回时保留内部连字符分隔符的类型——电话/案号常带「-」书写
+# （「0535-5608128」「23-1号」），伪值需按分隔符骨架重建（见
+# rebuild_with_separator_pattern）。映射键仍是归一形态。
+_SEPARATOR_KEPT_TYPES = frozenset({"PHONE", "CASE_NO"})
 
 # 上下文置信度增强（r58，借鉴 Presidio ContextAwareEnhancer 思路）：
 # 候选实体前后窗口内若出现与其类型「配套」的标签词（如人名旁有「姓名：」、
@@ -1597,6 +1619,13 @@ class RedactionEngine:
                 aligned = rebuild_with_blank_pattern(
                     skeleton, value.replace(",", ""))
                 replacement = reapply_thousands(raw_text, aligned)
+            elif c.type in _SEPARATOR_KEPT_TYPES:
+                # r008（r007 审计 P2）：电话/案号内部常带连字符（
+                # 「0535-5608128」「〔2023〕23-1号」），映射键是去分隔符的
+                # 归一形态、伪值按纯数字生成——按空白模式重建会把连字符
+                # 位 ＊ 补尾（「52917245817＊」非号码形态）。改走分隔符
+                # 骨架重建：连字符原样保留、伪值数字逐位填入。
+                replacement = rebuild_with_separator_pattern(raw_text, value)
             else:
                 # 注意：替换串要按 **原始文本** 的空白模式重建。
                 # folded 里的 SEP 只是占位符，直接拿它当空白写回会把哨兵字符写进文件。
