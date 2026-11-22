@@ -43,7 +43,9 @@ from .textnorm import (
     strip_blanks,
     strip_separators,
 )
-from .rules import is_plausible_person_name, make_id_region_code
+from .rules import (is_plausible_person_name, make_id_region_code,
+                    RE_SECURITY_CODE_BARE, RE_SECURITY_CODE_BOND,
+                    RE_SECURITY_CODE_SUFFIXED, _BOND_CONTEXT_WORDS)
 from . import material, wordlist
 
 _USCC_CHARSET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
@@ -490,6 +492,8 @@ class PseudonymGenerator:
             return self._date(plain, seq)
         if entity_type == "AMOUNT":
             return self._amount(plain, seq)
+        if entity_type == "SECURITY_CODE":
+            return self._security_code(plain, seq)
         return self._generic(plain, seq)
 
     # ------------------------------------------------------------ 各类生成
@@ -890,6 +894,19 @@ class PseudonymGenerator:
     def _amount(self, plain: str, seq: int) -> str:
         """金额：保持格式（货币符号、千分位、单位），数字位替换。"""
         return re.sub(r"\d", lambda m: str((int(m.group(0)) + 1 + seq) % 10), plain)
+
+    def _security_code(self, plain: str, seq: int) -> str:
+        """r432：证券代码假值——入参为 6 位核心（映射键已归一到核心），
+        保留段位前缀（60/00/30/68/11/12…交易所板块特征），后 4 位算术
+        扰动；同卷同代码同假值由映射表保证。非 6 位数字回退通用遮罩。"""
+        if len(plain) != 6 or not plain.isdigit():
+            return self._generic(plain, seq)
+        prefix, tail = plain[:2], plain[2:]
+        nt = (int(tail) + 7919 + seq * 131) % 10000
+        fake = prefix + "%04d" % nt
+        if fake == plain:
+            fake = prefix + "%04d" % ((nt + 1) % 10000)
+        return fake
 
     def _generic(self, plain: str, seq: int) -> str:
         """通用：非空白字符一律替换为掩码，绝不留原文。"""
@@ -1565,6 +1582,9 @@ class RedactionEngine:
         # r006：案卷级跨文传播——同批已确认人名键字面补召（长名优先，
         # 与已有 span 重叠跳过；须在 manual/blacklist 之后，显式意图优先）。
         self._add_known_person_spans(folded, mapping, spans)
+        # r432：证券代码联动脱敏（须在主循环之后——联动信号是映射表
+        # 已有的 ORG 键，含本文档刚建立的同批先处理文件建立的）。
+        self._add_security_code_spans(folded, mapping, spans)
         if suspects:
             for s in suspects:
                 # 已被其他类型命中并替换的区间不再报疑似——否则会出现
@@ -1847,6 +1867,69 @@ class RedactionEngine:
                 bucket = self.detected.setdefault("PERSON", [])
                 if len(bucket) < 200:
                     bucket.append((plain, value, "known", 1.0))
+
+    def _add_security_code_spans(self, folded: "FoldedText", mapping,
+                                 spans: List[Span]) -> None:
+        """r432：证券代码联动脱敏（口径 C，用户选定）。
+
+        激活条件（二选一）：
+        * 显式开启——SECURITY_CODE 进了 cfg.enabled（GUI 勾选/配置文件），
+          全量识别（口径 A）；
+        * 联动——映射表已有 ORG 键（本卷已有公司名被脱敏，含同批先处理
+          文件建立的）。公司名脱了而公开证券代码留着，拿代码一查行情
+          即可反查公司，伪名化失效；纯行情文本（无公司名脱敏）保留，
+          避免「公开标识过度脱敏」。
+
+        识别范围：带交易所后缀形态无条件；可转债 11/12 段需债券语境词；
+        段位裸码（60/00/30/68/43/83/87 开头）仅联动/显式模式使用。
+
+        键归一：映射键取 6 位核心（「600000.SH」与「600000」同键同假值）；
+        假值保持段位前缀，替换时按原文形态（后缀/前缀）原样回填。
+
+        时序语义：单遍流水线——若本卷首份文件只有代码没有公司名，该份
+        不联动（与 _add_known_person_spans 的单遍语义一致，极端场景
+        由复核兜底）。
+        """
+        explicit = "SECURITY_CODE" in self.cfg.enabled
+        if not explicit and not any(k[0] == "ORG" for k in mapping.entries):
+            return
+        covered = [(s.f_start, s.f_end) for s in spans]
+        text = folded.folded
+
+        def _emit(m, core: str) -> None:
+            if any(not (m.end() <= cs or m.start() >= ce)
+                   for cs, ce in covered):
+                return
+            value = self._resolve_value("SECURITY_CODE", core, mapping)
+            raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
+            raw_text = folded.raw[raw_s:raw_e]
+            if core in raw_text:
+                replacement = raw_text.replace(core, value)
+            else:
+                # 理论兜底：核心不在原文（异常归一），等长遮罩绝不留原文
+                replacement = PseudonymGenerator._fit("", len(raw_text))
+            spans.append(
+                Span(m.start(), m.end(), "SECURITY_CODE", m.group(0),
+                     replacement, "security", 0.9)
+            )
+            covered.append((m.start(), m.end()))
+            self.stats["SECURITY_CODE"] = self.stats.get("SECURITY_CODE", 0) + 1
+            bucket = self.detected.setdefault("SECURITY_CODE", [])
+            if len(bucket) < 200:
+                bucket.append((core, value, "security", 0.9))
+
+        # ① 带交易所后缀形态（无条件）
+        for m in RE_SECURITY_CODE_SUFFIXED.finditer(text):
+            core = m.group(1) or m.group(2)
+            _emit(m, core)
+        # ② 可转债：需债券语境词在近邻 ±8 字
+        for m in RE_SECURITY_CODE_BOND.finditer(text):
+            ctx = text[max(0, m.start() - 8): m.end() + 8]
+            if any(w in ctx for w in _BOND_CONTEXT_WORDS):
+                _emit(m, m.group(0))
+        # ③ 段位裸码（仅联动/显式模式——方法入口已把关）
+        for m in RE_SECURITY_CODE_BARE.finditer(text):
+            _emit(m, m.group(0))
 
     def _add_blacklist_spans(self, folded: "FoldedText", mapping,
                              spans: List[Span]) -> None:
