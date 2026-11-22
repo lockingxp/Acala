@@ -47,10 +47,13 @@ from .textnorm import (
 )
 from .rules import (is_plausible_person_name, make_id_region_code,
                     RE_SECURITY_CODE_BARE, RE_SECURITY_CODE_BOND,
-                    RE_SECURITY_CODE_SUFFIXED, _BOND_CONTEXT_WORDS)
+                    RE_SECURITY_CODE_SUFFIXED, _BOND_CONTEXT_WORDS,
+                    _ORG_ROOM_NOISE_RE)
 from . import material, wordlist
 
 _USCC_CHARSET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+# r435：中文大写金额数字位（_amount 大写分支置换表）
+_CN_AMOUNT_NUMERALS = "零壹贰叁肆伍陆柒捌玖"
 _USCC_WEIGHTS = [1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28]
 _ID_WEIGHTS = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
 _ID_CHECK = "10X98765432"
@@ -138,6 +141,30 @@ def _drop_contained_fragments(cands: Sequence[Candidate]) -> List[Candidate]:
                 break
         if not contained:
             kept.append(c)
+    return kept
+
+
+def _drop_person_in_org(cands: Sequence[Candidate]) -> List[Candidate]:
+    """丢弃被 ORG 区间**严格包含**的 PERSON/OFFICER_NAME 候选（r435/r009）。
+
+    NER 把机构名内部的行业尾（「个旧市大屯海聪车行」的「车行」）当人名
+    （0.80）时按分数胜出、机构全名被丢 → 特征段「大屯海聪」泄漏、行业尾
+    被假名化成「蒋永」。人名是机构名的组成部分时无独立信息量，让位给
+    ORG。等跨（同 span 的 ORG/PERSON 竞争）不在此列——「不同分高分优先」
+    的仲裁语义由既有测试守卫，保持不变。
+    """
+    if len(cands) < 2:
+        return list(cands)
+    orgs = [(c.start, c.end) for c in cands if c.type == "ORG"]
+    if not orgs:
+        return list(cands)
+    kept: List[Candidate] = []
+    for c in cands:
+        if c.type in ("PERSON", "OFFICER_NAME"):
+            if any(s <= c.start and c.end <= e and (s, e) != (c.start, c.end)
+                   for s, e in orgs):
+                continue
+        kept.append(c)
     return kept
 
 
@@ -660,11 +687,18 @@ class PseudonymGenerator:
         n = len(plain)
         if n < 13:
             return self._digits(n, seq)
-        # 确定性 body：首位 6（卡 bin 形态），其余位按 (seq, 位置) 算术推导；
-        # 校验位由 Luhn 算法计算得到，恒合法。无需随机源。
+        # 确定性 body：首位 6（卡 bin 形态），其余位按 (seq, 位置) 雪崩式
+        # 哈希推导（与 _digits 同族）；校验位由 Luhn 算法计算得到，恒合法。
+        # r435（r009 审计 P2）：旧实现 (seq*13+k*5+7)%10 的步长 5 在 mod 10
+        # 下产生 0/5 交替（「6505050505050505」），全批账号假值同构、一眼
+        # 可辨脱敏痕迹——改雪崩哈希后各位独立。
         body = "6"
         for k in range(n - 2):
-            body += str((seq * 13 + k * 5 + 7) % 10)
+            h = (seq * 0x9E3779B1 + k * 0x85EBCA77 + 0x165667B1) & 0xFFFFFFFF
+            h ^= h >> 13
+            h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+            h ^= h >> 16
+            body += str(h % 10)
         digits = [int(c) for c in body]
         total, parity = 0, (n - 1) % 2
         for i, d in enumerate(digits):
@@ -919,8 +953,38 @@ class PseudonymGenerator:
         return f"{y2:04d}{sep1}{mo2:0{len(m.group(3))}d}{sep2}{d2:0{len(m.group(5))}d}{tail}"
 
     def _amount(self, plain: str, seq: int) -> str:
-        """金额：保持格式（货币符号、千分位、单位），数字位替换。"""
-        return re.sub(r"\d", lambda m: str((int(m.group(0)) + 1 + seq) % 10), plain)
+        """金额：保持格式（货币符号、千分位、单位），数字位替换。
+
+        r435（r009 审计 P2，1701 处量级）：整数部分首位不得出现前导零——
+        「2000.00」→「0888.88」不是合法金额形态（源首位非零时）。
+        假值首位为 0 时按 1-9 确定性重映射；源首位本来就是 0（「0.50」）
+        则不干预。中文大写金额（叁佰壹拾捌元整）数字位在
+        零壹贰叁肆伍陆柒捌玖内置换，结构字保留。
+        """
+        out = []
+        int_first = True
+        for ch in plain:
+            cn_idx = _CN_AMOUNT_NUMERALS.find(ch)
+            if cn_idx >= 0:
+                out.append(_CN_AMOUNT_NUMERALS[(cn_idx + 1 + seq) % 10])
+                continue
+            if not ch.isdigit():
+                out.append(ch)
+                continue
+            if int_first:
+                int_first = False
+                if ch == "0":
+                    # 源首位本来就是 0（「0.50 元」）：假值保持 0 开头，
+                    # 量级不变（0.5 元 ↛ 4.9 元）。
+                    out.append("0")
+                    continue
+                d = (int(ch) + 1 + seq) % 10
+                if d == 0:
+                    d = 1 + (seq % 9)
+                out.append(str(d))
+            else:
+                out.append(str((int(ch) + 1 + seq) % 10))
+        return "".join(out)
 
     def _security_code(self, plain: str, seq: int) -> str:
         """r432：证券代码假值——入参为 6 位核心（映射键已归一到核心），
@@ -1330,6 +1394,11 @@ class RedactionEngine:
                     if etype in ("PERSON", "OFFICER_NAME") \
                             and not is_plausible_person_name(strip_separators(text)):
                         continue
+                    # r435（r009 审计 P2）：NER 机构命中含门牌/楼层片段
+                    # （「术中心L6层L602-L604号的XX公司」）整段拒绝——
+                    # 规则层 lazy 匹配会另行 salvage 出干净公司名。
+                    if etype == "ORG" and _ORG_ROOM_NOISE_RE.search(text):
+                        continue
                     if not self._allowed(etype, text):
                         continue
                     out.append(Candidate(etype, s, e, sc, "ner"))
@@ -1443,6 +1512,11 @@ class RedactionEngine:
         # 关系下长者胜出，与分数无关。
         if len(cands) > 1:
             cands = _drop_contained_fragments(cands)
+        # r435（r009 审计 P2）：ORG 区间内的 PERSON/OFFICER_NAME 碎片让位
+        # （「车行」在「大屯海聪车行」内被 NER 当人名、0.80 胜出致机构名
+        # 特征段泄漏）。
+        if len(cands) > 1:
+            cands = _drop_person_in_org(cands)
 
         ordered = sorted(
             cands,
