@@ -116,6 +116,11 @@ def _is_not_output_text(s: str) -> bool:
     # HTTP 头值（text/html; charset=utf-8 等）是协议字段，非用户可见文案。
     if re.match(r"^[a-z]+/[a-z0-9.+-]+(;\s*[a-z]+\s*=\s*[a-z0-9-]+)*$", v):
         return True
+    # CSS 声明串（color:#8b98ab;font-size:11px;）是样式而非文案——r436 样式
+    # 常量化后模块级赋值被 assign 规则误报；全小写属性名+无空格判定。
+    parts = [p.strip() for p in v.split(";") if p.strip()]
+    if parts and all(re.match(r"^[a-z-]+:[^:;]+$", p) for p in parts):
+        return True
     # 纯标识符（下拉框内部取值、级别常量、决策枚举）
     if IDENT_ONLY.match(v) and " " not in v and not CJK.search(v):
         return True

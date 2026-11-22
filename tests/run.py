@@ -10276,13 +10276,14 @@ def test_r356_qthread_and_pdfium_lock() -> None:
 
     # ①-b Worker 创建带 parent + finished 连接 + retired 保活。
     # r411：Worker 站点从 2 处扩到 7 处（审计/完整性×2/还原/剪贴板并入同一范式）。
+    # r436：复核页载入映射表/AI 建议再迁 Worker，站点达 10 处（同一范式）。
     creations = _re.findall(r"w = Worker\(fn, self\)", gui_src)
-    check("r356 八处 Worker 均带 parent=self", len(creations) == 8, str(len(creations)))
-    check("r356 八处 Worker 均连 finished",
-          gui_src.count("w.finished.connect(self._on_worker_finished)") == 8)
+    check("r356 十处 Worker 均带 parent=self", len(creations) == 10, str(len(creations)))
+    check("r356 十处 Worker 均连 finished",
+          gui_src.count("w.finished.connect(self._on_worker_finished)") == 10)
     check("r356 retired 保活池已挂载",
           "_retired_workers: List[Worker] = []" in gui_src
-          and gui_src.count("self._retired_workers.append(w)") == 8)
+          and gui_src.count("self._retired_workers.append(w)") == 10)
 
     # ①-c closeEvent 存在，且 wait 超时必须 event.ignore（不许放行析构）。
     ce = _re.search(r"def closeEvent\(self, event\).*?\n(?=    def |\Z)", gui_src, _re.S)
@@ -15154,7 +15155,9 @@ def test_r440_partial_output_cleanup() -> None:
     try:
         from redact import pipeline as _pl
         from redact.config import RedactConfig
-        from redact.pipeline import CancelledByUser
+        # r436：pipeline 惰性导入后 CancelledByUser 不再经其命名空间中转，
+        # 直接从规范归属 formats 导入。
+        from redact.formats import CancelledByUser
         from redact.formats import docx_handler as _dh
     finally:
         _sys.path.pop(0)
