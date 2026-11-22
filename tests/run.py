@@ -14830,6 +14830,422 @@ def test_r434_config_malformed_safe() -> None:
         _sh.rmtree(tdd, ignore_errors=True)
 
 
+def test_r435_ledger_verify_robust() -> None:
+    """r435：ledger.verify 对损坏台账只报 break，绝不裸崩。
+
+    问题来源：verify/_last_hash 的 except 只兜 JSON 解码错误；顶层为
+    null/list 的行走到 obj.pop 抛 AttributeError/TypeError——verify 是
+    防篡改取证工具，对被篡改/损坏输入崩溃等于取证失效。
+    """
+    import sys as _sys
+    import tempfile as _tmp
+    import shutil as _sh
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root.parent))
+    try:
+        from redact import ledger as _L
+    finally:
+        _sys.path.pop(0)
+
+    cases = {
+        "garbage": b"not json\n",
+        "null_line": b"null\n",
+        "list_line": b"[1,2]\n",
+        "mixed": b'{"time":"t","hash":"a"}\ngarbage\nnull\n'
+                 b'{"time":"t2","prev_hash":"a","hash":"b"}\n',
+    }
+    tdd = _tmp.mkdtemp(prefix="r435_led_")
+    try:
+        bad = []
+        for name, body in cases.items():
+            p = _P(tdd) / (name + ".jsonl")
+            p.write_bytes(body)
+            try:
+                r = _L.verify(str(p))
+                if r["ok"] or not r["breaks"]:
+                    bad.append("%s 未报 break" % name)
+            except Exception as exc:  # noqa: BLE001
+                bad.append("%s %s: %s" % (name, type(exc).__name__, str(exc)[:60]))
+        check("r435 verify 对损坏台账全部报 break 不裸崩（4 例）",
+              not bad, "；".join(bad) if bad else "OK")
+        # _last_hash 对 null 尾行不崩（append 链路同样可能读到损坏行）
+        p = _P(tdd) / "tail_null.jsonl"
+        p.write_bytes(b'{"hash":"a"}\nnull\n')
+        try:
+            h = _L._last_hash(str(p))
+            check("r435 _last_hash 对 null 尾行回退空链", h == "", repr(h))
+        except Exception as exc:  # noqa: BLE001
+            check("r435 _last_hash 对 null 尾行回退空链", False,
+                  "%s: %s" % (type(exc).__name__, str(exc)[:60]))
+    finally:
+        _sh.rmtree(tdd, ignore_errors=True)
+
+
+def test_r436_webgui_build_cfg_guard() -> None:
+    """r436：webgui._build_cfg 与 load_config 对枚举/杂型输入防错。
+
+    问题来源：_build_cfg 同函数内 strategy/face_mode 都有白名单，唯独
+    pdf_mode 裸赋值——/api/path 的 JSON opts 传 "pdf_mode": 123 会穿透
+    到 pdf_handler/output_audit 的 .lower() 裸崩；officers 传数字在
+    rules.py 迭代处 TypeError；password 传数字在 _derive_key 的
+    .encode() 处 AttributeError。config.json 手写 pdf_mode 同样穿透
+    （strategy/face_mode/per_type_strategy 均有校验，唯它漏网）。
+    """
+    import sys as _sys
+    import tempfile as _tmp
+    import shutil as _sh
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root.parent))
+    try:
+        from redact import webgui as _wg
+        from redact import config as _cfgmod
+    finally:
+        _sys.path.pop(0)
+
+    bad = []
+    # pdf_mode 白名单：合法值透传，杂型回退 clean
+    for raw, want in [("raster", "raster"), ("overlay", "overlay"),
+                      ("clean", "clean"), (123, "clean"), (["raster"], "clean"),
+                      (None, "clean"), ({"a": 1}, "clean"), (True, "clean")]:
+        try:
+            c = _wg._build_cfg({"pdf_mode": raw})
+            if c.pdf_mode != want:
+                bad.append("pdf_mode=%r -> %r 期望 %r" % (raw, c.pdf_mode, want))
+        except Exception as exc:  # noqa: BLE001
+            bad.append("pdf_mode=%r 崩: %s" % (raw, type(exc).__name__))
+    # officers：字符串拆分 / 列表清洗 / 杂型回退空
+    for raw, want in [(123, []), (["张三", 456], ["张三", "456"]),
+                      (None, []), ({"a": 1}, []), (3.14, [])]:
+        try:
+            c = _wg._build_cfg({"officers": raw})
+            if c.officer_names != want:
+                bad.append("officers=%r -> %r 期望 %r" % (raw, c.officer_names, want))
+        except Exception as exc:  # noqa: BLE001
+            bad.append("officers=%r 崩: %s" % (raw, type(exc).__name__))
+    # password：非 str 强转，不得到 _derive_key 才崩
+    for raw, want in [(12345, "12345"), (None, ""), (0, ""), (["x"], "['x']")]:
+        try:
+            c = _wg._build_cfg({"password": raw})
+            if c.password != want:
+                bad.append("password=%r -> %r 期望 %r" % (raw, c.password, want))
+        except Exception as exc:  # noqa: BLE001
+            bad.append("password=%r 崩: %s" % (raw, type(exc).__name__))
+    check("r436 _build_cfg 枚举/杂型输入全部防错（17 例）",
+          not bad, "；".join(bad) if bad else "OK")
+
+    # config.json 路径：pdf_mode 杂型回退 clean，合法值透传
+    tdd = _tmp.mkdtemp(prefix="r436_cfg_")
+    try:
+        cases = {b'{"pdf_mode": 123}': "clean",
+                 b'{"pdf_mode": ["raster"]}': "clean",
+                 b'{"pdf_mode": "raster"}': "raster",
+                 b'{"pdf_mode": null}': "clean"}
+        bad2 = []
+        for i, (body, want) in enumerate(cases.items()):
+            p2 = _P(tdd) / ("c%d.json" % i)
+            p2.write_bytes(body)
+            try:
+                c = _cfgmod.load_config(str(p2))
+                if c.pdf_mode != want:
+                    bad2.append("case%d -> %r 期望 %r" % (i, c.pdf_mode, want))
+            except Exception as exc:  # noqa: BLE001
+                bad2.append("case%d 崩: %s" % (i, type(exc).__name__))
+        check("r436 load_config 对杂型 pdf_mode 白名单回退（4 例）",
+              not bad2, "；".join(bad2) if bad2 else "OK")
+    finally:
+        _sh.rmtree(tdd, ignore_errors=True)
+
+
+def test_r437_review_input_guard() -> None:
+    """r437：/api/review_map 的 decisions/manuals 杂型条目不裸崩。
+
+    问题来源：_process_review 的 json.loads 有 try 兜底，但元素级没有——
+    decisions 元素非 dict（d.get AttributeError）、i 非数字（int() 崩）、
+    decision 杂型直传下游；manuals 元素非 dict 同样崩。同文件的
+    _review_progress_save 有完整守卫，此处是漏网。修复照其口径：
+    杂型跳过、decision 白名单、custom 强转 str。
+    """
+    import sys as _sys
+    import tempfile as _tmp
+    import shutil as _sh
+    from pathlib import Path as _P
+    from types import SimpleNamespace as _NS
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root.parent))
+    try:
+        from redact import webgui as _wg
+        from redact import review as _rv
+    finally:
+        _sys.path.pop(0)
+
+    tdd = _tmp.mkdtemp(prefix="r437_rev_")
+    bad = []
+    try:
+        src_file = _P(tdd) / "src.txt"
+        src_file.write_text("张三的案子", encoding="utf-8")
+
+        real_pairs = [_rv.ReviewPair(type="PERSON", original="张三",
+                                     pseudonym="李四")]
+        real_apply = _rv.apply_review
+        real_load = _rv.load_review_pairs
+        captured = {}
+        _rv.load_review_pairs = lambda path, pw: real_pairs
+
+        def _fake_apply(map_path, source, decisions, cfg, **kw):
+            captured["decisions"] = decisions
+            captured["manuals"] = kw.get("manual_entries")
+            return _NS(results=[], replaced_total=0, render=lambda: {})
+
+        _rv.apply_review = _fake_apply
+        try:
+            cases = {
+                "元素非dict": b'[1, 2, "x"]',
+                "i非数字": b'[{"i": "abc"}, {"i": null}]',
+                "decision杂型": b'[{"i": 0, "decision": 123}, '
+                                b'{"i": 0, "decision": ["restore"]}]',
+                "越界idx": b'[{"i": 99, "decision": "restore"}]',
+                "合法restore": b'[{"i": 0, "decision": "restore"}]',
+                "custom空值报错": b'[{"i": 0, "decision": "custom"}]',
+                "manuals杂型": None,  # 单独走 manuals 参数
+            }
+            for name, dec_body in cases.items():
+                if dec_body is None:
+                    continue
+                parts = [("mapping", "m.map", b"fake-map"),
+                         ("source", None, str(src_file).encode()),
+                         ("decisions", None, dec_body)]
+                try:
+                    r = _wg._process_review(parts, {})
+                    if not isinstance(r, dict) or "ok" not in r:
+                        bad.append("%s 返回异常结构" % name)
+                except Exception as exc:  # noqa: BLE001
+                    bad.append("%s 崩: %s: %s" % (name, type(exc).__name__,
+                                                  str(exc)[:60]))
+            # 行为断言：杂型条目被跳过（不混入 apply_review 入参）
+            check("r437 合法 restore 恰好 1 条且 decision 正确",
+                  len(captured.get("decisions", [])) == 1
+                  and captured["decisions"][0].decision == "restore",
+                  "decisions=%r" % (captured.get("decisions"),))
+            captured.clear()
+            parts = [("mapping", "m.map", b"fake-map"),
+                     ("source", None, str(src_file).encode()),
+                     ("decisions", None,
+                      b'[{"i": 0, "decision": 123}, '
+                      b'{"i": 0, "decision": "restore"}]')]
+            _wg._process_review(parts, {})
+            check("r437 decision 杂型被白名单拦截",
+                  len(captured.get("decisions", [])) == 1,
+                  "decisions=%r" % (captured.get("decisions"),))
+            # manuals 杂型：合法决策 + 补录元素为数字/列表
+            parts = [("mapping", "m.map", b"fake-map"),
+                     ("source", None, str(src_file).encode()),
+                     ("decisions", None, b"[]"),
+                     ("manuals", None,
+                      ('[1, ["x"], {"type": "PERSON", "original": "张三"}]')
+                      .encode("utf-8"))]
+            try:
+                r = _wg._process_review(parts, {})
+                if not isinstance(r, dict) or "ok" not in r:
+                    bad.append("manuals杂型 返回异常结构")
+            except Exception as exc:  # noqa: BLE001
+                bad.append("manuals杂型 崩: %s: %s" % (type(exc).__name__,
+                                                       str(exc)[:60]))
+        finally:
+            _rv.load_review_pairs = real_load
+            _rv.apply_review = real_apply
+        check("r437 manuals 杂型被跳过、合法补录保留",
+              (captured.get("manuals") is not None
+               and len(captured["manuals"]) == 1
+               and captured["manuals"][0].original == "张三"),
+              "manuals=%r" % (captured.get("manuals"),))
+        check("r437 review decisions/manuals 杂型全部防错（8 例）",
+              not bad, "；".join(bad) if bad else "OK")
+    finally:
+        _sh.rmtree(tdd, ignore_errors=True)
+
+
+def test_r438_clipboard_html_guard() -> None:
+    """r438：/api/clipboard 的 html 字段杂型不裸崩。
+
+    问题来源：html_src = opts.get("html") or "" 后直接 .strip()，
+    JSON 传 123/list/dict 时 AttributeError 穿透
+    except (RuntimeError, ValueError, MemoryError) 列表 → 500。
+    修复：非 str 置空（与 text 字段同款 isinstance 口径）。
+    """
+    import sys as _sys
+
+    root = _P = None
+    from pathlib import Path as _P2
+    root = _P2(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root.parent))
+    try:
+        from redact import webgui as _wg
+    finally:
+        _sys.path.pop(0)
+
+    bad = []
+    # 杂型 html：不崩，且因 text 缺失走「请输入要脱敏的文本」
+    for raw in (123, ["<b>x</b>"], {"a": 1}, True, 3.14):
+        try:
+            r = _wg._clipboard_action({"html": raw, "ner": "dict"})
+            if r.get("ok") is not False or "请输入要脱敏的文本" not in r.get("error", ""):
+                bad.append("html=%r -> %r" % (raw, r.get("error", "")[:40]))
+        except Exception as exc:  # noqa: BLE001
+            bad.append("html=%r 崩: %s" % (raw, type(exc).__name__))
+    check("r438 clipboard html 杂型全部防错（5 例）",
+          not bad, "；".join(bad) if bad else "OK")
+
+    # 杂型 html + 合法 text：html 被忽略，纯文本脱敏正常出结果
+    try:
+        r = _wg._clipboard_action(
+            {"html": ["<b>张三</b>"], "text": "请联系 13812345678",
+             "ner": "dict"})
+        ok1 = r.get("ok") is True and r.get("count", 0) >= 1 and not r.get("html")
+    except Exception as exc:  # noqa: BLE001
+        ok1 = False
+        bad.append("杂型html+合法text 崩: %s" % type(exc).__name__)
+    check("r438 杂型 html 被忽略、纯文本脱敏正常", ok1,
+          "；".join(bad) if bad else "OK")
+
+
+def test_r440_partial_output_cleanup() -> None:
+    """r440：handler 半途失败时清理半截产物（防未脱敏内容被误用）。
+
+    问题来源：zip 容器类 handler（docx/xlsx/pptx/odf）边读边写 dst，
+    崩在中间（如 r416 process_xml 对非法 XML fail-closed 抛异常）时
+    dst 残留半截产物——未处理部件仍是明文 PII，文件名与正常产物一致，
+    极易被当脱敏稿误用。r94 对 OLE 临时文件有清理先例，dst 本身没有。
+    修复：_dispatch 的 except（含取消路径）统一清理 dst。
+    """
+    import sys as _sys
+    import tempfile as _tmp
+    import shutil as _sh
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root.parent))
+    try:
+        from redact import pipeline as _pl
+        from redact.config import RedactConfig
+        from redact.pipeline import CancelledByUser
+        from redact.formats import docx_handler as _dh
+    finally:
+        _sys.path.pop(0)
+
+    tdd = _tmp.mkdtemp(prefix="r440_dst_")
+    bad = []
+    try:
+        src = _P(tdd) / "a.docx"
+        src.write_bytes(b"PK\x03\x04fake-docx")
+
+        real_redact = _dh.redact_docx
+
+        def _boom(*a, **k):
+            raise RuntimeError("模拟半途失败（半截产物已写）")
+
+        def _cancel(*a, **k):
+            raise CancelledByUser()
+
+        try:
+            # ① 失败路径：dst 预存在（模拟半截产物）→ 被清理
+            _dh.redact_docx = _boom
+            dst1 = str(_P(tdd) / "out1.docx")
+            _P(dst1).write_bytes(b"PK-half-written-with-plaintext")
+            r1 = _pl._dispatch(str(src), dst1, None, None, RedactConfig(), None)
+            if r1.ok or not os_path_missing(dst1):
+                bad.append("失败路径 dst 未清理（ok=%s exists=%s）"
+                           % (r1.ok, not os_path_missing(dst1)))
+            if not any("已清理半截产物" in n for n in r1.notes):
+                bad.append("失败路径 notes 未记录清理：%r" % (r1.notes,))
+            # ② 取消路径：dst 预存在 → 被清理
+            _dh.redact_docx = _cancel
+            dst2 = str(_P(tdd) / "out2.docx")
+            _P(dst2).write_bytes(b"PK-half-written")
+            r2 = _pl._dispatch(str(src), dst2, None, None, RedactConfig(), None)
+            if not r2.skipped or not os_path_missing(dst2):
+                bad.append("取消路径 dst 未清理（skipped=%s exists=%s）"
+                           % (r2.skipped, not os_path_missing(dst2)))
+            # ③ dst 本就不存在 → 清理逻辑不崩
+            _dh.redact_docx = _boom
+            dst3 = str(_P(tdd) / "out3.docx")
+            r3 = _pl._dispatch(str(src), dst3, None, None, RedactConfig(), None)
+            if r3.ok:
+                bad.append("失败路径 ok 应为 False")
+        finally:
+            _dh.redact_docx = real_redact
+        check("r440 失败/取消路径半截产物全部清理（3 例）",
+              not bad, "；".join(bad) if bad else "OK")
+    finally:
+        _sh.rmtree(tdd, ignore_errors=True)
+
+
+def os_path_missing(p: str) -> bool:
+    import os as _os
+    return not _os.path.isfile(p)
+
+
+def test_r448_rtf_io_failure_reported() -> None:
+    """r448：RTF 读/写失败必须让 _dispatch 标失败（ok=False）。
+
+    问题来源：redact_rtf 读/写失败时返回 (0, notes) 且 _dispatch 照常
+    res.ok=True——报告显示「成功」但产物缺失，误导用户以为已脱敏。
+    修复：IO 失败抛 RuntimeError，由 _dispatch 的 except 统一标失败
+    （并经 r440 的 _discard_partial_output 清理半截产物）。
+    """
+    import sys as _sys
+    import tempfile as _tmp
+    import shutil as _sh
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root.parent))
+    try:
+        from redact import pipeline as _pl
+        from redact.config import RedactConfig
+        from redact.formats import rtf_handler as _rh
+        from redact.formats import rich_text as _rt
+    finally:
+        _sys.path.pop(0)
+
+    tdd = _tmp.mkdtemp(prefix="r448_rtf_")
+    bad = []
+    real_rich = _rt.redact_rich_rtf
+    _rt.redact_rich_rtf = lambda raw, eng, mp: (raw, "", 0)  # 零替换原样复制
+    try:
+        # 读失败：src 不存在
+        src_missing = str(_P(tdd) / "missing.rtf")
+        dst1 = str(_P(tdd) / "out1.rtf")
+        r1 = _pl._dispatch(src_missing, dst1, None, None, RedactConfig(), None)
+        if r1.ok:
+            bad.append("读失败 ok 应为 False（notes=%r）" % (r1.notes,))
+        if not os_path_missing(dst1):
+            bad.append("读失败 dst 应无产物")
+        # 写失败：dst 目录不可写（dst 是目录路径，open 失败）
+        src2 = _P(tdd) / "in.rtf"
+        src2.write_text(r"{\rtf1 hello}", encoding="latin1")
+        dst_dir = _P(tdd) / "dir_as_dst.rtf"
+        dst_dir.mkdir()
+        r2 = _pl._dispatch(str(src2), str(dst_dir), None, None,
+                           RedactConfig(), None)
+        if r2.ok:
+            bad.append("写失败 ok 应为 False（notes=%r）" % (r2.notes,))
+        # 正常路径仍 ok=True
+        dst3 = str(_P(tdd) / "out3.rtf")
+        r3 = _pl._dispatch(str(src2), dst3, None, None, RedactConfig(), None)
+        if not r3.ok or os_path_missing(dst3):
+            bad.append("正常路径应 ok=True 且有产物")
+        check("r448 rtf 读/写失败标失败、正常路径不受影响（3 例）",
+              not bad, "；".join(bad) if bad else "OK")
+    finally:
+        _rt.redact_rich_rtf = real_rich
+        _sh.rmtree(tdd, ignore_errors=True)
+
+
 def test_r005_role_anchored_person() -> None:
     """r005：法院公告角色锚定人名召回（原告X/被告X/X诉Y）+ 尾字芬。
 
@@ -15121,12 +15537,18 @@ _TEST_SEQUENCE: List[str] = [
     "test_r423_shard_jobs_safety",
     "test_r423_toolchain_subprocess_timeout",
     "test_r424_cost_model_localized",
+    "test_r005_role_anchored_person",
     "test_r424_memory_sync_toolchain",
     "test_r427_measure_cpu_bound_entry",
     "test_r427_toolchain_fail_closed",
     "test_r431_gui_default_labels",
     "test_r434_config_malformed_safe",
-    "test_r005_role_anchored_person",
+    "test_r435_ledger_verify_robust",
+    "test_r436_webgui_build_cfg_guard",
+    "test_r437_review_input_guard",
+    "test_r438_clipboard_html_guard",
+    "test_r440_partial_output_cleanup",
+    "test_r448_rtf_io_failure_reported",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -15181,11 +15603,17 @@ _TEST_COST: dict = {
     "test_r423_toolchain_subprocess_timeout": 0.0,
     "test_r424_cost_model_localized": 0.0,
     "test_r424_memory_sync_toolchain": 0.3,
+    "test_r005_role_anchored_person": 0.0,
     "test_r427_measure_cpu_bound_entry": 0.0,
     "test_r427_toolchain_fail_closed": 0.3,
     "test_r431_gui_default_labels": 0.0,
     "test_r434_config_malformed_safe": 0.05,
-    "test_r005_role_anchored_person": 0.0,
+    "test_r435_ledger_verify_robust": 0.05,
+    "test_r436_webgui_build_cfg_guard": 0.05,
+    "test_r437_review_input_guard": 0.05,
+    "test_r438_clipboard_html_guard": 0.05,
+    "test_r440_partial_output_cleanup": 0.05,
+    "test_r448_rtf_io_failure_reported": 0.05,
 }
 
 
