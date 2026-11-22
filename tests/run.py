@@ -7426,7 +7426,9 @@ def test_r328_gui_advanced_switches() -> None:
         "pseudonym_randomize",   # r359：r341 新增随机化开关，与 gui.py:529 对齐
         "low_conf_threshold", "drop_line",
         # r362：报告/命名/线程/分片/噪声修复开关
-        "write_report", "redact_filenames", "max_workers",
+        # r465：redact_filenames 迁至第一屏处理选项（不再由对话框承载），
+        # 由本测试尾部的一屏复选框映射断言接管。
+        "write_report", "max_workers",
         "batch_workers", "loose_detection",
     )
     # r364：loose_detection 是真实 cfg 字段（其余三项修复已固化无开关），
@@ -7470,6 +7472,19 @@ def test_r328_gui_advanced_switches() -> None:
     check("② 状态修改后各字段映射正确", mapped)
     check("② 其他字段不受影响",
           cfg1.strategy == cfg0.strategy and cfg1.mask_char == cfg0.mask_char)
+
+    # ---- r465：文件名脱敏开关在第一屏（处理选项框首位）且映射正确 ----
+    ck = getattr(win, "ck_redact_filenames", None)
+    check("③ 一屏复选框存在且默认勾选",
+          ck is not None and ck.isChecked() is True)
+    ck.setChecked(False)
+    cfg2 = win._config_from_ui()
+    check("③ 一屏复选框映射 cfg.redact_filenames",
+          cfg2.redact_filenames is False)
+    ck.setChecked(True)
+    cfg3 = win._config_from_ui()
+    check("③ 重新勾选恢复默认（产物不变）",
+          cfg3.redact_filenames is True and cfg3.strategy == cfg0.strategy)
 
 
 def test_r331_jieba_backend() -> None:
@@ -12605,9 +12620,13 @@ def test_r362_noise_fixes_and_controls() -> None:
           'action="store_true", default=True' in cli_src
           and "--no-redact-filenames" in cli_src,
           "CLI 默认值未对齐产品 RedactConfig.redact_filenames=True")
-    for key in ("write_report", "redact_filenames", "max_workers",
+    for key in ("write_report", "max_workers",
                 "batch_workers", "loose_detection"):
         check("r362 GUI 高级项 %s" % key, '"%s"' % key in gui_src)
+    # r465：redact_filenames 迁至第一屏处理选项（高级对话框不再承载），
+    # 断言改查一屏复选框控件名。
+    check("r362 GUI 高级项 redact_filenames（r465 迁一屏）",
+          "ck_redact_filenames" in gui_src)
 
     # 3) 根因1/2 修复效果（默认 vs 开启）
     def out(text: str, cfg: RedactConfig) -> str:
@@ -14766,8 +14785,9 @@ def test_r431_gui_default_labels() -> None:
     root = _P(__file__).resolve().parents[1]
     gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
     specs = _re.findall(r'\("(\w+)",\s*"([^"]*默认(?:开|关)[^"]*)"', gui_src)
-    check("r431 GUI 默认值标签解析到 7 项（格式漂移会被此断言抓住）",
-          len(specs) >= 7, str(len(specs)))
+    # r465：redact_filenames 迁至一屏后，高级对话框剩 6 项默认标签
+    check("r431 GUI 默认值标签解析到 6 项（格式漂移会被此断言抓住）",
+          len(specs) >= 6, str(len(specs)))
 
     _sys.path.insert(0, str(root / "redact"))
     try:
@@ -14784,8 +14804,10 @@ def test_r431_gui_default_labels() -> None:
             bad.append("%s: 标签=%s 实际=%s" % (key, "开" if want_open else "关", actual))
     check("r431 全部 GUI 默认标签与 config 默认方向一致",
           not bad, "；".join(bad) if bad else "OK")
-    check("r431 redact_filenames 标签已纠正为默认开",
-          any(k == "redact_filenames" and "默认开" in v for k, v in specs))
+    # r465：redact_filenames 迁一屏，标签仍须带「默认开」且方向与 config 一致
+    check("r431 redact_filenames 一屏标签为默认开且 config 默认 True",
+          "文件/文件夹名称脱敏（默认开）" in gui_src
+          and bool(dc.redact_filenames) is True)
 
 
 def test_r434_config_malformed_safe() -> None:
@@ -16045,13 +16067,263 @@ def test_r008_audit_fixes() -> None:
     cfg2.enabled = list(cfg2.enabled) + ["DATE"]
     eng2 = _RE(cfg2, ner=None)
     out, _ = redact("自2025年4月至2026年2月02日。", engine=eng2)
+    # r435：断言改用「至」锚——第二日期的假年可能与源首年撞串
+    # （2026→2025 时「2025年4月03日」含「2025年4月」），锚定「年4月至」
+    # 只认源串本身，不依赖假年分布。
     check("r008 年月变体识别",
-          "2025年4月" not in out and "2026年2月02日" not in out
+          "2025年4月至" not in out and "2026年2月02日" not in out
           and "自" in out and "至" in out, out[:26])
     ym_fake = out[1:out.find("月") + 1]
     y2 = ym_fake[:4]
     check("r008 年月假年可信", y2.isdigit() and 1920 <= int(y2) <= 2025,
           ym_fake)
+
+
+def test_r435_leftover_fixes() -> None:
+    """r435：r008 遗留 P2 修复（地址吞尾/机关尾转 ORG/经开区简称/全市国）。
+
+    * 地址吞尾：「烟台市农业农村局提供」——RE_ADDRESS 贪心中段吃到
+      「编号」的「号」（地址后缀收尾），的截断后残留动词「提供」；补
+      尾动词截断 + 机关尾字（局/厅/委/办/署）转 ORG，机构名走机构假名；
+    * 连带修复「市生态环境局公布」类：的截断后由 ADDRESS 改转 ORG，
+      公布不再被过度卷入，且不再遮出 PERSON「全市国」（r008 既有漏网，
+      本轮审计抽样未抓到）——「全市」入 COMMON_WORDS；
+    * 经开区简称：ORG_SUFFIXES 补「经开区」（「长沙经开区」正文 4 处
+      残留），配套前导「考核对象为」入 _ORG_LEAD_BLOCK；
+    * 「在经开区调研」泛称不命中（前缀不足 2 字）。
+    """
+    print("\n=== r435 遗留修复 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+        from redact.rules import is_plausible_person_name as _plausible
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    eng = _RE(cfg, ner=None)
+
+    def redact(text, mapping=None, engine=None):
+        m = mapping if mapping is not None else _MS()
+        t = _FT(text)
+        spans = (engine or eng).find(t, m)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        return "".join(out), m
+
+    # 1) 地址吞尾：机关名+动词不再当地址假名化，「提供」保留
+    out, _ = redact("当事人对烟台市农业农村局提供的编号为YT2025076的《抽样单》。")
+    check("r435 地址吞尾修复",
+          "烟台" not in out and "提供" in out and "YT2025076" not in out
+          and "农业农村局" in out, out[:30])
+    # 2) 机关尾转 ORG：市生态环境局走机构假名，公布保留
+    out, _ = redact("考核依据为市生态环境局公布的全市国控站点空气质量数据和排名。")
+    check("r435 机关尾转 ORG",
+          "生态环境" not in out and "公布" in out, out[:30])
+    check("r435 全市国不成假名", "全市国控站点" in out, out[:30])
+    check("r435 全市入挡词", not _plausible("全市国"), "全市国")
+    # 3) 经开区简称：长沙假名化、结构词与前导保留
+    out, _ = redact("（四）考核对象为长沙经开区空气质量国控站点。")
+    check("r435 经开区简称识别",
+          "长沙" not in out and "经开区" in out and "考核对象为" in out,
+          out[:26])
+    # 4) 泛称不误伤
+    out, _ = redact("在经开区调研。")
+    check("r435 泛称经开区不命中", out == "在经开区调研。", out)
+
+
+def test_r009_audit_fixes() -> None:
+    """r009：r009 审计确认项修复（金额大写/前导零/税务后缀/向中位/机关切割）。
+
+    * 中文大写金额通道（「叁佰壹拾捌元整」与阿拉伯数字金额矛盾可反推）；
+    * 金额假值整数首位不出现前导零（2000.00 ↛ 0888.88）+ 账号假值去
+      0/5 交替模式（Luhn body 改雪崩哈希）；
+    * 税务公示个体户后缀（茶叶坊/茶叶馆/加油站/车行）+「巧」名尾 +
+      「向」名中位豁免（黄向杰；姓位向/双向通仍禁用）；
+    * 地址机关前缀切割（[机关][动词链][真地址]）——「武汉市文化和旅游局
+      执法人员依法对位于武汉市硚口区…」「农业农村局移送东营市…」；
+      机关谓语（「市生态环境局公布的全市」）不切割；
+    * 公告跨词 FP：词素表扩充（资金/净额/本金/如下/尚未/调整/全体/说明/
+      汽车/募集/手续/鉴于/上述/实际/控股）+「成立」入 COMMON_WORDS +
+      同意/优化引导剥离 + PERSON_DENY（高纯/爆根/菌王）；
+    * ORG 区间内 PERSON 碎片让位（「大屯海聪车行」的「车行」不再被
+      NER 当人名抢赢致特征段泄漏）；ORG 门牌楼层噪声命中拒绝。
+    """
+    print("\n=== r009 审计修复 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+        from redact.rules import is_plausible_person_name as _plausible
+        from redact.engine import PseudonymGenerator as _PG
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    eng = _RE(cfg, ner=None)
+    cfg2 = _RC()
+    cfg2.use_ner = "auto"
+    eng2 = _RE(cfg2, ner=None)
+
+    def redact(text, mapping=None, engine=None):
+        m = mapping if mapping is not None else _MS()
+        t = _FT(text)
+        spans = (engine or eng).find(t, m)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        return "".join(out), m
+
+    # 1) 中文大写金额（AMOUNT 迭代口径开启；默认链路不受影响）
+    cfg_amt = _RC()
+    cfg_amt.use_ner = "off"
+    cfg_amt.enabled = list(cfg_amt.enabled) + ["AMOUNT"]
+    eng_amt = _RE(cfg_amt, ner=None)
+    out, _ = redact("违法所得叁佰壹拾捌元整。", engine=eng_amt)
+    check("r009 大写金额识别",
+          "叁佰壹拾捌" not in out and "元整" in out and "违法所得" in out,
+          out[:20])
+    # 2) 金额假值前导零 + 账号假值去交替
+    g = _PG()
+    check("r009 金额假值无前导零",
+          all(g._amount("2000.00", s)[0] != "0" for s in range(40)))
+    check("r009 金额小数首位零保留", g._amount("0.50", 3)[0] == "0")
+    luhn_bodies = {g._fake_luhn("6" * 16, s)[:6] for s in range(20)}
+    check("r009 账号假值非交替模式",
+          all(b[1:3] != "05" or b[3:5] != "05" or b[5:6] != "0"
+              for b in luhn_bodies), str(sorted(luhn_bodies)[:3]))
+    # 3) 税务后缀 + 向中位豁免 + 巧尾
+    out, _ = redact("凤庆县诗礼乡建军加油站")
+    check("r009 加油站后缀", "建军" not in out and "加油站" in out, out[:18])
+    out, _ = redact("勐海县向杰茶叶坊（个体工商户）")
+    check("r009 茶叶坊后缀", "向杰" not in out and "茶叶坊" in out, out[:18])
+    out, _ = redact("个旧市大屯海聪车行")
+    check("r009 车行后缀", "海聪" not in out and "车行" in out, out[:18])
+    check("r009 向中位豁免（黄向杰）", _plausible("黄向杰"), "黄向杰")
+    for w in ("向通行", "向阳花", "双向通", "方向"):
+        check("r009 向姓位/方位词仍拒 %s" % w, not _plausible(w), w)
+    check("r009 巧尾（吴巧）", _plausible("吴巧"), "吴巧")
+    # 4) 机关前缀切割
+    out, _ = redact("经查，武汉市文化和旅游局执法人员依法对位于武汉市硚口区解放大道628号检查。",
+                    engine=eng2)
+    check("r009 机关前缀切割（武汉）",
+          "硚口区" not in out and "解放大道" not in out and "经查，" in out,
+          out[:30])
+    out, _ = redact("农业农村局移送东营市利津县陈庄镇道口村。")
+    check("r009 机关前缀切割（东营）",
+          "移送东营" not in out and "陈庄镇" not in out, out[:26])
+    out, _ = redact("考核依据为市生态环境局公布的全市国控站点空气质量数据和排名。")
+    check("r009 机关谓语不切割",
+          "生态环境" not in out and "公布" in out and "全市国控站点" in out,
+          out[:30])
+    # 5) 公告跨词 FP——词素相交在扫描层拦截（is_plausible 不含词素检查），
+    #    断言句子级不替换；成立/高纯/爆根/菌王在 plausibility 层挡。
+    for s in ("募集资金净额。", "专项说明如下。", "剩余本金。",
+              "全体成员保证信息披露。", "尚未明确投向。", "做了相应调整。",
+              "鉴于上述原因。", "汽车高强度紧固件。"):
+        out, _ = redact(s)
+        check("r009 跨词 FP 不替换 %s" % s[:6], out == s, out[:16])
+    for w in ("成立", "高纯", "爆根", "菌王"):
+        check("r009 片段挡词 %s" % w, not _plausible(w), w)
+    out, _ = redact("同意公司使用募集资金。")
+    check("r009 同意公司引导剥离", out == "同意公司使用募集资金。", out[:18])
+    out, _ = redact("优化公司结构。")
+    check("r009 优化公司引导剥离", out == "优化公司结构。", out[:18])
+    # 6) ORG 内 PERSON 碎片让位 + 门牌楼层噪声
+    out, _ = redact("个旧市大屯海聪车行", engine=eng2)
+    check("r009 ORG 内人名碎片让位",
+          "海聪" not in out and "车行" in out and "蒋" not in out, out[:18])
+    out, _ = redact("购物艺术中心L6层L602-L604号的武汉星熠辉娱乐有限公司", engine=eng2)
+    check("r009 门牌楼层 ORG 噪声 salvage",
+          "星熠辉" not in out and "购物艺术中心" in out, out[:24])
+
+
+def test_r462_mapping_recall_multispan() -> None:
+    """r462：_mapping_recall_segment 双字号文件名全回收。
+
+    问题来源：r007 的映射子串回收每次只替换最长唯一片段，文件名主体
+    含两个不同映射键字号（「康荀与妮丹」）时第二个留明文——半换半留，
+    与 r007「消除半换半留」的目标相悖。修复：一次收集全部唯一片段、
+    按长度降序应用于互不重叠区间（片段在替换前全部算好，不在假名上
+    二次匹配）。
+    """
+    import sys as _sys
+
+    from pathlib import Path as _P2
+    root = _P2(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root.parent))
+    try:
+        from redact.pipeline import _mapping_recall_segment
+    finally:
+        _sys.path.pop(0)
+
+    class _FakeMapping:
+        def __init__(self, entries):
+            self.entries = entries
+
+    m = _FakeMapping({
+        ("ORG", "蓬莱市大辛店镇康荀农资经销处"): "江城市某某某镇雪岭苍原经销处",
+        ("ORG", "蓬莱市大辛店镇妮丹商店"): "江城市某某某镇漠北商店",
+        ("PERSON", "张骏良"): "李文远",
+    })
+    bad = []
+    # ① 双字号全回收（核心修复点）
+    r = _mapping_recall_segment("康荀与妮丹", m)
+    if r != "雪岭与漠北":
+        bad.append("双字号 -> %r 期望 雪岭与漠北" % (r,))
+    # ② 三字号混排 + 固定前后缀
+    r = _mapping_recall_segment("康荀与妮丹和张骏良执照", m)
+    if r != "雪岭与漠北和李文远执照":
+        bad.append("三字号 -> %r" % (r,))
+    # ③ 相邻片段（无分隔）不重叠全回收
+    r = _mapping_recall_segment("康荀妮丹", m)
+    if r != "雪岭漠北":
+        bad.append("相邻 -> %r" % (r,))
+    # ④ 通用词歧义仍不动（唯一性守卫保持）
+    if _mapping_recall_segment("肥料店", m) != "肥料店":
+        bad.append("歧义守卫失效")
+    # ⑤ 最长歧义 + 短唯一：短者仍回收
+    m2 = _FakeMapping({
+        ("ORG", "康荀农资经销部"): "雪岭苍原经销部",
+        ("ORG", "康荀农资商店"): "雪岭苍原商店",
+        ("ORG", "妮丹商店"): "漠北商店",
+    })
+    r = _mapping_recall_segment("康荀农资店妮丹", m2)
+    if "妮丹" in r:
+        bad.append("最长歧义+短唯一 -> %r" % (r,))
+    # ⑥ 等长红线（r198 不变量）
+    for probe in ("康荀与妮丹", "康荀妮丹", "事先告知11肥料康荀",
+                  "无映射内容", ""):
+        out = _mapping_recall_segment(probe, m)
+        if len(out) != len(probe):
+            bad.append("等长破坏: %r -> %r" % (probe, out))
+    # ⑦ 假名不等长的键被入口滤除
+    m3 = _FakeMapping({("ORG", "蓬莱市大辛店镇康荀农资经销处"): "短名"})
+    if _mapping_recall_segment("康荀", m3) != "康荀":
+        bad.append("不等长键滤除失效")
+    # ⑧ 边界：空串 / None 映射
+    if _mapping_recall_segment("", m) != "" or _mapping_recall_segment("康荀", None) != "康荀":
+        bad.append("边界失效")
+    check("r462 映射子串回收多片段全回收（8 组）",
+          not bad, "；".join(bad) if bad else "OK")
 
 
 def test_r424_memory_sync_toolchain() -> None:
@@ -16290,6 +16562,9 @@ _TEST_SEQUENCE: List[str] = [
     "test_r007_case_subject_recall",
     "test_r007_case_no_and_filename",
     "test_r008_audit_fixes",
+    "test_r435_leftover_fixes",
+    "test_r462_mapping_recall_multispan",
+    "test_r009_audit_fixes",
     "test_r424_memory_sync_toolchain",
     "test_r427_measure_cpu_bound_entry",
     "test_r427_toolchain_fail_closed",
@@ -16365,6 +16640,9 @@ _TEST_COST: dict = {
     "test_r007_case_subject_recall": 0.0,
     "test_r007_case_no_and_filename": 0.0,
     "test_r008_audit_fixes": 0.0,
+    "test_r435_leftover_fixes": 0.0,
+    "test_r462_mapping_recall_multispan": 0.05,
+    "test_r009_audit_fixes": 0.0,
     "test_r427_measure_cpu_bound_entry": 0.0,
     "test_r427_toolchain_fail_closed": 0.3,
     "test_r431_gui_default_labels": 0.0,
