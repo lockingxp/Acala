@@ -40,6 +40,7 @@ from .textnorm import (
     is_blank,
     reapply_thousands,
     rebuild_with_blank_pattern,
+    strip_blanks,
     strip_separators,
 )
 from .rules import is_plausible_person_name, make_id_region_code
@@ -1514,7 +1515,12 @@ class RedactionEngine:
         spans: List[Span] = []
         for c in cands:
             text = folded.folded[c.start: c.end]
-            plain = strip_separators(text)
+            # r006：DATE 键保留原分隔符形态——strip_separators 会把
+            # 「2025-06-30」的连字符剥成「20250630」，假名生成器拿不到
+            # 分隔符形态，重建时被 ＊ 填充成「42472852＊＊」非日期形态
+            # （r005 审计 P2：伪日期应保持日期形态）。strip_blanks 只去
+            # 空白哨兵，年月日/连字符/点号形态原样进键与生成器。
+            plain = strip_blanks(text) if c.type == "DATE" else strip_separators(text)
             if c.type in _NUMERIC_TYPES:
                 # r113：中文数字电话（一三八〇〇…）归一为 ASCII 再走
                 # 假名/映射/位数校验——两种写法归同一映射键
@@ -1556,6 +1562,9 @@ class RedactionEngine:
         # （填缝隙语义，与人工补录一致；与已有 span 重叠一律跳过）。
         if self._blacklist_all:
             self._add_blacklist_spans(folded, mapping, spans)
+        # r006：案卷级跨文传播——同批已确认人名键字面补召（长名优先，
+        # 与已有 span 重叠跳过；须在 manual/blacklist 之后，显式意图优先）。
+        self._add_known_person_spans(folded, mapping, spans)
         if suspects:
             for s in suspects:
                 # 已被其他类型命中并替换的区间不再报疑似——否则会出现
@@ -1599,6 +1608,12 @@ class RedactionEngine:
             self._seed_birth_link_once(mapping)
             return mapping.get_or_create(
                 entity_type, plain, self._birth_aware_generate)
+        # r006：金额映射键千分位归一——「10000元」与「10,000元」是同一
+        # 金额，键不同会生成两个假值（r005 审计 P2：同金额文书内两假值）。
+        # 替换值的千分位形态由 find() 的 reapply_thousands 按原文重建，
+        # 键归一不影响书写形态。全角逗号一并归一。
+        if entity_type == "AMOUNT":
+            plain = plain.replace(",", "").replace("，", "")
         # r136：金额公式变换。mask / surname 已在上面提前返回，此处只影响
         # pseudonym 与 per_type 策略；默认关时该分支恒为假、零开销。
         if entity_type == "AMOUNT" and self._formula_plan is not None:
@@ -1786,6 +1801,52 @@ class RedactionEngine:
                 bucket = self.detected.setdefault(etype, [])
                 if len(bucket) < 200:
                     bucket.append((plain, value, "manual", 1.0))
+
+    def _add_known_person_spans(self, folded: "FoldedText", mapping,
+                                spans: List[Span]) -> None:
+        """r006：案卷级跨文传播——同批文件共享映射表，先处理文件里确认过的
+        人名键，在后续文件中漏识别（无角色锚、NER 未召回）时按字面补召。
+
+        背景：r102 起 pipeline 每个输出根（案卷）一份映射表，同案号同假值
+        已成立；但「同假值」只对**被识别**的出现生效——B 文里同样的名字
+        若识别器漏掉，仍残留明文。这里把映射表中已确认的 PERSON 键做
+        字面检索（同文传播的跨文件版），填缝隙语义与人工补录一致。
+
+        安全性：键来自同案卷先处理文件的已确认命中（锚定路/NER/主路），
+        同串同人是案卷常态；长名优先排序避免「王刚」吃掉「王刚烈」前缀；
+        与已有 span 重叠一律跳过（该区域已整体替换）。仅 PERSON 键、
+        长度 ≥2；其他类型（证件/电话等）各有强校验，不在此传播。
+        """
+        from .rules import build_loose_pattern
+
+        covered = [(s.f_start, s.f_end) for s in spans]
+        keys = [(k[1], v) for k, v in mapping.entries.items()
+                if k[0] == "PERSON" and len(k[1]) >= 2]
+        # 长名优先：先让「王刚烈」占位，短键「王刚」因重叠被跳过
+        keys.sort(key=lambda kv: (-len(kv[0]), kv[0]))
+        for original, _fake in keys:
+            pattern = build_loose_pattern(original, loose=False)
+            for m in pattern.finditer(folded.folded):
+                if any(not (m.end() <= cs or m.start() >= ce)
+                       for cs, ce in covered):
+                    continue
+                text = folded.folded[m.start(): m.end()]
+                plain = strip_separators(text)
+                if not plain:
+                    continue
+                value = self._resolve_value("PERSON", plain, mapping)
+                raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
+                raw_text = folded.raw[raw_s:raw_e]
+                replacement = rebuild_with_blank_pattern(raw_text, value)
+                spans.append(
+                    Span(m.start(), m.end(), "PERSON", text, replacement,
+                         "known", 1.0)
+                )
+                covered.append((m.start(), m.end()))
+                self.stats["PERSON"] = self.stats.get("PERSON", 0) + 1
+                bucket = self.detected.setdefault("PERSON", [])
+                if len(bucket) < 200:
+                    bucket.append((plain, value, "known", 1.0))
 
     def _add_blacklist_spans(self, folded: "FoldedText", mapping,
                              spans: List[Span]) -> None:

@@ -3328,18 +3328,46 @@ class MainWindow(QMainWindow):
             if not raw.strip():
                 QMessageBox.information(dlg, "提示", "请先粘贴 AI 回稿文本。")
                 return
-            try:
-                store = MappingStore.load(map_path, ed_pwd.text())
-                result, count = restore_ai_text(raw, store)
-            except Exception as exc:
-                status.setText("回填失败：%s" % exc)
-                status.setStyleSheet("color:#ff7b7b;font-size:11px;")
-                self._log(f"AI 回稿回填失败：{exc!r}")
+            # r006（r408 红线收尾）：MappingStore.load 要做 PBKDF2 密钥
+            # 派生 + 全表解密，restore_ai_text 全文多趟替换——主线程跑会
+            # 冻结对话框。迁 Worker（与剪贴板/审计同款）；快照参数在主
+            # 线程取，结果经信号回主线程更新 UI。
+            if getattr(dlg, "_working", False):
                 return
-            te_out.setPlainText(result)
-            status.setText("已回填 %d 处；结果仅在内存，未写盘、未联网，请人工复核。" % count)
-            status.setStyleSheet("color:#5fd49a;font-size:11px;")
-            self._log(f"AI 回稿回填：{count} 处（映射表 {os.path.basename(map_path)}）")
+            pwd_snap = ed_pwd.text()
+            dlg._working = True
+            btn_run.setEnabled(False)
+            status.setText("回填中…")
+            status.setStyleSheet("color:#8b98ab;font-size:11px;")
+
+            def fn(log, progress, cancel, page_progress=None):
+                store = MappingStore.load(map_path, pwd_snap)
+                result, count = restore_ai_text(raw, store)
+                return result, count
+
+            def _on_done(res) -> None:
+                result, count = res
+                te_out.setPlainText(result)
+                status.setText("已回填 %d 处；结果仅在内存，未写盘、未联网，请人工复核。" % count)
+                status.setStyleSheet("color:#5fd49a;font-size:11px;")
+                self._log(f"AI 回稿回填：{count} 处（映射表 {os.path.basename(map_path)}）")
+                dlg._working = False
+                btn_run.setEnabled(True)
+
+            def _on_failed(tb: str) -> None:
+                last = tb.splitlines()[-1] if tb.splitlines() else "未知错误"
+                status.setText("回填失败：%s" % last)
+                status.setStyleSheet("color:#ff7b7b;font-size:11px;")
+                self._log(f"AI 回稿回填失败：{last}")
+                dlg._working = False
+                btn_run.setEnabled(True)
+
+            w = Worker(fn, self)
+            w.finished.connect(self._on_worker_finished)
+            self._retired_workers.append(w)
+            w.finishedWith.connect(_on_done)
+            w.failed.connect(_on_failed)
+            w.start()
 
         btn_run.clicked.connect(do_restore)
         dlg.exec_()
