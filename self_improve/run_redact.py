@@ -121,10 +121,11 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         # 映射表固定名「脱敏映射表.map」落在 staged 根。旧 manifest 声称
         # output=../output/<案卷>_脱敏、mapping 为空，审计按图索骥找不到产物。
         actual_mapping = staged / "脱敏映射表.map"
-        produced = []
-        for tf in staged_files:
-            stem = tf.stem + "_脱敏" + tf.suffix
-            produced.append(str(tf.parent / stem))
+        # r007：produced_files 以**实际落盘**为准——文件名脱敏会改写主体
+        # （王X强→何X永），按输入名预测的产物名与磁盘名不一致（r007
+        # 审计 P2：manifest 列 5 个、磁盘 3 个且名字不同）。
+        produced = sorted(str(p) for p in staged.rglob("*_脱敏*")
+                          if p.is_file())
         results.append({
             "case": case["name"],
             "src": str(src),
