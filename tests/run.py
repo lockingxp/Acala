@@ -10262,12 +10262,12 @@ def test_r356_qthread_and_pdfium_lock() -> None:
     # ①-b Worker 创建带 parent + finished 连接 + retired 保活。
     # r411：Worker 站点从 2 处扩到 7 处（审计/完整性×2/还原/剪贴板并入同一范式）。
     creations = _re.findall(r"w = Worker\(fn, self\)", gui_src)
-    check("r356 七处 Worker 均带 parent=self", len(creations) == 7, str(len(creations)))
-    check("r356 七处 Worker 均连 finished",
-          gui_src.count("w.finished.connect(self._on_worker_finished)") == 7)
+    check("r356 八处 Worker 均带 parent=self", len(creations) == 8, str(len(creations)))
+    check("r356 八处 Worker 均连 finished",
+          gui_src.count("w.finished.connect(self._on_worker_finished)") == 8)
     check("r356 retired 保活池已挂载",
           "_retired_workers: List[Worker] = []" in gui_src
-          and gui_src.count("self._retired_workers.append(w)") == 7)
+          and gui_src.count("self._retired_workers.append(w)") == 8)
 
     # ①-c closeEvent 存在，且 wait 超时必须 event.ignore（不许放行析构）。
     ce = _re.search(r"def closeEvent\(self, event\).*?\n(?=    def |\Z)", gui_src, _re.S)
@@ -15311,6 +15311,322 @@ def test_r005_role_anchored_person() -> None:
     check("r005 芬已入 GIVEN_TAIL", "芬" in _R.GIVEN_TAIL)
 
 
+def test_r006_cross_file_propagation() -> None:
+    """r006：案卷级跨文传播——同批已确认人名在后续文件字面补召。
+
+    场景：A 文角色锚定确认「王为民」入映射；B 文同批共享映射，其中
+    「王为民」无锚叙述出现且识别器漏召——由 _add_known_person_spans
+    按字面补召，假值与 A 文一致（同案号同假值）。长名优先防前缀截断。
+    """
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    eng = _RE(cfg, ner=None)
+
+    m = _MS()
+    tA = _FT("被询问人：王为民")
+    spansA = eng.find(tA, m)
+    pa = [s for s in spansA if s.type == "PERSON"]
+    check("r006 A 文锚定命中", [tA.raw[s.f_start:s.f_end] for s in pa] == ["王为民"],
+          str([tA.raw[s.f_start:s.f_end] for s in pa]))
+
+    tB = _FT("王为民因无事生非被查处。")
+    spansB = eng.find(tB, m)
+    hits = [(tB.raw[s.f_start:s.f_end], s.source) for s in spansB
+            if s.type == "PERSON"]
+    check("r006 B 文无锚出现跨文补召", ("王为民", "known") in hits, str(hits))
+    va = [s.replacement for s in pa]
+    vb = [s.replacement for s in spansB if s.type == "PERSON"]
+    check("r006 同案号同假值", va == vb and bool(va), "%r vs %r" % (va, vb))
+
+    # 长名优先：映射同时有「王刚烈」「王刚」时，「王刚烈」整体替换不截断
+    m2 = _MS()
+    m2.entries[("PERSON", "王刚烈")] = "假名甲"
+    m2.entries[("PERSON", "王刚")] = "假名乙"
+    tC = _FT("王刚烈被处罚。")
+    spansC = eng.find(tC, m2)
+    pcs = [(tC.raw[s.f_start:s.f_end], s.replacement) for s in spansC
+           if s.type == "PERSON"]
+    check("r006 长名优先防前缀截断", pcs == [("王刚烈", "假名甲")], str(pcs))
+
+    # 空映射安全（无 PERSON 键时本路径零命中零报错）
+    tD = _FT("没有任何人名。")
+    spansD = eng.find(tD, _MS())
+    check("r006 空映射安全", not [s for s in spansD if s.type == "PERSON"],
+          str([tD.raw[s.f_start:s.f_end] for s in spansD if s.type == "PERSON"]))
+
+
+def test_r006_legal_phrase_protection() -> None:
+    """r006：法规固定表述保护表 + 救济句式骨架保留（r005 审计 P2）。
+
+    法规通用表述（县级以上地方人民政府等）零隐私价值，被 ORG/地址通道
+    整段吞掉只会摧毁可读性；救济条款只替换其中机构专名（昌黎县），
+    句式骨架（向…申请行政复议 / 提起行政诉讼）必须原样保留。
+    """
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    eng = _RE(cfg, ner=None)
+
+    def redact(text):
+        t = _FT(text)
+        spans = eng.find(t, _MS())
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        return "".join(out), spans
+
+    # 法规固定表述：整段保留
+    out, _ = redact("由县级以上地方人民政府农业主管部门负责")
+    check("r006 县级以上地方人民政府保留", out == "由县级以上地方人民政府农业主管部门负责",
+          out)
+    out, _ = redact("局党组会议研究决定")
+    check("r006 党组会议保留", out == "局党组会议研究决定", out)
+
+    # 救济句式：只换专名（昌黎县），骨架保留
+    out, _ = redact("并依法申请人民法院强制执行")
+    check("r006 裸人民法院保留（强制执行句）",
+          out == "并依法申请人民法院强制执行", out)
+    out, _ = redact("向县人民政府申请行政复议")
+    check("r006 县人民政府保留（复议句）",
+          out == "向县人民政府申请行政复议", out)
+    out, _ = redact("或者向人民法院提起诉讼")
+    check("r006 者向垃圾前缀不残留", out == "或者向人民法院提起诉讼", out)
+    out, _ = redact("可自收到本处罚决定书之日起六十日内向昌黎县人民政府申请行政复议")
+    check("r006 复议句骨架保留", out == "可自收到本处罚决定书之日起六十日内向某某县人民政府申请行政复议",
+          out)
+    out, _ = redact("也可以在六个月内依法直接向昌黎县人民法院提起行政诉讼")
+    check("r006 诉讼句骨架保留",
+          out == "也可以在六个月内依法直接向某某县人民法院提起行政诉讼", out)
+
+    # 具体机构照常替换（且为机构风格假名）
+    out, spans = redact("昌黎县市场监督管理局对其作出处罚")
+    check("r006 具体机构照常替换", "市场监督管理局" in out and "昌黎县" not in out,
+          out)
+    org_spans = [s for s in spans if s.type == "ORG"]
+    check("r006 机构假名含机构后缀",
+          bool(org_spans) and org_spans[0].replacement.rstrip().endswith("市场监督管理局"),
+          str([s.replacement for s in org_spans]))
+
+
+def test_r006_date_amount_channels() -> None:
+    """r006：DATE/AMOUNT 通道互斥与假值形态（r005 审计 P2）。
+
+    * 处罚日期 20250630（8 位合法紧凑日期）走 DATE 不走 AMOUNT；
+    * 数量表达式（蚊香1件x120=120）不被 AMOUNT 替换；
+    * 破折号日期假值保持日期形态（2025-06-30 → 2013-11-22 形态），
+      不再被 strip_separators 剥成分离符后重建出「42472852＊＊」；
+    * 同一金额千分位变体（10000元 / 10,000元）同假值。
+    """
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    # DATE/AMOUNT 默认关闭（产品默认口径）；本测试验证全开口径下的
+    # 通道互斥与假值形态（r005 审计即全开语境）。
+    from redact.config import ENTITY_LABELS as _EL
+    cfg.enabled = list(_EL.keys())
+    eng = _RE(cfg, ner=None)
+
+    def redact(text, mapping=None):
+        m = mapping if mapping is not None else _MS()
+        t = _FT(text)
+        spans = eng.find(t, m)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        return "".join(out), spans, t
+
+    # 8 位紧凑日期：DATE 通道，假值 8 位数字形态
+    out, spans, t = redact("处罚日期：20250630")
+    check("r006 紧凑日期走 DATE", [s.type for s in spans] == ["DATE"],
+          str([(t.raw[s.f_start:s.f_end], s.type) for s in spans]))
+    check("r006 紧凑日期假值 8 位", len([ch for ch in out if ch.isdigit()]) == 8,
+          out)
+
+    # 数量表达式：不替换
+    out, spans, _ = redact("蚊香1件x120=120")
+    check("r006 数量表达式不替换", out == "蚊香1件x120=120", out)
+
+    # 破折号日期假值保持日期形态
+    out, spans, _ = redact("处罚日期 2025-06-30")
+    check("r006 破折号日期形态保持",
+          len(out) == len("处罚日期 2025-06-30") and out[5].isdigit()
+          and out[9] == "-" and out[12] == "-", out)
+
+    # 同金额千分位变体同假值
+    m = _MS()
+    o1, s1, _ = redact("罚款人民币10000元", m)
+    o2, s2, _ = redact("罚款人民币10,000元", m)
+    v1 = [s.replacement for s in s1 if s.type == "AMOUNT"]
+    v2 = [s.replacement for s in s2 if s.type == "AMOUNT"]
+    check("r006 千分位变体同假值",
+          bool(v1) and bool(v2) and v1[0].replace(",", "")
+          == v2[0].replace(",", ""),
+          "%r vs %r" % (v1, v2))
+
+    # 带货币标记的金额照常替换（含 4 位年份形金额不受影响）
+    out, spans, _ = redact("罚款2316元")
+    check("r006 带元金额照常替换", out != "罚款2316元" and "2316" not in out,
+          out)
+
+    # 时间段 A至B 整体识别
+    out, spans, t = redact("1990年5月23日10时20分至8月19日11时30分")
+    check("r006 时间段 A至B 整体识别",
+          len(spans) == 1 and spans[0].type == "DATE"
+          and "至" in t.raw[spans[0].f_start:spans[0].f_end],
+          str([(t.raw[s.f_start:s.f_end], s.type) for s in spans]))
+
+
+def test_r006_person_org_boundary() -> None:
+    """r006：PERSON 机构词素边界守卫 + ORG 引导词剥离（r005 审计 P2）。
+
+    机构名/普通词被从中切成低置信人名（白沙银/齐鲁银/商银行/司目前/
+    简称海/属于卫生）一律丢弃；真实人名（张骏良/王伟院长/李卫生/王建国）
+    照常替换；「我现经营一家农资店」类经营引导词剥离后只脱机构名。
+    """
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    eng = _RE(cfg, ner=None)
+
+    def redact(text):
+        t = _FT(text)
+        spans = eng.find(t, _MS())
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        return "".join(out), spans, t
+
+    # 机构名/词被切成人名：全段保留
+    for text in ("属于卫生农药", "白沙银行旁", "蒙城县卫健委", "齐鲁银行",
+                 "公司全称", "公司目前", "简称海南", "公司披露",
+                 "中国工商银行昌黎支行"):
+        out, spans, t = redact(text)
+        check("r006 机构词不切人名 %s" % text, out == text,
+              "%r -> %r" % (text, out))
+
+    # 真实人名照常替换（含职务/常用词尾）
+    for text in ("张骏良等对蓬莱区", "王伟院长到庭", "李卫生到庭",
+                 "王建国出席会议"):
+        out, spans, t = redact(text)
+        persons = [t.raw[s.f_start:s.f_end] for s in spans
+                   if s.type == "PERSON"]
+        check("r006 真实人名照常替换 %s" % text,
+              bool(persons) and out != text, "%r -> %r" % (text, out))
+
+    # 经营引导词剥离：引导词不再被吞——「我现经营一家农资店」无专名，
+    # 整段保留（审计抱怨的「6个某+农资店」过度脱敏消失）；
+    # 带专名的店面照常只脱机构部分。
+    out, spans, t = redact("我现经营一家农资店")
+    check("r006 经营引导词不吞", out == "我现经营一家农资店", out)
+    out, spans, t = redact("我现经营一家宏远农资店")
+    check("r006 带专名店面只脱机构",
+          out != "我现经营一家宏远农资店" and "我现经营一家" in out
+          and "宏远" not in out, out)
+
+
+def test_r006_hotline_protection() -> None:
+    """r006：公共服务热线保护表（r005 审计 P2）。
+
+    12345 政务热线/12315 市场监管/110 报警等公共服务号码零隐私价值，
+    全开口径下被 AMOUNT 通道当裸数字吃掉且每处假值不同；带货币标记的
+    金额（罚款110元）照常替换。
+    """
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.config import ENTITY_LABELS as _EL
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    cfg.enabled = list(_EL.keys())
+    eng = _RE(cfg, ner=None)
+
+    def redact(text):
+        t = _FT(text)
+        spans = eng.find(t, _MS())
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        return "".join(out), spans, t
+
+    for text in ("烟台市12345政务服务热线", "拨打12345投诉", "12345热线",
+                 "市场监督管理12315热线", "拨打12315举报",
+                 "报警电话110", "火警电话119", "急救电话120"):
+        out, spans, t = redact(text)
+        check("r006 热线保留 %s" % text, out == text,
+              "%r -> %r" % (text, out))
+
+    # 带货币标记的金额照常替换
+    out, spans, t = redact("罚款110元")
+    check("r006 罚款110元照常替换", out != "罚款110元" and "110" not in out,
+          out)
+    out, spans, t = redact("罚款12345元")
+    check("r006 罚款12345元照常替换",
+          out != "罚款12345元" and "12345" not in out, out)
+
+
 def test_r424_memory_sync_toolchain() -> None:
     """r424：记忆同步脚本收编工程工具链 + 审计修复守护。
 
@@ -15538,6 +15854,11 @@ _TEST_SEQUENCE: List[str] = [
     "test_r423_toolchain_subprocess_timeout",
     "test_r424_cost_model_localized",
     "test_r005_role_anchored_person",
+    "test_r006_cross_file_propagation",
+    "test_r006_legal_phrase_protection",
+    "test_r006_date_amount_channels",
+    "test_r006_person_org_boundary",
+    "test_r006_hotline_protection",
     "test_r424_memory_sync_toolchain",
     "test_r427_measure_cpu_bound_entry",
     "test_r427_toolchain_fail_closed",
@@ -15604,6 +15925,11 @@ _TEST_COST: dict = {
     "test_r424_cost_model_localized": 0.0,
     "test_r424_memory_sync_toolchain": 0.3,
     "test_r005_role_anchored_person": 0.0,
+    "test_r006_cross_file_propagation": 0.0,
+    "test_r006_legal_phrase_protection": 0.0,
+    "test_r006_date_amount_channels": 0.0,
+    "test_r006_person_org_boundary": 0.0,
+    "test_r006_hotline_protection": 0.0,
     "test_r427_measure_cpu_bound_entry": 0.0,
     "test_r427_toolchain_fail_closed": 0.3,
     "test_r431_gui_default_labels": 0.0,
