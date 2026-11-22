@@ -58,6 +58,21 @@ def main():
     assert zbytes[:2] == b"PK", "下载的不是 zip"
     print(f"[OK] GET {resp['download']} 返回 zip（{len(zbytes)} 字节）")
 
+    # 4) r436/r438：杂型 opts 端到端——pdf_mode/password/officers 传数字等
+    #    杂型应被防错回退并正常完成脱敏，而非 500 裸崩。
+    bad_opts = {"path": src, "strategy": "mask", "pdf_mode": 123,
+                "password": 999, "officers": 456, "html": ["<b>x</b>"]}
+    req2 = urllib.request.Request(URL + "/api/path",
+                                  data=json.dumps(bad_opts).encode("utf-8"),
+                                  headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req2, timeout=30) as r:
+        resp2 = json.loads(r.read().decode("utf-8"))
+    assert resp2.get("ok") is True, resp2
+    out_docx2 = os.path.join(os.path.dirname(src), "决定书_脱敏.docx")
+    out_text2 = _mkdocx.read_docx_text(out_docx2)
+    assert "15060519088" not in out_text2, "杂型 opts 下产物未脱敏"
+    print("[OK] 杂型 opts（pdf_mode/password/officers 数字）防错回退并正常脱敏")
+
     srv.shutdown()
     print("\n网页界面冒烟测试通过。")
 
