@@ -720,12 +720,30 @@ def _mapping_recall_segment(seg: str, mapping) -> str:
                 span_reps.setdefault((a, c), set()).add(fake[b:d])
     if not span_reps:
         return seg
-    # 最长且替换唯一的片段（唯一性滤掉通用词）
+    # 最长且替换唯一的片段（唯一性滤掉通用词）。r462：一次收集全部唯一
+    # 片段、按长度降序应用于互不重叠区间——原实现只换最长一个，双字号
+    # 文件名（「康荀与妮丹」）会留第二个字号明文（半换半留，与 r007
+    # 「消除半换半留」的目标相悖）。片段在替换前全部算好，不会在假名上
+    # 二次匹配（假名也是 CJK，重跑会撞其他键的 2-gram 产生误回收）。
+    applied = []  # (a, c, rep)：互不重叠、各自唯一
     for (a, c), reps in sorted(span_reps.items(),
                                key=lambda kv: -(kv[0][1] - kv[0][0])):
-        if len(reps) == 1:
-            return seg[:a] + next(iter(reps)) + seg[c:]
-    return seg
+        if len(reps) != 1:
+            continue
+        if any(a < cc and ac < c for ac, cc, _ in applied):
+            continue
+        applied.append((a, c, next(iter(reps))))
+    if not applied:
+        return seg
+    applied.sort()
+    out = []
+    pos = 0
+    for a, c, rep in applied:
+        out.append(seg[pos:a])
+        out.append(rep)
+        pos = c
+    out.append(seg[pos:])
+    return "".join(out)
 
 
 def _redact_name_segment(seg: str, engine, mapping, log=None) -> str:
