@@ -74,6 +74,13 @@ from . import __version__ as _PKG_VERSION
 # r346：QToolTip 原 background/color 同为 #1f2329（深色模式残留→黑底黑字不可读），
 # 改浅底深字；并给固定宽度区间（240~360px）让长提示折行，避免单行横条铺满界面
 # （截图证实）。QToolTip 是独立 top-level 窗口，宽度不影响主界面零滚动布局。
+
+# r436（r408 红线 P2）：19 处重复的小提示内联样式抽常量——同一样式串散落
+# 各页面控件，改色须逐处替换；统一从这里取。
+_QSS_HINT = "color:#8b98ab;font-size:11px;"    # 次要说明文字
+_QSS_OK = "color:#5fd49a;font-size:11px;"      # 成功状态
+_QSS_WARN = "color:#f0b45b;font-size:11px;"    # 警示状态
+
 _APP_QSS = """
 QWidget{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px;color:#1f2329;}
 QMainWindow,QDialog{background:#f7f8fa;}
@@ -254,10 +261,12 @@ class Worker(QThread):
     def __init__(self, fn: Callable, parent=None):
         super().__init__(parent)
         self._fn = fn
-        self._cancel = False
+        # r436（r408 红线 P2）：裸 bool 跨线程读写欠规范（GIL 下实际安全），
+        # 改 threading.Event——与主窗口 _pause_flag 同一原语。
+        self._cancel_evt = threading.Event()
 
     def cancel(self) -> None:
-        self._cancel = True
+        self._cancel_evt.set()
 
     def run(self) -> None:
         try:
@@ -265,7 +274,7 @@ class Worker(QThread):
                 log=lambda m: self.logLine.emit(str(m)),
                 progress=lambda d, t, n: self.progress.emit(d, t, n),
                 page_progress=lambda d, t, n: self.pageProgress.emit(d, t, n),
-                cancel=lambda: self._cancel,
+                cancel=lambda: self._cancel_evt.is_set(),
             )
             self.finishedWith.emit(report)
         except Exception:
@@ -506,6 +515,9 @@ class MainWindow(QMainWindow):
         self.resize(1180, 800)
         self.setMinimumSize(1000, 700)
         self._worker: Optional[Worker] = None
+        # r436：复核页专用 Worker 槽——与主执行页 _worker 互不干扰
+        # （批量运行中仍可载入映射表/生成 AI 建议，与原同步行为一致）。
+        self._review_worker: Optional[Worker] = None
         # r356：已创建但尚未收到 QThread.finished 的 Worker 强引用池。
         # QThread 对象无 parent 时只靠 _worker 一个引用，线程 run() 内 emit
         # 完成信号后、run() 返回前这段窗口里置 None 会析构运行中线程 → qFatal
@@ -692,7 +704,7 @@ class MainWindow(QMainWindow):
 
         # 一句话提示
         header = QLabel("拖入文件/文件夹即可批量脱敏；完成后可在「还原」页凭映射表还原出原文。")
-        header.setStyleSheet("color:#8b98ab;font-size:11px;")
+        header.setStyleSheet(_QSS_HINT)
         header.setWordWrap(True)
         root.addWidget(header)
 
@@ -741,7 +753,7 @@ class MainWindow(QMainWindow):
             "不生成映射表，因此脱敏稿不可还原——请先确认再粘贴敏感内容。\n"
             "限制：无硬性字数上限（受内存限制）；启用「中文 NER」时超长文本会变慢，单次建议 ≤ 200 KB。")
         clip_hint.setWordWrap(True)
-        clip_hint.setStyleSheet("color:#8b98ab;font-size:11px;")
+        clip_hint.setStyleSheet(_QSS_HINT)
         cv.addWidget(clip_hint)
         b_clip = QPushButton("打开剪贴板脱敏")
         b_clip.clicked.connect(self._open_clipboard_dialog)
@@ -1111,7 +1123,7 @@ class MainWindow(QMainWindow):
         # r90：模式与 DPI 同一行横排（原先上下两行 → 多占一行高度）
         row_pdf = QHBoxLayout()
         lb_pdf = QLabel("PDF 方式：")
-        lb_pdf.setStyleSheet("color:#8b98ab;font-size:11px;")
+        lb_pdf.setStyleSheet(_QSS_HINT)
         row_pdf.addWidget(lb_pdf)
         row_pdf.addWidget(self.cb_pdf_mode, 1)
         row_pdf.addWidget(QLabel("DPI："))
@@ -1210,7 +1222,7 @@ class MainWindow(QMainWindow):
         # 长文本会把表单撑高并挤压右侧控件宽度）。
         self.lb_ner_hint = QLabel("")
         self.lb_ner_hint.setWordWrap(True)
-        self.lb_ner_hint.setStyleSheet("color:#8b98ab;font-size:11px;")
+        self.lb_ner_hint.setStyleSheet(_QSS_HINT)
         self.lb_ner_hint.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         hint_box = QVBoxLayout()
         hint_box.setContentsMargins(0, 4, 0, 0)
@@ -1307,7 +1319,7 @@ class MainWindow(QMainWindow):
         b_fold.clicked.connect(self._toggle_types_body)
         self._btn_types_fold = b_fold
         self.lb_types_count = QLabel("")
-        self.lb_types_count.setStyleSheet("color:#8b98ab;font-size:11px;")
+        self.lb_types_count.setStyleSheet(_QSS_HINT)
         fold_row.addWidget(self.lb_types_count)
         fold_row.addStretch(1)
         fold_row.addWidget(b_fold)
@@ -1360,7 +1372,7 @@ class MainWindow(QMainWindow):
                      "凭「脱敏稿 + 映射表 + 密码」还原出原文（仅假名替换模式可还原）；"
                      "还原产物仅限内部核对，切勿直接外发。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#8b98ab;font-size:11px;")
+        tip.setStyleSheet(_QSS_HINT)
         v.addWidget(tip)
 
         g = QGroupBox("还原设置")
@@ -1420,7 +1432,7 @@ class MainWindow(QMainWindow):
                      "① 原文敏感串有没有残留在 `*_脱敏` 输出里；\n"
                      "② 假名之外的原文有没有被漏脱（引擎重扫描，已知假名会先-token化-，不误报）。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#8b98ab;font-size:11px;")
+        tip.setStyleSheet(_QSS_HINT)
         v.addWidget(tip)
 
         # r152 修复（真实功能 bug，r77 遗留）：g / f 原为局部父容器，构造
@@ -1696,7 +1708,7 @@ class MainWindow(QMainWindow):
             "r131：可多选行批量设同一代号、撤销/重做决策；复核进度默认关，"
             "勾选后保存的文件只记决策（不含任何原文或默认假名），补录项需重新录入。")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#8b98ab;font-size:11px;")
+        tip.setStyleSheet(_QSS_HINT)
         v.addWidget(tip)
 
         g = QGroupBox("复核设置")
@@ -1899,22 +1911,40 @@ class MainWindow(QMainWindow):
 
     def _review_load(self) -> None:
         from . import review as review_mod
-        from .review import ReviewDecision
 
         map_path = self.ed_review_map.text().strip()
         if not map_path or not os.path.isfile(map_path):
             QMessageBox.information(self, "提示", "请先选择有效的脱敏映射表 .map")
             return
-        try:
-            pairs = review_mod.load_review_pairs(map_path, self.ed_review_pwd.text())
-        except Exception as exc:
-            QMessageBox.critical(self, "载入失败", str(exc))
+        if self._review_worker is not None:
             return
+        # r436（r408 红线 P1）：load_review_pairs 解密+解析整张映射表，
+        # 大表（数千条）主线程跑会冻结 UI——迁 Worker；表格装配留在主线程回调。
+        self.btn_review_load.setEnabled(False)
+        self._review_log("正在载入映射表…")
+        pwd = self.ed_review_pwd.text()
+
+        def fn(log, progress, cancel, page_progress=None):
+            return review_mod.load_review_pairs(map_path, pwd)
+
+        w = Worker(fn, self)
+        w.finished.connect(self._on_worker_finished)
+        w.logLine.connect(self._review_log)
+        w.finishedWith.connect(self._review_load_done)
+        w.failed.connect(self._review_load_failed)
+        self._review_worker = w
+        self._retired_workers.append(w)
+        w.start()
+
+    def _review_load_done(self, pairs) -> None:
+        from . import review_enhance
+        from .review import ReviewDecision
+
+        self._release_review_worker()
+        self.btn_review_load.setEnabled(True)
         if not pairs:
             QMessageBox.information(self, "提示", "该映射表没有可复核条目。")
             return
-        from . import review_enhance
-
         self.review_pairs = pairs
         self.review_manuals = []
         # r149：每次载入新映射表，清空上轮 AI 建议（AI 仅辅助，不跨案卷残留）。
@@ -1956,6 +1986,13 @@ class MainWindow(QMainWindow):
             "已载入 %d 条；类型分布：" % len(pairs)
             + "，".join("%s %d" % (ENTITY_LABELS.get(t, t), n) for t, n in counts.items()))
 
+    def _review_load_failed(self, tb: str) -> None:
+        self._release_review_worker()
+        self.btn_review_load.setEnabled(True)
+        last = tb.splitlines()[-1] if tb.splitlines() else "未知错误"
+        self._review_log("载入失败：%s" % last)
+        QMessageBox.critical(self, "载入失败", last)
+
     def _review_all_keep(self) -> None:
         for combo, _ in self.review_rows:
             combo.setCurrentIndex(0)
@@ -1965,7 +2002,6 @@ class MainWindow(QMainWindow):
     def _review_ai_gen(self) -> None:
         """生成 AI 辅助建议（路线 C）：纯本地规则 + 可选 jieba 分词，绝不自动套用决策。"""
         from . import review_ai
-        from .review_ai import LEVEL_WARN, ReviewSuggestion
 
         if not self.review_pairs:
             QMessageBox.information(self, "提示", "请先载入映射表。")
@@ -1973,26 +2009,69 @@ class MainWindow(QMainWindow):
         if not self.cb_review_ai.isChecked():
             QMessageBox.information(self, "提示", "请先勾选「启用 AI 辅助建议」。")
             return
+        if self._review_worker is not None:
+            return
+        # r436（r408 红线 P1）：suggest 逐条跑（thulac 分词 + 规则），
+        # 数千条主线程跑会冻结 UI——整循环迁 Worker；表格装配留主线程回调。
         use_thulac = self.cb_review_ai_thulac.isChecked()
-        suggestions: dict = {}
-        for i, p in enumerate(self.review_pairs):
-            try:
-                s = review_ai.suggest(p, enabled=True, use_thulac=use_thulac)
-            except Exception as exc:
-                s = ReviewSuggestion(LEVEL_WARN, "建议生成失败", str(exc)[:120], None)
+        pairs = list(self.review_pairs)
+        self.btn_review_ai_gen.setEnabled(False)
+        self._review_log("正在生成 AI 建议…")
+
+        def fn(log, progress, cancel, page_progress=None):
+            from .review_ai import LEVEL_WARN, ReviewSuggestion
+
+            suggestions: dict = {}
+            for i, p in enumerate(pairs):
+                if cancel():
+                    break
+                try:
+                    s = review_ai.suggest(p, enabled=True, use_thulac=use_thulac)
+                except Exception as exc:
+                    s = ReviewSuggestion(LEVEL_WARN, "建议生成失败", str(exc)[:120], None)
+                if s is not None:
+                    suggestions[i] = s
+                if i % 200 == 199:
+                    log("已分析 %d / %d 条…" % (i + 1, len(pairs)))
+            return suggestions
+
+        w = Worker(fn, self)
+        w.finished.connect(self._on_worker_finished)
+        w.logLine.connect(self._review_log)
+        w.finishedWith.connect(self._review_ai_gen_done)
+        w.failed.connect(self._review_ai_gen_failed)
+        self._review_worker = w
+        self._retired_workers.append(w)
+        w.start()
+
+    def _review_ai_gen_done(self, suggestions) -> None:
+        from .review_ai import LEVEL_WARN
+
+        self._release_review_worker()
+        self.btn_review_ai_gen.setEnabled(True)
+        suggestions = suggestions or {}
+        for i in range(len(self.review_pairs)):
+            s = suggestions.get(i)
             if s is None:
-                item = QTableWidgetItem("—")
-            else:
-                item = QTableWidgetItem(s.render())
-                item.setToolTip(s.detail)
-                if s.level == LEVEL_WARN:
-                    item.setForeground(Qt.red)
-                suggestions[i] = s
+                # 与原同步版一致：无建议行写「—」占位，保持表格列对齐。
+                self.review_table.setItem(i, 5, QTableWidgetItem("—"))
+                continue
+            item = QTableWidgetItem(s.render())
+            item.setToolTip(s.detail)
+            if s.level == LEVEL_WARN:
+                item.setForeground(Qt.red)
             self.review_table.setItem(i, 5, item)
         self.review_ai_suggestions = suggestions
         self.btn_review_ai_apply.setEnabled(bool(suggestions))
         self._review_log("AI 建议已生成：%d / %d 条有提示（仅辅助，未套用任何决策）。"
                          % (len(suggestions), len(self.review_pairs)))
+
+    def _review_ai_gen_failed(self, tb: str) -> None:
+        self._release_review_worker()
+        self.btn_review_ai_gen.setEnabled(True)
+        last = tb.splitlines()[-1] if tb.splitlines() else "未知错误"
+        self._review_log("AI 建议生成失败：%s" % last)
+        QMessageBox.critical(self, "AI 建议生成失败", last)
 
     def _review_ai_apply(self) -> None:
         """采纳选中行的 AI 建议：仅当用户显式点击才套用 recommended 决策。"""
@@ -2456,7 +2535,7 @@ class MainWindow(QMainWindow):
             "去分隔符后不足 2 字符的词自动忽略。识别器漏掉的命中会被强制\n"
             "遮罩，且优先于白名单豁免；与已识别区间重叠的出现按已替换处理。" % path)
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
+        hint.setStyleSheet(_QSS_HINT)
         v.addWidget(hint)
         te = QPlainTextEdit()
         te.setMinimumWidth(420)
@@ -2509,7 +2588,7 @@ class MainWindow(QMainWindow):
             "这些词整体不脱敏（如需要保留的机关全称）；空白按子串匹配。\n"
             "注意：强制脱敏词库的命中优先于白名单——必脱的词填黑名单。" % path)
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
+        hint.setStyleSheet(_QSS_HINT)
         v.addWidget(hint)
         te = QPlainTextEdit()
         te.setMinimumWidth(420)
@@ -2559,7 +2638,7 @@ class MainWindow(QMainWindow):
             "前三项直接关系漏脱与安全，建议按需开启；阈值调整只影响报告的"
             "复核分桶，不改变脱敏结果。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
+        hint.setStyleSheet(_QSS_HINT)
         v.addWidget(hint)
 
         f = QFormLayout()
@@ -2713,7 +2792,7 @@ class MainWindow(QMainWindow):
             "· 限制：无硬性字数上限（受内存限制）；启用「中文 NER」时超长文本会变慢，单次建议 ≤ 200 KB。\n"
             "· 富格式来源以剪贴板原始内容为准；如需手改文字，请先清空后粘贴为纯文本。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
+        hint.setStyleSheet(_QSS_HINT)
         v.addWidget(hint)
 
         src_lbl = QLabel("来源：纯文本")
@@ -2739,21 +2818,32 @@ class MainWindow(QMainWindow):
         v.addWidget(te_out, 1)
 
         status = QLabel("")
-        status.setStyleSheet("color:#5fd49a;font-size:11px;")
+        status.setStyleSheet(_QSS_OK)
         v.addWidget(status)
 
         # 当前剪贴板富格式来源（读取时设置；None 表示走纯文本）
         clip_state = {"html": None, "rtf": None}
-        # 复用一次引擎资源（与文件脱敏口径一致）
+        # r436（r408 红线 P1）：引擎构建（含 NER 模型加载，auto 档 487MB）
+        # 原在对话框打开时主线程同步跑——打开即冻结数秒。改为只在主线程
+        # 取控件快照（_config_from_ui 只读控件状态，开销小），重资源在
+        # 「脱敏」点击后的 Worker 线程里惰性构建并缓存复用。
         cfg = self._config_from_ui()
-        try:
-            from . import wordlist
-            cfg.blacklist = wordlist.load(wordlist.default_path())
-        except OSError:
-            cfg.blacklist = []
-        mapping = MappingStore(cfg.password, cfg.session_salt)
-        ner_inst = _ner.get_ner(cfg.use_ner, logger=self._log)
-        engine = RedactionEngine(cfg, ner=ner_inst, logger=self._log, formula_seed="")
+        eng_state = {"engine": None, "mapping": None}
+
+        def ensure_engine():
+            """Worker 线程内构建/复用引擎与映射表（禁止在主线程调用）。"""
+            if eng_state["engine"] is None or eng_state["mapping"] is None:
+                try:
+                    from . import wordlist
+                    cfg.blacklist = wordlist.load(wordlist.default_path())
+                except OSError:
+                    cfg.blacklist = []
+                mp = MappingStore(cfg.password, cfg.session_salt)
+                ni = _ner.get_ner(cfg.use_ner, logger=self._log)
+                eng_state["engine"] = RedactionEngine(
+                    cfg, ner=ni, logger=self._log, formula_seed="")
+                eng_state["mapping"] = mp
+            return eng_state["engine"], eng_state["mapping"]
 
         def read_clipboard() -> None:
             clip_state["html"] = None
@@ -2787,14 +2877,17 @@ class MainWindow(QMainWindow):
             raw = te_in.toPlainText()
             if html_snap is None and rtf_snap is None and not raw.strip():
                 status.setText("输入为空，无需脱敏。")
-                status.setStyleSheet("color:#f0b45b;font-size:11px;")
+                status.setStyleSheet(_QSS_WARN)
                 return
             dlg._working = True
             b_redact.setEnabled(False)
             status.setText("脱敏中…")
-            status.setStyleSheet("color:#8b98ab;font-size:11px;")
+            status.setStyleSheet(_QSS_HINT)
 
             def fn(log, progress, cancel, page_progress=None):
+                # r436：引擎（含 NER 模型）在此处首次使用时构建——模型加载
+                # 也落在 Worker 线程，对话框打开与点击都不冻结。
+                engine, mapping = ensure_engine()
                 if html_snap is not None:
                     out_html, out_plain, count = redact_rich_html(
                         html_snap, engine, mapping)
@@ -2834,7 +2927,7 @@ class MainWindow(QMainWindow):
                     f"已脱敏并复制到剪贴板（{kind}）：替换 {count} 处，"
                     f"结果约 {size_kb:.1f} KB。"
                     f"注意：本次未生成映射表，脱敏稿不可还原。")
-                status.setStyleSheet("color:#5fd49a;font-size:11px;")
+                status.setStyleSheet(_QSS_OK)
             except RuntimeError:
                 return  # 对话框已被用户关闭：仅丢弃结果，剪贴板不回写
             finally:
@@ -3024,15 +3117,9 @@ class MainWindow(QMainWindow):
                     # r265：子进程已全部结束（正常完成、取消或异常均会到这里），
                     # 立即删除本批次临时目录，避免配置与路径信息残留。
                     cleanup_batch_dir(cfg_json_dir)
-                return ShardedReport(
-                    done=summary["done"], hold=summary["hold"],
-                    skipped=summary["skipped"],
-                    replaced_total=summary["replaced_total"],
-                    ok_count=summary["ok_count"],
-                    mapping_files=summary["mapping_files"],
-                    elapsed=summary.get("elapsed", 0.0),
-                    write_mapping=cfg.write_mapping,
-                )
+                # r436（r408 红线 P1）：报告装配下沉 batch_runner.from_summary，
+                # View 只消费现成 ShardedReport。
+                return ShardedReport.from_summary(summary, cfg.write_mapping)
             return pipeline.run(inputs, cfg, log=log, progress=progress,
                                cancel=cancel, page_progress_callback=page_progress)
 
@@ -3187,6 +3274,11 @@ class MainWindow(QMainWindow):
         self._worker = None
         self._pause_flag = None
 
+    def _release_review_worker(self) -> None:
+        """r436：复核页 Worker 的完成/失败回调里断开引用（同 _release_worker
+        的析构时序理由，只是操作独立的 _review_worker 槽）。"""
+        self._review_worker = None
+
     def _on_worker_finished(self) -> None:
         """QThread.finished 槽：线程已结束，此刻才允许安排对象析构。"""
         w = self.sender()
@@ -3291,7 +3383,7 @@ class MainWindow(QMainWindow):
             "· 全程本地内存处理：不写盘、不联网、不改动映射表；\n"
             "· 回填结果请人工复核后再使用。")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#8b98ab;font-size:11px;")
+        hint.setStyleSheet(_QSS_HINT)
         v.addWidget(hint)
 
         f = QFormLayout()
@@ -3346,7 +3438,7 @@ class MainWindow(QMainWindow):
             dlg._working = True
             btn_run.setEnabled(False)
             status.setText("回填中…")
-            status.setStyleSheet("color:#8b98ab;font-size:11px;")
+            status.setStyleSheet(_QSS_HINT)
 
             def fn(log, progress, cancel, page_progress=None):
                 store = MappingStore.load(map_path, pwd_snap)
@@ -3357,7 +3449,7 @@ class MainWindow(QMainWindow):
                 result, count = res
                 te_out.setPlainText(result)
                 status.setText("已回填 %d 处；结果仅在内存，未写盘、未联网，请人工复核。" % count)
-                status.setStyleSheet("color:#5fd49a;font-size:11px;")
+                status.setStyleSheet(_QSS_OK)
                 self._log(f"AI 回稿回填：{count} 处（映射表 {os.path.basename(map_path)}）")
                 dlg._working = False
                 btn_run.setEnabled(True)

@@ -39,10 +39,15 @@ from .config import (
     SUPPORTED_EXT,
     report_path_for,
 )
-from .engine import RedactionEngine
-from .formats import CancelledByUser, FileResult, classify
 from .mapping import MappingStore, restore_text
 from .material import MATERIAL_CTX, detect_material, note_for, resolve_material
+
+# r436（r408 后启动提速专项）：engine（含 rules 正则表 0.48s）与 formats
+# （含 eml/email 0.33s）原先在模块级导入，gui→pipeline 把它们拖进「窗口
+# 出现前」的关键路径（实测 import 阶段 1.4s）。改为函数级惰性导入——
+# 首次脱敏（Worker 线程内）才付这笔成本，窗口提前约 1.4s；运行期每次
+# import 只是 sys.modules 查找，无热路径开销。注解均为惰性字符串
+# （from __future__ import annotations），不触发求值。
 
 
 # r174：跨文件假名「提交闸门」——消除文件级并行下假名分配顺序的非确定性。
@@ -252,6 +257,7 @@ def _attach_output_audit(grp: "BatchReport", mapping,
     from .formats.output_audit import (AuditResult, audit_output,
                                        build_audit_context)
     from .formats.residual_scan import scan_image_residual, scan_pdf_residual
+    from .formats import classify
 
     buckets = {
         "pass": "audit_pass",
@@ -918,6 +924,7 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
                           odf_handler, ofd_handler,
                           pdf_handler, pptx_handler, rtf_handler, txt_handler,
                           xlsx_handler, xml_handler)
+    from .formats import CancelledByUser, FileResult, classify
 
     kind = classify(src)
     res = FileResult(source=src, output=dst)
@@ -1282,6 +1289,9 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             不传则行为与原版完全一致。
     """
     global _LOG_PATH
+    # r436：engine/formats 惰性导入（见模块头注释）——首次脱敏才加载。
+    from .engine import RedactionEngine
+    from .formats import FileResult
     # r94：每次批处理重置日志路径缓存，保证「一次运行一个日志文件」。
     with _LOG_LOCK:
         _LOG_PATH = None
@@ -1690,6 +1700,8 @@ def run_restore(inputs: Sequence[str], cfg: RedactConfig, mapping_path: str,
     用途是**内部核对**（确认某份脱敏稿对应哪份原件）。
     产物就是原文，绝不可以当脱敏稿外发。
     """
+    from .formats import FileResult
+
     def _log(msg: str) -> None:
         if log:
             log(msg)

@@ -1447,6 +1447,23 @@ class ShardedReport:
         self.stats: Dict[str, int] = {}
         self.mapping_files = list(mapping_files or [])
 
+    @classmethod
+    def from_summary(cls, summary, write_mapping: bool = True) -> "ShardedReport":
+        """r436（r408 红线 P1）：从 run_sharded 的标量 summary 装配报告。
+
+        装配逻辑（字段映射与归一）收拢在 batch_runner 层，GUI View 只消费
+        现成报告对象——原装配内联在 gui._run 的 fn 闭包里（View 层业务逻辑）。
+        """
+        return cls(
+            done=summary["done"], hold=summary["hold"],
+            skipped=summary["skipped"],
+            replaced_total=summary["replaced_total"],
+            ok_count=summary["ok_count"],
+            mapping_files=summary["mapping_files"],
+            elapsed=summary.get("elapsed", 0.0),
+            write_mapping=write_mapping,
+        )
+
     def render(self) -> str:
         total = self._processed
         if self.mapping_files:
