@@ -25,6 +25,7 @@ from .config import RedactConfig
 from .dictionary import (
     ADDR_TAIL,
     ADMIN_LEVELS,
+    CASE_PROC_CHARS,
     COMPOUND_SURNAMES,
     DEFAULT_WHITELIST,
     FAKE_SURNAMES,
@@ -211,7 +212,8 @@ _CASE_KEEP = frozenset("号字第")
 # 皆此类用字（罚告听/民终/刑初/执异…），是案件程序代字而非机关地域，
 # 保留不假名化（与 r390「类别词保留」口径一致）。整段判定防误伤：
 # 「烟蓬综执」含非类别字「烟蓬」照常假名化地域。
-_CASE_PROC_CHARS = frozenset("民刑行商执破赔认监再初终申强清止督促请诉议复和调罚告听决保")
+# r007：定义挪至 dictionary.CASE_PROC_CHARS（规则层前缀延展也要用）。
+_CASE_PROC_CHARS = CASE_PROC_CHARS
 
 # 假地名库（r390）：虚构行政区划，用于地址/机构假名的省、市两级与案号机关
 # 代字的**地域段**。口径——仅收录「XX 省 / XX 市」形态在现实县级以上行政区
@@ -856,7 +858,15 @@ class PseudonymGenerator:
 
         例：烟台市蓬莱区市场监督管理局 -> 江城市某某区某某某某某某局
             XX农业科技有限公司        -> 某某某某某某某有限公司（无省市）
+
+        r007：variant>0（撞车重试）且原文无省/市级时改用别名风格——
+        同构机构（XX银行/XX超市）确定性派生会产出同一假名，重试必须
+        真正改值，否则 12 次全同后堕成＊串（详见 _mask_structure_geo）。
         """
+        if variant:
+            alt = _mask_structure_geo(plain, variant, alias_content=True)
+            if alt != plain:
+                return alt
         return _mask_structure_geo(plain, variant)
 
     def _date(self, plain: str, seq: int) -> str:
@@ -1039,7 +1049,8 @@ def _mask_structure_plain(plain: str) -> str:
     return masked
 
 
-def _mask_structure_geo(plain: str, variant: int = 0) -> str:
+def _mask_structure_geo(plain: str, variant: int = 0,
+                        alias_content: bool = False) -> str:
     """地址/机构假名（r390 可读地名版）：保留结构词；**省、市两级**内容字
     用虚构地名等长替换（长度无匹配「某」补位），其后的内容字一律「某」，
     等长保版式。
@@ -1095,9 +1106,21 @@ def _mask_structure_geo(plain: str, variant: int = 0) -> str:
                 out[k] = name[i]
     # 省市之后一律「某」
     tail = city_end if city_end != -1 else (prov_end if prov_end != -1 else 0)
-    for k in range(tail, n):
-        if not keep[k]:
-            out[k] = "某"
+    content_pos = [k for k in range(tail, n) if not keep[k]]
+    if content_pos and alias_content:
+        # r007：无省市级的机构在假名撞车重试时改用**地名别名**风格——
+        # 「齐鲁银行」「白沙银行」同构，首个「某某银行」，次个若仍生成
+        # 「某某银行」会与 _used 撞车、12 次重试全同（确定性派生）后堕成
+        # ＊串（r005 审计 P2 ＊串根源）。别名风格等长且随 variant 变化，
+        # 撞车时产出可区分的结构化假名。
+        blob = "".join(plain[k] for k in content_pos)
+        name = _geo_alias(blob, _PSEUDO_CITIES, variant)
+        if len(name) == len(blob):
+            for i, k in enumerate(content_pos):
+                out[k] = name[i]
+            return "".join(out)
+    for k in content_pos:
+        out[k] = "某"
     result = "".join(out)
     if result == plain:                      # 无内容字 → 全「某」兜底
         return "某" * n
@@ -1502,7 +1525,28 @@ class RedactionEngine:
                                       o.score + 0.001, c.source)
                         break
             out.append(c)
-        return out
+        # r007：同起点包含——短候选只是长候选的**前缀解析**（如地址通道
+        # 认出「烟台市蓬莱区」而机构通道认出「烟台市蓬莱区英睿农资店」，
+        # 两者同起点）。按分数短地址胜出会把机构的字号留在原地（r007
+        # 实测「英睿农资店」27 类残留）；这里让更长的实体抬分胜出。
+        # 与上面 r89 的「地址包住别的实体」不同起点包含互不影响。
+        # 只对 ORG↔ADDRESS 对生效——其余类型（身份证 vs 执法证号等）
+        # 有各自的强校验语义，仍按分数仲裁（r007 回归：19 位证号串里
+        # 18 位合法身份证不得被更长的执法证号命中盖掉）。
+        out2: List[Candidate] = []
+        for c in out:
+            for o in out:
+                if o is c or o.type == c.type:
+                    continue
+                if {c.type, o.type} != {"ORG", "ADDRESS"}:
+                    continue
+                if (o.start == c.start and o.end < c.end
+                        and c.score <= o.score):
+                    c = Candidate(c.type, c.start, c.end,
+                                  o.score + 0.001, c.source)
+                    break
+            out2.append(c)
+        return out2
 
     def find(self, folded: FoldedText, mapping) -> List[Span]:
         """返回可直接用来替换的 Span 列表。"""

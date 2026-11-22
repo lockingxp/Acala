@@ -19,6 +19,7 @@ from .dictionary import (
     ADDR_SUFFIX_RE,
     ADDR_VILLAGE_ORIENT_RE,
     ADDR_TAIL_CHARS,
+    CASE_PROC_CHARS,
     COMPOUND_SURNAMES,
     GIVEN_CHARS_1,
     GIVEN_WORDS_2,
@@ -1136,7 +1137,12 @@ def _extend_case_prefix(folded: str, s: int, limit: int = 16) -> int:
             continue
         if ch in _PAREN_OPEN:
             break
-        if not _is_cjk_char(ch) or ch in _LEAD_VERB_SET:
+        if not _is_cjk_char(ch):
+            break
+        # r007：案号类型字（罚告听决处执监…）不当前导动词——「丹振市监
+        # 处罚〔2026〕34号」的「处」命中停用表会把延展截在「罚」，机关
+        # 代字「丹振市监」漏在门外，假名只换「罚」产出「处滨」缝补串。
+        if ch in _LEAD_VERB_SET and ch not in CASE_PROC_CHARS:
             break
         ls -= 1
         run += 1
@@ -1330,6 +1336,9 @@ _ORG_LEAD_BLOCK = [
     # 前缀吞成命中（r005 审计 P2 越界吞字）。
     "我现经营", "现经营", "经营一家", "经营着一家", "开了一家",
     "开设一家", "店名是", "暂存于", "暂存", "一家",
+    # r007：指示词前导——后缀表扩个体户行业词后，「这家超市/每家药房」
+    # 类指示短语会整串成 ORG 命中，剥掉指示词只留真店名。
+    "这家", "每家", "各家", "哪家", "那家",
     # 款项/账户类前导（"将罚款缴至XX公司""汇入XX账户"）
     "罚款缴至", "缴至", "汇入", "转入", "转入至", "划拨至", "支付至", "转入账户",
     "账号", "账户", "开户行", "汇入", "退还至", "退还",
@@ -1391,6 +1400,9 @@ _SEP_CHARS = set("\x00 \t\n\r\v\f")
 _LEAD_FUNCS = re.compile(
     r"^(?:可|依法|向|根据|依据|按照|关于|对于|由于|未发现|经查|现查明|"
     r"对|由|经|因|在|将|把|被|为|其|此|该|这|那|自|至|从|让|使|请|拟|"
+    # r007：人称代词与趋向动词——「我开了一家店」「他去药店买药」整串
+    # 成 ORG 命中后代词/动词跟着店名一起被假名化（r007 实测）。
+    r"我|你|他|她|它|我们|你们|他们|她们|去|到|来|开设|开了|开办|"
     r"申请人|被申请人|被处罚人|当事人|本机关|本局|该局|我局|相对人|"
     # r412（r002 审计 #4）：叙述角色词——「询问举报人鲍长林和烟台佳果缘…」
     # 的「举报人」卡住前导剥离链，机构名候选整段过度延伸后输给 NER 人名
@@ -1430,6 +1442,9 @@ _ORG_STRIP_VERBS = frozenset({
 _LEAD_FUNCS_STRICT = re.compile(
     r"^(?:可|以|依法|向|根据|依据|按照|关于|对于|由于|未发现|经查|现查明|"
     r"对|由|经|因|在|将|把|被|为|其|此|该|这|那|自|至|从|让|使|请|拟|"
+    # r007：人称代词与趋向动词（与 _LEAD_FUNCS 同步）——「我开了一家店」
+    # 「他去药店买药」整串成 ORG 命中（r007 实测）。
+    r"我|你|他|她|它|我们|你们|他们|她们|去|到|来|开设|开了|开办|"
     r"申请人|被申请人|被处罚人|当事人|本机关|本局|该局|我局|相对人|"
     r"举报人|询问人|投诉人|反映人|报告人|经办人|联系人|"
     r"委托代理人|代理人|代表人|法定代表人|被询问人|被委托人|"
@@ -1501,13 +1516,18 @@ def _trim_leading_org(name: str) -> str:
                 after = name[len(head):]
                 if after and (
                     after[0] in "、，,。；;：:（(（"
-                    or after[0] in "对向与和及或与把被为至从自经因在将"
+                    # r007：补「等/是」系连接词——「张骏良等对烟台市蓬莱区」
+                    # 的人名头因「等」不在边界表而剥不掉，整段被当地址吞掉
+                    # （r007 实测：执法人员名被换成人名+区划假串）。
+                    or after[0] in "对向与和及或与把被为至从自经因在将等是其"
+                    or after[:2] in ("等对", "等向", "等和", "等与", "等及",
+                                     "以及", "或是", "但是", "而是", "却是")
                     or after.startswith("的")
                     # r412（r002 审计 #4）：人名后接叙述动词（「戚余波陈述
                     # 烟台佳果缘…」）同样证明前缀是被卷进来的，剥人名留机构。
                     or after[:2] in _ORG_STRIP_VERBS
                 ):
-                    name = after.lstrip("、，,。；;：: \t")
+                    name = after.lstrip("、，,。；;：: \t等是")
                     continue
     return name
 
@@ -1649,6 +1669,47 @@ def _trim_addr_tail(name: str) -> str:
     return name
 
 
+# r007：地址越界截断——贪婪中段把后续机构前缀/连接词/第二地址卷进来
+# （r007 实测：「…村西对烟台市蓬莱区」把「对+区划」吞进地址后与机构
+# 命中相撞，两败俱伤；「…村南蓬莱市大辛店镇」把下一节地址也吞进来）。
+# 叶子终端（村/庄+方位、号/栋/室等门牌尾）之后地址已完整；其后若跟
+# 「连接词? + 新区划头」，截到该头之前。Python lookbehind 不允许变宽
+# 分支，按前置叶子宽度拆两条（村/庄+方位宽 2、门牌尾宽 1）。
+_ADDR_OVERMATCH_LEAF_RE = re.compile(
+    r"(?<=[村庄社区屯寨组队][东西南北中侧])"
+    r"[对在于是和与及或把被将为到从向于]?"
+    r"[一-龥]{1,3}(?:省|市|区|县|镇|乡|街道)"
+)
+_ADDR_OVERMATCH_DOOR_RE = re.compile(
+    r"(?<=[号栋幢单元室楼层户院])"
+    r"[对在于是和与及或把被将为到从向于]?"
+    r"[一-龥]{1,3}(?:省|市|区|县|镇|乡|街道)"
+)
+
+
+def _addr_tail_of_prefix(prefix: str) -> str:
+    """r007：机构命中被 _split_org_address 剥掉的前缀里取地址式尾部。
+
+    前缀形态：「蓬莱市大辛店镇」（纯区划）、「张骏良等对烟台市蓬莱区」
+    （人名+连接词+区划）、「当事人：XX市XX镇」（标签+区划）。取最后一个
+    区划词向左扩展到连接词/标点/非 CJK 边界——保证地址前缀不再两头落空。
+    """
+    last = None
+    for mm in re.finditer(r"(?:省|市|区|县|镇|乡|街道|村|社区|屯|寨|组|队|旗)", prefix):
+        last = mm
+    if last is None or last.end() != len(prefix):
+        return ""
+    start = 0
+    for j in range(last.start() - 1, -1, -1):
+        ch = prefix[j]
+        if ch in "对向与和及或把被为至从自经因在将等是其，。、；：：（()）【】〔〕【】！？\t\x00" \
+                or not ("一" <= ch <= "鿿"):
+            start = j + 1
+            break
+    tail = prefix[start:]
+    return tail if len(tail) >= 3 else ""
+
+
 def _post_addr(name: str) -> Optional[str]:
     # r006：法院/政府结尾的「地址」命中先做救济前导剥离——救济句式
     # 「依法直接向昌黎县人民法院」会被地址通道左滑吞成
@@ -1665,6 +1726,12 @@ def _post_addr(name: str) -> Optional[str]:
     t = _trim_addr_lead(t)
     t = _trim_addr_head(t)
     t = _trim_addr_tail(t)
+    # r007：叶子终端之后的越界截断（详见 _ADDR_OVERMATCH_*_RE 注释）
+    _cands_om = [m for m in (_ADDR_OVERMATCH_LEAF_RE.search(t),
+                             _ADDR_OVERMATCH_DOOR_RE.search(t)) if m]
+    if _cands_om:
+        _om = min(_cands_om, key=lambda mm: mm.start())
+        t = t[:_om.start()]
     # 「标签：地址」收尾（「登记地址：登州路67号」→「登州路67号」）
     t = _ADDR_LABEL_RE.sub("", t, count=1)
     # 前置介词收尾（「于北大街1号」→「北大街1号」）
@@ -2057,6 +2124,15 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # 地址命中因重叠被弃，句式骨架「依法直接向」得以保留。
             score = 0.64 if name.endswith(("人民法院", "人民政府")) else 0.62
             hits.append(RuleHit("ORG", s, e, name, score))
+            # r007：机构命中被 _split_org_address 剥掉的地理前缀（「蓬莱市
+            # 大辛店镇康荀农资经销处」剥出「康荀农资经销处」后前缀落地）
+            # 不再两头发空——前缀含区划时补一条 ADDRESS 命中，走同一映射
+            # 键（独立出现的镇名同键同假值），消除「半换半留」。
+            if s > m.start() and "ADDRESS" in enabled:
+                atail = _addr_tail_of_prefix(folded[m.start():s])
+                if atail:
+                    hits.append(RuleHit("ADDRESS", s - len(atail), s,
+                                        atail, 0.63))
 
     # --- 地址（必含区划词或门牌尾词，无则跳过 finditer；
     #     分支B 门牌尾必含 \d，无数字段只跑分支A）

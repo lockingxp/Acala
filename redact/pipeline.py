@@ -680,6 +680,54 @@ def out_name_for(filename: str, suffix: str = OUT_FILE_SUFFIX) -> str:
     return stem + suffix + OUTPUT_EXT_MAP.get(ext.lower(), ext)
 
 
+def _mapping_recall_segment(seg: str, mapping) -> str:
+    """r007：文件名字号回收——「事先告知11肥料康荀」里的「康荀」是映射键
+    「蓬莱市大辛店镇康荀农资经销处」的子串，规则通道认不出 2 字字号，
+    文件名脱敏后仍留字号明文（r007 实测 18 个文件）。
+
+    做法：建映射键的 2-gram 索引，找 seg 与某键的**最长公共子串**
+    （≥2 字）；多个键命中同一段且替换片段不一致（「肥料」类通用词散布
+    多键、假名片段各异）则视为歧义跳过——只替换唯一可辨的字号片段。
+    假名等长（r198 起所有类型等长），按键内偏移取对应假名片段，保证
+    与正文同源同假值。
+    """
+    if not seg or mapping is None:
+        return seg
+    try:
+        entries = [(k[1], v) for k, v in mapping.entries.items()
+                   if len(k[1]) >= 3 and len(v) == len(k[1])]
+    except Exception:
+        return seg
+    if not entries:
+        return seg
+    idx = {}
+    for orig, fake in entries:
+        for j in range(len(orig) - 1):
+            idx.setdefault(orig[j:j + 2], []).append((orig, fake, j))
+    # 每个候选片段（seg 区间）→ 替换片段集合
+    span_reps = {}
+    for i in range(len(seg) - 1):
+        for orig, fake, j in idx.get(seg[i:i + 2], ()):
+            a, b = i, j
+            while a > 0 and b > 0 and seg[a - 1] == orig[b - 1]:
+                a -= 1
+                b -= 1
+            c, d = i + 2, j + 2
+            while c < len(seg) and d < len(orig) and seg[c] == orig[d]:
+                c += 1
+                d += 1
+            if c - a >= 2:
+                span_reps.setdefault((a, c), set()).add(fake[b:d])
+    if not span_reps:
+        return seg
+    # 最长且替换唯一的片段（唯一性滤掉通用词）
+    for (a, c), reps in sorted(span_reps.items(),
+                               key=lambda kv: -(kv[0][1] - kv[0][0])):
+        if len(reps) == 1:
+            return seg[:a] + next(iter(reps)) + seg[c:]
+    return seg
+
+
 def _redact_name_segment(seg: str, engine, mapping, log=None) -> str:
     """r362：对文件名主体/目录段做实体脱敏，与正文共用 engine+mapping。
 
@@ -688,6 +736,9 @@ def _redact_name_segment(seg: str, engine, mapping, log=None) -> str:
 
     r416：失败不再静默——redact_filenames 默认 True 后，回退原名等于
     文件名明文外泄，必须显式告警让人工核查。
+    r007：引擎识别之后叠加映射子串回收（_mapping_recall_segment）——
+    文件名里的 2-4 字个体户字号（妮丹/康荀/英睿/禾瑞/友谊百货）没有
+    行业后缀语境，规则认不出，但它们是正文映射键的子串。
     """
     if not seg:
         return seg
@@ -697,10 +748,16 @@ def _redact_name_segment(seg: str, engine, mapping, log=None) -> str:
         folded = FoldedText(seg)
         spans = engine.find(folded, mapping)
         if not spans:
+            recalled = _mapping_recall_segment(seg, mapping)
+            if recalled != seg:
+                return recalled
             return seg
         chars = list(seg)
         apply_spans_to_chars(folded, spans, chars)
-        return "".join(chars)
+        out = "".join(chars)
+        if out == seg:
+            out = _mapping_recall_segment(seg, mapping)
+        return out
     except Exception as exc:
         if log:
             log(f"⚠ 文件名脱敏失败，已回退原名（请人工核查该文件名是否含敏感信息）："
