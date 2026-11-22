@@ -1146,6 +1146,47 @@ RE_DATE = re.compile(
     r"(?:19|20)\d{2}\s*[年\-/\.]\s*\d{1,2}\s*[月\-/\.]\s*\d{1,2}\s*日?"
 )
 
+# r006：时间段「A至B」——笔录时间段『1990年5月23日10时20分至8月19日11时30分』
+# 后半（至8月19日…）无年份，RE_DATE 不认、整段只脱前半（r005 审计 P2）。
+# 整体识别 A 至 B；后半的月/日/时/分与 A 共享语境。
+RE_DATE_RANGE = re.compile(
+    r"(?:19|20)\d{2}\s*[年\-/\.]\s*\d{1,2}\s*[月\-/\.]\s*\d{1,2}\s*日?"
+    r"(?:\s*\d{1,2}[时点]\s*\d{1,2}分?)?"
+    r"\s*至\s*"
+    r"\d{1,2}\s*月\s*\d{1,2}\s*日?"
+    r"(?:\s*\d{1,2}[时点]\s*\d{1,2}分?)?"
+)
+
+# r006：8 位紧凑日期（20250630）——字段表『处罚日期：20250630』会被
+# AMOUNT 通道当 8 位数字吃掉变成假金额（r005 审计 P2）。可解析为合法
+# yyyymmdd 的 8 位串按 DATE 处理；AMOUNT 侧同步排除（见 AMOUNT 扫描段）。
+RE_DATE_COMPACT = re.compile(r"(?<!\d)((?:19|20)\d{2}[01]\d[0-3]\d)(?!\d)")
+
+
+def _is_valid_compact_date(digits: str) -> bool:
+    if len(digits) != 8 or not digits.isdigit():
+        return False
+    y, m, d = int(digits[:4]), int(digits[4:6]), int(digits[6:])
+    return 1900 <= y <= 2100 and 1 <= m <= 12 and 1 <= d <= 31
+
+
+# r006：数量表达式保护——进销存语义『蚊香1件x120=120』里的数字被
+# AMOUNT 通道替换会破坏数量关系（r005 审计 P2）。表达式内的全部数字
+# 区间对 AMOUNT 跳过。
+_QTY_EXPR_RE = re.compile(
+    r"\d+\s*[件盒瓶斤箱袋头只亩株包桶台支辆间套张片份名次]"
+    r"\s*[xX×*]\s*\d+\s*=\s*\d+"
+)
+
+# r006：公共服务热线保护表——12345 政务热线/12315 市场监管/110 报警等
+# 是公共服务号码，零隐私价值；全开口径下被 AMOUNT 通道当裸数字吃掉
+# 且每处假值不同（r005 审计 P2）。带货币标记（元/万/¥）的金额照常
+# 替换（「罚款110元」不受保护表影响）。
+_HOTLINE_RE = re.compile(
+    r"(?<!\d)(?:110|114|119|120|122|12315|12333|12345|12348|12369|12379|"
+    r"96119)(?!\d)"
+)
+
 # 出生年月（无日）：仅出生语境下识别（原先是 match_rules 内每次调用重新
 # compile，现提到模块级编译一次——match_rules 是每段都跑的热路径）。
 RE_DATE_YM = re.compile(r"(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月(?!\s*\d{1,2}\s*日)")
@@ -1242,6 +1283,27 @@ _ORG_LEAD_BLOCK = [
     "本机关", "本局", "该局", "我局", "相对人", "结合", "鉴于", "通过",
     "对", "向", "由", "经", "因", "在", "将", "把", "被", "为", "其", "此",
     "该", "这", "那",
+    # r006：救济条款/送达句式前导（法规固定搭配）。RE_ORG 左滑前缀会把
+    # 「本处罚决定书之日起六十日内向昌黎县人民政府」整段吞成一个机构命中，
+    # 救济路径完全不可辨（r005 审计 P2）。前导剥离后只剩具体机构名
+    # （昌黎县人民政府）；裸泛称（人民法院/人民政府）另由 _post_org 丢弃。
+    # 长分支必须排在短分支前（Python 字面交替取首个命中分支）。
+    "本处罚决定书之日起六十日内向",
+    "处罚决定书之日起六十日内向",
+    "决定书之日起六十日内向",
+    "本处罚决定书之日起",
+    "处罚决定书之日起",
+    "决定书之日起",
+    "之日起六十日内向", "之日起六日内向", "之日起十五日内向", "之日起三十日内向",
+    "六十日内向", "六日内向", "十五日内向", "三十日内向",
+    "六个月内依法直接向", "个月内依法直接向", "日内依法直接向", "内依法直接向",
+    "六个月内依法向", "个月内依法向", "日内依法向", "内依法向",
+    "个月内依法直接",     "依法直接向", "可以依法向", "并依法申请", "依法申请",
+    "依法向", "直接向", "日内向",
+    # r006：经营/店铺引导词——「我现经营一家农资店」整串被 ORG 左滑
+    # 前缀吞成命中（r005 审计 P2 越界吞字）。
+    "我现经营", "现经营", "经营一家", "经营着一家", "开了一家",
+    "开设一家", "店名是", "暂存于", "暂存", "一家",
     # 款项/账户类前导（"将罚款缴至XX公司""汇入XX账户"）
     "罚款缴至", "缴至", "汇入", "转入", "转入至", "划拨至", "支付至", "转入账户",
     "账号", "账户", "开户行", "汇入", "退还至", "退还",
@@ -1371,20 +1433,21 @@ def _trim_leading_org(name: str) -> str:
     prev = None
     while prev != name:
         prev = name
-        # 1) 开头日期/数字残留
+        # 1) 机构前导块（当事人 / 根据 / 罚款缴至 / 救济句式 / 经营引导…）
+        #    r006：提到日期残留**之前**——残留正则含「一」等数字字，会把
+        # 「一家农资店」的「一」当天数残留吃掉只剩「家农资店」；块词表
+        # 更精确（一家/我现经营），先剥块再剥残留。
+        m = _ORG_LEAD_BLOCK_RE.match(name)
+        if m:
+            name = name[m.end():]
+            continue
+        # 2) 开头日期/数字残留
         name = _LEAD_DATE_RESIDUE_RE.sub("", name)
-        # 2) 前导功能词/动词（可依法向 / 对 / 经 / 因 …）
+        # 3) 前导功能词/动词（可依法向 / 对 / 经 / 因 …）
         #    r362：strict_addr_trim 开启时用扩展表（含「以」/阿拉伯数字期限），
         #    避免清洗在「可以自…60日内向」的「以」处卡死吞掉法定期间。
         lead_re = _LEAD_FUNCS_STRICT if _STRICT_ADDR_TRIM else _LEAD_FUNCS
         m = lead_re.match(name)
-        if m:
-            name = name[m.end():]
-            continue
-        # 3) 机构前导块（当事人 / 根据 / 罚款缴至 …）—— r84 起走锚定正则，
-        #    与上面逐条 startswith 的 break-on-first 语义逐位等价。
-        #    r362：严格模式下补阿拉伯数字法定表述前导块。
-        m = _ORG_LEAD_BLOCK_RE.match(name)
         if m:
             name = name[m.end():]
             continue
@@ -1439,9 +1502,80 @@ def _split_org_address(name: str) -> str:
     return name
 
 
+# r006：裸泛称——前导剥离后不带任何专名前缀的机构泛称。救济条款
+# 「并依法申请人民法院强制执行」剥离「并依法申请」后只剩「人民法院」，
+# 无任何可识别性，保留只会把救济句式打成星串（r005 审计 P2）。
+_ORG_BARE_GENERIC = (
+    "人民法院", "人民政府", "行政机关", "有关机关", "司法机关",
+    "权力机关", "监察机关", "检察机关", "审判机关",
+)
+# r006：单字泛称前缀（县/市/省/区/乡/镇/旗）+法院/政府——「县人民政府」
+# 「县人民法院」在文内不指名具体县，替换后救济句式成「向某某某某某申请」
+# 不可辨；专名前缀（昌黎县人民政府）不受影响照常替换。
+_ORG_GENERIC_PREFIX_RE = re.compile(r"[县市区省乡镇旗](?:人民政府|人民法院)")
+# r006：≤2 字功能字/助词前缀 + 裸法院/政府（「者向人民法院」）
+_ORG_BARE_JUNK_RE = re.compile(
+    r"[为对向经因为在将把被由据依按关与及本该此这那现查未已至从自拟请合鉴通调查收到的着过等和或之而则若如者其各每]{0,2}"
+    r"(?:人民法院|人民政府)")
+
+
+# r006：救济条款结构化前导剥离。RE_ORG 的左滑前缀（≤24 字）会把
+# 「也可以在六个月内依法直接向昌黎县人民法院」整句吞成一个机构命中；
+# 前导块是枚举式（r84 起），而句式前缀可以任意长（可自收到…/或者…/
+# 你也可以在…），枚举必漏。这里对**法院/政府结尾**的命中改为结构化
+# 剥离：找到前缀里最后一个救济标记词，整段砍到标记词之后——只留
+# 具体机构名（昌黎县人民法院），句式骨架（也可以在六个月内依法直接向）
+# 原样保留。仅收窄不扩大；非法院/政府结尾的命中不走此路。
+_ORG_RELIEF_MARKERS = (
+    "决定书之日起", "日内向", "月内依法直接向", "月内依法向",
+    "日内依法直接向", "日内依法向", "依法直接向", "依法向", "直接向",
+)
+
+
+def _trim_relief_lead(name: str) -> str:
+    if not (name.endswith("人民法院") or name.endswith("人民政府")):
+        return name
+    best = 0
+    for mk in _ORG_RELIEF_MARKERS:
+        p = name.rfind(mk)
+        if p >= 0:
+            end = p + len(mk)
+            if end > best:
+                best = end
+    return name[best:] if best else name
+
+
 def _post_org(name: str) -> Optional[str]:
-    t = _split_org_address(_trim_leading_org(name))
+    t = _trim_relief_lead(name)
+    t = _split_org_address(_trim_leading_org(t))
+    if t in _ORG_BARE_GENERIC:
+        return None
+    if _ORG_GENERIC_PREFIX_RE.fullmatch(t):
+        return None
+    # r006：≤2 字垃圾前缀 + 裸法院/政府（「者向人民法院」——「或者向」
+    # 被前导剥到只剩功能字）同样按裸泛称丢弃。
+    m = _ORG_BARE_JUNK_RE.fullmatch(t)
+    if m:
+        return None
     return t or None
+
+
+# r006：法规/公文固定搭配保护表——这些短语是法律条文的**通用表述**，
+# 出现在任何案卷里都不指向具体对象，零隐私价值；被 ORG/地址通道整段
+# 吃掉只会摧毁可读性（「县级以上地方人民政府农业主管部门」→
+# 「由县某某某某某人民政府农业主管部门」，r005 审计 P2）。命中区间
+# 在 match_rules 里对 ORG/ADDRESS 直接跳过。
+_LEGAL_PROTECT_RE = re.compile(
+    r"县级以上地方各级人民政府"
+    r"|县级以上地方人民政府"
+    r"|县级以上各级人民政府"
+    r"|县级以上人民政府"
+    r"|地方各级人民政府"
+    r"|各级人民代表大会"
+    r"|人民代表大会常务委员会"
+    r"|人民代表大会"
+    r"|党(?:组|委|支部|总支)(?:会议|成员|书记)?"
+)
 
 
 def _trim_addr_lead(name: str) -> str:
@@ -1490,6 +1624,11 @@ def _trim_addr_tail(name: str) -> str:
 
 
 def _post_addr(name: str) -> Optional[str]:
+    # r006：法院/政府结尾的「地址」命中先做救济前导剥离——救济句式
+    # 「依法直接向昌黎县人民法院」会被地址通道左滑吞成
+    # 「法直接向昌黎县人民法院」，剥离后与 ORG 命中同 span，仲裁时
+    # ORG（0.64）胜出，句式骨架「依法直接向」原样保留。
+    name = _trim_relief_lead(name)
     # 注意顺序：先剥 _ADDR_LEAD_BLOCK 的精确公文短语（「经营场所位于」等），
     # 再走 _trim_leading_org 的通用功能词——否则「经」字会先被 _LEAD_FUNCS
     # 吃掉（经∈功能字），导致「经营场所」块词表匹配不上。
@@ -1621,6 +1760,9 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
     # CJK 族必要字门控（r54）：上部门控正则的否定 ⇒ 对应正则必无匹配
     has_org_suf = _GATE_ORG_SUF.search(folded) is not None
     has_addr_word = _GATE_ADDR_WORD.search(folded) is not None
+    # r006：法规固定搭配保护区间（ORG/ADDRESS 命中与其重叠即跳过）。
+    legal_protected = prepare_ranges(
+        [(m.start(), m.end()) for m in _LEGAL_PROTECT_RE.finditer(folded)])
     has_position = _GATE_POSITION.search(folded) is not None
 
     # --- 身份证（校验位）
@@ -1880,7 +2022,15 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             s, e, name = res
             if name in JUDICIAL_STOPWORDS:
                 continue
-            hits.append(RuleHit("ORG", s, e, name, 0.62))
+            # r006：法规固定搭配（县级以上人民政府等）不作为机构命中
+            if legal_protected and _overlaps_any(s, e, legal_protected):
+                continue
+            # r006：法院/政府类机构 0.64 压地址 0.63——救济句式
+            # 「依法直接向昌黎县人民法院」会被地址通道左滑吞成
+            # 「法直接向昌黎县人民法院」，法院/政府机构让 ORG 胜出后
+            # 地址命中因重叠被弃，句式骨架「依法直接向」得以保留。
+            score = 0.64 if name.endswith(("人民法院", "人民政府")) else 0.62
+            hits.append(RuleHit("ORG", s, e, name, score))
 
     # --- 地址（必含区划词或门牌尾词，无则跳过 finditer；
     #     分支B 门牌尾必含 \d，无数字段只跑分支A）
@@ -1898,6 +2048,9 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # 「阿卜杜拉·热合曼系我辖区村民」里 ADDRESS 0.60 胜 PERSON 0.58，
             # 人名整体被仲裁挤掉（实测漏脱）。
             if _ADDR_PRONOUN_RE.search(name):
+                continue
+            # r006：法规固定搭配（县级以上人民政府等）不作为地址命中
+            if legal_protected and _overlaps_any(s, e, legal_protected):
                 continue
             # r89：0.60 → 0.63。实测（202606泽丰/202607康荀共 27 处地址残留）
             # 的根因是**仲裁优先级**：地址 0.60 < 机构名 0.62，而「地址」常被
@@ -1934,6 +2087,13 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
 
     # --- 日期 / 金额 / 账号（默认关闭）
     if has_digit and "DATE" in enabled:
+        # r006：时间段与紧凑日期是更长的 DATE 形态，必须先于 RE_DATE
+        # 登记（同区间仲裁高分/长实体优先，RE_DATE 的子串命中被吸收）。
+        for m in RE_DATE_RANGE.finditer(folded):
+            add("DATE", m, 0.56)
+        for m in RE_DATE_COMPACT.finditer(folded):
+            if _is_valid_compact_date(m.group(1)):
+                add("DATE", m, 0.56, group=1)
         for m in RE_DATE.finditer(folded):
             add("DATE", m, 0.55)
 
@@ -1973,9 +2133,30 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         # 避免把裸页码「12」、序号「3」误判成金额；默认链路行为不变
         #（AMOUNT 默认关闭，本分支默认根本不执行）。
         formula_mode = bool(getattr(cfg, "formula_transform", False))
+        # r006：数量表达式区间（件x120=120）与日期形态数字对 AMOUNT 跳过
+        qty_ranges = prepare_ranges(
+            [(m.start(), m.end()) for m in _QTY_EXPR_RE.finditer(folded)])
+        # r006：公共服务热线区间（无货币标记时跳过）
+        hot_ranges = prepare_ranges(
+            [(m.start(), m.end()) for m in _HOTLINE_RE.finditer(folded)])
         for m in RE_AMOUNT.finditer(folded):
             txt = m.group(0).strip()
             digits = re.sub(r"\D", "", txt)
+            _has_currency = any(k in txt for k in ("元", "万", "圆", "块", "¥", "￥"))
+            if qty_ranges and _overlaps_any(m.start(), m.end(), qty_ranges):
+                continue
+            # r006：热线号（12345/12315/110 等）非金额——无货币标记即跳过
+            if not _has_currency and hot_ranges and _overlaps_any(
+                    m.start(), m.end(), hot_ranges):
+                continue
+            # r006：无货币标记的 4 位年份（2025）与 8 位合法紧凑日期
+            # （20250630）不是金额——排除（带元/万/¥ 标记者照常）。
+            if not _has_currency:
+                if len(digits) == 8 and _is_valid_compact_date(digits):
+                    continue
+                if len(digits) == 4 and (digits.startswith("19")
+                                         or digits.startswith("20")):
+                    continue
             if len(digits) >= 3:
                 add("AMOUNT", m, 0.50)
             elif formula_mode and len(digits) >= 2 and (
@@ -2022,7 +2203,53 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 if lat <= 90 and lon <= 180:
                     add("COORD", m, 0.85)
 
+    # r006：PERSON 机构词素边界守卫——「白沙银」「齐鲁银」「商银行」
+    # 「司目前」「简称海」类低置信人名命中实际是机构名/普通词被从中
+    # 切开（r005 审计 P2：误替成人名）。检查命中与相邻字构成的跨切
+    # 窗口：头两字成词、前字+首字成词、尾字+后字成词，任一命中
+    # 机构/公文词素即丢弃。仅用双字词素——单字职务尾缀（王伟院长/
+    # 张三队长）是职务标题不是机构，一并拦截会把真人名连职务漏脱。
+    if hits:
+        hits = _filter_person_morpheme_cuts(folded, hits)
+
     return hits
+
+
+# r006：机构/公文双字词素——人名命中与相邻字跨切成这些词，说明切进
+# 了词内部。词表取自 r005 审计实测案例与高频机构词素。
+_PERSON_CUT_MORPHEMES = frozenset({
+    "公司", "简称", "全称", "目前", "披露", "属于",
+    "银行", "医院", "支行", "分行", "健委",
+    "集团", "大学", "学院", "中心", "政府", "法院", "检察",
+    "机关", "单位", "委员", "办公", "研究", "大队", "中队",
+    "分局", "派出", "合作", "药业", "科技", "贸易", "实业",
+    "执法", "市场", "监督", "管理", "有限", "股份", "证券",
+    "保险", "学校",
+})
+
+_PERSON_CUT_MORPH_RE = re.compile(
+    "|".join(re.escape(x) for x in
+             sorted(_PERSON_CUT_MORPHEMES, key=len, reverse=True)))
+
+
+def _filter_person_morpheme_cuts(folded: str, hits: List[RuleHit]) -> List[RuleHit]:
+    """过滤跨词素切出的 PERSON 命中（详见 match_rules 尾部注释）。
+
+    重叠语义：命中与任一词素区间相交即丢弃——「商银行」与「银行」相交、
+    「简称海」与「简称」相交，比仅查跨切窗口更能覆盖词素嵌在命中内部
+    的情形（中国工商银行 → 商银行）。词素区间一次扫描共享。
+    """
+    ranges = prepare_ranges(
+        [(m.start(), m.end()) for m in _PERSON_CUT_MORPH_RE.finditer(folded)])
+    out: List[RuleHit] = []
+    for h in hits:
+        if h.type != "PERSON":
+            out.append(h)
+            continue
+        if _overlaps_any(h.start, h.end, ranges):
+            continue
+        out.append(h)
+    return out
 
 
 # 含 · 的少数族裔/外族姓名（库尔班·买买提、阿卜杜拉·热合曼）边界字符集。

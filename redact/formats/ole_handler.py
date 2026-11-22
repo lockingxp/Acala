@@ -103,7 +103,15 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
             fakes = {mapping.entries[k] for k in mapping.order}
             # r409：数字假值单独缓存，子串排除只比对数字假值，
             # 避免每个数字候选遍历全部假值（人名/地址不含数字）。
-            digit_fakes = [f for f in fakes if f.isdigit()]
+            # r006：校验位为 X 的假证件号 isdigit() 为假，被排除在
+            # 数字子串豁免之外——rescan 的 span 偏移把 18 位假证号
+            # 认成 17 位 OFFICER_ID 时（假值前 17 位恰好等于 snippet）
+            # 会误判泄露、fail-closed 误杀（实测约 1/10 偶发）。
+            # 比对时剥掉尾部校验位 X/x 再比数字子串。
+            for f in fakes:
+                core = f[:-1] if f[-1:] in ("X", "x") else f
+                if core.isdigit():
+                    digit_fakes.append(core)
         except Exception:
             fakes = set()
     leaks: list = []

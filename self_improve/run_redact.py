@@ -140,6 +140,23 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
             "stderr_tail": (proc.stderr or "")[-300:],
             "zero_pollution": before_ok and after_ok,
         })
+        # r006：jreport 后处理——①全开口径声明（r005 审计建议：全类型
+        # 开关注入「数据已全量伪化，不可用于财务分析/业务决策」声明）；
+        # ②逐案实体计数入 manifest（跨轮趋势对比）。
+        if jreport.exists():
+            try:
+                jr = json.loads(jreport.read_text(encoding="utf-8"))
+                if all_entities:
+                    jr["all_entities_declaration"] = (
+                        "本轮迭代全开实体类型（含默认关的日期/金额/账号/边缘"
+                        "证件）：产物已全量伪化，不可用于财务分析或业务决策，"
+                        "仅用于脱敏噪声评估。")
+                    jreport.write_text(
+                        json.dumps(jr, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+                results[-1]["detected_by_type"] = jr.get("detected_by_type", {})
+            except Exception as exc:
+                results[-1]["report_parse_error"] = str(exc)[:120]
         print(f"[case] {case['name']} rc={proc.returncode} 零污染={before_ok and after_ok}")
 
     manifest = {"round": round_no, "password_hint": "内部固定",
