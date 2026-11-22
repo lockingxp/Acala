@@ -48,6 +48,10 @@ ENTITY_LABELS: Dict[str, str] = {
     "HOME_PERMIT": "回乡证号",
     "CUSTOMS_NO": "海关编号",
     "MED_INST": "医疗机构登记号",
+    # r432：证券代码（联动脱敏）。默认关=联动模式：同卷映射表已有
+    # 公司名（ORG）被脱敏时，该卷证券代码一并替换同假值（防公开行情
+    # 反查）；显式勾选=全量识别。纯行情文本（无公司名脱敏）保留。
+    "SECURITY_CODE": "证券代码",
     # r107：强制脱敏词库命中的词。不进 NER 识别链（无候选来源），
     # 只由词库匹配产生；不进类型开关区（见 GUI/WebGUI 的排除），
     # 替换走通用等长遮罩（PseudonymGenerator._generic）。
@@ -78,7 +82,8 @@ DEFAULT_ENABLED: List[str] = [
 OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD",
                                 "DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID",
                                 "MAC", "VIN", "IMEI", "MILITARY_ID", "ORG_CODE",
-                                "BUSINESS_REG", "HOME_PERMIT", "CUSTOMS_NO", "MED_INST"]
+                                "BUSINESS_REG", "HOME_PERMIT", "CUSTOMS_NO", "MED_INST",
+                                "SECURITY_CODE"]
 
 # r107/r384：不进 GUI/WebGUI 类型复选框的项。CUSTOM 由词库驱动非识别器；
 # 其余为默认关的边缘证件类型——塞进主面板会把 6 列网格撑到 6 行，展开态

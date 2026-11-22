@@ -1205,6 +1205,32 @@ RE_AMOUNT = re.compile(
     r"(?:\.\d{1,2})?(?![\d.])\s*(?:元|万元|亿元|圆|块)?"
 )
 
+# r432：证券代码（联动脱敏口径，扫描在 engine._add_security_code_spans——
+# 联动信号是「本卷映射表已有 ORG 键」，属文档/批次级而非单文本级，
+# 故不走 match_rules 的 enabled 开关，由 engine 侧按映射表状态激活）。
+# 带交易所后缀形态：600000.SH / 000523.SZ / SZ300584 / sh600000 / BJ:833171。
+# 间隔用 [\x00\s]——folded 文本中空白是 \x00 哨兵（SEP）。
+RE_SECURITY_CODE_SUFFIXED = re.compile(
+    r"(?<![0-9A-Za-z])"
+    r"(?:(?:SH|SZ|SS|BJ)[\x00\s]*[:#]?[\x00\s]*(\d{6})"
+    r"|(\d{6})[\x00\s]*\.[\x00\s]*(?:SH|SZ|SS|BJ))"
+    r"(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+# 可转债/交割凭证：11/12 段 6 位（沪转债 11xxxx、深转债 12xxxx），
+# 需债券语境词在近邻（防误伤普通 6 位编号）。
+# 边界：前后不能是数字或小数点——「10.000000万」注册资本的小数部分
+# 不是证券码（r432 实测误伤案例）；「第000001号」类文书编号排除。
+RE_SECURITY_CODE_BOND = re.compile(r"(?<![\d.第])1[12]\d{4}(?![\d.号])")
+_BOND_CONTEXT_WORDS = ("转债", "债券", "可转", "换债", "赎回", "交割")
+# A 股段位裸码：60 沪主板 / 00 深主板 / 30 创业板 / 68 科创板 /
+# 43·83·87 北交所。仅联动/显式模式下使用（普通文书 6 位编号不误伤）。
+RE_SECURITY_CODE_BARE = re.compile(r"(?<![\d.第])(?:60|00|30|68|43|83|87)\d{4}(?![\d.号])")
+# 证券段位集合（含可转债 11/12）——AMOUNT 通道排除无货币标记的段位
+# 裸码用（r432：否则联动模式下代码先被 AMOUNT 吃掉，SECURITY_CODE
+# 因重叠被跳过；带元/万/¥ 者照常按金额）。
+_SECURITY_SEGMENTS = frozenset({"60", "00", "30", "68", "43", "83", "87", "11", "12"})
+
 # 机构：后缀优先长匹配
 _ORG_SUFFIX_RE = "|".join(re.escape(s) for s in sorted(ORG_SUFFIXES, key=len, reverse=True))
 RE_ORG = re.compile(r"[一-龥A-Za-z0-9（）()·\-]{2,24}?(?:" + _ORG_SUFFIX_RE + r")")
@@ -2156,6 +2182,10 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                     continue
                 if len(digits) == 4 and (digits.startswith("19")
                                          or digits.startswith("20")):
+                    continue
+                # r432：无货币标记的 6 位证券段位码不是金额——留给
+                # SECURITY_CODE 联动判定（纯行情保留、联动卷替换）。
+                if len(digits) == 6 and digits[:2] in _SECURITY_SEGMENTS:
                     continue
             if len(digits) >= 3:
                 add("AMOUNT", m, 0.50)
