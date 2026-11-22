@@ -15908,6 +15908,152 @@ def test_r007_case_no_and_filename() -> None:
           == "(11友谊百货)审批表")
 
 
+def test_r008_audit_fixes() -> None:
+    """r008：r007 审计确认项修复（十项根因各一断言）。
+
+    * 姓氏表补「门」（「经营者：门长海」42 处残留）+ 名尾字补「凯」
+      （「（王秉凯）」括注残留）；配套挡词（门外/门前/门卫…）防 FP；
+    * ORG 后缀补经销部/服务部（政华化肥经销部 51 处、海霞化肥经销部
+      48 处、综合服务部 12 处残留）；
+    * 支行/分行入后缀表（「中国工商银行昌黎支行」的「昌黎」不再泄漏，
+      结构词「支行」保留——r006 断言语义延续）；
+    * 地址叶子直接接新区划头截断（「大柳行村烟台市…」不再吞机构前缀，
+      地址与机构各自假名化）；
+    * ORG/地址左吞引导语剥离（证明/经营/购进/核查/知悉/须提供/
+      考核目标为/考核依据为/名称变更为）；
+    * 泛称银行（开户银行/代收银行）与裸结构词（股份有限公司整串命中）
+      拒绝；缴款指引句、管辖条款全句保留；
+    * 合同「姓+动宾」片段入 PERSON_DENY（方履行/迟延/应知晓…不再成假名）；
+    * 电话/案号分隔符骨架重建（「0535-5608128」伪值保留连字符、无 ＊ 尾）；
+    * 年月变体（无日）日期识别 + 可信假年（2025年4月→2002年5月形态）。
+    """
+    print("\n=== r008 审计修复 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+        from redact.rules import is_plausible_person_name as _plausible
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    eng = _RE(cfg, ner=None)
+
+    def redact(text, mapping=None, engine=None):
+        m = mapping if mapping is not None else _MS()
+        t = _FT(text)
+        spans = (engine or eng).find(t, m)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        return "".join(out), m
+
+    # 1) 姓氏「门」+ 名尾「凯」：标签/括注/直连三种语境全部识别
+    out, _ = redact("经营者：门长海；类型：个体工商户。")
+    check("r008 经营者姓名识别", "门长海" not in out and "经营者：" in out,
+          out[:20])
+    out, _ = redact("案件名称某某经营部（王秉凯）销售不合格农产品案。")
+    check("r008 括注人名识别（凯）", "王秉凯" not in out, out[:26])
+    out, _ = redact("2021年3月23日 门长海性别男民族汉")
+    check("r008 姓名直连性别", "门长海" not in out, out[:24])
+    # 配套挡词：加姓后「姓+名尾」常用词不误报
+    for w in ("门外", "门前", "门卫", "门生"):
+        check("r008 门姓挡词 %s" % w, not _plausible(w), w)
+    # 2) 经销部/服务部后缀
+    out, _ = redact("莱州市沙河镇政华化肥经销部")
+    check("r008 经销部后缀", "政华" not in out and "经销部" in out, out[:20])
+    out, _ = redact("当事人：蓬莱市新港街道海霞化肥经销部（于海霞）。")
+    check("r008 字号+括注人名", "海霞" not in out and "于海霞" not in out,
+          out[:30])
+    out, _ = redact("蓬莱市北沟镇街里第二综合服务部")
+    check("r008 服务部后缀", "街里第二" not in out and "服务部" in out, out[:24])
+    # 3) 支行/分行：全名假名化、结构词保留、支行名不泄漏
+    out, _ = redact("开户银行：中国农业银行无锡新吴支行。")
+    check("r008 支行全名脱敏",
+          "开户银行" in out and "无锡" not in out and "新吴" not in out
+          and "支行" in out, out[:26])
+    out, _ = redact("中国工商银行昌黎支行")
+    check("r008 昌黎支行不泄漏", "昌黎" not in out and "支行" in out, out[:20])
+    # 4) 地址叶子直接接新区划头：地址与机构各自假名化
+    out, _ = redact("在山东省烟台市蓬莱区大柳行镇大柳行村"
+                    "烟台市蓬莱区新兑糖酒批发部开展执法检查。")
+    check("r008 五级地址+机构双脱",
+          "大柳行" not in out and "新兑糖酒" not in out and "开展执法检查" in out,
+          out[:46])
+    # 5) 引导语剥离：证据链/核查/变更句式骨架保留、仅机构假名化
+    out, _ = redact("证明当事人经营青岛某生物科技有限公司。")
+    check("r008 证明经营引导剥离",
+          out.startswith("证明当事人经营") and "青岛" not in out, out[:26])
+    out, _ = redact("购进青岛某生物科技有限公司农药。")
+    check("r008 购进引导剥离", out.startswith("购进") and "青岛" not in out,
+          out[:24])
+    out, _ = redact("执法人员核查烟台某某公司。")
+    check("r008 核查引导剥离", "执法人员核查" in out and "烟台" not in out,
+          out[:24])
+    out, _ = redact("知悉当事人名称变更为蓬莱市新公司。")
+    check("r008 名称变更为剥离",
+          out.startswith("知悉当事人名称变更为") and "蓬莱" not in out, out[:26])
+    # 6) 泛称银行/裸结构词/缴款句/管辖条款
+    out, _ = redact("3.持20位缴款码自行到非税收入代收银行进行缴纳。")
+    check("r008 缴款句保留", out == "3.持20位缴款码自行到非税收入代收银行进行缴纳。",
+          out[:30])
+    out, _ = redact("向甲方所在地人民法院提起诉讼。")
+    check("r008 管辖条款保留", out == "向甲方所在地人民法院提起诉讼。", out[:20])
+    out, _ = redact("中国农业银行股份有限公司")
+    check("r008 裸结构词不单独命中",
+          out != "中国农业银行股份有限公司" and "股份有限公司" in out, out[:20])
+    out, _ = redact("考核目标为市对区下达的年度目标。")
+    check("r008 级别词不成地址", "市对区" in out, out[:24])
+    # 7) 合同「姓+动宾」片段不成人名
+    for w in ("方履行", "方造成", "方完成", "迟延", "应知晓", "付后",
+              "权提前", "章后生", "关证明", "全市前"):
+        check("r008 合同片段挡词 %s" % w, not _plausible(w), w)
+    out, _ = redact("甲方履行了对乙方的付款义务")
+    check("r008 方履行不替换", out == "甲方履行了对乙方的付款义务", out[:20])
+    # 7b) 姓位禁用字豁免：万学平（3 字真名）放行，万元（2 字数字词）仍拒；
+    #     豁免仅限「万」——「向」维持整字禁用（向通行/向阳花 回归锁定）
+    check("r008 万姓真名放行", _plausible("万学平"), "万学平")
+    for w in ("万元", "万一", "万家乐", "万达", "万全"):
+        check("r008 万姓数字词仍拒 %s" % w, not _plausible(w), w)
+    for w in ("向通行", "向阳花"):
+        check("r008 向姓维持禁用 %s" % w, not _plausible(w), w)
+    out, _ = redact("法定代表人：万学平")
+    check("r008 万学平识别", "万学平" not in out, out[:16])
+    # 7c) 人名假名不与原文同姓（蒋红波→蒋磊云 类单字泄漏）
+    m3 = _MS()
+    o1, m3 = redact("当事人蒋红波到场。", m3)
+    o2, m3 = redact("当事人蒋红波到场。", m3)
+    fake = next((v for k, v in m3.entries.items() if k[1] == "蒋红波"), "")
+    check("r008 假名不同姓", bool(fake) and fake[0] != "蒋", fake)
+    # 8) 电话/案号分隔符骨架：伪值保留连字符、无 ＊ 尾
+    out, _ = redact("联系电话：0535-5608128。")
+    check("r008 电话分隔符保留", "＊" not in out and "-" in out
+          and "0535" not in out, out[:22])
+    out, _ = redact("（农业）烟蓬综执〔2023〕23-1号")
+    check("r008 案号分隔符保留", "＊" not in out and "〔2023〕" in out, out[:24])
+    # 9) 年月变体（无日）：起始年月与全格式日期都识别、假年可信
+    cfg2 = _RC()
+    cfg2.use_ner = "off"
+    cfg2.enabled = list(cfg2.enabled) + ["DATE"]
+    eng2 = _RE(cfg2, ner=None)
+    out, _ = redact("自2025年4月至2026年2月02日。", engine=eng2)
+    check("r008 年月变体识别",
+          "2025年4月" not in out and "2026年2月02日" not in out
+          and "自" in out and "至" in out, out[:26])
+    ym_fake = out[1:out.find("月") + 1]
+    y2 = ym_fake[:4]
+    check("r008 年月假年可信", y2.isdigit() and 1920 <= int(y2) <= 2025,
+          ym_fake)
+
+
 def test_r424_memory_sync_toolchain() -> None:
     """r424：记忆同步脚本收编工程工具链 + 审计修复守护。
 
@@ -16143,6 +16289,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r432_security_code_linkage",
     "test_r007_case_subject_recall",
     "test_r007_case_no_and_filename",
+    "test_r008_audit_fixes",
     "test_r424_memory_sync_toolchain",
     "test_r427_measure_cpu_bound_entry",
     "test_r427_toolchain_fail_closed",
@@ -16217,6 +16364,7 @@ _TEST_COST: dict = {
     "test_r432_security_code_linkage": 0.0,
     "test_r007_case_subject_recall": 0.0,
     "test_r007_case_no_and_filename": 0.0,
+    "test_r008_audit_fixes": 0.0,
     "test_r427_measure_cpu_bound_entry": 0.0,
     "test_r427_toolchain_fail_closed": 0.3,
     "test_r431_gui_default_labels": 0.0,

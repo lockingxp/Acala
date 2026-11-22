@@ -293,6 +293,35 @@ _INVISIBLE_SRC = "".join(
 _SEPARATOR_RE = re.compile(r"[\x00\s\-‐-―－" + _INVISIBLE_SRC + r"]")
 
 
+def rebuild_with_separator_pattern(original: str, replacement: str,
+                                   pad: str = "＊") -> str:
+    """按 original 的「分隔符模式」重建 replacement（r008）。
+
+    rebuild_with_blank_pattern 只认空白；「0535-5608128」类实体内部的
+    连字符是**非空白**字符，等长伪值写回时被 ＊ 补位成「52917245817＊」
+    （r007 审计 P2：电话/案号伪值尾部混入掩码符）。
+
+    本函数在空白守卫之上把连字符类分隔符也原样保留：伪值数字逐位填入
+    非分隔符位置，分隔符取原文——「0535-5608128」→「5291-7245817」。
+    映射键仍是去分隔符的归一形态（同一号码跨写法同假值），仅在写回时
+    还原原文书写骨架。replacement 与非分隔符位数恒等长（假名按去分隔符
+    的 plain 等长生成），pad 仅作防御性兜底。
+    """
+    out: list[str] = []
+    ri = 0
+    rl = len(replacement)
+    for ch in original:
+        if _SEPARATOR_RE.fullmatch(ch):
+            out.append(ch)
+            continue
+        if ri < rl:
+            out.append(replacement[ri])
+        else:
+            out.append(pad)
+        ri += 1
+    return "".join(out)
+
+
 def strip_blanks(text: str) -> str:
     """去掉所有空白字符（用于实体归一化与映射表 key）。"""
     return "".join(ch for ch in text if not is_blank(ch))
