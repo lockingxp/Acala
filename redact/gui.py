@@ -531,7 +531,6 @@ class MainWindow(QMainWindow):
             "drop_line": _dc.drop_line,
             # r362：报告/命名/线程/分片与噪声修复开关
             "write_report": _dc.write_report,
-            "redact_filenames": _dc.redact_filenames,
             "max_workers": _dc.max_workers,
             "batch_workers": _dc.batch_workers,
             # r364：仅宽松识别可关（策略性变更）；其余三项纯 bug 修复已固化
@@ -958,6 +957,16 @@ class MainWindow(QMainWindow):
         # 抵消新增一行，守住 r90 的零滚动布局（量化验证见收口报告）。
         # r138：再压到 4，给「实体类型」展开态多留约 4px 纵向余量。
         outer.setSpacing(4)
+        # r465：文件/文件夹名称脱敏提到第一屏（用户指令：手写区 todo_input
+        # 0-0006）——原藏在「高级选项」对话框里，用户不知道产物文件名已被
+        # 脱敏、也无处一键关。放处理选项首位（首屏高频项），与高级对话框
+        # 同一配置源（读点在 _collect_config，默认值仍出自 RedactConfig）。
+        self.ck_redact_filenames = QCheckBox("文件/文件夹名称脱敏（默认开）")
+        self.ck_redact_filenames.setChecked(bool(RedactConfig().redact_filenames))
+        self.ck_redact_filenames.setToolTip(
+            "对文件名/目录名里的敏感实体一并替换（与正文同一映射表，"
+            "跨文件同原文同假名）。会改变输出路径，须重新定位产物；"
+            "关闭后文件名保持原名（含明文敏感信息，请自行核查）。")
         self.ck_recursive = QCheckBox("递归子目录")
         self.ck_recursive.setChecked(True)
         self.ck_ocr = QCheckBox("启用 OCR（扫描件/图片）")
@@ -1067,7 +1076,8 @@ class MainWindow(QMainWindow):
         # 差异下也不触发水平滚动条。
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(2)
-        checks = (self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
+        checks = (self.ck_redact_filenames,
+                  self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
                   self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
                   self.ck_detect_seals, self.ck_ocr_sidecar,
                   self.ck_ocr_sidecar_images, self.cb_material_profile,
@@ -2572,9 +2582,6 @@ class MainWindow(QMainWindow):
              "同原文任何批次都同假名，便于跨批对照/复现历史产物。关闭会改变产物，须重跑。"),
             ("write_report", "生成脱敏报告文件（默认开，r362）",
              "开启：每个输出根写一份脱敏报告.txt。关闭：只把报告显示在界面，不落盘。"),
-            ("redact_filenames", "文件名与文件夹名一并脱敏（默认开，r002；CLI 同步默认 r427）",
-             "开启后对文件名/目录名里的敏感实体一并替换，与正文用同一映射表；"
-             "会改变输出路径，须重新定位产物。"),
             ("loose_detection", "宽松识别（默认开，r364）",
              "变形电话正则、证件语境下强制替换校验位不过的号、低文本度段落识别。"
              "取消勾选可退回原策略（疑似号仅上报不替换）；业务词保护/地址清洗/"
@@ -2909,7 +2916,8 @@ class MainWindow(QMainWindow):
         cfg.drop_line = float(self._advanced["drop_line"])
         # r362：新开关贯通（报告/命名/线程/分片/噪声修复）
         cfg.write_report = bool(self._advanced["write_report"])
-        cfg.redact_filenames = bool(self._advanced["redact_filenames"])
+        # r465：开关移到第一屏处理选项，读点随迁（高级对话框不再有此项）
+        cfg.redact_filenames = self.ck_redact_filenames.isChecked()
         cfg.max_workers = int(self._advanced["max_workers"])
         cfg.batch_workers = int(self._advanced["batch_workers"])
         cfg.batch_shard_threshold = int(getattr(self, "_shard_threshold", 100))
