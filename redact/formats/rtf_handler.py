@@ -30,8 +30,9 @@ def redact_rtf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         with open(src, "r", encoding="latin1") as fh:
             raw = fh.read()
     except (OSError, UnicodeDecodeError) as exc:
-        notes.append(f"RTF 读取失败：{type(exc).__name__}: {exc}")
-        return 0, notes
+        # r448：读失败抛异常让 _dispatch 标 res.ok=False——旧实现返回
+        # (0, notes) 会让报告显示「成功」但产物缺失，误导用户。
+        raise RuntimeError(f"RTF 读取失败：{type(exc).__name__}: {exc}") from exc
 
     out_rtf, _plain, count = rich_text.redact_rich_rtf(raw, engine, mapping)
 
@@ -39,8 +40,7 @@ def redact_rtf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         with open(dst, "w", encoding="latin1", newline="") as fh:
             fh.write(out_rtf)
     except OSError as exc:
-        notes.append(f"RTF 写出失败：{type(exc).__name__}: {exc}")
-        return 0, notes
+        raise RuntimeError(f"RTF 写出失败：{type(exc).__name__}: {exc}") from exc
 
     if count > 0:
         notes.append("RTF 文本层已脱敏（控制字/分组结构保留）")

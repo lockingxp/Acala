@@ -35,7 +35,8 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs
 
 from .config import (DEFAULT_ENABLED, ENTITY_LABELS, GUI_HIDDEN_TYPES, OUT_FILE_SUFFIX,
-                     VALID_FACE_MODES, VALID_STRATEGIES, RedactConfig)
+                     VALID_FACE_MODES, VALID_PDF_MODES, VALID_STRATEGIES,
+                     RedactConfig)
 
 # 任务结果：job_id -> (zip_bytes, report_text, out_dir_or_none)
 # r410：容量淘汰——网页服务长期挂机时，旧任务 zip（单个可达百 MB）永久
@@ -1173,6 +1174,10 @@ def _clipboard_action(opts: dict) -> dict:
     from . import ner as _ner
     from .engine import RedactionEngine
     html_src = opts.get("html") or ""
+    if not isinstance(html_src, str):
+        # r438：/api/clipboard 的 JSON opts 可传任意类型，非字符串会在
+        # 下方 .strip() 处 AttributeError 穿透 except 列表裸崩。
+        html_src = ""
     try:
         mapping = MappingStore(cfg.password, cfg.session_salt)
         ner_inst = _ner.get_ner(cfg.use_ner)
@@ -1255,12 +1260,22 @@ def _build_cfg(opts: dict) -> RedactConfig:
     cfg.pdf_rasterize_scan = _as_bool(opts.get("pdf_rasterize_scan", _dc.pdf_rasterize_scan))
     cfg.pseudonym_randomize = _as_bool(opts.get("pseudonym_randomize", True))
     cfg.use_ner = opts.get("ner", "auto")
-    cfg.pdf_mode = opts.get("pdf_mode", "clean")
+    # r436：pdf_mode 只收枚举值。/api/path 的 JSON opts 可传任意类型，
+    # 非字符串会穿透到 pdf_handler/output_audit 的 .lower() 裸崩。
+    _pm = opts.get("pdf_mode", "clean")
+    cfg.pdf_mode = _pm if _pm in VALID_PDF_MODES else "clean"
     cfg.use_ocr = _as_bool(opts.get("ocr", True))
     cfg.recursive = _as_bool(opts.get("recursive", True))
     offs = opts.get("officers", "")
     if isinstance(offs, str):
         offs = [x.strip() for x in offs.split(",") if x.strip()]
+    elif isinstance(offs, (list, tuple)):
+        # r436：JSON 传数组时逐元素转 str；数字/字典等杂型元素
+        # 会在 rules.py 的 build_loose_pattern 处崩，先清洗。
+        offs = [str(x).strip() for x in offs if str(x).strip()]
+    else:
+        # r436：数字等杂型原样透传会在 rules.py 迭代处 TypeError。
+        offs = []
     cfg.officer_names = offs
     # r107：强制脱敏词库——表单文本按换行/逗号拆词后清洗（去注释/过短/去重）。
     # r109：豁免词库（白名单）同口径。
@@ -1277,7 +1292,9 @@ def _build_cfg(opts: dict) -> RedactConfig:
     cfg.blacklist = wordlist.prepare(_wl_words(bl))
     wl = opts.get("whitelist", "")
     cfg.whitelist = wordlist.prepare(_wl_words(wl))
-    cfg.password = opts.get("password", "")
+    # r436：密码必须为字符串——非 str 会在 mapping._derive_key 的
+    # .encode() 处 AttributeError 裸崩。
+    cfg.password = str(opts.get("password", "") or "")
     # 实体类型：前端勾选集合即 cfg.enabled；未提供时保持默认启用集
     types = opts.get("types")
     if isinstance(types, list) and types:
@@ -1703,12 +1720,23 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
         return {"ok": False, "error": "请填写有效的源文件路径"}
     decisions: List[review_mod.ReviewPair] = []
     for d in decs:
-        idx = int(d.get("i", -1))
+        # r437：/api/review_map 的 decisions 字段是浏览器表单原文，元素
+        # 可能不是对象（手改请求）；i 也可能不是数字——照
+        # _review_progress_save 同款守卫，杂型条目跳过而非裸崩。
+        if not isinstance(d, dict):
+            continue
+        try:
+            idx = int(d.get("i", -1))
+        except (TypeError, ValueError):
+            continue
         if idx < 0 or idx >= len(all_pairs):
             continue
         base = all_pairs[idx]
-        decision = d.get("decision", "keep")
-        custom = (d.get("custom") or "").strip()
+        decision = d.get("decision", ReviewDecision.KEEP)
+        if decision not in (ReviewDecision.KEEP, ReviewDecision.RESTORE,
+                            ReviewDecision.CUSTOM):
+            continue
+        custom = str(d.get("custom") or "").strip()
         if decision == ReviewDecision.CUSTOM and not custom:
             return {"ok": False, "error": "「修改假名」的条目必须填写自定义值"}
         decisions.append(review_mod.ReviewPair(
@@ -1722,6 +1750,9 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
         return {"ok": False, "error": f"补录数据解析失败：{exc}"}
     manuals: List[review_mod.ManualEntry] = []
     for m in mans:
+        # r437：杂型补录条目跳过（同 decisions 口径）。
+        if not isinstance(m, dict):
+            continue
         entry = review_mod.ManualEntry(
             type=str(m.get("type", "")),
             original=str(m.get("original", "")),

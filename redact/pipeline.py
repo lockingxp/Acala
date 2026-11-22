@@ -987,12 +987,29 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
         res.ok = True
         res.skipped = True
         res.notes.append("已取消（用户中止），未产出文件")
+        _discard_partial_output(dst, res)
         return res
     except Exception as exc:
         res.ok = False
         res.notes.append(f"{type(exc).__name__}: {exc}")
+        # r440：处理器半途失败时 dst 可能已残留「半截产物」——zip 容器类
+        # handler（docx/xlsx/pptx/odf）边读边写，崩在中间时未处理的部件
+        # 仍是明文 PII，且文件名与正常产物一致，极易被当脱敏稿误用（泄密）。
+        # r94 对 OLE 转换临时文件有同款清理先例，此处对 dst 统一兜底：
+        # 失败文件不保留任何产物。
+        _discard_partial_output(dst, res)
 
     return res
+
+
+def _discard_partial_output(dst: str, res: "FileResult") -> None:
+    """r440：删除半途失败残留的半截产物，防止未脱敏内容被误用。"""
+    try:
+        if dst and os.path.isfile(dst):
+            os.remove(dst)
+            res.notes.append("已清理半截产物（该文件处理失败，勿用未脱敏内容）")
+    except OSError as exc:
+        res.notes.append(f"半截产物清理失败：{os.path.basename(dst)}（{exc}）")
 
 
 # ---------------------------------------------------------------- 并行支持
