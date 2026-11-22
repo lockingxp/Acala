@@ -15627,6 +15627,132 @@ def test_r006_hotline_protection() -> None:
           out != "罚款12345元" and "12345" not in out, out)
 
 
+def test_r432_security_code_linkage() -> None:
+    """r432：证券代码联动脱敏（口径 C，用户选定）。
+
+    口径：SECURITY_CODE 默认关=联动模式——同卷映射表已有 ORG 键
+    （公司名被脱敏，含同批先处理文件建立的）时，该卷证券代码一并
+    替换、同假值；纯行情文本（无公司名脱敏）保留。显式勾选=全量
+    识别（口径 A）。识别范围：交易所后缀形态无条件、可转债 11/12
+    段需债券语境、段位裸码仅联动/显式模式。假值保持 6 位段位前缀。
+    """
+    print("\\n=== r432 证券代码联动脱敏 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    check("r432 类型已注册默认关",
+          "SECURITY_CODE" in ENTITY_LABELS
+          and "SECURITY_CODE" not in _RC().enabled)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    cfg.enabled = [e for e in cfg.enabled if e != "SECURITY_CODE"]
+    eng = _RE(cfg, ner=None)
+
+    def redact(text, mapping=None, explicit=False):
+        if explicit:
+            c = _RC()
+            c.use_ner = "off"
+            c.enabled = list(ENTITY_LABELS.keys())
+            e = _RE(c, ner=None)
+        else:
+            e = eng
+        m = mapping if mapping is not None else _MS()
+        t = _FT(text)
+        spans = e.find(t, m)
+        out = list(text)
+        hits = []
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+            if s.type == "SECURITY_CODE":
+                hits.append(t.raw[rs:re_])
+        hits.reverse()
+        return "".join(out), hits, m
+
+    # 联动：公司名被脱 → 代码联动替换
+    out, hits, _ = redact("烟台环众农业服务有限公司（证券代码：601118）被查处")
+    check("r432 联动模式代码替换", "601118" in hits, "%r %r" % (out, hits))
+    check("r432 联动模式公司名已脱",
+          "环众" not in out and "有限公司" in out, out)
+    # 纯行情：无公司名脱敏 → 代码保留
+    out, hits, _ = redact("今日行情：601118 涨停，000523 跌停")
+    check("r432 纯行情保留", hits == [] and "601118" in out, "%r" % out)
+    # 显式开启：全量识别
+    out, hits, _ = redact("今日行情：601118 涨停，000523 跌停", explicit=True)
+    check("r432 显式开启全量脱", len(hits) == 2, "%r %r" % (out, hits))
+    # 交易所后缀形态
+    out, hits, _ = redact("贵州茅台酒股份有限公司（600519.SH），"
+                          "五粮液股份有限公司（000858.SZ）")
+    check("r432 交易所后缀形态", hits == ["600519.SH", "000858.SZ"],
+          "%r" % hits)
+    # 可转债：需债券语境
+    out, hits, _ = redact("环众公司发行可转债 113065，转股期")
+    check("r432 可转债语境命中", "113065" in hits, "%r" % hits)
+    out, hits, _ = redact("编号 113065 的档案")
+    check("r432 可转债无语境保留", hits == [], "%r" % out)
+    # 段位裸码：北交所/科创板
+    out, hits, _ = redact("锦波生物股份有限公司（833171）与"
+                          "中芯国际股份有限公司（688981）公告")
+    check("r432 北交所科创板段位", hits == ["833171", "688981"], "%r" % hits)
+    # 同卷同假值 + 跨形态同键
+    m = _MS()
+    o1, _, m = redact("环众公司代码 601118", m)
+    o2, _, m = redact("环众公司代码 601118.SH", m)
+    o3, _, m = redact("SZ601118 环众", m)
+    fakes = [v for (ty, core), v in m.entries.items()
+             if ty == "SECURITY_CODE"]
+    check("r432 跨形态同键同假值", len(fakes) == 1, str(fakes))
+    check("r432 假值保持 6 位段位",
+          len(fakes) == 1 and len(fakes[0]) == 6 and fakes[0][:2] == "60",
+          str(fakes))
+    # 跨文传播：A 文建立 ORG+代码，B 文仅代码也联动
+    m = _MS()
+    oA, _, m = redact("环众农业公司被处罚，代码 601118", m)
+    oB, hitsB, m = redact("今日 601118 公告", m)
+    check("r432 跨文联动", len(hitsB) == 1 and "601118" not in oB,
+          "%r %r" % (oB, hitsB))
+    # 案卷级：A 文仅公司名，B 文代码联动
+    m = _MS()
+    _, _, m = redact("环众农业服务有限公司被处罚", m)
+    out, hits, _ = redact("证券代码 001728 的公告", m)
+    check("r432 案卷级联动", len(hits) == 1, "%r %r" % (out, hits))
+    # 带货币标记的 6 位段位数字照常按金额（AMOUNT+SECURITY_CODE 全开时）
+    m = _MS()
+    out, hits, m = redact("罚款 600000 元整", explicit=True, mapping=m)
+    kinds = sorted({k[0] for k in m.entries})
+    check("r432 带元金额不误排",
+          out != "罚款 600000 元整" and "600000" not in out
+          and "AMOUNT" in kinds and "SECURITY_CODE" not in kinds,
+          "%r %r" % (out, kinds))
+    # 联动卷内无语境 11 段保留（可转债需语境词）
+    out, hits, _ = redact("环众公司编号 113065 档案")
+    check("r432 联动卷无语境债券保留", hits == [], "%r" % out)
+    # 小数部分不是证券码：注册资本 10.000000万 的「000000」前导是小数点
+    out, hits, _ = redact("环众公司注册资本：10.000000万")
+    check("r432 注册资本小数不误伤",
+          "10.000000万" in out and hits == [], "%r %r" % (out, hits))
+    # 文书编号「第000001号」不误伤（第/号边界排除）
+    out, hits, _ = redact("环众公司第000001号文书")
+    check("r432 文书编号不误伤", hits == [], "%r" % out)
+    # 小数形态债券码不误伤
+    out, hits, _ = redact("环众公司数值 3.113065")
+    check("r432 小数债券不误伤", hits == [], "%r" % out)
+    # 深主板裸码正常命中
+    out, hits, _ = redact("环众公司证券代码 000523")
+    check("r432 深主板裸码命中", hits == ["000523"], "%r" % hits)
+
+
 def test_r424_memory_sync_toolchain() -> None:
     """r424：记忆同步脚本收编工程工具链 + 审计修复守护。
 
@@ -15859,6 +15985,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r006_date_amount_channels",
     "test_r006_person_org_boundary",
     "test_r006_hotline_protection",
+    "test_r432_security_code_linkage",
     "test_r424_memory_sync_toolchain",
     "test_r427_measure_cpu_bound_entry",
     "test_r427_toolchain_fail_closed",
@@ -15930,6 +16057,7 @@ _TEST_COST: dict = {
     "test_r006_date_amount_channels": 0.0,
     "test_r006_person_org_boundary": 0.0,
     "test_r006_hotline_protection": 0.0,
+    "test_r432_security_code_linkage": 0.0,
     "test_r427_measure_cpu_bound_entry": 0.0,
     "test_r427_toolchain_fail_closed": 0.3,
     "test_r431_gui_default_labels": 0.0,
