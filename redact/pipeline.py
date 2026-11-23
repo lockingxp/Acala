@@ -905,6 +905,48 @@ def plan(inputs: Sequence[str], recursive: bool = True) -> List[Tuple[str, str, 
 # ---------------------------------------------------------------- 执行
 
 
+def _prescan_folded(src: str):
+    """r013：两遍处理的预扫描文本块提取（只读，不写盘）。
+
+    与主路径同粒度切块（docx 按段、.doc 按 run），使主遍 find() 的候选
+    缓存按文本命中——预扫描付一次 NER，主遍零重复推理。仅覆盖文本层
+    廉价格式；PDF/图片/OFD 走主遍原逻辑（建键时序问题不在其残留面）。
+    """
+    from .textnorm import FoldedText
+
+    low = src.lower()
+    if low.endswith(".docx"):
+        import zipfile
+        from lxml import etree
+        with zipfile.ZipFile(src) as z:
+            if "word/document.xml" not in z.namelist():
+                return
+            root = etree.fromstring(z.read("word/document.xml"))
+        w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        for p in root.iter(w + "p"):
+            joined = "".join(t.text or "" for t in p.iter(w + "t"))
+            if joined.strip():
+                yield FoldedText(joined)
+    elif low.endswith(".doc"):
+        from .formats import ole_handler as _oh
+        with open(src, "rb") as fh:
+            raw = fh.read()
+        for text in _oh._utf16_views(raw):
+            if not _oh._view_readable(text):
+                continue
+            for m in _oh._RUN_RE.finditer(text):
+                run = m.group(0)
+                if (any("一" <= ch <= "龥" for ch in run)
+                        and _oh._texty_ratio(run, 0, len(run)) >= 0.50):
+                    yield FoldedText(run)
+            break
+    elif low.endswith(".txt"):
+        with open(src, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        if text.strip():
+            yield FoldedText(text)
+
+
 def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
               page_progress=None, cancel=None) -> FileResult:
     """按类型分发到具体处理器。
@@ -1460,6 +1502,26 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                      for src, dst in items]
         grp = BatchReport(started=report.started)
         grp.groups = [root]
+
+        # r013：两遍处理——先全量探测建全映射，再统一替换。
+        # 单遍处理下映射键随文件处理逐个建立：后面的文件建立的键（裸地名
+        # 「烟台市蓬莱区」类，规则/NER 单独不识别、靠后续上下文才建键）
+        # 无法作用于先处理的文件，其正文同形源值漏替换（under-mask，
+        # 16侯颖唐辉 9 处实测）。先对全部文件做一遍只探测不写盘的 find()
+        # 把整案映射建全，再走正常替换；候选缓存按文本命中，两遍总 NER
+        # 开销与单遍持平（预扫描付一次 NER，主遍全部缓存命中）。
+        for src, _dst in sorted(items, key=lambda sd: sd[0]):
+            try:
+                for folded in _prescan_folded(src):
+                    engine.find(folded, mapping)
+            except Exception as exc:
+                _log(f"预扫描跳过 {os.path.basename(src)}：{exc}")
+        # 预扫描会把 stats/detected/review/suspect 记一遍，主遍重新计数
+        # 防报表翻倍（r013 实测：只清 stats/detected 会让疑似清单 x2）。
+        engine.stats.clear()
+        engine.detected.clear()
+        engine.review.clear()
+        engine.suspect.clear()
 
         # 文件级并行：同一输出根下的文件共享映射表，需保证「同原文->同假名」。
         # 检测是纯函数、不依赖映射状态，故 spans 与并行无关；仅 engine.find 写

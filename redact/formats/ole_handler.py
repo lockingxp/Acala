@@ -26,20 +26,23 @@ from typing import Callable
 from ..config import RedactConfig
 from ._common import ensure_dest_dir
 from ..engine import apply_spans_to_chars
-from ..textnorm import FoldedText
+from ..textnorm import FoldedText, cn_digits_to_arabic, strip_separators
 
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 ZIP_MAGIC = b"PK\x03\x04"
 
 # 判断"这一片是不是像人话"：中文 + 常见可打印字符的占比
-_TEXTY = re.compile(r"[一-龥　-〿＀-￯0-9A-Za-z，。、；：？！“”‘’（）【】《》\s\-—·．.,;:?!()\[\]/@]")
+# r013：加人民币符号 ¥￥——「¥120.00」的「¥」原不在字符类，run 从「1」
+# 起、识别 span 含「¥」越界到 run 外，apply 错位替换失败、源值残留
+# （11友谊百货 调查终结报告实测）。
+_TEXTY = re.compile(r"[一-龥　-〿＀-￯0-9A-Za-z¥￥，。、；：？！“”‘’（）【】《》\s\-—·．.,;:?!()\[\]/@]")
 
 # r170：H1 性能修复——只把「像人话」的连续区段交给 NER。
 # 整文件 UTF-16LE 解码后，OLE 结构/内嵌图片的二进制噪声会撑出上千万字符，
 # 若整体跑 NER（thulac+BERT）会卡死（实测 8~29MB 的 .doc 跑满 1200s 仍完不成）。
 # 真实 PII 一定落在这些文本区段里，逐段跑既等价覆盖又秒级完成。
 _RUN_RE = re.compile(
-    r"[一-龥　-〿＀-￯0-9A-Za-z，。、；：？！“”‘’（）【】《》\s\-—·．.,;:?!()\[\]/@]+"
+    r"[一-龥　-〿＀-￯0-9A-Za-z¥￥，。、；：？！“”‘’（）【】《》\s\-—·．.,;:?!()\[\]/@]+"
 )
 
 # r400：字节级 ANSI(GBK) 文本区段切分。GBK 中文为双字节（高字节 0x81-0xFE、
@@ -49,6 +52,27 @@ _RUN_RE = re.compile(
 _GBK_SEG_RE = re.compile(
     rb"(?:[\x81-\xfe][\x40-\x7e\x80-\xfe]|[\x20-\x7e])+"
 )
+
+# r013：utf-16 可读性判定——≥10 连续汉字视为「本文档是 utf-16 文本层」，
+# 此时 GBK 补扫只会产出误读鬼影（见 _utf16_readable / _scan_leaks 注释）。
+_CJK_RUN_RE = re.compile(r"[一-龥]{10}")
+
+# r013：短数字 run 放行条件（见 redact_ole 注释）——小数金额「2.65」
+# 与 4 位以上数字「14741」，2 位数量「28瓶」仍跳过。
+_SHORT_DECIMAL_RE = re.compile(r"\d\.\d|\d{4,}")
+
+# r013：高频字判定——乱码视图（字节错位重读）的「汉字」多为生僻字/扩展
+# 区字符，几乎不含真中文的高频字；真文本视图必然高频出现。用于区分
+# 真文本视图与鬼影视图（_CJK_RUN_RE 会被乱码里的连续生僻字误命中）。
+_COMMON_CJK = ("的", "，", "。", "是", "在", "和", "了", "（", "）")
+
+
+def _view_readable(text: str) -> bool:
+    """视图是否为真文本层：有连续汉字段且高频字达量。"""
+    if not _CJK_RUN_RE.search(text):
+        return False
+    hits = sum(text.count(c) for c in _COMMON_CJK)
+    return hits >= 5
 
 
 def is_ole(path: str) -> bool:
@@ -69,25 +93,109 @@ class OleLeakError(RuntimeError):
     """
 
 
-def _fake_hit(snippet: str, fakes: set, digit_fakes: list) -> bool:
+# r013：映射键口径归一——find 主循环建键时先 strip_separators（去空白/
+# 连字符，"2-1号"→"21号"），数字类再 cn_digits_to_arabic。rescan 的豁免
+# 比对必须同口径：等长替换按分隔符骨架重建（rebuild_with_separator_pattern），
+# 产物保留连字符（"2-1号"→"7-5号"），而映射假值是归一形态（"75号"）——
+# 字面不等的假值被再识别为泄漏、fail-closed 误杀正常产物（r012 乔文、
+# r013 邢金臣 9 个 .doc 全拒产实测）。归一仅用于比对，报错展示仍用原
+# snippet 便于定位；真实残留归一后不在假值集合内，照报不误（不漏排）。
+_NUMERIC_KEY_TYPES = frozenset({"PHONE", "BANK_CARD", "ACCOUNT",
+                                "OFFICER_ID", "ID_CARD", "USCC"})
+
+
+def _norm_like_key(snippet: str, ctype: str) -> str:
+    """按映射键同口径归一 snippet（仅比对用，不改展示）。"""
+    norm = strip_separators(snippet)
+    if ctype in _NUMERIC_KEY_TYPES:
+        norm = cn_digits_to_arabic(norm)
+    return norm
+
+
+def _source_only_fragments(entries) -> list:
+    """每对映射 (key, value) 中 key 独有（不被 value 包含）的 ≥2 字连续段。
+
+    r013：假值边界变体豁免的守卫——rescan 在产物上再识别的 snippet 可能
+    是假值的子串/变体（边界偏移），也可能是**源值残留**（如 ORG 短形态
+    「玉君化肥店」漏替换后产物剩「玉君化」）。前者该豁免，后者是真泄漏
+    必须报。判据：snippet 含「源独有片段」（key 里有、value 里没有的
+    连续段）→ 不豁免；纯假值变体（不含源独有片段）→ 豁免。
+    字符级近似：key 中逐字查是否为 value 子串，独有字符连续 ≥2 记一段——
+    会把跨公共字符的独有段切碎（宁可保守少豁免，不漏报）。2 字通用词
+    （「农业」类）的误伤由 _fake_hit 的**假值变体优先**挡住（纯假值
+    snippet 先走双向包含豁免、到不了片段检查），片段保持 ≥2 以保住
+    2 字源人名残留必报。
+    """
+    frags: list = []
+    for k, v in entries.items():
+        kt = k[1] if isinstance(k, tuple) else k
+        if not isinstance(kt, str) or not isinstance(v, str) or len(kt) < 2:
+            continue
+        n = len(kt)
+        i = 0
+        while i < n:
+            # r013：「某」是脱敏占位通用字——源 key 本身可能含「某某」
+            # （源语料未脱敏部分），假值也全是「某」形态；「某」计入
+            # 独有片段会把纯假值 snippet 误判为泄漏（r013 实测
+            # 「某区某某某镇」被「某某某某」片段误杀）。与 in v 同等处理。
+            if kt[i] in v or kt[i] == "某":
+                i += 1
+                continue
+            j = i
+            while j < n and (kt[j] not in v and kt[j] != "某"):
+                j += 1
+            if j - i >= 2:
+                frags.append(kt[i:j])
+            i = j if j > i else i + 1
+    return frags
+
+
+def _fake_hit(snippet: str, fakes: set, digit_fakes: list,
+              source_frags: list | None = None) -> bool:
     """snippet 是否为映射表内假值（r409：数字子串口径）。
 
-    精确匹配覆盖全部类型；纯数字 snippet 额外允许「某数字假值的子串」——
-    规则/NER 对相邻数字的 span 边界可能偏移 1 位（18 位假证号被识别成
-    17 位 OFFICER_ID），精确匹配会把正常产物误判为泄露、fail-closed
-    误杀（r409 全量实测偶发）。只对纯数字 snippet 放开：真实数字明文
-    恰为某假值子串的概率可忽略；汉字 snippet 保持精确匹配，防止
-    「真实人名恰为假人名子串」被漏排（漏报比误报危害大）。
+    r013 原则化判据（源独有片段守卫，取代逐形态豁免的打地鼠）：
+    **snippet 含「源独有片段」（key 有、value 无的连续段）才可能是真
+    泄漏 → 不豁免；不含 → 是假值或噪声 → 一律豁免**。逻辑上完备：
+    泄漏 = 源值出现 = 必含源独有片段（value 是假值、不含源敏感字符；
+    「化肥店」类公共后缀两端都有、不算独有）。rescan 识别边界与替换
+    span 的偏差形态无穷（子串/超串/跨实体组合/千分位），逐形态精确
+    匹配修不完（r013 悠果园 8 文件、13/20 案卷随机拒产实测）。
+
+    快路径保留：精确命中/纯数字子串直接豁免（免扫 source_frags）。
+    source_frags 为 None（无映射）或空列表时退回 r409 原逻辑（无守卫
+    信息时宁误报不漏报）。
     """
     if snippet in fakes:
         return True
+    if source_frags:
+        if snippet.isdigit():
+            # 数字类保留 r409 原逻辑（数字子串豁免已验证）：数字 key 的
+            # 字符级独有片段会失效（0-9 在 18 位假值里全出现过），原则化
+            # 判据对纯数字源值残留漏报。
+            return any(snippet in f for f in digit_fakes)
+        # r013：假值变体**优先**于源片段——snippet 与某假值双向包含时，
+        # 其字符全部来自假值（无真值信息），即使同时命中别的 key 的独有
+        # 片段（「农业农」类计算伪影：key「农业农村执法中队」被「村」
+        # in value 切出的片段，恰好是另一假值「某某区农业农村局」的
+        # 开头）也必须豁免（r013 悠果园 3 文件实测）。混合串（假值+源
+        # 字符）不会双向包含，仍走源片段判据。
+        for f in fakes:
+            if snippet in f or f in snippet:
+                return True
+        # 汉字/混合类：原则化判据——含源独有片段 → 真泄漏候选；
+        # 不含 → 假值/噪声豁免。
+        return not any(fr in snippet for fr in source_frags)
     if snippet.isdigit():
         return any(snippet in f for f in digit_fakes)
+    for f in fakes:
+        if snippet in f or f in snippet:
+            return True
     return False
 
 
 def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
-                limit: int = 3) -> list:
+                limit: int = 3, only_offset: int | None = None) -> list:
     """扫描二进制串的可读文本层，返回仍命中的**明文**敏感信息样例（至多 limit 条）。
 
     只读：用 ``engine.candidates``（带 LRU 缓存的纯识别），不改映射表。
@@ -112,8 +220,25 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
                 core = f[:-1] if f[-1:] in ("X", "x") else f
                 if core.isdigit():
                     digit_fakes.append(core)
+                    continue
+                # r013：非纯数字假值（USCC「93949494AEJNTYDHMQ」）的连续
+                # 数字段（≥4 位）也入数字豁免——rescan 的 AMOUNT 识别器
+                # 会把假 USCC 的前 8 位数字认成金额（跨类型边界切割），
+                # snippet「93949494」不在纯数字假值集合内、fail-closed
+                # 误杀（邢金臣 2 文件实测）。真实数字明文恰为随机假值
+                # 数字段子串的概率可忽略。
+                for _m in re.finditer(r"\d{4,}", core):
+                    digit_fakes.append(_m.group(0))
         except Exception:
             fakes = set()
+    # r013：源独有片段（key 有、value 无的连续段）——假值边界变体豁免的
+    # 泄漏守卫（见 _source_only_fragments / _fake_hit 注释）。
+    source_frags: list = []
+    if mapping is not None:
+        try:
+            source_frags = _source_only_fragments(mapping.entries)
+        except Exception:
+            source_frags = []
     leaks: list = []
     seen = set()
     # r400：offset=1 视图必须截成偶数长度。padded 恒为偶数，旧代码取
@@ -121,7 +246,71 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
     # 奇偏移分支是**死代码**：文本恰好落在奇偏移的真实 .doc 完全漏扫，
     # 含明文产物被 shutil.copyfile 原样放行，r392 的 fail-closed 形同
     # 虚设。用 _utf16_views 统一生成两个可解码视图（主路径同改）。
-    for text in _utf16_views(data):
+    # r013：只扫**可读视图**（高频字判定 _view_readable）。两视图互为
+    # 字节错位重读——真文本在视图0 时视图1 是鬼影（「辛璃九」类噪声
+    # 人名）；替换主路径在第一个有命中的视图上做且 break，rescan 若
+    # 两视图都扫，鬼影视图的「实体」不在映射假值集合内，必然误报。
+    # 两视图均不可读时维持原状全扫（真 ANSI 文档由 GBK 补扫兜底）。
+    _views = _utf16_views(data)
+    if only_offset is not None:
+        # r013：主替换只处理了 used_offset 视图（break）——其余视图是
+        # 同一字节的错位重读（未被替换），扫它们只会把错位区的「实体」
+        # 当泄漏（「Administrator.Pc-202104231041」offset=0 已替换、
+        # offset=1 错位解读仍含源串，r013 实测）。只扫主替换视图。
+        _readable = [_views[only_offset]] if only_offset < len(_views) else []
+    else:
+        _readable = [t for t in _views if _view_readable(t)]
+    for text in (_readable if _readable else _views):
+        # r013：**源值字面检索**——泄漏的本质判据是「产物含源值」。
+        # engine.candidates 只认词典/规则实体，带引导词的超长 key
+        # （「都是从青岛富硕农业科技有限公司」）替换后残留的**裸形态**
+        # （「青岛富硕公司」）不在词典里 → 识别器漏 → rescan 漏 → 明文
+        # 放行（r013 悠果园实测 38+ 处）。按映射 key 字面搜索不依赖
+        # 识别器，替换漏了必报。≥4 字防短键误伤。
+        if mapping is not None:
+            try:
+                for k in mapping.order:
+                    kt = k[1] if isinstance(k, tuple) else k
+                    if not isinstance(kt, str) or len(kt) < 4:
+                        continue
+                    if kt in text and kt not in seen:
+                        # r013：假值撞车排除——源语料本身可能含虚构地名/
+                        # 假案号（部分脱敏语料），其 key 与别的 key 的
+                        # 假值同形（「南州市」「汉江综执」假地名池有限）。
+                        # 产物里的该串是**假值**而非源值残留，跳过。
+                        if kt in fakes:
+                            continue
+                        # r013：假值子串排除——kt 是某假值的子串（AMOUNT
+                        # 「1474」误建于 PHONE 假值「14741528800」的前 4
+                        # 位：识别建键先于仲裁、span 被丢键已留），产物里
+                        # 的「1474」是假值字符而非源值，跳过。
+                        if any(kt in f for f in fakes):
+                            continue
+                        # r013：嵌入式排除——key 的**全部出现**都在字母
+                        # 数字连续串内部（左右邻是 hex/数字字符）时是
+                        # GUID/哈希/长编号的片段，不是独立源值（OLE
+                        # GUID「…E8F1474FB0…」里的「1474」实测）。
+                        # 任一出现的左右邻为空/汉字/标点即算独立。
+                        _independent = False
+                        _i = text.find(kt)
+                        while _i >= 0:
+                            _l = text[_i - 1] if _i > 0 else ""
+                            _r = (text[_i + len(kt)]
+                                  if _i + len(kt) < len(text) else "")
+                            if (_l == "" or _l not in "0123456789AaBbCcDdEeFf"
+                                    or _r == ""
+                                    or _r not in "0123456789AaBbCcDdEeFf"):
+                                _independent = True
+                                break
+                            _i = text.find(kt, _i + 1)
+                        if not _independent:
+                            continue
+                        seen.add(kt)
+                        leaks.append("源值残留「%s」" % kt[:24])
+                        if len(leaks) >= limit:
+                            return leaks
+            except Exception:
+                pass
         for m in _RUN_RE.finditer(text):
             run = m.group(0)
             has_cjk = any("一" <= ch <= "龥" for ch in run)
@@ -136,10 +325,23 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
                 if cand.type == "ID_CARD_SUSPECT":
                     continue
                 snippet = folded.folded[cand.start:cand.end]
-                if _fake_hit(snippet, fakes, digit_fakes) or snippet in seen:
+                # r013：豁免比对用映射键同口径归一形态（_norm_like_key），
+                # 否则分隔符骨架重建的产物假值（"7-5号"）与映射假值
+                # （"75号"）字面不等被误判泄漏；假值边界变体（子串/超串）
+                # 由 _fake_hit 的双向包含+源独有片段守卫兜住；原 snippet
+                # 仍参与 seen 去重与展示。
+                norm = _norm_like_key(snippet, cand.type)
+                if (_fake_hit(snippet, fakes, digit_fakes, source_frags)
+                        or _fake_hit(norm, fakes, digit_fakes, source_frags)
+                        or snippet in seen):
                     continue
                 seen.add(snippet)
-                leaks.append("%s「%s」" % (cand.type, snippet[:24]))
+                # r013：附带命中的源独有片段（诊断用，便于定位误判根源）
+                _hit_frags = [fr for fr in source_frags
+                              if fr in snippet or fr in norm][:3]
+                _frag_hint = "+片段%s" % _hit_frags if _hit_frags else ""
+                leaks.append("%s「%s」%s"
+                             % (cand.type, snippet[:24], _frag_hint))
                 if len(leaks) >= limit:
                     return leaks
     # r400：utf-16 两视图无命中时补扫 ANSI(GBK) 文本层。Word 97-2003 中文
@@ -148,10 +350,22 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
     # （OLE 头二进制与文本交错导致解码错位、run 断裂），故按字节切区段
     # （GBK 双字节 + 可打印 ASCII 连续段），逐段解码后走同一套引擎扫描；
     # OLE 头等二进制噪声段因不含 CJK 或解码失败被自然过滤。
-    if not leaks:
+    # r013：补扫仅限「utf-16 视图无可读中文」的文档——utf-16 本就可读时，
+    # GBK 按字节切出的段是 utf-16 内容的误读鬼影（2 字节汉字被重新配对
+    # 成别的汉字），会凭空识别出「辛璃九」「0000000000」类噪声实体、
+    # fail-closed 误杀干净产物（r013 邢金臣实测）。
+    if not leaks and not _utf16_readable(data):
         leaks = _scan_gbk_leaks(data, engine, cfg, fakes, digit_fakes,
-                                seen, limit)
+                                seen, limit, source_frags)
     return leaks
+
+
+def _utf16_readable(data: bytes) -> bool:
+    """utf-16 视图是否含真文本层（高频字判定，见 _view_readable）。"""
+    for text in _utf16_views(data):
+        if _view_readable(text):
+            return True
+    return False
 
 
 def _utf16_views(data: bytes) -> list:
@@ -180,11 +394,12 @@ def _utf16_views(data: bytes) -> list:
 
 def _scan_gbk_leaks(data: bytes, engine, cfg: RedactConfig,
                     fakes: set, digit_fakes: list, seen: set,
-                    limit: int) -> list:
+                    limit: int, source_frags: list | None = None) -> list:
     """字节级 ANSI(GBK) 文本层泄露扫描（r400，只读）。
 
     与 _scan_leaks 的 utf-16 视图同口径：字节级切出 GBK 双字节 / 可打印
     ASCII 连续段 → 逐段 GBK 解码 → CJK 判定 + 文本度过滤 → 引擎 candidates。
+    r013：豁免比对同用映射键归一形态 + 源独有片段守卫。
     """
     leaks: list = []
     for seg in _GBK_SEG_RE.findall(data):
@@ -203,10 +418,18 @@ def _scan_gbk_leaks(data: bytes, engine, cfg: RedactConfig,
             if cand.type == "ID_CARD_SUSPECT":
                 continue
             snippet = folded.folded[cand.start:cand.end]
-            if _fake_hit(snippet, fakes, digit_fakes) or snippet in seen:
+            # r013：与 utf-16 视图同口径——映射键归一形态 + 假值边界
+            # 变体豁免 + 源独有片段守卫。
+            norm = _norm_like_key(snippet, cand.type)
+            if (_fake_hit(snippet, fakes, digit_fakes, source_frags)
+                    or _fake_hit(norm, fakes, digit_fakes, source_frags)
+                    or snippet in seen):
                 continue
             seen.add(snippet)
-            leaks.append("%s「%s」" % (cand.type, snippet[:24]))
+            _hit_frags = [fr for fr in source_frags
+                          if fr in snippet or fr in norm][:3]
+            _frag_hint = "+片段%s" % _hit_frags if _hit_frags else ""
+            leaks.append("%s「%s」%s" % (cand.type, snippet[:24], _frag_hint))
             if len(leaks) >= limit:
                 return leaks
     return leaks
@@ -273,8 +496,14 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
             # 仅对「含中文」或「足够长的字母数字串」跑 NER：真实 PII（姓名/地址/
             # 单位/长证件号/手机号）必落在这两类；其余短拉丁串多为 OLE 结构噪声
             # （流名、控件字节），跳过既不漏脱敏又避免随机二进制撑大 NER 输入。
+            # r013：含小数形态（\d\.\d）的短 run 不跳——表格单元格里的金额
+            # 「2.65」「77.5」被 \x07 包围成 4 字符 run，原条件整段跳过、
+            # 源值残留（2024016农药盛超化肥 价格认定协助书实测）；rescan
+            # 的源值字面检索会报、替换层必须能补。\d\.\d 精准避开「28瓶」
+            # 类数量（无小数点）误替换。
             has_cjk = any("一" <= ch <= "龥" for ch in run)
-            if not has_cjk and len(run) < 8:
+            if (not has_cjk and len(run) < 8
+                    and not _SHORT_DECIMAL_RE.search(run)):
                 continue
             folded = FoldedText(run)
             try:
@@ -289,7 +518,16 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 # 段落也走引擎（默认 0.50 维持既有产物）。
                 min_texty = (0.20 if getattr(cfg, "loose_detection", False)
                              else 0.50)
-                if _texty_ratio(run, rs, re_) >= min_texty:
+                # r013：texty 口径与 rescan 对齐——rescan 按 **run 整体**
+                # 判（_texty_ratio(run, 0, len(run))），主替换原按 span
+                # 局部窗口判：元数据区「Administrator.Pc-202104231041」
+                # 周围是 OLE 乱码，span 局部窗口被拉低到 0.5 以下 → 替换
+                # 被丢弃；rescan 看 run 整体（纯 Latin 全 texty）→ 判泄漏
+                # → fail-closed 拒产（r013 202527肥料先丰 6 文件实测）。
+                # run 整体是文本（≥0.50）就替换其中全部命中，span 局部
+                # 仍作兜底（run 整体不合格但 span 局部合格时保留）。
+                if (_texty_ratio(run, 0, len(run)) >= min_texty
+                        or _texty_ratio(run, rs, re_) >= min_texty):
                     kept.append(sp)
                 else:
                     dropped += 1
@@ -318,6 +556,9 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         new_data = bytearray(padded)
         new_data[offset: offset + len(new_body)] = new_body
         result = (bytes(new_data)[: len(raw)], count)
+        # r013：记录主替换实际使用的视图偏移——rescan 只扫该视图（见
+        # _scan_leaks only_offset 注释）。
+        used_offset = offset
         break
 
     if result is None:
@@ -339,7 +580,13 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
     new_raw, count = result
     # r392（P0）：写盘前硬校验产物文本层——等长替换可能漏（识别遗漏、
     # 跨区段实体、快速保存旧流），残留明文即拒绝产出，杜绝二次泄露。
-    leaks = _scan_leaks(new_raw, engine, cfg, mapping)
+    # r013：只扫主替换用过的视图（used_offset）——主替换在第一个有命中
+    # 的视图上做并 break，其余视图是同一字节的错位重读（未替换区），
+    # rescan 全扫会把错位区的「实体」当泄漏、fail-closed 误杀（r013
+    # 元数据「Administrator.Pc-202104231041」实测：offset=0 已替换、
+    # offset=1 错位解读仍含源串）。
+    leaks = _scan_leaks(new_raw, engine, cfg, mapping,
+                        only_offset=used_offset)
     if leaks:
         raise OleLeakError(
             "替换后产物文本层仍含可识别敏感信息（%s），已拒绝产出。"

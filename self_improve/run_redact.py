@@ -105,10 +105,20 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         # r392 零污染：CLI 无 --output，产物写源同目录会污染案卷。
         # 先把文本文件按案卷镜像复制到隔离区 staged/<案卷名>/，再对副本跑。
         import shutil
+        import time
         staged = rdir / "staged" / case["name"]
         if staged.exists():
-            shutil.rmtree(staged)
-        staged.mkdir(parents=True)
+            # r013：不 rmtree——本机 SAFE_DELETE 钩子按轮次累计删除文件数，
+            # >50 拦截并等待确认（悠果园 95 文件实测卡死整轮）。改为改名
+            # 留痕（_stale_ 前缀 + 时间戳），新建干净 staged；旧目录不删除、
+            # 由人工清理，与桌面 _DELETED_ 前缀同一口径。
+            stale = staged.with_name(
+                f"_stale_{case['name']}_{time.strftime('%H%M%S')}")
+            try:
+                staged.rename(stale)
+            except OSError:
+                pass        # 改名失败也继续——copy2 会覆盖同名源副本
+        staged.mkdir(parents=True, exist_ok=True)
         staged_files = []
         for tf in text_files:
             rel = tf.relative_to(src)
@@ -133,6 +143,28 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", cwd=str(ROOT))
         after_ok = _verify_no_pollution(case)
+        produced = sorted(str(p) for p in staged.rglob("*_脱敏*")
+                          if p.is_file())
+        # r013：逐文件成功判定以 CLI 的 JSON 报告为准（files[].ok）——
+        # 只看进程退出码会漏检「部分文件 OleLeakError 拒产、源副本原样
+        # 留在 staged」的假成功（悠果园 8 文件残留源值、rc=0 实测）；
+        # 按 sha/产物名猜会误报（docx 写副本源不变、产物名被文件名脱敏
+        # 改写不可预测）。报告缺失/解析失败时退回 rc 判定。
+        failed_files: list = []
+        if jreport.exists():
+            try:
+                jr = json.loads(jreport.read_text(encoding="utf-8"))
+                for f in jr.get("files") or []:
+                    if f.get("skipped"):
+                        continue
+                    if not f.get("ok"):
+                        failed_files.append(
+                            str(f.get("source_name") or f"#{f.get('index')}"))
+            except Exception:
+                failed_files = []
+        if not jreport.exists():
+            failed_files = ["<无 JSON 报告>"]
+        case_rc = proc.returncode if not failed_files else (proc.returncode or 1)
         # r410（P2，r002 审计）：manifest 必须记录**实际**落盘路径——
         # CLI 无 --output，产物写在输入文件旁（staged 内 _脱敏 后缀），
         # 映射表固定名「脱敏映射表.map」落在 staged 根。旧 manifest 声称
@@ -141,8 +173,6 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         # r007：produced_files 以**实际落盘**为准——文件名脱敏会改写主体
         # （王X强→何X永），按输入名预测的产物名与磁盘名不一致（r007
         # 审计 P2：manifest 列 5 个、磁盘 3 个且名字不同）。
-        produced = sorted(str(p) for p in staged.rglob("*_脱敏*")
-                          if p.is_file())
         results.append({
             "case": case["name"],
             "src": str(src),
@@ -150,10 +180,11 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
             "staged_count": len(staged_files),
             "output": str(staged),
             "produced_files": produced,
+            "failed_files": failed_files,
             "mapping": str(actual_mapping) if actual_mapping.exists() else "",
             "json_report": str(jreport) if jreport.exists() else "",
             "cmd": " ".join(cmd),
-            "rc": proc.returncode,
+            "rc": case_rc,
             "stdout_tail": (proc.stdout or "")[-500:],
             "stderr_tail": (proc.stderr or "")[-300:],
             "zero_pollution": before_ok and after_ok,
@@ -175,7 +206,8 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
                 results[-1]["detected_by_type"] = jr.get("detected_by_type", {})
             except Exception as exc:
                 results[-1]["report_parse_error"] = str(exc)[:120]
-        print(f"[case] {case['name']} rc={proc.returncode} 零污染={before_ok and after_ok}")
+        print(f"[case] {case['name']} rc={case_rc} "
+              f"失败文件={len(failed_files)} 零污染={before_ok and after_ok}")
 
     manifest = {"round": round_no, "password_hint": "内部固定",
                 "all_entities": all_entities, "results": results}

@@ -11548,7 +11548,11 @@ def test_r273_overlap_trim() -> None:
           str(RedactionEngine._subtract_span(9, 11, [8], [12])))
 
     # --- ⑥ 配置开关默认关（默认链路逐字节不变的前提）---
-    check("overlap_trim 默认 False", RedactConfig().overlap_trim is False,
+    # r013：overlap_trim 默认改为 True——跨类型部分重叠整条丢弃导致
+    # under-mask 真泄漏（「…直接向烟台市蓬莱区人民法院…」ORG 被长串
+    # ADDRESS 整条挤掉、「蓬莱区人民法院」明文残留，fail-closed 拒产
+    # 实测）。裁剪式消解是 r273 既定修法，号码类不裁，见 config.py。
+    check("overlap_trim 默认 True", RedactConfig().overlap_trim is True,
           str(RedactConfig().overlap_trim))
 
 
@@ -17129,18 +17133,30 @@ def test_j0391_ole_leak_gate() -> None:
             check("J-0391 完整假值仍不误报（精确匹配不回退）",
                   ole_handler._scan_leaks(raw_fake_full, engine, cfg,
                                           mapping) == [])
-            # 汉字 snippet 不享受子串豁免：真实人名即使是假人名子串也须检出
+            # r013 原则化判据下的子串语义：**假值**子串豁免（假值字符无
+            # 真值信息，边界变体不误报——r013 大面积误杀的修复）；**源值**
+            # 子串必报（真实人名残留）。分别用假名子串与源人名子串验证。
             person_fakes = [mapping.entries[k] for k in mapping.order
                             if not mapping.entries[k].isdigit()
                             and len(mapping.entries[k]) >= 2]
             if person_fakes:
                 pf = person_fakes[0]
-                sub_name = pf[:-1]  # 去尾字的人类名片段
+                sub_name = pf[:-1]  # 去尾字的假名片段
                 raw_name = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
                             + ("当事人" + sub_name + "，").encode("utf-16-le"))
-                check("J-0391 汉字 snippet 不享受子串豁免（防漏报）",
+                check("J-0391 假名子串豁免（边界变体不误报）",
                       ole_handler._scan_leaks(raw_name, engine, cfg,
-                                              mapping) != [])
+                                              mapping) == [])
+                # 源人名（映射 key）残留必报——含源独有片段
+                person_keys = [k[1] for k in mapping.order
+                               if k[0] == "PERSON" and len(k[1]) >= 2]
+                if person_keys:
+                    pk = person_keys[0]
+                    raw_src = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
+                               + ("当事人" + pk + "，").encode("utf-16-le"))
+                    check("J-0391 源人名子串仍报（原则化守卫）",
+                          ole_handler._scan_leaks(raw_src, engine, cfg,
+                                                  mapping) != [])
 
         # 2) 漏替换场景：产物含明文 → redact_ole 拒绝产出（不写盘）
         text_leak = text + "另有一人身份证号 61010219800512678X。"
