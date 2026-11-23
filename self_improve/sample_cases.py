@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""自我迭代①：从真实语料随机抽样 10 个目录（可复现、零污染）。
+"""自我迭代①：从真实语料随机抽样 20 个目录（可复现、零污染）。
 
 语料源（2026-11-22 用户扩充，默认 all）：
-  - case：真实执法案卷 ./Desktop/案卷（年度/案名两级）
+  - case：真实执法案卷 ./Desktop/案卷副本（年度/案名两级）
   - web ：网络资料 ./Desktop/网络资料（真实公开语料：
           人名数据/机构名录/地址数据/执法案卷/合同/常见脱敏对象分类，
           按「一级分类/二级子目录」取样，纯 .md/.csv 文本）
@@ -23,10 +23,10 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "self_improve" / "runs"
-CASE_ROOT = Path("./Desktop/案卷")
+CASE_ROOT = Path("./Desktop/案卷副本")
 WEB_ROOT = Path("./Desktop/网络资料")
 HISTORY = RUNS / "_sampled_history.json"
-SAMPLE_N = 10
+SAMPLE_N = 20  # 2026-11-23 用户明令：每批固定 20 个目录
 EXCLUDE_PARTS = ("照片", "_DELETED", "_脱敏", "新建文件夹")
 # 网络资料取样的一级分类：真实公开语料目录（排除索引/元数据）
 WEB_CATEGORIES = ("人名数据", "机构名录", "地址数据", "执法案卷", "合同",
@@ -97,13 +97,17 @@ def _collect_dirs(source: str) -> tuple[list[Path], Path]:
     return cases, CASE_ROOT if source == "case" else (WEB_ROOT if source == "web" else ROOT)
 
 
-def sample(round_no: int, n: int = SAMPLE_N, source: str = "all") -> dict[str, Any]:
+def sample(round_no: int, n: int = SAMPLE_N, source: str = "all",
+           max_files: int = 0, min_files: int = 0) -> dict[str, Any]:
     """按轮次种子抽样 n 个语料目录，返回清单 dict。
 
     Args:
         round_no: 轮次号（作为随机种子，保证可复现）
-        n: 抽样数量，默认 10
+        n: 抽样数量，默认 20
         source: 语料源 case/web/all（默认 all）
+        max_files: 单目录文件数上限，0=不限；>0 时过滤巨型目录（r010 实证：
+          77494 文件的「08-行业专项」让脱敏跑几十分钟，规则层迭代用不上）
+        min_files: 单目录文件数下限，0=不限；>0 过滤空目录/样本过小的目录
 
     Returns:
         清单 dict，含 seed / cases（路径、文件数、sha256 清单）/ excluded_count
@@ -116,6 +120,17 @@ def sample(round_no: int, n: int = SAMPLE_N, source: str = "all") -> dict[str, A
 
     all_cases = all_dirs
     candidates = [p for p in all_cases if str(p) not in used]
+    if max_files > 0 or min_files > 0:
+        # r010/r011：先数文件再过滤（中等规模口径）。_collect_dirs 已排除索引/
+        # 照片等，这里补齐文件数区间护栏——上限避巨无霸拖死脱敏，
+        # 下限避空目录浪费样本位（r011 抽到 2 个 0 文件目录）。
+        def _size_ok(p: Path) -> bool:
+            cnt = sum(1 for f in p.rglob("*") if f.is_file()
+                      and not any(x in f.name for x in EXCLUDE_PARTS))
+            return (max_files <= 0 or cnt <= max_files) and cnt >= min_files
+        before = len(candidates)
+        candidates = [p for p in candidates if _size_ok(p)]
+        print(f"[规模过滤] {min_files}~{max_files or '∞'} 文件：{before} → {len(candidates)} 个候选")
     if len(candidates) < n:
         # 历史用尽：重置（从头再抽，但提示）
         candidates = all_cases[:]
@@ -164,11 +179,15 @@ def main() -> int:
     """
     ap = argparse.ArgumentParser(description="自我迭代①：随机抽样真实语料目录")
     ap.add_argument("--round", type=int, required=True, help="轮次号（作为随机种子）")
-    ap.add_argument("--n", type=int, default=SAMPLE_N, help="抽样数量，默认 10")
+    ap.add_argument("--n", type=int, default=SAMPLE_N, help="抽样数量，默认 20")
     ap.add_argument("--source", choices=("case", "web", "all"), default="all",
                     help="语料源：case=真实案卷 / web=桌面网络资料 / all=两源合并（默认）")
+    ap.add_argument("--max-files", type=int, default=0,
+                    help="单目录文件数上限，0=不限（默认）；建议 120 过滤巨型目录")
+    ap.add_argument("--min-files", type=int, default=0,
+                    help="单目录文件数下限，0=不限（默认）；建议 3 过滤空目录")
     args = ap.parse_args()
-    m = sample(args.round, args.n, args.source)
+    m = sample(args.round, args.n, args.source, args.max_files, args.min_files)
     print(f"[OK] 第 {args.round} 轮从 {args.source} 抽样 {len(m['cases'])} 个语料目录 "
           f"（总候选 {m['total_cases']}，历史排除 {m['excluded_history']}）")
     for c in m["cases"]:

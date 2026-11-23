@@ -21,6 +21,10 @@ RUNS = ROOT / "self_improve" / "runs"
 MAIN = ROOT / "main.py"
 PY = ROOT / ".venv" / "Scripts" / "python.exe"
 MAX_FILES_PER_CASE = 30  # 单目录最多喂 30 个文本文件（网络资料大目录可上千文件，全量喂会超时）
+# r010（20 案卷大样本实证）：文件数护栏不够——「05-函件与证明」30 个文件
+# 每个约 1MB（共 30MB），规则层+全类型扫描跑 20 分钟无产出。补总字节预算：
+# 按文件名排序累加，超预算即止（采样口径，不追求大目录全量覆盖，同 SOP）。
+MAX_BYTES_PER_CASE = 2 * 1024 * 1024  # 单案例文本总字节上限 2MB
 
 
 def _sha256(path: Path, chunk: int = 1 << 20) -> str:
@@ -69,17 +73,30 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         mapping = out_root / (src.name + "_映射.map")
         jreport = out_root / (src.name + "_报告.json")
         # r392（用户口径）：迭代聚焦**规则层**，不跑 OCR。
-        # 只喂「文本类」文件（docx/xlsx/txt/md/csv）——.doc 二进制的
-        # P0 rescan 每份全量解码数秒、jpg 图片走 OCR、pdf 光栅化，均非
-        # 规则层且太慢。按文件而非按目录传，绕开混合案卷里的重格式。
-        text_exts = {".docx", ".xlsx", ".xlsm", ".txt", ".md", ".csv", ".xml", ".html", ".htm"}
+        # 喂「文本类」文件：OOXML（docx/xlsx/pptx）、纯文本、以及 .doc/.wps
+        # 二进制 OLE（实测走等长替换规则层，约 1 秒/文件，非 OCR 慢路径；
+        # r012 用户纠错：案卷里大量 .doc，此前漏喂导致整目录被跳过）。
+        # jpg 图片走 OCR、pdf 光栅化仍排除——真非规则层且太慢。
+        # 按文件而非按目录传，绕开混合案卷里的重格式。
+        text_exts = {".docx", ".doc", ".wps", ".xlsx", ".xlsm", ".txt", ".md",
+                     ".csv", ".xml", ".html", ".htm"}
         text_files = [src / f["path"] for f in case["files"]
                       if Path(f["path"]).suffix.lower() in text_exts
                       and (src / f["path"]).is_file()]
         # 网络资料大目录（如「信披与公司文件」上千文件）全量喂会超时；
         # 按文件名排序取前 MAX_FILES_PER_CASE 个，保证迭代分钟级。
-        if len(text_files) > MAX_FILES_PER_CASE:
-            text_files = sorted(text_files)[:MAX_FILES_PER_CASE]
+        text_files = sorted(text_files)[:MAX_FILES_PER_CASE]
+        # r010：文件数护栏之外补字节预算——大文件目录（30×1MB）仍会跑
+        # 几十分钟。累加到 2MB 即止，小文件案卷不受影响（仍取满 30 个）。
+        _budget = 0
+        _capped = []
+        for _tf in text_files:
+            _sz = _tf.stat().st_size
+            if _capped and _budget + _sz > MAX_BYTES_PER_CASE:
+                break
+            _capped.append(_tf)
+            _budget += _sz
+        text_files = _capped
         if not text_files:
             results.append({"case": case["name"], "src": str(src),
                             "rc": 0, "skipped": "无文本类文件", "zero_pollution": True})
