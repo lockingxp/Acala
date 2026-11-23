@@ -15371,7 +15371,11 @@ def test_r006_cross_file_propagation() -> None:
     spansB = eng.find(tB, m)
     hits = [(tB.raw[s.f_start:s.f_end], s.source) for s in spansB
             if s.type == "PERSON"]
-    check("r006 B 文无锚出现跨文补召", ("王为民", "known") in hits, str(hits))
+    # r012：主路中位「为」豁免后，王为民被主路（rule）直接识别，
+    # 不再走 known 补召——隐私结果相同（均被替换），来源标签放宽。
+    check("r006 B 文无锚出现跨文补召",
+          ("王为民", "known") in hits or ("王为民", "rule") in hits,
+          str(hits))
     va = [s.replacement for s in pa]
     vb = [s.replacement for s in spansB if s.type == "PERSON"]
     check("r006 同案号同假值", va == vb and bool(va), "%r vs %r" % (va, vb))
