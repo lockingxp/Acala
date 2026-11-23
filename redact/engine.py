@@ -1296,6 +1296,10 @@ class RedactionEngine:
         # 只缓存「候选集合」，替换值仍由映射表逐次生成，保证映射表完整。
         self._cand_cache: "OrderedDict[str, List[Candidate]]" = OrderedDict()
         self._cand_cache_max = 256
+        # r013：已知键召回的 loose pattern 实例级缓存（键文本→编译后
+        # pattern）——find 逐 run 调用召回，大文件数千 run × 数百键的
+        # 现场正则编译曾把单文件卡到超时（02封廷业 实测）。
+        self._known_key_patterns: Dict[str, object] = {}
         # 白名单合并表（默认 + 用户自定义），构造时算一次。
         # r293 / Z-0034：匹配时 text 侧做 strip_separators，白名单词必须
         # **同样归一**，否则用户词库里带分隔符的词（如「烟台市-蓬莱区」）
@@ -1781,6 +1785,10 @@ class RedactionEngine:
         # r006：案卷级跨文传播——同批已确认人名键字面补召（长名优先，
         # 与已有 span 重叠跳过；须在 manual/blacklist 之后，显式意图优先）。
         self._add_known_person_spans(folded, mapping, spans)
+        # r013：已知 ORG/ADDRESS 键字面召回——长实体识别边界不稳定时
+        # （超长机构名被 ADDRESS 认走中段、首尾源明文残留），按映射表
+        # 已有键补召并让长键覆盖局部误切（详见 _add_known_org_spans）。
+        self._add_known_org_spans(folded, mapping, spans)
         # r432：证券代码联动脱敏（须在主循环之后——联动信号是映射表
         # 已有的 ORG 键，含本文档刚建立的同批先处理文件建立的）。
         self._add_security_code_spans(folded, mapping, spans)
@@ -2064,6 +2072,120 @@ class RedactionEngine:
                 covered.append((m.start(), m.end()))
                 self.stats["PERSON"] = self.stats.get("PERSON", 0) + 1
                 bucket = self.detected.setdefault("PERSON", [])
+                if len(bucket) < 200:
+                    bucket.append((plain, value, "known", 1.0))
+
+    def _add_known_org_spans(self, folded: "FoldedText", mapping,
+                             spans: List[Span]) -> None:
+        """r013：已知 ORG/ADDRESS 键字面召回——长实体识别边界不稳定的兜底。
+
+        背景：案卷级共享映射表后，超长机构名/地址（如 22 字
+        「肥料登记证专项执法检查中发现蓬莱市小门家镇玉君化肥店」）在
+        建键文件中被整体识别替换，在后续文件同串却可能被 ADDRESS 认走
+        中段 11 字（「查中发现蓬莱市小门家镇」）——部分替换后首尾残留
+        源明文（r013 邢金臣 4 文件 fail-closed 拒产实测）。
+
+        做法：映射表中已有 ORG/ADDRESS 键（≥4 字）按字面检索（允许字符
+        间 0~1 空白/连字符，与 manual 同精度），长键优先。与已有 span 的
+        关系分三档：
+          * 召回区间**完全包含**已有 span → 移除被包含者（整体键优先于
+            局部误切；被包含 span 尚未写盘，移除安全）；
+          * 部分重叠 → 跳过（保守，不与相邻实体抢地盘）；
+          * 无重叠 → 正常补召。
+        替换值走 _resolve_value 同路径（命中已有键即得既有假值，同串同假）。
+
+        安全性：键来自本卷已确认命中（识别器建键），字面同串同实体是
+        案卷常态；长键优先避免「蓬莱支行」吃掉「恒丰银行蓬莱支行」；
+        仅 ORG/ADDRESS（这两类超长边界不稳定实证在案），证件/电话等
+        强校验类型不在此传播。
+        """
+        from .rules import build_loose_pattern
+
+        covered = [(s.f_start, s.f_end) for s in spans]
+        # r013：类型范围从 ORG/ADDRESS 扩展到全部长键——AMOUNT「160元」、
+        # DATE「2023年8月30日」、长数字单号等识别漏网之鱼同样需要字面
+        # 召回（rescan 的源值字面检索会报、替换层必须能补）。CASE_NO 走
+        # 主识别（含连字符形态分隔符骨架重建）、PERSON 走 r006 传播，
+        # 均排除防双召回冲突。
+        keys = [(k[1], k[0]) for k, v in mapping.entries.items()
+                if k[0] not in ("CASE_NO", "PERSON") and len(k[1]) >= 4]
+        # 长键优先：先让超长 key 占位，短键因重叠被跳过
+        keys.sort(key=lambda kv: (-len(kv[0]), kv[0]))
+        # r013：pattern 缓存——find 逐 run 调用本函数，大文件数千 run ×
+        # 193 键的 build_loose_pattern 现场编译曾把单文件卡到超时
+        # （02封廷业 实测）。pattern 只依赖键文本，实例级缓存一次编译。
+        cache = self._known_key_patterns
+        for original, etype in keys:
+            pattern = cache.get(original)
+            if pattern is None:
+                pattern = build_loose_pattern(original, loose=False)
+                cache[original] = pattern
+            _c0, _c1 = original[0], original[-1]
+            # r013：边界守卫——键首/尾是 ASCII 字母数字时，匹配处的外侧
+            # 邻字不得也是字母数字，防「15060899094」在长号中间、「1978.10.28」
+            # 在版本号「v1978.10.28」中间被召回（r410 版本号守卫只护识别器，
+            # 召回是字面检索必须自带）。CJK 键无此约束（中文无词界）。
+            _edge_l = _c0.isascii() and _c0.isalnum()
+            _edge_r = _c1.isascii() and _c1.isalnum()
+            for m in pattern.finditer(folded.folded):
+                if _edge_l and m.start() > 0:
+                    _nb = folded.folded[m.start() - 1]
+                    if _nb.isascii() and _nb.isalnum():
+                        continue
+                if _edge_r and m.end() < len(folded.folded):
+                    _nb = folded.folded[m.end()]
+                    if _nb.isascii() and _nb.isalnum():
+                        continue
+                contained = [i for i, (cs, ce) in enumerate(covered)
+                             if m.start() < cs and ce < m.end()]
+                if contained:
+                    # 整体键覆盖局部误切：移除被严格包含的已有 span
+                    # （等区间不算包含——主识别已覆盖该区间，召回重加会
+                    # 双计 stats/detected、且绕过主循环的分隔符骨架重建，
+                    # r013 电话/身份证/黑名单用例实测）。
+                    for i in sorted(set(contained), reverse=True):
+                        removed = spans[i]
+                        del spans[i]
+                        del covered[i]
+                        # r013：撤销主循环已记的 stats/detected——被覆盖的
+                        # 局部 span 不再替换，报表不得残留其计数。plain
+                        # 口径与主循环逐字一致（DATE strip_blanks、数字类
+                        # 中文数字归一）。
+                        _pr = (strip_blanks(removed.text)
+                               if removed.type == "DATE"
+                               else strip_separators(removed.text))
+                        if removed.type in _NUMERIC_TYPES:
+                            _pr = cn_digits_to_arabic(_pr)
+                        self.stats[removed.type] = max(
+                            0, self.stats.get(removed.type, 0) - 1)
+                        bucket = self.detected.get(removed.type)
+                        if bucket:
+                            try:
+                                bucket.remove((
+                                    _pr,
+                                    self._resolve_value(
+                                        removed.type, _pr, mapping),
+                                    removed.source, removed.score))
+                            except ValueError:
+                                pass
+                elif any(not (m.end() <= cs or m.start() >= ce)
+                         for cs, ce in covered):
+                    continue
+                text = folded.folded[m.start(): m.end()]
+                plain = strip_separators(text)
+                if not plain:
+                    continue
+                value = self._resolve_value(etype, plain, mapping)
+                raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
+                raw_text = folded.raw[raw_s:raw_e]
+                replacement = rebuild_with_blank_pattern(raw_text, value)
+                spans.append(
+                    Span(m.start(), m.end(), etype, text, replacement,
+                         "known", 1.0)
+                )
+                covered.append((m.start(), m.end()))
+                self.stats[etype] = self.stats.get(etype, 0) + 1
+                bucket = self.detected.setdefault(etype, [])
                 if len(bucket) < 200:
                     bucket.append((plain, value, "known", 1.0))
 
