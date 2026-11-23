@@ -804,7 +804,16 @@ class PseudonymGenerator:
                 if len(tx) == 4 and tx.startswith("20"):
                     out.append(tx)              # 年份不敏感，保留
                 else:
-                    out.append(self._digits(len(tx), seq + k))
+                    fake = self._digits(len(tx), seq + k)
+                    if fake == tx:
+                        # r012（r012 审计 P2）：序号假值与源值自撞
+                        # （「罚〔2025〕1号」→ 假号同为 1 号）——换域重取，
+                        # 保证假序号与源不同（视觉可辨已脱敏）。
+                        for _off in range(1, 12):
+                            fake = self._digits(len(tx), seq + k + _off * 7)
+                            if fake != tx:
+                                break
+                    out.append(fake)
             else:
                 out.append(tx)                  # 括号/类别词/其他字符保留
         return "".join(out)
@@ -932,6 +941,49 @@ class PseudonymGenerator:
                 mo2 = (mo - 1 + seq * 5 + 2) % min(
                     12, 10 ** len(m_ym.group(3)) - 1) + 1
                 return f"{y2:04d}{sep1}{mo2:0{len(m_ym.group(3))}d}月"
+            # r012：日期时间（含区间）——询问笔录标准形态
+            # 「2022年6月7日10时00分至6月7日10时20分」。旧逻辑落入下方逐位
+            # 替换兜底，产出 4244年/32时 这类非法值（r012 审计 P2 实证）。
+            # 时 0-23、分 0-59 确定性漂移；年月日复用上方同一漂移公式。
+            m_dt = re.match(
+                r"^(\d{4})([年\-/\.])(\d{1,2})([月\-/\.])(\d{1,2})日?\s*"
+                r"(?:(\d{1,2})[时点]\s*(\d{1,2})分?)?\s*"
+                r"(?:至\s*(\d{1,2})\s*([月\-/\.])\s*(\d{1,2})日?\s*"
+                r"(?:(\d{1,2})[时点]\s*(\d{1,2})分?)?)?$", plain)
+            if m_dt is not None:
+                g = m_dt.groups()
+                y, mo, d = int(g[0]), int(g[2]), int(g[4])
+                y_span = max(2, 2025 - 1920 + 1)
+                y2 = 1920 + (y - 1920 + seq * 37 + 5) % y_span
+                mo2 = (mo - 1 + seq * 5 + 2) % min(
+                    12, 10 ** len(g[2]) - 1) + 1
+                maxd = min(_days_in_month(y2, mo2), 10 ** len(g[4]) - 1)
+                d2 = (d - 1 + seq * 11 + 7) % maxd + 1
+                out = (f"{y2:04d}{g[1]}{mo2:0{len(g[2])}d}"
+                       f"{g[3]}{d2:0{len(g[4])}d}日")
+
+                def _drift_t(hv, mv, s2):
+                    if not hv:
+                        return ""
+                    h2 = (int(hv) + s2 * 7 + 3) % 24
+                    body = "{:0%dd}" % len(hv)
+                    if mv:
+                        m2 = (int(mv) + s2 * 13 + 5) % 60
+                        return body.format(h2) + "时" + ("{:0%dd}" % len(mv)).format(m2) + "分"
+                    return body.format(h2) + "时"
+                if g[5]:
+                    out += _drift_t(g[5], g[6], seq)
+                if g[7]:
+                    mo_b = (int(g[7]) - 1 + seq * 5 + 2) % min(
+                        12, 10 ** len(g[7]) - 1) + 1
+                    maxd_b = min(_days_in_month(y2, mo_b),
+                                 10 ** len(g[9]) - 1)
+                    d_b = (int(g[9]) - 1 + seq * 11 + 7) % maxd_b + 1
+                    out += "至%d%s%s日" % (
+                        mo_b, g[8], ("{:0%dd}" % len(g[9])).format(d_b))
+                    if g[10]:
+                        out += _drift_t(g[10], g[11], seq + 1)
+                return out
             return re.sub(r"\d", lambda c: str((int(c.group(0)) + 3 + seq) % 10), plain)
         y, sep1, mo, sep2, d, tail = (
             int(m.group(1)), m.group(2), int(m.group(3)),

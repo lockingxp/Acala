@@ -460,11 +460,22 @@ GIVEN_TAIL = set(GIVEN_CHARS_1) | set(PERSON_TAIL_OK) | set(
     # r435（r009 审计 P1）：「吴巧」（株洲公示法代栏）因尾字「巧」不在
     # 白名单被拒，2 字回退也拒 → 真名残留。预检姓+巧无常用词碰撞。
     "巧"
+    # r012（r012 审计 P1）：「王岩」（蓬丰案卷内目录/移送函复函，正文+文件名
+    # 双残留）因尾字「岩」不在白名单被拒。预检姓+岩与常用词零碰撞。
+    "岩"
+    # r012（r012 审计 P1）：「曲*钊」（2024008 询问笔录(曲)，3 字名被 2 字
+    # 回退截半 → 假名+真名尾拼接「曹云钊」）。预检姓+钊与常用词零碰撞。
+    "钊"
 )
 
 # GIVEN_WORDS_2 的集合镜像（engine.py 仍需按索引取原 list 生成假名，故保留原序；
 # 此处仅服务于 `in` 判定，list 的线性扫描在 is_plausible 热路径上被高频调用）。
 _GIVEN_WORDS_2_SET = frozenset(GIVEN_WORDS_2)
+
+# r012：真实存在但极罕见的姓氏（审计实证：庚同福-法定代表人栏、修长伟-
+# X诉Y标题）。不进 SURNAMES 主表（避免全局 FP 面扩大），仅供强字段锚
+# relax 路放行——「法定代表人：」后接这些字时按人名处理。
+_RARE_SURNAMES = frozenset("庚修")
 
 
 def _is_plausible_person_name_uncached(text: str) -> bool:
@@ -544,9 +555,13 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
                 # 「黄向杰」（税务公示法定代表人栏实测）向在名中位，
                 # 整字禁用漏掉真人名。姓位「向」维持整字禁用
                 # （「向通行」「向阳花」FP 面不受影响——豁免只放开中位）。
-                if not (len(core) == 3 and core[1] == "向"
+                # r012（r012 审计 P0）：中位「为」并入同判据——「王为民」
+                # 主路被按字禁用误杀，正文走锚定路可替换、文件名走主路，
+                # 导致产物文件名残留明文（询问笔录 -王为民_脱敏.docx）。
+                # 同判据：仅 3 字、姓位合法姓氏、尾字∈名尾白名单。
+                if not (len(core) == 3 and core[1] in ("向", "为")
                         and core[0] in SURNAMES and core[2] in GIVEN_TAIL
-                        and "向" not in core[2]):
+                        and core[1] not in core[2]):
                     return False
     if _PERSON_BLOCK_WORDS_RE.search(text):
         return False
@@ -2703,7 +2718,7 @@ def _tail_gate(name: str) -> bool:
 
 _ROLE_ANCHOR_RE = re.compile(
     r"(?:被上诉人|被执行人|再审申请人|被申请人|委托代理人|辩护人|犯罪嫌疑人"
-    r"|受送达人|被询问人|直接责任人|法定代表人|案件名称|原告人|上诉人|被告人"
+    r"|受送达人|被询问人|被调查人|直接责任人|法定代表人|案件名称|原告人|上诉人|被告人"
     r"|申诉人|自诉人|起诉人|第三人|被害人|嫌疑人|受委托人|询问人|记录人|申请人"
     r"|经营者|员工|证人|当事人|姓名|原告|被告|代理人|委托人|负责人)"
     # 分隔符仅认字段符（冒号/竖线/空白）与「数字+字段符」（当事人2：张三）；
@@ -2715,9 +2730,16 @@ _ROLE_ANCHOR_RE = re.compile(
     r"([一-鿿]{2,3})"
 )
 _SU_ANCHOR_RE = re.compile(r"(?:^|[^一-鿿])([一-鿿]{2,3})(?=诉)")
+# r012（r012 审计 P1）：「1.王岩，身份证号3706…」枚举序号+人名+证件号
+# 连排——语境极强（身份证号紧跟），锚定校验全放宽。序号后允许 .／、／：。
+_ID_ANCHOR_RE = re.compile(
+    r"(?:^|[^\d一-鿿])\d{1,3}[.、：:]\s*"
+    r"([一-鿿]{2,3})"
+    r"(?=，?\s*身份证号)"
+)
 
 
-def _role_anchored_name_ok(name: str) -> bool:
+def _role_anchored_name_ok(name: str, relax: bool = False) -> bool:
     """角色锚定路的放宽校验（首字豁免「万」、中字豁免「为」、3 字放开尾字）。
 
     与 is_plausible_person_name 的差异：
@@ -2729,7 +2751,12 @@ def _role_anchored_name_ok(name: str) -> bool:
         GIVEN_TAIL，但法定代表人/当事人锚点下「姓氏+2字」几乎必为人名；
         2 字候选无中字结构可用，尾字白名单照常（守卫更紧）。
     禁用字首/中/尾分层后，禁用字尾（王与/马到）与 2 字非常用尾仍被拒；
-    「张某某」类已掩码占位名不二次脱敏。"""
+    「张某某」类已掩码占位名不二次脱敏。
+
+    relax=True（r012）：仅放宽姓表门槛——罕见姓小集合（庚/修）在强字段锚
+    （法定代表人/经营者等）下按人名放行。中字/尾字禁用与 2 字尾白名单
+    一律不放松（neg_fuzz 实证：全程/王与李/马到成类 FP 必须靠这些门槛
+    拦截；宋时钻类中字禁用名暂留缺口，见 r012 复核记录）。"""
     if not (2 <= len(name) <= 4) or NAME_DOT in name:
         return False
     if _JUDICIAL_STOPWORDS_RE.search(name) or _PERSON_DENY_RE.search(name):
@@ -2753,7 +2780,8 @@ def _role_anchored_name_ok(name: str) -> bool:
     if len(name) == 2 and name[-1] not in GIVEN_TAIL and name not in _GIVEN_WORDS_2_SET:
         return False
     if name[0] not in SURNAMES and name[:2] not in COMPOUND_SURNAMES:
-        return False
+        if not (relax and name[0] in _RARE_SURNAMES):
+            return False
     return True
 
 
@@ -2765,7 +2793,9 @@ def _scan_role_anchored(folded: str, masked: str,
     候选在 masked 上复核未被掩码，位置两相通用。
     """
     hits: List[RuleHit] = []
-    for rx in (_ROLE_ANCHOR_RE, _SU_ANCHOR_RE):
+    # r012：字段锚与证件号锚走 relax（字段语义保证人名）；X诉锚维持严格。
+    for rx, relax in ((_ROLE_ANCHOR_RE, True), (_SU_ANCHOR_RE, False),
+                      (_ID_ANCHOR_RE, True)):
         for m in rx.finditer(folded):
             a = m.start(1)
             for length in (3, 2):
@@ -2775,7 +2805,7 @@ def _scan_role_anchored(folded: str, masked: str,
                 seg = folded[a:b]
                 if masked[a:b] != seg:
                     continue  # 候选含停用词掩码，非人名
-                if not _role_anchored_name_ok(seg):
+                if not _role_anchored_name_ok(seg, relax):
                     continue
                 if _overlaps_any(a, b, protected):
                     continue
