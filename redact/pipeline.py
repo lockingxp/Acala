@@ -1151,6 +1151,14 @@ class _ThreadSafeEngine:
         with self._lock:
             return self._engine.find(folded, mapping)
 
+    def candidates(self, folded, cfg=None, profile_tag=None):
+        # r012：OLE（.doc/.wps）泄露自检走只读 candidates（带 LRU 缓存），
+        # 此前未代理导致多文件并行时 _ThreadSafeEngine 无此属性——
+        # 所有 .doc 在并行批里必然失败（单文件不并行故未暴露）。
+        # 只读不写映射，走 _lock 串行化即可（不占提交闸门）。
+        with self._lock:
+            return self._engine.candidates(folded, cfg, profile_tag)
+
     def release_file(self, idx: int) -> None:
         """文件处理完毕（无论是否真正调用过 find）释放其提交权，放行下一文件。
 
