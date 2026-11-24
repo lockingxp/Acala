@@ -591,6 +591,17 @@ def _run_redact(args) -> int:
             from .batch_runner import report_path_for_inputs
 
             _rp = report_path_for_inputs(args.input, _P2(args.config_json))
+            # r443：实际产物路径映射（源绝对路径 → 产物绝对路径）。r015 起
+            # 文件名脱敏会改产物名（郝维兴询问笔录 → 杨武刚询问笔录_脱敏），
+            # 父编排器按「源名+_脱敏」找不到产物就误判隔离——600+ 文件因此
+            # 漏产。这里把真实落点回传，父侧按源路径精确取值，零猜测。
+            # 只含路径、不含任何原文内容（符合跨进程报告零原文口径）。
+            _outputs = {
+                os.path.abspath(r.source): os.path.abspath(r.output)
+                for r in report.results
+                if getattr(r, "ok", False) and not getattr(r, "skipped", False)
+                and getattr(r, "output", "")
+            }
             _rp.write_text(_json.dumps({
                 "replaced_total": report.replaced_total,
                 "ok_count": report.ok_count,
@@ -598,6 +609,7 @@ def _run_redact(args) -> int:
                 "elapsed": getattr(report, "elapsed", 0.0) or 0.0,
                 # r354：各输出根计数 → 父编排器聚合批次报告（零原文内容）。
                 "root_stats": dict(getattr(report, "root_stats", {}) or {}),
+                "outputs": _outputs,
             }, ensure_ascii=False), encoding="utf-8")
         except (OSError, ValueError) as exc:
             print(f"[BATCH-REPORT] 写出失败：{type(exc).__name__}", flush=True)

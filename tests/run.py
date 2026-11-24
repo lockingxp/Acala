@@ -16590,6 +16590,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r015_org_fragment_recall",
     "test_r015_audit_fixes",
     "test_r441_embedded_image_and_quit",
+    "test_r443_renamed_output_found",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16670,6 +16671,7 @@ _TEST_COST: dict = {
     "test_r015_org_fragment_recall": 0.05,
     "test_r015_audit_fixes": 1.0,
     "test_r441_embedded_image_and_quit": 1.0,
+    "test_r443_renamed_output_found": 1.0,
 }
 
 
@@ -18109,6 +18111,71 @@ def test_r441_embedded_image_and_quit() -> None:
     _orgs = [h.text for h in match_rules(_ft3.folded, _cfg3) if h.type == "ORG"]
     check("r441 受XX委托不生成脏键",
           all(not o.startswith("受") for o in _orgs), str(_orgs))
+
+
+def test_r443_renamed_output_found() -> None:
+    """r443：文件名脱敏改名后，批处理器仍能找到实际产物（不再误判隔离）。
+
+    端到端复现桌面 673 文件漏产根因：郝维兴询问笔录.docx 的产物被改名为
+    杨武刚询问笔录_脱敏.docx，旧的 find_output 按「源名+_脱敏」找不到。
+    """
+    print("\n=== r443 改名产物发现（端到端） ===")
+    import io as _io
+    import os as _os
+    import shutil as _sh
+    import sys as _sys
+    import tempfile as _tf
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.pipeline import run as _run
+        from redact.batch_runner import (
+            find_output as _find, merge_reported_outputs as _merge,
+            _read_child_report as _read, report_path_for_inputs as _rpath,
+            _REPORTED_OUTPUTS as _REG,
+        )
+    finally:
+        _sys.path.pop(0)
+
+    src_orig = _P(r"./Desktop/案卷副本/2022案卷/"
+                  "15郝维兴/郝维兴询问笔录.docx")
+    if not src_orig.is_file():
+        print("  源案卷不存在，跳过端到端（仅检查契约）")
+        check("r443 契约 merge_reported_outputs 存在", callable(_merge))
+        return
+    _REG.clear()
+    with _tf.TemporaryDirectory(prefix="r443_") as td:
+        d = _P(td) / "case"
+        d.mkdir()
+        src = d / src_orig.name
+        _sh.copy2(src_orig, src)
+        with _io.StringIO():
+            _run([str(d)], _RC(use_ner="off"))
+        # 产物确实改名（不再叫「郝维兴…_脱敏.docx」）
+        prods = [p for p in d.parent.glob("*脱敏*/*.docx") if p.is_file()]
+        check("r443 产物已生成", len(prods) >= 1, str([p.name for p in prods]))
+        check("r443 产物名被脱敏（非源名拼接）",
+              not (d.parent / "case_脱敏" / "郝维兴询问笔录_脱敏.docx").exists())
+        # 旧逻辑找不到
+        old_name = d.parent / "case_脱敏" / "郝维兴询问笔录_脱敏.docx"
+        check("r443 旧按名查找确实失效", not old_name.exists())
+        # 新逻辑：模拟子进程报告回传 outputs（用刚生成的真实产物路径）
+        fake_report = {
+            "outputs": {str(src): str(prods[0])},
+        }
+        rp = _rpath([str(src)], _P(td) / "cfg.json")
+        import json as _json
+        rp.write_text(_json.dumps(fake_report), encoding="utf-8")
+        scalars = _read(rp)
+        _merge(scalars)
+        found = _find(src)
+        check("r443 登记后 find_output 精确命中",
+              found is not None and found.resolve() == prods[0].resolve(),
+              f"found={found}")
+    _REG.clear()
 
 
 if __name__ == "__main__":

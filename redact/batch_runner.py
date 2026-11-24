@@ -233,6 +233,8 @@ def _read_child_report(path: Path) -> Dict[str, object]:
         "mapping_files": list(data.get("mapping_files", []) or []),
         # r354：各输出根计数（只含路径与整数，零原文），供父侧聚合批次报告。
         "root_stats": dict(data.get("root_stats", {}) or {}),
+        # r443：子进程回传的实际产物路径（源绝对路径 → 产物绝对路径）。
+        "outputs": dict(data.get("outputs", {}) or {}),
     }
 
 
@@ -717,12 +719,36 @@ def _canonical_dir_output(src: Path) -> Optional[Path]:
     return froot / Path(*transformed)
 
 
+# r443：子进程回传的「源绝对路径 → 实际产物绝对路径」。r015 起文件名脱敏
+# 会改产物名（郝维兴询问笔录.docx → 杨武刚询问笔录_脱敏.docx），父侧按源名
+# 拼「_脱敏」找不到，误判隔离（桌面 673 文件漏产实测）。子进程写标量报告时
+# 带 outputs，父侧 merge 到这里，find_output 优先精确取值——零模糊猜测。
+_REPORTED_OUTPUTS: Dict[str, str] = {}
+
+
+def merge_reported_outputs(scalars: Optional[Dict[str, object]]) -> None:
+    """累计子进程报告里的实际产物路径（只含路径，零原文）。"""
+    if not scalars:
+        return
+    outs = scalars.get("outputs")
+    if isinstance(outs, dict):
+        for k, v in outs.items():
+            if isinstance(k, str) and isinstance(v, str) and k and v:
+                _REPORTED_OUTPUTS[os.path.normcase(os.path.abspath(k))] = v
+
+
 def find_output(src: Path) -> Optional[Path]:
     """查找某源文件的实际产物（兼容三种落点）。
 
     r355：产物扩展名按 OUTPUT_EXT_MAP 映射（.msg -> .eml），先查映射名，
     再查同名扩展（兼容旧产物）。
+    r443：优先用子进程报告回传的实际落点（文件名脱敏改名后的真实产物），
+    精确按源路径取值；无登记时回退旧的名称拼接逻辑。
     """
+    key = os.path.normcase(os.path.abspath(str(src)))
+    reported = _REPORTED_OUTPUTS.get(key)
+    if reported and os.path.isfile(reported):
+        return Path(reported)
     out_ext = OUTPUT_EXT_MAP.get(src.suffix.lower(), src.suffix)
     for ext in dict.fromkeys((out_ext, src.suffix)):   # 去重保序
         name = f"{src.stem}{OUT_FILE_SUFFIX}{ext}"
@@ -913,12 +939,15 @@ def _process_file(src: Path, cfg_json: Path, logs_dir: Path,
                         cwd, logfile, timeout=FILE_TIMEOUT,
                         pause_cb=pause_cb, cancel=cancel)
         dt = time.time() - t0
+        # r443：先读子进程标量报告并登记实际产物落点，再判产物存在——
+        # 文件名脱敏改名后按源名拼的旧名不存在，必须用报告里的真实落点判定。
+        report = _read_child_report(
+            report_path_for_inputs([str(src)], cfg_json))
+        merge_reported_outputs(report)
         if find_output(src):
             unify_move(src)
             print(f"[FILE] 完成 ({dt:.0f}s, rc={rc}, attempt={attempts})：{src.name}",
                   flush=True)
-            report = _read_child_report(
-                report_path_for_inputs([str(src)], cfg_json))
             if attempts > 1:
                 # r417：超时/卡死后重试走 --no-ocr 秒级产出——扫描页被跳过、
                 # 可能残留未脱敏敏感信息。文件级计 done 但必须强披露，
@@ -1167,6 +1196,8 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
                 pause_cb=pause_cb)
             result["replaced_total"] += scalars.get("replaced_total", 0)
             result["ok_count"] += scalars.get("ok_count", 0)
+            # r443：登记分片内各源文件的实际产物落点（文件名脱敏改名）
+            merge_reported_outputs(scalars)
             # r354：目录分片子报告完整覆盖本目录——快照防后续文件分片覆盖；
             # root_stats 以目录模式并入聚合表。
             _merge_root_stats(result["root_stats"], scalars.get("root_stats"),
