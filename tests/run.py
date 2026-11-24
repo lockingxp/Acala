@@ -16591,6 +16591,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r015_audit_fixes",
     "test_r441_embedded_image_and_quit",
     "test_r443_renamed_output_found",
+    "test_r444_batch_workers_auto_tier",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16672,6 +16673,7 @@ _TEST_COST: dict = {
     "test_r015_audit_fixes": 1.0,
     "test_r441_embedded_image_and_quit": 1.0,
     "test_r443_renamed_output_found": 1.0,
+    "test_r444_batch_workers_auto_tier": 1.0,
 }
 
 
@@ -18176,6 +18178,41 @@ def test_r443_renamed_output_found() -> None:
               found is not None and found.resolve() == prods[0].resolve(),
               f"found={found}")
     _REG.clear()
+
+
+def test_r444_batch_workers_auto_tier() -> None:
+    """r444：分片并发自动档——≤4 核 1 路（2c4t 实测 1/2/3 无差异），
+    更多核按内存取 2/4；0=自动可透传，默认 1 不变（产物红线）。
+    """
+    print("\n=== r444 分片并发自动档 ===")
+    import os as _os
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.batch_runner import default_batch_workers as _auto
+        from redact.config import RedactConfig as _RC
+    finally:
+        _sys.path.pop(0)
+
+    tier = _auto()
+    cpu = _os.cpu_count() or 1
+    check("r444 默认 batch_workers 仍为 1（红线）", _RC().batch_workers == 1)
+    if cpu <= 4:
+        check("r444 ≤4 核自动档=1", tier == 1, f"cpu={cpu} tier={tier}")
+    elif cpu <= 8:
+        check("r444 5-8 核自动档≤2", tier in (1, 2), f"cpu={cpu} tier={tier}")
+    else:
+        check("r444 >8 核自动档≤4", 1 <= tier <= 4, f"cpu={cpu} tier={tier}")
+    cli = (root / "redact" / "cli.py").read_text(encoding="utf-8")
+    gui = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    check("r444 CLI 允许 0 透传", 'cfg.batch_workers = max(0, args.batch_workers)' in cli)
+    check("r444 GUI 范围含 0", "sp_bworkers.setRange(0, 16)" in gui)
+    br = (root / "redact" / "batch_runner.py").read_text(encoding="utf-8")
+    check("r444 run_sharded 0=自动", "if workers <= 0:" in br
+          and "workers = default_batch_workers()" in br)
 
 
 if __name__ == "__main__":

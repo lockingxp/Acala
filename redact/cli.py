@@ -236,7 +236,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-workers", type=int, default=0,
                    help="单进程内文件级并发线程数，0 为自动按机器分档（默认 0）")
     r.add_argument("--batch-workers", type=int, default=1,
-                   help="分片模式并发子进程数，默认 1；调大提升吞吐但增加内存占用")
+                   help="分片模式并发子进程数，默认 1；0 为自动按机器分档"
+                        "（≤4 核 1 路、5-8 核 2 路或 1 路、>8 核 4 路或 2 路）；"
+                        "调大提升吞吐但增加内存占用")
     r.add_argument("--no-loose-detection", action="store_true",
                    help="关闭宽松识别（变形电话正则、证件语境强制替换校验位不过的号、"
                         ".doc 低文本度段落识别）；默认开启。仅关闭这三项策略性识别，"
@@ -644,7 +646,7 @@ def _run_redact(args) -> int:
     cfg.write_report = not args.no_report
     cfg.redact_filenames = args.redact_filenames
     cfg.max_workers = max(0, args.max_workers)
-    cfg.batch_workers = max(1, args.batch_workers)
+    cfg.batch_workers = max(0, args.batch_workers)  # r444：0=自动分档
     # r364：仅宽松识别可关（策略性变更）；其余三项纯 bug 修复已固化无开关
     cfg.loose_detection = not args.no_loose_detection
     cfg.enabled = _parse_entities(args.entities, args.all_entities)
@@ -738,7 +740,7 @@ def _run_redact(args) -> int:
         summary = batch_runner.run_sharded(
             args.input, cfg, cfg_json_dir=_P.cwd(),
             recursive=not args.no_recursive,
-            workers=max(1, int(getattr(cfg, "batch_workers", 1) or 1)),
+            workers=max(0, int(getattr(cfg, "batch_workers", 1) or 0)),
         )
         done = summary.get("done", 0)
         hold = summary.get("hold", 0)
