@@ -1,0 +1,163 @@
+"""老式 Office → 新格式转换核心（r441：工具链 convert.py 能力与产品互补合并）。
+
+设计要点
+--------
+工程工具链 ``convert.py`` 已具备「worker 子进程 + 超时杀进程 + COM 瞬态重试
++ DispatchEx 独立实例」四类能力，但它是独立工具、运行在工程机上；产品是
+PyInstaller exe，用户机没有 Python，不能直接 spawn 它。本模块把这些能力
+**移植进产品包**，worker 走产品自己的 CLI exe（复用 batch_runner 的
+``_child_base_cmd`` 定位逻辑），从而：
+
+  * COM 打开损坏文件可能永久挂住调用进程——worker 子进程超时即杀，
+    主流程不卡死（工具链 r413 教训）；
+  * DispatchEx 启动独立 COM 实例，避免并发转换时 Dispatch 单例互相 Quit；
+  * COM 瞬态错误（RPC 服务器不可用）自动重试，超时文件不重试；
+  * 转换失败返回 False，调用方回退到既有字节码等长替换路径（不破坏旧行为）。
+
+对外接口
+--------
+``convert_one(src, dst, kind="word") -> bool``  单文件转换（含超时/重试）
+``worker_main(argv) -> int``                    CLI 隐藏子命令 ``convert-one`` 的入口
+``cli_base_cmd() -> List[str]``                 spawn 子进程的命令基（源码/冻结兼容）
+
+零新增依赖：win32com 已随包；源码态未装 pywin32 时返回 False 走回退。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional, Sequence
+
+# 单文件转换超时（秒）：WPS/Word 打开异常文件可能挂死，超时即 kill worker。
+DEFAULT_TIMEOUT = 120.0
+# COM 瞬态错误重试次数（超时文件不重试）。
+DEFAULT_RETRY = 1
+
+# 目标格式：Word → docx（FileFormat=16）；docx → doc（0，转换回写）；
+# Excel → xlsx（51）；PPT → pptx（24）。
+_FILE_FORMAT = {"word": 16, "word-back": 0, "sheet": 51, "presentation": 24}
+
+
+def _dispatch_app(kind: str):
+    """DispatchEx 启动独立 COM 实例（并发安全），返回 (app, documents)。"""
+    import win32com.client  # type: ignore
+
+    progids = {
+        "word": ("KWPS.Application", "Word.Application"),
+        "word-back": ("KWPS.Application", "Word.Application"),
+        "sheet": ("KET.Application", "Excel.Application"),
+        "presentation": ("KWPP.Application", "PowerPoint.Application"),
+    }[kind]
+    last = None
+    for progid in progids:
+        try:
+            app = win32com.client.DispatchEx(progid)
+            app.Visible = False
+            try:
+                app.DisplayAlerts = 0
+            except Exception:
+                pass
+            docs = (app.Documents if kind in ("word", "word-back")
+                    else app.Workbooks if kind == "sheet"
+                    else app.Presentations)
+            return app, docs
+        except Exception as exc:  # 该 progid 不可用，试下一个
+            last = exc
+            continue
+    raise RuntimeError(f"无可用 COM 引擎（{', '.join(progids)}）：{last}")
+
+
+def convert_one_inprocess(src: str, dst: str, kind: str = "word") -> bool:
+    """进程内单文件转换（供 worker 子进程调用；主流程不要直接调）。"""
+    if os.name != "nt":
+        return False
+    app = None
+    try:
+        app, docs = _dispatch_app(kind)
+        doc = docs.Open(os.path.abspath(src), ReadOnly=True)
+        try:
+            doc.SaveAs2(os.path.abspath(dst), FileFormat=_FILE_FORMAT[kind])
+        finally:
+            doc.Close(False)
+        return os.path.isfile(dst)
+    finally:
+        if app is not None:
+            try:
+                app.Quit()
+            except Exception:
+                pass
+
+
+def cli_base_cmd() -> List[str]:
+    """spawn 子进程的命令基（与 batch_runner 同口径）。
+
+    冻结态 GUI 是 windowed exe（stdout→devnull），走同目录 console 兄弟
+    ``不动脱敏_CLI.exe``；冻结态 CLI 自身即入口。源码态用 ``-m redact.cli``。
+    """
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable)
+        # windowed GUI 进程改走 console 兄弟（stdout 可读、无黑窗抢占焦点）
+        if exe.stem not in ("不动脱敏_CLI",):
+            sib = exe.with_name("不动脱敏_CLI.exe")
+            if sib.is_file():
+                return [str(sib)]
+        return [sys.executable]
+    return [sys.executable, "-m", "redact.cli"]
+
+
+def _run_worker(src: str, dst: str, kind: str, timeout: float) -> bool:
+    cmd = cli_base_cmd() + ["convert-one", "--src", src, "--dst", dst,
+                            "--kind", kind]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    except OSError:
+        return False
+    return proc.returncode == 0 and os.path.isfile(dst)
+
+
+def convert_one(src: str, dst: str, kind: str = "word",
+                timeout: float = DEFAULT_TIMEOUT,
+                retries: int = DEFAULT_RETRY,
+                log=None) -> bool:
+    """转换一个文件：worker 子进程 + 超时 kill + 瞬态错误重试。
+
+    失败返回 False（调用方回退到既有字节码替换路径）；绝不抛异常到主流程。
+    """
+    if os.name != "nt":
+        return False
+    ok = _run_worker(src, dst, kind, timeout)
+    attempt = 0
+    while not ok and attempt < retries:
+        attempt += 1
+        time.sleep(0.5 * attempt)  # 给 COM 服务器恢复间隔
+        ok = _run_worker(src, dst, kind, timeout)
+    if log:
+        log(f"格式转换{'成功' if ok else '失败（回退原格式处理）'}：{Path(src).name}"
+            f"{f'，重试 {attempt} 次' if attempt else ''}")
+    return ok
+
+
+def worker_main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI 隐藏子命令 ``convert-one`` 的入口（由子进程调用）。"""
+    p = argparse.ArgumentParser(prog="convert-one")
+    p.add_argument("--src", required=True)
+    p.add_argument("--dst", required=True)
+    p.add_argument("--kind", default="word", choices=list(_FILE_FORMAT))
+    args = p.parse_args(list(argv) if argv is not None else None)
+    try:
+        return 0 if convert_one_inprocess(args.src, args.dst, args.kind) else 1
+    except Exception:
+        return 1

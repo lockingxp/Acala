@@ -612,11 +612,25 @@ def redact_ole(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 def try_com_convert(src: str, dst_docx: str, log=None) -> bool:
     """
     用本机已装的 WPS / Word（COM）把 .doc 转成 .docx。
-    这不是"装额外软件"，只是调用现成的 Office。
-    失败返回 False，由调用方回退到字节码替换。
+
+    r441：默认走**工具链 convert.py 互补合并的健壮路径**——worker 子进程 +
+    超时 kill + 瞬态重试 + DispatchEx 独立实例（见 com_convert.py），
+    杜绝损坏文件把主流程永久挂死。失败回退到本函数原「进程内 Dispatch」
+    实现（兼容无子进程环境），再失败由调用方回退字节码替换。
     """
     if os.name != "nt":
         return False
+    try:
+        from . import com_convert
+
+        if com_convert.convert_one(src, dst_docx, kind="word", log=log):
+            return True
+        if log:
+            log("健壮转换路径未成功，尝试进程内 COM 转换")
+    except Exception as exc:
+        if log:
+            log(f"健壮转换路径不可用（{type(exc).__name__}: {exc}），回退进程内转换")
+
     try:
         import win32com.client  # type: ignore
     except Exception:
@@ -652,9 +666,21 @@ def try_com_convert(src: str, dst_docx: str, log=None) -> bool:
 
 
 def try_com_convert_back(src_docx: str, dst_doc: str, log=None) -> bool:
-    """把 docx 转回 .doc（仅在 --use-com 且需要保持原格式时调用）。"""
+    """把 docx 转回 .doc（仅在 --use-com 且需要保持原格式时调用）。
+
+    r441：与 try_com_convert 同口径，优先 worker 子进程+超时+重试路径。
+    """
     if os.name != "nt":
         return False
+    try:
+        from . import com_convert
+
+        if com_convert.convert_one(src_docx, dst_doc, kind="word-back", log=log):
+            return True
+    except Exception as exc:
+        if log:
+            log(f"转回 .doc 健壮路径不可用（{type(exc).__name__}），回退进程内转换")
+
     try:
         import win32com.client  # type: ignore
     except Exception:

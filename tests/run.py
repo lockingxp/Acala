@@ -16589,6 +16589,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r448_rtf_io_failure_reported",
     "test_r015_org_fragment_recall",
     "test_r015_audit_fixes",
+    "test_r441_embedded_image_and_quit",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16668,6 +16669,7 @@ _TEST_COST: dict = {
     "test_r448_rtf_io_failure_reported": 0.05,
     "test_r015_org_fragment_recall": 0.05,
     "test_r015_audit_fixes": 1.0,
+    "test_r441_embedded_image_and_quit": 1.0,
 }
 
 
@@ -18004,6 +18006,101 @@ def test_r015_audit_fixes() -> None:
                   "康荀" not in stem, "产物文件名: %r" % stem)
     finally:
         _sh.rmtree(tmp, ignore_errors=True)
+
+
+def test_r441_embedded_image_and_quit() -> None:
+    """r441：①内嵌图片不受 skip_images 开关影响（用户设计口径：跳过只管
+    独立图片文件/扫描件，文档内嵌图片默认全部脱敏）②老式文档默认先转换
+    格式再脱敏（use_com=True + worker 子进程+超时+重试）③GUI「完成后退出」。
+    """
+    print("\n=== r441 内嵌图片默认脱敏 / 老式文档转换 / 完成后退出 ===")
+    import io as _io
+    import os as _os
+    import shutil as _sh
+    import sys as _sys
+    import tempfile as _tf
+    import zipfile as _zf
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.formats import com_convert as _cc
+        from redact.formats import docx_handler as _dh
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact import pipeline as _pl
+        from tests import _mkdocx
+    finally:
+        _sys.path.pop(0)
+
+    # ---- ① use_com 默认 True + com_convert 能力 ----
+    check("r441 use_com 默认开", _RC().use_com is True)
+    check("r441 转换格式表含 doc/docx 双向",
+          _cc._FILE_FORMAT.get("word") == 16
+          and _cc._FILE_FORMAT.get("word-back") == 0)
+    check("r441 worker 子进程命令基非空", bool(_cc.cli_base_cmd()))
+
+    # ---- ② skip_images=True 时 docx 内嵌图片仍走脱敏分支 ----
+    # 用 monkeypatch 记录 _redact_image_obj 是否被调用（不依赖 OCR 模型）
+    from redact.formats import image_handler as _ih
+    called: list = []
+    orig = _ih._redact_image_obj
+
+    def _spy(img, engine, mapping, cfg, log=None, **kw):
+        called.append(kw.get("embedded"))
+        return (None, 0, [], None)
+
+    _ih._redact_image_obj = _spy
+    _dh.image_handler._redact_image_obj = _spy
+    cfg = _RC(skip_images=True, use_ocr=True, use_com=False, use_ner="off")
+    tmp = _tf.mkdtemp(prefix="r441_img_")
+    try:
+        import struct
+        src = _os.path.join(tmp, "含照片.docx")
+        dst = _os.path.join(tmp, "含照片_脱敏.docx")
+        # 构造最小 docx，含一张 1x1 PNG（word/media/image1.png）
+        _mkdocx.make_docx(src, ["当事人张三到庭。"])
+        png = (b"\x89PNG\r\n\x1a\n"
+               + b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+               + b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+               + b"\x00\x00\x00\rIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05"
+               + b"\x18\xd8\xe7\xd0"
+               + b"\x00\x00\x00\x00IEND\xaeB`\x82")
+        with _zf.ZipFile(src, "a") as z:
+            z.writestr("word/media/image1.png", png)
+        eng = _RE(cfg, ner=None, logger=lambda m: None)
+        _dh.redact_docx(src, dst, eng, _MS(), cfg, log=lambda m: None)
+        check("r441 skip_images 下内嵌图片仍调用脱敏",
+              called == [True], "调用记录: %r" % called)
+        check("r441 产物仍保留 docx 包结构", _zf.is_zipfile(dst))
+    finally:
+        _ih._redact_image_obj = orig
+        _dh.image_handler._redact_image_obj = orig
+        _sh.rmtree(tmp, ignore_errors=True)
+
+    # ---- ③ GUI 静态契约：按钮存在且接完成回调 ----
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    check("r441 GUI 完成后退出按钮",
+          "ck_quit_on_done = QCheckBox(\"完成后退出\")" in gui_src)
+    check("r441 成功/失败均接退出",
+          gui_src.count("self._maybe_quit_on_done()") >= 2)
+    check("r441 退出用 QTimer 延后（线程安全）",
+          "QTimer.singleShot(0, _quit)" in gui_src)
+
+    # ---- ④ 「受XX委托」前导剥离：脏键与干净键并存会让文件名召回歧义跳过 ----
+    rules_src = (root / "redact" / "rules.py").read_text(encoding="utf-8")
+    check("r441 ORG 前导含受委托/受", '"受委托", "受指派", "受送达", "受"' in rules_src)
+
+    # 端到端：受XX委托句不产生脏键
+    from redact.rules import match_rules
+    from redact.textnorm import FoldedText as _FT2
+    _cfg3 = _RC(use_ner="off")
+    _ft3 = _FT2("受烟台环众农业服务有限公司委托接受调查")
+    _orgs = [h.text for h in match_rules(_ft3.folded, _cfg3) if h.type == "ORG"]
+    check("r441 受XX委托不生成脏键",
+          all(not o.startswith("受") for o in _orgs), str(_orgs))
 
 
 if __name__ == "__main__":

@@ -107,9 +107,10 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         total += count
                     elif "docprops" in low and cfg.clean_metadata:
                         data = _clean_docprops(data)
+                # r441 用户口径：skip_images 只管独立图片文件，文档内嵌图片
+                # 一律脱敏（见 docx_handler 注）。
                 elif (low.startswith("xl/media/")
-                      and not low.endswith(".xml")
-                      and not getattr(cfg, "skip_images", False)):
+                      and not low.endswith(".xml")):
                     # r175：xlsx 内嵌图片（证件照 / 截图 / 扫描件）像素级脱敏，
                     # 与 docx 的 word/media/*、OFD 的 Res/ 图片同口径，复用同一
                     # OCR 涂黑核心；不改动时保留原始字节。

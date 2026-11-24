@@ -58,10 +58,10 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 # r170/r176：内嵌图片脱敏。pptx 的图片全在 ppt/media/*，是独立的
                 # 位图/照片，正好复用独立图片的 OCR 涂黑核心。等长约束不适用
                 # （图片是独立二进制），但 pptx 包结构不变（仅替换媒体部件字节），
-                # 版式与演示文稿其余部分不受影响。skip_images 时整类跳过。
+                # 版式与演示文稿其余部分不受影响。r441 用户口径——skip_images
+                # 只管独立图片文件，文档内嵌图片一律脱敏（见 docx_handler 注）。
                 if (low.startswith("ppt/media/")
-                        and not low.endswith(".xml")
-                        and not getattr(cfg, "skip_images", False)):
+                        and not low.endswith(".xml")):
                     orig_fmt = "PNG"
                     try:
                         im = Image.open(io.BytesIO(data))
