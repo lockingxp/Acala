@@ -125,7 +125,8 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         if im.mode not in ("RGB", "L"):
                             im = im.convert("RGB")
                         obj, hits, im_notes, _ = image_handler._redact_image_obj(
-                            im, engine, mapping, cfg, log, embedded=True)
+                            im, engine, mapping, cfg, log, embedded=True,
+                            fail_closed_on_no_ocr=True)
                         if obj is not None:
                             fmt = (im.format or "PNG").upper()
                             buf = io.BytesIO()

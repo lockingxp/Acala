@@ -58,7 +58,8 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         im = Image.open(io.BytesIO(data))
                         orig_fmt = (im.format or "PNG").upper()
                         obj, hits, im_notes, _ = image_handler._redact_image_obj(
-                            im, engine, mapping, cfg, log, embedded=True)
+                            im, engine, mapping, cfg, log, embedded=True,
+                            fail_closed_on_no_ocr=True)
                         if obj is not None:
                             buf = io.BytesIO()
                             obj.save(buf, format=orig_fmt)

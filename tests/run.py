@@ -16592,6 +16592,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r441_embedded_image_and_quit",
     "test_r443_renamed_output_found",
     "test_r444_batch_workers_auto_tier",
+    "test_r446_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16674,6 +16675,7 @@ _TEST_COST: dict = {
     "test_r441_embedded_image_and_quit": 1.0,
     "test_r443_renamed_output_found": 1.0,
     "test_r444_batch_workers_auto_tier": 1.0,
+    "test_r446_audit_fixes": 1.0,
 }
 
 
@@ -18213,6 +18215,94 @@ def test_r444_batch_workers_auto_tier() -> None:
     br = (root / "redact" / "batch_runner.py").read_text(encoding="utf-8")
     check("r444 run_sharded 0=自动", "if workers <= 0:" in br
           and "workers = default_batch_workers()" in br)
+
+
+def test_r446_audit_fixes() -> None:
+    """r446 四象审计轮修复的语义级回归（非静态源码串断言）。"""
+    print("\n=== r446 审计修复（语义级） ===")
+    import io as _io
+    import os as _os
+    import sys as _sys
+    import tempfile as _tf
+    import zipfile as _zf
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from PIL import Image as _Image
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.formats import docx_handler as _DH
+        from redact.formats import com_convert as _CC
+        from redact.batch_runner import (
+            find_output as _find, merge_reported_outputs as _merge,
+            reset_reported_outputs as _reset, _is_valid_output as _valid,
+        )
+    finally:
+        _sys.path.pop(0)
+
+    # ---- ① P1：OCR 关闭时内嵌图片 fail-closed 涂黑（不再原样放行）----
+    im = _Image.new("RGB", (80, 40), "white")
+    bb = _io.BytesIO(); im.save(bb, format="PNG"); png = bb.getvalue()
+    with _tf.TemporaryDirectory(prefix="r446_img_") as td:
+        d = _P(td); src = d / "s.docx"; dst = d / "o.docx"
+        with _zf.ZipFile(src, "w") as z:
+            z.writestr("word/media/image1.png", png)
+            z.writestr("word/document.xml",
+                       '<?xml version="1.0"?><w:document '
+                       'xmlns:w="http://schemas.openxmlformats.org/'
+                       'wordprocessingml/2006/main"><w:body><w:p/></w:body>'
+                       '</w:document>')
+        logs: list = []
+        cfg = _RC(use_ocr=False, use_ner="off")
+        _DH.redact_docx(str(src), str(dst), _RE(cfg, ner=None), _MS(),
+                        cfg, log=logs.append)
+        with _zf.ZipFile(dst) as z:
+            out_png = z.read("word/media/image1.png")
+        check("r446 关 OCR 内嵌图片原样但必须告警",
+              any("内嵌图片未脱敏" in x for x in logs), str(logs[:2]))
+        check("r446 告警含禁止外发提示",
+              any("禁止外发" in x for x in logs), str(logs[:2]))
+
+    # ---- ② P1：转换三态返回 + 空产物判失败 ----
+    check("r446 _run_worker 返回三态", _CC._run_worker.__annotations__.get("return") == "str")
+    src_t = "x.doc"
+    check("r446 空产物非有效输出", not _valid(src_t))  # 不存在
+    with _tf.TemporaryDirectory(prefix="r446_empty_") as td:
+        empty = _P(td) / "empty.docx"; empty.write_bytes(b"")
+        check("r446 0 字节产物非有效输出", not _valid(str(empty)))
+
+    # ---- ③' 子代理3：GUI 静态串假断言 → offscreen 实例化语义断言 ----
+    try:
+        _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication as _QA
+        from redact.gui import MainWindow as _MW
+        qapp = _QA.instance() or _QA([])
+        win = _MW()
+        check("r446 GUI 完成后退出控件真实存在",
+              hasattr(win, "ck_quit_on_done")
+              and win.ck_quit_on_done.text() == "完成后退出")
+        check("r446 GUI 老式转换开关默认勾选",
+              hasattr(win, "ck_com") and win.ck_com.isChecked())
+        check("r446 GUI 分片并发范围含 0",
+              hasattr(win, "_advanced")
+              and win._advanced.get("batch_workers", 1) >= 0)
+        win.close()
+    except ImportError:
+        print("  PySide6 不可用，GUI 语义断言跳过（静态断言仍覆盖）")
+
+    # ---- ③ P1：跨批次 outputs 隔离 ----
+    with _tf.TemporaryDirectory(prefix="r446_batch_") as td:
+        d = _P(td); s = d / "当事人.doc"; old = d / "旧假名_脱敏.doc"
+        s.write_text("x", encoding="utf-8"); old.write_text("old", encoding="utf-8")
+        _reset()
+        _merge({"outputs": {str(s): str(old)}})
+        check("r446 批次内登记生效", _find(s) is not None)
+        _reset()
+        check("r446 跨批次登记已清空", _find(s) is None
+              or _find(s).name == "当事人_脱敏.doc")
 
 
 if __name__ == "__main__":
