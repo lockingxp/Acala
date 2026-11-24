@@ -15451,11 +15451,11 @@ def test_r006_legal_phrase_protection() -> None:
     out, _ = redact("或者向人民法院提起诉讼")
     check("r006 者向垃圾前缀不残留", out == "或者向人民法院提起诉讼", out)
     out, _ = redact("可自收到本处罚决定书之日起六十日内向昌黎县人民政府申请行政复议")
-    check("r006 复议句骨架保留", out == "可自收到本处罚决定书之日起六十日内向某某县人民政府申请行政复议",
+    check("r006 复议句骨架保留", out == "可自收到本处罚决定书之日起六十日内向江中县人民政府申请行政复议",
           out)
     out, _ = redact("也可以在六个月内依法直接向昌黎县人民法院提起行政诉讼")
     check("r006 诉讼句骨架保留",
-          out == "也可以在六个月内依法直接向某某县人民法院提起行政诉讼", out)
+          out == "也可以在六个月内依法直接向江中县人民法院提起行政诉讼", out)
 
     # 具体机构照常替换（且为机构风格假名）
     out, spans = redact("昌黎县市场监督管理局对其作出处罚")
@@ -16587,6 +16587,8 @@ _TEST_SEQUENCE: List[str] = [
     "test_r438_clipboard_html_guard",
     "test_r440_partial_output_cleanup",
     "test_r448_rtf_io_failure_reported",
+    "test_r015_org_fragment_recall",
+    "test_r015_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16664,6 +16666,8 @@ _TEST_COST: dict = {
     "test_r438_clipboard_html_guard": 0.05,
     "test_r440_partial_output_cleanup": 0.05,
     "test_r448_rtf_io_failure_reported": 0.05,
+    "test_r015_org_fragment_recall": 0.05,
+    "test_r015_audit_fixes": 1.0,
 }
 
 
@@ -17749,6 +17753,258 @@ def test_r412_noise_iteration_r003() -> None:
               not _os.path.isfile(_os.path.join(tmp, "脱敏报告.txt")))
     finally:
         _sh.rmtree(tmp, ignore_errors=True)
+
+
+def test_r015_org_fragment_recall() -> None:
+    """r015（r012 P1 遗留）：裸字号召回——全称已脱而对话/截断形态残留。
+
+    r012 审计四案：烟百（对话裸字号）、春意（截断形态「对烟台市蓬莱区
+    春意」）、政华化肥（截断「蓬莱市小门家镇政华化肥」）、同爱（文件名
+    碎片进正文）——全称 ORG 已整体替换而裸字号/截断形态不在词典、规则
+    层认不出。修复：映射键提取字号 chunk（剥区划前缀+机构后缀+脏键过滤），
+    2-gram+LCS 正文补召，假名按键内偏移对齐切片。
+
+    负例（FP 守卫）：行业词/后缀/区划名/门牌号不召回——「购买化肥两袋」
+    「这家超市」「烟台市辖区」「合作愉快」在字号键已建时仍保持原样；
+    脏键（整句被误切进键）不索引；两键同片段歧义跳过；换表索引重建。
+    """
+    print("\n=== r015 裸字号召回：字号 chunk LCS 补召 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import (
+            RedactionEngine as _RE, _org_fragment_chunk as _chunk,
+        )
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    cfg.enabled = list(
+        __import__("redact.config", fromlist=["ENTITY_LABELS"]).ENTITY_LABELS.keys())
+    eng = _RE(cfg, ner=None)
+
+    def redact(text, mapping):
+        t = _FT(text)
+        spans = eng.find(t, mapping)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        frags = [(t.raw[s.f_start:s.f_end], s.replacement)
+                 for s in spans if s.source == "known"]
+        return "".join(out), frags
+
+    # ---- ① 正例：四审计形态 ----
+    # 烟百：全称建键 → 对话裸字号补召
+    m = _MS()
+    o, _ = redact("当事人：烟台烟百商贸有限公司", m)
+    check("r015 烟百全称建键", "烟百" not in o, o[:26])
+    # r015：期望片段 = 全称假名按键内偏移的切片（对假名风格变化鲁棒——
+    # 无省/市字键现走地名别名风格，非全某）
+    def _slice(mapping, key, lo, hi):
+        v = mapping.entries.get(("ORG", key)) or mapping.entries.get(("ADDRESS", key))
+        return v[lo:hi] if v else None
+
+    o, f = redact("我店里的洗化类产品包场给烟百经营", m)
+    check("r015 烟百裸字号召回",
+          "烟百" not in o and f == [("烟百", _slice(m, "烟台烟百商贸有限公司", 2, 4))],
+          "%r %r" % (o[:26], f))
+    o, _ = redact("这个产品是烟百经营的", m)
+    check("r015 烟百第二处", "烟百" not in o, o[:20])
+    # 春意：截断形态（区划+字号，无后缀）
+    m2 = _MS()
+    redact("当事人：烟台市蓬莱区春意超市", m2)
+    o, f = redact("对烟台市蓬莱区春意开展检查", m2)
+    check("r015 春意截断形态召回",
+          "春意" not in o and f == [("春意", _slice(m2, "烟台市蓬莱区春意超市", 6, 8))],
+          "%r %r" % (o[:26], f))
+    # 政华化肥：截断形态整段召回（字号+行业词块）
+    m3 = _MS()
+    redact("当事人：蓬莱市小门家镇政华化肥经销部", m3)
+    o, f = redact("名称：蓬莱市小门家镇政华化肥", m3)
+    check("r015 政华化肥截断召回",
+          "政华" not in o and f == [("政华化肥", _slice(m3, "蓬莱市小门家镇政华化肥经销部", 7, 11))],
+          "%r %r" % (o[:26], f))
+    # 同爱：裸字号
+    m4 = _MS()
+    redact("当事人：同爱化肥经销处", m4)
+    o, f = redact("同爱经营的农药不合格", m4)
+    check("r015 同爱裸字号召回",
+          "同爱" not in o and f == [("同爱", _slice(m4, "同爱化肥经销处", 0, 2))],
+          "%r %r" % (o[:20], f))
+    # 海霞（r008 P2 顺带修复）：街道前缀剥出字号
+    m5 = _MS()
+    redact("门店：蓬莱市登州街道海霞化肥经销部", m5)
+    o, f = redact("海霞经营的化肥不合格", m5)
+    check("r015 海霞裸字号召回",
+          "海霞" not in o and f == [("海霞", _slice(m5, "蓬莱市登州街道海霞化肥经销部", 7, 9))],
+          "%r %r" % (o[:20], f))
+
+    # ---- ② 负例：通用词不随字号误脱 ----
+    o, f = redact("购买化肥两袋", m3)
+    check("r015 化肥负例", o == "购买化肥两袋" and not f, "%r %r" % (o, f))
+    o, f = redact("这家超市销售的化肥不合格", m2)
+    check("r015 超市负例", "超市" in o and not f, "%r %r" % (o, f))
+    o, f = redact("烟台市辖区开展执法检查", m)
+    check("r015 烟台区划负例", o == "烟台市辖区开展执法检查" and not f,
+          "%r %r" % (o, f))
+    o, f = redact("双方合作愉快", m4)
+    check("r015 合作负例", o == "双方合作愉快" and not f, "%r %r" % (o, f))
+    o, f = redact("积极农业开展工作", m4)
+    check("r015 农业负例", o == "积极农业开展工作" and not f, "%r %r" % (o, f))
+
+    # ---- ③ 脏键/边界：chunk 提取守卫 ----
+    check("r015 脏键(为)不索引",
+          _chunk("负责人隋忠刚陈述涉案农药产品为烟台烟百商贸有限公司") is None)
+    check("r015 脏键(移送)不索引",
+          _chunk("线索移送农业农村执法中队") is None)
+    check("r015 脏键(经营)不索引",
+          _chunk("烟台市蓬莱区钟楼南路经营烟台市蓬莱区春意超市") is None)
+    check("r015 纯区划键无 chunk",
+          _chunk("烟台市蓬莱区农业农村局") is None)
+    check("r015 门牌号无 chunk", _chunk("钟楼南路262号") is None)
+    check("r015 村名无 chunk", _chunk("遇驾夼村") is None)
+    check("r015 字母字号无 chunk", _chunk("3M公司") is None)
+    check("r015 法条键不索引", _chunk("县级以上地方人民政府") is None)
+    check("r015 正常键 chunk",
+          _chunk("烟台烟百商贸有限公司") == ("烟台烟百商贸", 0))
+    check("r015 区划剥离 chunk",
+          _chunk("蓬莱市小门家镇政华化肥经销部") == ("政华化肥", 7))
+
+    # ---- ④ 唯一性与换表 ----
+    # 两键同片段（烟百）不同假值 → 歧义跳过（子引擎隔离：主引擎的生成器
+    # _used 跨映射累积会让两键同堕＊串、歧义消失——真实管线每案新引擎）
+    m6 = _MS()
+    eng6 = _RE(cfg, ner=None)
+
+    def redact6(text, mapping):
+        t = _FT(text)
+        spans = eng6.find(t, mapping)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        frags = [(t.raw[s.f_start:s.f_end], s.replacement)
+                 for s in spans if s.source == "known"]
+        return "".join(out), frags
+
+    redact6("当事人：烟台烟百商贸有限公司", m6)
+    redact6("当事人：蓬莱烟百商贸有限公司", m6)
+    o, f = redact6("烟百商贸的货物", m6)
+    check("r015 歧义片段跳过", o == "烟百商贸的货物" and not f,
+          "%r %r" % (o, f))
+    # 同引擎换新映射：索引重建后召回恢复（防御）
+    m7 = _MS()
+    o, f = redact("当事人：烟台烟百商贸有限公司", m7)
+    o, f = redact("包场给烟百经营", m7)
+    check("r015 换表后召回恢复", "烟百" not in o and len(f) == 1,
+          "%r %r" % (o[:20], f))
+
+
+def test_r015_audit_fixes() -> None:
+    """r015 审计驱动修复三件套：文件名脱敏时序 / 人名截断 / 日字解禁。
+
+    * 文件名脱敏移到预扫描之后（r015 P0）——原位置在映射建全前执行，
+      全新案卷映射为空，r007 字号召回拿不到键，「事先告知11肥料康荀」
+      类文件名整条残留（r012 审计「文件名碎片」P2 同根因）；
+    * 人名 3 字被 2 字回退截半（r015 P1，四案同模式）——朋/亭/邦入
+      GIVEN_TAIL（预检 jieba 姓+尾碰撞，非人名词入 COMMON_WORDS 挡词）；
+      锚定命中严格包含主路命中时替换（「王俊」⊂「王俊鸢」）；
+    * 「日」移出人名禁用字（r015 P1：李宗日全案卷残留）——主路尾字
+      白名单仍拒「周日/夏日/明日」类，仅锚定路 3 字 relax 放行真名。
+    """
+    print("\n=== r015 审计修复：文件名时序/人名截断/日字解禁 ===")
+    import os as _os
+    import sys as _sys
+    import tempfile as _tf
+    import shutil as _sh
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact import rules as _rules
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+        from tests import _mkdocx
+    finally:
+        _sys.path.pop(0)
+
+    # ---- ① 人名截断：尾字白名单补齐 ----
+    for name in ("杨正朋", "宋乐亭", "李恩邦"):
+        check("r015 3字全名主路放行 %s" % name,
+              _rules.is_plausible_person_name(name) is True)
+    # 挡词（非人名词不随尾字放行误报）
+    for w in ("兰亭", "华亭", "商亭", "龙亭", "万邦", "全邦", "安邦", "杜邦"):
+        check("r015 挡词 %s" % w,
+              _rules.is_plausible_person_name(w) is False)
+    # 历史名人放行（r51 under-mask 先例）
+    for w in ("刘邦", "肖邦"):
+        check("r015 历史名人放行 %s" % w,
+              _rules.is_plausible_person_name(w) is True)
+
+    # ---- ② 锚定路语义：仅补主路漏检（r005 原语义，r015 折叠保留） ----
+    # 「王俊鸢」类罕见尾字：主路 3 字被尾字门拒、2 字回退胜出——锚定路
+    # 不替换（包含替换会让锚定 3 字 relax 越界成「李强签」覆盖正确主路
+    # 2 字，r307 守卫测试实测）。罕见尾字截半留 P2，由 GIVEN_TAIL 逐字补。
+    text = "当事人王俊鸢到场"
+    hits = _rules._scan_persons(text, exclude=[])
+    got = [(h.start, h.end, h.text) for h in hits if h.type == "PERSON"]
+    check("r015 锚定不越界覆盖主路", got == [(3, 5, "王俊")], str(got))
+    # 右跨界守卫：「询问人李强签字」锚定 3 字候选跨「签字」词界须退档
+    from redact.rules import match_rules as _mr
+    _cfg2 = _RC()
+    _ft2 = _FT("询问人李强签字")
+    got2 = [(h.text, h.score) for h in _mr(_ft2.folded, _cfg2)
+            if h.type == "PERSON"]
+    check("r015 锚定右跨界守卫", any(n == "李强" for n, _ in got2), str(got2))
+
+    # ---- ③ 日字解禁：锚定放行真名，主路日期词仍拒 ----
+    check("r015 李宗日锚定放行",
+          _rules._role_anchored_name_ok("李宗日", relax=True) is True)
+    check("r015 李宗日主路仍拒（尾字白名单封口）",
+          _rules.is_plausible_person_name("李宗日") is False)
+    for w in ("周日", "夏日", "明日", "白日", "金日"):
+        check("r015 日期词仍拒 %s" % w,
+              _rules.is_plausible_person_name(w) is False)
+    hits2 = _rules._scan_persons("姓名：李宗日，身份证号", exclude=[])
+    got2 = [(h.start, h.end, h.text) for h in hits2 if h.type == "PERSON"]
+    check("r015 姓名锚识别李宗日", got2 == [(3, 6, "李宗日")], str(got2))
+
+    # ---- ④ 文件名脱敏时序（pipeline 级）：映射建全后再脱文件名 ----
+    cfg = _RC(use_ner="off")
+    tmp = _tf.mkdtemp(prefix="r015_fn_")
+    try:
+        case_dir = _os.path.join(tmp, "202511肥料康荀")
+        _os.makedirs(case_dir)
+        body = ("当事人：蓬莱市大辛店镇康荀农资经销处销售劣质肥料。"
+                "经营者康荀对上述事实无异议。")
+        src = _os.path.join(case_dir, "事先告知11肥料康荀.docx")
+        _mkdocx.make_docx(src, [body])
+        import io as _io
+        import contextlib as _cl
+        buf = _io.StringIO()
+        with _cl.redirect_stdout(buf):
+            _pipeline_run = getattr(__import__("redact.pipeline", fromlist=["run"]), "run")
+            _pipeline_run([src], cfg, log=lambda m: None)
+        outs = [n for n in _os.listdir(case_dir) if n.endswith("_脱敏.docx")]
+        check("r015 产物已生成", bool(outs), str(outs))
+        if outs:
+            stem = outs[0][: -len("_脱敏.docx")]
+            check("r015 文件名字号已回收（预扫描后执行）",
+                  "康荀" not in stem, "产物文件名: %r" % stem)
+    finally:
+        _sh.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

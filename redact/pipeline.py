@@ -1495,11 +1495,6 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
             formula_seed = base + "|" + "|".join(rels)
         engine = RedactionEngine(cfg, ner=ner, logger=_log,
                                  formula_seed=formula_seed)
-        # r362：文件名/目录段脱敏（默认关）。开时用同一 engine+mapping 对
-        # 输出路径逐段替换，保证文件名假名与正文假名一致；只改输出侧 dst。
-        if getattr(cfg, "redact_filenames", False):
-            items = [(src, _redact_output_path(dst, root, engine, mapping))
-                     for src, dst in items]
         grp = BatchReport(started=report.started)
         grp.groups = [root]
 
@@ -1522,6 +1517,22 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         engine.detected.clear()
         engine.review.clear()
         engine.suspect.clear()
+
+        # r015：文件名/目录段脱敏移到预扫描**之后**。原位置（r362）在映射表
+        # 建全前执行——全新案卷映射为空，r007 字号召回与 r015 裸字号召回都
+        # 拿不到键，文件名字号全部残留（r015 审计 P0：27新盛/202511康荀
+        # 「事先告知11肥料康荀」类文件名未脱；r012 审计「文件名碎片」P2
+        # 同根因）。预扫描只探测不写盘，此处改 dst 安全；文件名 pass 会经
+        # _resolve_value 补建仅出现在文件名的实体键，属 r362 设计内。
+        # 文件名 pass 的召回计数不进报表（正文主遍重新计数），用完即清。
+        if getattr(cfg, "redact_filenames", False):
+            items = [(src, _redact_output_path(dst, root, engine, mapping,
+                                               log=_log))
+                     for src, dst in items]
+            engine.stats.clear()
+            engine.detected.clear()
+            engine.review.clear()
+            engine.suspect.clear()
 
         # 文件级并行：同一输出根下的文件共享映射表，需保证「同原文->同假名」。
         # 检测是纯函数、不依赖映射状态，故 spans 与并行无关；仅 engine.find 写
