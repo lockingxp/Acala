@@ -249,7 +249,11 @@ def default_batch_workers() -> int:
     if cpu <= 4:
         return 1
     base = 2 if cpu <= 8 else 4
-    return 1 if total_gb <= 16 else base
+    # r446：内存保守档按核数降一档，而非一律 1——注释承诺的「5-8 核 1、
+    # >8 核 2」才与实现一致（子代理审计发现的实现/注释不符）。
+    if total_gb <= 16:
+        return 1 if cpu <= 8 else 2
+    return base
 
 
 def _input_key(inputs: Sequence[str]) -> str:
@@ -767,7 +771,14 @@ def _canonical_dir_output(src: Path) -> Optional[Path]:
 # 会改产物名（郝维兴询问笔录.docx → 杨武刚询问笔录_脱敏.docx），父侧按源名
 # 拼「_脱敏」找不到，误判隔离（桌面 673 文件漏产实测）。子进程写标量报告时
 # 带 outputs，父侧 merge 到这里，find_output 优先精确取值——零模糊猜测。
+# r446 P1：每批开始时清空——GUI 连续处理多批时，上一批登记（尤其源路径
+# 相同、假名不同）会串味到本批，命中旧产物误判已完成。
 _REPORTED_OUTPUTS: Dict[str, str] = {}
+
+
+def reset_reported_outputs() -> None:
+    """批次开始时清空登记（r446，防跨批次串味）。"""
+    _REPORTED_OUTPUTS.clear()
 
 
 def merge_reported_outputs(scalars: Optional[Dict[str, object]]) -> None:
@@ -781,6 +792,14 @@ def merge_reported_outputs(scalars: Optional[Dict[str, object]]) -> None:
                 _REPORTED_OUTPUTS[os.path.normcase(os.path.abspath(k))] = v
 
 
+def _is_valid_output(path: str) -> bool:
+    """产物有效性判据（r446 P1）：存在且非空，杜绝 0 字节半成品 fail-open。"""
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
 def find_output(src: Path) -> Optional[Path]:
     """查找某源文件的实际产物（兼容三种落点）。
 
@@ -791,18 +810,18 @@ def find_output(src: Path) -> Optional[Path]:
     """
     key = os.path.normcase(os.path.abspath(str(src)))
     reported = _REPORTED_OUTPUTS.get(key)
-    if reported and os.path.isfile(reported):
+    if reported and _is_valid_output(reported):
         return Path(reported)
     out_ext = OUTPUT_EXT_MAP.get(src.suffix.lower(), src.suffix)
     for ext in dict.fromkeys((out_ext, src.suffix)):   # 去重保序
         name = f"{src.stem}{OUT_FILE_SUFFIX}{ext}"
         # 文件模式：直接兄弟产物（<源文件同级>/<名>_脱敏.<ext>）
         cand = src.parent / name
-        if cand.exists():
+        if _is_valid_output(str(cand)):
             return cand
         # 文件夹模式：规范产物路径（r176：中间目录也带 _脱敏）
         canon = _canonical_dir_output(src)
-        if canon is not None and canon.exists():
+        if canon is not None and _is_valid_output(str(canon)):
             return canon
     return None
 
@@ -1082,6 +1101,9 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
             log(msg)
         else:
             print(msg, flush=True)
+
+    # r446 P1：每批清空产物登记，杜绝跨批次/连续处理串味。
+    reset_reported_outputs()
 
     # r444：workers<=0 → 自动分档（见 default_batch_workers）。默认 cfg 仍为 1，
     # 用户显式设 0（GUI「分片并发进程数」填 0 / CLI --batch-workers 0）才启用。

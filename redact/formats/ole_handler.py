@@ -623,8 +623,17 @@ def try_com_convert(src: str, dst_docx: str, log=None) -> bool:
     try:
         from . import com_convert
 
-        if com_convert.convert_one(src, dst_docx, kind="word", log=log):
+        ok, timed_out = com_convert.convert_one(
+            src, dst_docx, kind="word", log=log)
+        if ok:
             return True
+        if timed_out:
+            # r446 P1：超时说明 COM 打开该文件挂死——绝不能在主进程再开一次
+            # 无超时的 Dispatch（同一挂死点会把 GUI 永久冻住）。直接回退到
+            # 字节码等长替换路径，由调用方继续处理（可能不含图片，但保命）。
+            if log:
+                log("格式转换超时，跳过进程内重试，回退原格式处理")
+            return False
         if log:
             log("健壮转换路径未成功，尝试进程内 COM 转换")
     except Exception as exc:
@@ -675,8 +684,10 @@ def try_com_convert_back(src_docx: str, dst_doc: str, log=None) -> bool:
     try:
         from . import com_convert
 
-        if com_convert.convert_one(src_docx, dst_doc, kind="word-back", log=log):
-            return True
+        ok, timed_out = com_convert.convert_one(
+            src_docx, dst_doc, kind="word-back", log=log)
+        if ok or timed_out:  # r446：转回 .doc 超时同样不回退无超时进程内 COM
+            return ok
     except Exception as exc:
         if log:
             log(f"转回 .doc 健壮路径不可用（{type(exc).__name__}），回退进程内转换")

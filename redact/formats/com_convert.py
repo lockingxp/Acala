@@ -16,7 +16,7 @@ PyInstaller exe，用户机没有 Python，不能直接 spawn 它。本模块把
 
 对外接口
 --------
-``convert_one(src, dst, kind="word") -> bool``  单文件转换（含超时/重试）
+``convert_one(src, dst, kind="word") -> (成功, 是否超时)``  单文件转换（含超时/重试）
 ``worker_main(argv) -> int``                    CLI 隐藏子命令 ``convert-one`` 的入口
 ``cli_base_cmd() -> List[str]``                 spawn 子进程的命令基（源码/冻结兼容）
 
@@ -31,8 +31,9 @@ import os
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 # 单文件转换超时（秒）：WPS/Word 打开异常文件可能挂死，超时即 kill worker。
 DEFAULT_TIMEOUT = 120.0
@@ -111,7 +112,8 @@ def cli_base_cmd() -> List[str]:
     return [sys.executable, "-m", "redact.cli"]
 
 
-def _run_worker(src: str, dst: str, kind: str, timeout: float) -> bool:
+def _run_worker(src: str, dst: str, kind: str, timeout: float) -> str:
+    """返回 ok / timeout / fail 三态（r446：超时必须与失败区分）。"""
     cmd = cli_base_cmd() + ["convert-one", "--src", src, "--dst", dst,
                             "--kind", kind]
     try:
@@ -122,32 +124,49 @@ def _run_worker(src: str, dst: str, kind: str, timeout: float) -> bool:
             if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired:
-        return False
+        return "timeout"
     except OSError:
-        return False
-    return proc.returncode == 0 and os.path.isfile(dst)
+        return "fail"
+    if proc.returncode != 0:
+        return "fail"
+    # r446 P1：仅 isfile 不足以判成功——0 字节/半写入的产物会被当成功，
+    # 主进程据此跳过字节码回退路径，故障文件带着空产物流向下游。
+    try:
+        if not os.path.isfile(dst) or os.path.getsize(dst) <= 0:
+            return "fail"
+        if kind in ("word", "sheet", "presentation") and zipfile.is_zipfile(dst):
+            with zipfile.ZipFile(dst) as z:
+                if z.testzip() is not None:
+                    return "fail"
+    except OSError:
+        return "fail"
+    return "ok"
 
 
 def convert_one(src: str, dst: str, kind: str = "word",
                 timeout: float = DEFAULT_TIMEOUT,
                 retries: int = DEFAULT_RETRY,
-                log=None) -> bool:
+                log=None) -> Tuple[bool, bool]:
     """转换一个文件：worker 子进程 + 超时 kill + 瞬态错误重试。
 
-    失败返回 False（调用方回退到既有字节码替换路径）；绝不抛异常到主流程。
+    Returns: ``(成功, 是否超时)``。r446：超时必须与普通失败区分——超时文件
+    大概率是 COM 打开时挂死，调用方若再开进程内 COM（无超时）会直接把主流程
+    拖死；应回退到字节码替换路径。超时文件不重试（与工具链 convert.py 同
+    口径：超时重试大概率仍超时，白等 2×timeout）。绝不抛异常到主流程。
     """
     if os.name != "nt":
-        return False
-    ok = _run_worker(src, dst, kind, timeout)
+        return False, False
+    state = _run_worker(src, dst, kind, timeout)
     attempt = 0
-    while not ok and attempt < retries:
+    while state == "fail" and attempt < retries:
         attempt += 1
         time.sleep(0.5 * attempt)  # 给 COM 服务器恢复间隔
-        ok = _run_worker(src, dst, kind, timeout)
+        state = _run_worker(src, dst, kind, timeout)
     if log:
-        log(f"格式转换{'成功' if ok else '失败（回退原格式处理）'}：{Path(src).name}"
-            f"{f'，重试 {attempt} 次' if attempt else ''}")
-    return ok
+        log(f"格式转换{'成功' if state == 'ok' else '失败（回退原格式处理）'}"
+            f"：{Path(src).name}{f'，重试 {attempt} 次' if attempt else ''}"
+            f"{'，超时未重试' if state == 'timeout' else ''}")
+    return state == "ok", state == "timeout"
 
 
 def worker_main(argv: Optional[Sequence[str]] = None) -> int:

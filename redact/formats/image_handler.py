@@ -123,6 +123,7 @@ def _redact_image_obj(
     *,
     sidecar: bool = False,
     embedded: bool = False,
+    fail_closed_on_no_ocr: bool = False,
 ) -> Tuple[Optional[object], int, List[str], Optional[List[str]]]:
     """内存中脱敏一张图片，返回 (img_or_None, hits, notes, sidecar_lines)。
 
@@ -132,12 +133,30 @@ def _redact_image_obj(
     - ``embedded=True``（docx/ole 内嵌图片）时，抑制「未启用/未安装 OCR」这类
       只对独立图片有意义的提示，仅保留错误/低质量类备注——避免同一文档里
       几十张图重复刷屏，文档级文本脱敏已统一说明 OCR 可用性。
+    - ``fail_closed_on_no_ocr=True``（r446，文档内嵌图片）：OCR 关闭/不可用/
+      失败时**强制在日志与 notes 中告警**，杜绝静默放行。r441 用户口径
+      「skip_images 只管独立图片文件，文档内嵌图片默认全部脱敏」——默认
+      配置 use_ocr=True 时确实全脱敏；用户主动关 OCR 是明确的效率选择，
+      此时内嵌图片原样保留但必须显式告警（不可静默 fail-open），由用户
+      自行担责。独立图片路径与多页 TIFF/GIF 保持默认 False。
     """
     from PIL import ImageDraw
 
     notes: List[str] = []
     sidecar_lines: Optional[List[str]] = [] if sidecar else None
     changed = False
+
+    def _no_ocr(reason: str):
+        """OCR 不可用时的统一返回：文档内嵌图片必须显式告警，杜绝静默放行。"""
+        if fail_closed_on_no_ocr:
+            warning = (f"⚠ 内嵌图片未脱敏：{reason}；图片原样写入产物，"
+                       "如含证件/人脸信息禁止外发，请开启 OCR 重跑")
+            notes.append(warning)
+            if log:
+                log(warning)
+        elif not embedded:
+            notes.append(reason)
+        return (img if changed else None), (1 if changed else 0), notes, sidecar_lines
 
     # r92 P1：可选「疑似印章区域」计数。只写备注，不改动图像、不做人脸检测。
     if getattr(cfg, "detect_seals", False):
@@ -171,27 +190,20 @@ def _redact_image_obj(
             notes.append(f"人脸检测跳过：{type(exc).__name__}: {exc}")
 
     if not cfg.use_ocr:
-        if not embedded:
-            notes.append("未启用 OCR，图片原样复制，需人工处理")
-        return (img if changed else None), (1 if changed else 0), notes, sidecar_lines
+        return _no_ocr("未启用 OCR")
 
     try:
         from . import ocr
     except Exception as exc:
-        if not embedded:
-            notes.append(f"OCR 模块不可用：{exc}")
-        return (img if changed else None), 0, notes, sidecar_lines
+        return _no_ocr(f"OCR 模块不可用：{exc}")
 
     if not ocr.available():
-        if not embedded:
-            notes.append("未安装 OCR 组件（rapidocr-onnxruntime），图片原样复制，需人工处理")
-        return (img if changed else None), 0, notes, sidecar_lines
+        return _no_ocr("未安装 OCR 组件（rapidocr-onnxruntime）")
 
     try:
         boxes = ocr.word_boxes(img, log)
     except Exception as exc:
-        notes.append(f"OCR 失败：{exc}")
-        return (img if changed else None), 0, notes, sidecar_lines
+        return _no_ocr(f"OCR 失败：{exc}")
 
     if sidecar_lines is not None:
         # 与扫描型 PDF 共用 ocr_sidecar.py：逐词框的 spans 是涂黑已算过的，
