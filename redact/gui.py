@@ -828,6 +828,12 @@ class MainWindow(QMainWindow):
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setMinimumWidth(90)
         self.btn_cancel.setEnabled(False)
+        # r441：运行完毕后自动退出——批处理/还原/审计等主任务完成后关窗，
+        # 适合无人值守或批量跑完即走；默认关（保持现状，不打扰交互用户）。
+        self.ck_quit_on_done = QCheckBox("完成后退出")
+        self.ck_quit_on_done.setToolTip(
+            "勾选后，当前批处理跑完（成功或失败均算完毕）并关闭完成提示窗，"
+            "程序自动退出。适合批量跑完即走；不勾选则保持界面。")
         self.btn_run.clicked.connect(self._run)
         self.btn_pause.clicked.connect(self._toggle_pause)
         self.btn_cancel.clicked.connect(self._cancel)
@@ -835,6 +841,7 @@ class MainWindow(QMainWindow):
         hb.addWidget(self.btn_run)
         hb.addWidget(self.btn_pause)
         hb.addWidget(self.btn_cancel)
+        hb.addWidget(self.ck_quit_on_done)
         hb.addStretch(1)
         root.addLayout(hb)
 
@@ -985,7 +992,11 @@ class MainWindow(QMainWindow):
         self.ck_ocr.setChecked(True)
         self.ck_meta = QCheckBox("清理文档属性（作者等）")
         self.ck_meta.setChecked(True)
-        self.ck_com = QCheckBox("doc 走本机 WPS/Word 转换")
+        self.ck_com = QCheckBox("老式文档先转格式再脱敏（默认开）")
+        self.ck_com.setChecked(bool(RedactConfig().use_com))
+        self.ck_com.setToolTip(
+            "旧版 .doc/.wps 先经本机 WPS/Word 转成新格式再脱敏，能处理内嵌照片。"
+            "转换在独立子进程运行并带超时保护；本机无 Office 时自动回退原路径。")
         # r90：三个格式开关统一为**正向表述**「处理 X 文件」且**默认全勾选**。
         # 原实现是反向的「忽略图片 / 忽略 PDF / 忽略 OFD（默认处理）」——
         # 最后一条的说明文字（默认处理）与开关语义（勾选=忽略）自相矛盾，
@@ -3223,6 +3234,26 @@ class MainWindow(QMainWindow):
             self.btn_run.setEnabled(True)
             # r359：运行结束后按队列当前内容同步进度条显隐。
             self._sync_page_progress_visible()
+        self._maybe_quit_on_done()
+
+    def _maybe_quit_on_done(self) -> None:
+        """r441：勾选「完成后退出」时，主任务收尾后关闭窗口并退出应用。
+
+        QTimer.singleShot(0) 延后到事件循环下一轮——让 finished 信号的
+        deleteLater 与本次回调栈先走完，避免在信号槽里直接销毁窗口/线程
+        （r356 的 0xc0000409 教训）。closeEvent 会照常守卫仍运行的线程。
+        """
+        if not self.ck_quit_on_done.isChecked():
+            return
+        self._log("已勾选「完成后退出」，程序即将关闭。")
+
+        def _quit() -> None:
+            app = QApplication.instance()
+            if app is not None:
+                self.close()
+                app.quit()
+
+        QTimer.singleShot(0, _quit)
 
     def _summary_text(self, report) -> str:
         """构建完成弹窗的统计文本（原 _show_summary，r354 改为弹窗内容）。"""
@@ -3258,6 +3289,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "出错", "处理过程中出现异常，详见日志。")
         finally:
             self.btn_run.setEnabled(True)
+        # r441：失败也算「运行完毕」，勾选后同样退出（日志已写明异常）。
+        self._maybe_quit_on_done()
 
     # ------------------------------------------------------------ r356：线程安全回收
 

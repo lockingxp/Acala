@@ -360,7 +360,10 @@ class RedactConfig:
     pdf_mode: str = "clean"
     pdf_dpi: Optional[int] = None           # None 表示自动（r73：按物理内存在 redact_pdf 选 180/200/240）
     pdf_rasterize_scan: bool = True       # 扫描页自动转图 + OCR + 涂黑
-    use_com: bool = False                 # .doc 走本机 WPS/Word COM 转换（更干净，但慢）
+    # r441：老式文档默认「先转换格式再脱敏」——转换路径带超时/重试/独立 COM
+    # 实例（见 com_convert.py），能脱敏.doc 内嵌照片且产物更干净；本机无
+    # WPS/Word 时自动回退字节码等长替换，不影响可用性。
+    use_com: bool = True                  # .doc 走本机 WPS/Word COM 转换
 
     officer_names: List[str] = field(default_factory=list)
     whitelist: List[str] = field(default_factory=list)
@@ -556,6 +559,7 @@ def save_config_template(path: str) -> None:
         "pdf_mode": "clean",
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,
+        "use_com": True,                # r441：老式文档默认先转换再脱敏
         "officer_names": [],
         "whitelist": [],
         # r107：强制脱敏词库（默认空；GUI/ CLI 用词库文件维护）

@@ -49,10 +49,10 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 data = zin.read(name)
                 low = name.lower()
 
-                # 内嵌图片：Pictures/ 下的位图（skip_images 时整类跳过）
+                # 内嵌图片：Pictures/ 下的位图。r441 用户口径——skip_images
+                # 只管独立图片文件，文档内嵌图片一律脱敏（见 docx_handler 注）。
                 if (low.startswith("pictures/")
-                        and not low.endswith(".xml")
-                        and not getattr(cfg, "skip_images", False)):
+                        and not low.endswith(".xml")):
                     orig_fmt = "PNG"
                     try:
                         im = Image.open(io.BytesIO(data))

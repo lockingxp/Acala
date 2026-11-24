@@ -208,8 +208,9 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                             data = new_data
                             total += count
                             pages += npages
-                    elif (_is_ofd_image(name, data)
-                          and not getattr(cfg, "skip_images", False)):
+                    # r441 用户口径：skip_images 只管独立图片文件，文档内嵌
+                    # 图片一律脱敏（见 docx_handler 注）。
+                    elif _is_ofd_image(name, data):
                         # r175：OFD 内嵌栅格图片（印章/证件照/扫描页）。复用与
                         # docx 内嵌图片完全相同的 OCR 像素级涂黑核心；不改动
                         # 图片时保留原始字节（避免无谓重编码与 digest 漂移）。

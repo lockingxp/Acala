@@ -304,6 +304,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("types", help="列出所有实体类型")
 
+    # r441：格式转换 worker（隐藏子命令）——由 com_convert 以子进程 spawn，
+    # 超时即 kill，避免 COM 打开损坏文件挂死主流程。不对外暴露。
+    cv = sub.add_parser("convert-one", help=argparse.SUPPRESS)
+    cv.add_argument("--src", required=True)
+    cv.add_argument("--dst", required=True)
+    cv.add_argument("--kind", default="word",
+                    choices=("word", "word-back", "sheet", "presentation"))
+
     wm = sub.add_parser(
         "watermark",
         help="脱敏产物隐形溯源水印（J-0017，纯文本零宽字符）")
@@ -425,6 +433,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             mark = "" if k in _DEF else "  (默认关闭)"
             print("%-16s %s%s" % (k, v, mark))
         return 0
+
+    if args.cmd == "convert-one":
+        from .formats.com_convert import worker_main
+
+        return worker_main(argv[1:])
 
     if args.cmd == "gui":
         from .gui import launch

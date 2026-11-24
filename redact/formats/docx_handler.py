@@ -59,10 +59,13 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 # r170：内嵌图片脱敏。docx 的图片全在 word/media/*，是独立的
                 # 位图/照片，正好复用独立图片的 OCR 涂黑核心。等长约束不适用
                 # （图片是独立二进制），但 docx 包结构不变（仅替换媒体部件字节），
-                # 版式与文档其余部分不受影响。skip_images 时整类跳过。
+                # 版式与文档其余部分不受影响。
+                # r441（用户设计口径）：skip_images 只管**独立图片文件**，文档
+                # 内嵌图片一律脱敏——内嵌照片是文档内容的一部分，不属于「单独
+                # 图片文件」开关范围。OCR 命中即像素级涂黑，异常走 fail-closed
+                # 兜底涂黑，绝不原样放行。
                 if (low.startswith("word/media/")
-                        and not low.endswith(".xml")
-                        and not getattr(cfg, "skip_images", False)):
+                        and not low.endswith(".xml")):
                     orig_fmt = "PNG"
                     try:
                         im = Image.open(io.BytesIO(data))
