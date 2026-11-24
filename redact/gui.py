@@ -2705,9 +2705,11 @@ class MainWindow(QMainWindow):
         sp_workers.setToolTip("文件级并发线程数；0 为自动按机器性能分档，调大提升多核吞吐。")
         f.addRow("并发线程数（0=自动）：", sp_workers)
         sp_bworkers = QSpinBox()
-        sp_bworkers.setRange(1, 16)
+        sp_bworkers.setRange(0, 16)
         sp_bworkers.setValue(int(self._advanced["batch_workers"]))
-        sp_bworkers.setToolTip("分片模式并发子进程数；默认 1，调大提升大批量吞吐但增加内存。")
+        sp_bworkers.setToolTip(
+            "分片模式并发子进程数；0=自动按机器分档（≤4 核 1 路，更多核按内存取 1/2/4），"
+            "默认 1；调大提升大批量吞吐但增加模型内存占用。")
         f.addRow("分片并发进程数：", sp_bworkers)
         sp_shard_n = QSpinBox()
         sp_shard_n.setRange(1, 100000)
@@ -3116,7 +3118,7 @@ class MainWindow(QMainWindow):
                     summary = run_sharded(
                         inputs, cfg, log=log, progress=progress, cancel=cancel,
                         recursive=getattr(cfg, "recursive", True),
-                        workers=max(1, int(getattr(cfg, "batch_workers", 1) or 1)),
+                        workers=max(0, int(getattr(cfg, "batch_workers", 1) or 0)),
                         override_exe=override_exe,
                         cfg_json_dir=cfg_json_dir,
                         # r352：暂停/恢复——轮询本 Event，挂起运行中子进程。

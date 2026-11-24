@@ -444,8 +444,9 @@ class RedactConfig:
     # r362：单进程内文件级并发线程数。0 = 自动（沿用 _default_workers 按
     # CPU/内存分档）；>0 显式指定，CLI --max-workers / GUI 高级选项可设。
     max_workers: int = 0
-    # r362：分片模式下并发子进程数。默认 1（保守，维持既有行为）；调大
-    # 提升大批量吞吐，代价是内存与模型实例数增加。CLI --batch-workers /
+    # r362：分片模式下并发子进程数。默认 1（保守；r444 实测 2c4t 档 1/2/3
+    # 无显著差异）；0=自动按机器分档（见 batch_runner.default_batch_workers）。
+    # 调大提升大批量吞吐，代价是内存与模型实例数增加。CLI --batch-workers /
     # GUI 高级选项可设。
     batch_workers: int = 1
 

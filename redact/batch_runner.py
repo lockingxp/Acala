@@ -208,6 +208,50 @@ def cfg_from_json(path: Path):
 
 # ---------------- 跨进程标量汇总（零原文：只整数/路径）----------------
 
+def default_batch_workers() -> int:
+    """分片并发子进程数的自动档（r444；0=自动时由这里决定）。
+
+    实测依据（r444，本机 4 逻辑核/2c4t 同档，8 案卷纯 docx，AB/BA 5~7 配对，
+    固定盐逐字节等价）：batch_workers 1/2/3 中位耗时 31.64/31.42/32.17s，
+    差异 <2.5%、符号置换 p=0.20~0.81 均不显著。原因：分片是**目录级**，
+    每片内部 pipeline.run 已按 max_workers 自动分档（2c4t→3 线程）并发，
+    再加进程数只会争抢同一批物理核、并多占 NER 模型内存。
+
+    故分档原则：**进程数不叠乘文件级并发**，按逻辑核与内存保守取值——
+      ・≤4 核：1（含 2c4t；实测无收益，保持最省内存）
+      ・5~8 核：2（内存 ≤16GB 时仍 1，避免模型实例挤爆）
+      ・>8 核：4（内存 ≤16GB 时 2）
+    内存探测失败按 16GB 归档（与 pipeline._default_workers 同口径）。
+    用户可用 batch_workers>0 显式覆盖（如大案卷独享机器时调高）。
+    """
+    cpu = os.cpu_count() or 1
+    total_gb = 16.0
+    try:
+        import ctypes
+
+        class _MEMSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        stat = _MEMSTATUSEX()
+        stat.dwLength = ctypes.sizeof(stat)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+        total_gb = stat.ullTotalPhys / (2**30)
+    except Exception:
+        pass
+    if cpu <= 4:
+        return 1
+    base = 2 if cpu <= 8 else 4
+    return 1 if total_gb <= 16 else base
+
+
 def _input_key(inputs: Sequence[str]) -> str:
     """跨进程稳定命名：必须用 md5（hash() 进程间不稳定），父编排器与子进程
     才能对上同一份报告文件。"""
@@ -1038,6 +1082,13 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
             log(msg)
         else:
             print(msg, flush=True)
+
+    # r444：workers<=0 → 自动分档（见 default_batch_workers）。默认 cfg 仍为 1，
+    # 用户显式设 0（GUI「分片并发进程数」填 0 / CLI --batch-workers 0）才启用。
+    if workers <= 0:
+        workers = default_batch_workers()
+        _log(f"[CHUNK] 分片并发自动档：{workers} 路"
+             f"（逻辑核 {os.cpu_count() or 1}）")
 
     # r334：任务级随机盐必须在父编排器生成一次，再经 asdict(cfg) → --config-json
     # 透传给每个子进程，否则各子进程在 pipeline.run 里各自生成不同盐 → 同一实体
