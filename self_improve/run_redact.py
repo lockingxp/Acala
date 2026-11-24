@@ -140,8 +140,10 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         if all_entities:
             cmd += ["--all-entities"]
         before_ok = _verify_no_pollution(case)
+        _t0 = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", cwd=str(ROOT))
+        _elapsed = time.perf_counter() - _t0
         after_ok = _verify_no_pollution(case)
         produced = sorted(str(p) for p in staged.rglob("*_脱敏*")
                           if p.is_file())
@@ -185,6 +187,7 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
             "json_report": str(jreport) if jreport.exists() else "",
             "cmd": " ".join(cmd),
             "rc": case_rc,
+            "elapsed_s": round(_elapsed, 1),
             "stdout_tail": (proc.stdout or "")[-500:],
             "stderr_tail": (proc.stderr or "")[-300:],
             "zero_pollution": before_ok and after_ok,
@@ -207,7 +210,8 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
             except Exception as exc:
                 results[-1]["report_parse_error"] = str(exc)[:120]
         print(f"[case] {case['name']} rc={case_rc} "
-              f"失败文件={len(failed_files)} 零污染={before_ok and after_ok}")
+              f"失败文件={len(failed_files)} 零污染={before_ok and after_ok} "
+              f"耗时={_elapsed:.1f}s")
 
     manifest = {"round": round_no, "password_hint": "内部固定",
                 "all_entities": all_entities, "results": results}

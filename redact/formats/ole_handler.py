@@ -290,16 +290,23 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
                         # 数字连续串内部（左右邻是 hex/数字字符）时是
                         # GUID/哈希/长编号的片段，不是独立源值（OLE
                         # GUID「…E8F1474FB0…」里的「1474」实测）。
-                        # 任一出现的左右邻为空/汉字/标点即算独立。
+                        # r014：升级为「独立出现」判据（与召回层边界守卫
+                        # 同口径）——只有左右邻都非 ASCII 字母数字的出现
+                        # 才算独立源值。执行标准号「NY20287-2012」、Word
+                        # 目录书签「_Toc5594」里的数字片段左侧贴字母，
+                        # 替换层边界守卫正确跳过、旧判据却照报（r014
+                        # 果状元/王秉凯开埠 7 文件误杀实测）。
+                        _ALNUM = ("0123456789"
+                                  "abcdefghijklmnopqrstuvwxyz"
+                                  "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
                         _independent = False
                         _i = text.find(kt)
                         while _i >= 0:
                             _l = text[_i - 1] if _i > 0 else ""
                             _r = (text[_i + len(kt)]
                                   if _i + len(kt) < len(text) else "")
-                            if (_l == "" or _l not in "0123456789AaBbCcDdEeFf"
-                                    or _r == ""
-                                    or _r not in "0123456789AaBbCcDdEeFf"):
+                            if ((_l == "" or _l not in _ALNUM)
+                                    and (_r == "" or _r not in _ALNUM)):
                                 _independent = True
                                 break
                             _i = text.find(kt, _i + 1)
