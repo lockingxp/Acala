@@ -988,8 +988,12 @@ class MainWindow(QMainWindow):
             "关闭后文件名保持原名（含明文敏感信息，请自行核查）。")
         self.ck_recursive = QCheckBox("递归子目录")
         self.ck_recursive.setChecked(True)
-        self.ck_ocr = QCheckBox("启用 OCR（扫描件/图片）")
+        self.ck_ocr = QCheckBox("启用 OCR（扫描件/图片识别）")
         self.ck_ocr.setChecked(True)
+        self.ck_ocr.setToolTip(
+            "OCR 是处理扫描页与独立图片的前提。关闭后扫描件不再识别、"
+            "独立图片与扫描件开关会联动取消；文档内嵌图片将原样保留并在"
+            "日志中明确警告（禁止外发）。")
         self.ck_meta = QCheckBox("清理文档属性（作者等）")
         self.ck_meta.setChecked(True)
         self.ck_com = QCheckBox("老式文档先转格式再脱敏（默认开）")
@@ -997,22 +1001,25 @@ class MainWindow(QMainWindow):
         self.ck_com.setToolTip(
             "旧版 .doc/.wps 先经本机 WPS/Word 转成新格式再脱敏，能处理内嵌照片。"
             "转换在独立子进程运行并带超时保护；本机无 Office 时自动回退原路径。")
-        # r90：三个格式开关统一为**正向表述**「处理 X 文件」且**默认全勾选**。
-        # 原实现是反向的「忽略图片 / 忽略 PDF / 忽略 OFD（默认处理）」——
-        # 最后一条的说明文字（默认处理）与开关语义（勾选=忽略）自相矛盾，
-        # r363：三类格式默认跳过（案卷主体是文书，扫描件/OFD 成本高噪声多）。
-        # 勾选=处理，一眼可知；默认不勾。需要纳入时用户主动勾选。
-        self.ck_process_images = QCheckBox("处理图片文件（照片/扫描图）")
-        self.ck_process_images.setChecked(False)
-        self.ck_process_images.setToolTip("默认跳过所有图片；勾选才纳入处理与脱敏")
-        self.ck_process_pdf = QCheckBox("处理 PDF 文件")
-        self.ck_process_pdf.setChecked(False)
-        self.ck_process_pdf.setToolTip("默认跳过所有 PDF；勾选才纳入处理")
-        self.ck_process_ofd = QCheckBox("处理 OFD 文件（版式文档/电子公文）")
-        self.ck_process_ofd.setChecked(False)
-        self.ck_process_ofd.setToolTip(
-            "OFD（GB/T 33190-2016）按等长假名替换，版式与坐标不变；"
-            "取消勾选则跳过")
+        # r447：用户重设格式开关口径——PDF/OFD 始终处理（不再暴露开关）；
+        # 独立图片文件与 PDF 扫描页合并为一个「扫描件」开关，关 OCR 时联动
+        # 取消。扫描件判定沿用 pdf_handler._has_text：文本层稀疏的页即扫描页，
+        # 走光栅化+OCR 涂黑；文字页走文本层等长替换，不受此开关影响。
+        self.ck_process_scans = QCheckBox("处理扫描件（独立图片 + PDF 扫描页）")
+        self.ck_process_scans.setChecked(False)
+        self.ck_process_scans.setToolTip(
+            "勾选才处理独立图片文件与 PDF 中文本层稀疏的扫描页（OCR 识别后"
+            "像素级涂黑）。文字型 PDF、OFD、Word 等文档始终处理，不受此开关"
+            "影响。需先开启上方 OCR 开关；关闭 OCR 会自动取消本项。")
+        # r447：内嵌图片原样保留的显式警告——关 OCR 时文档里的证件照片会
+        # 原样进产物（r446 已在实际产物写入时告警，这里在配置界面前置提示）。
+        self.lb_embedded_warn = QLabel(
+            "⚠ 关闭 OCR 时，Word/PPT 等文档内嵌的照片会原样保留（含证件信息），"
+            "产物禁止外发；请开启 OCR 后重跑。")
+        self.lb_embedded_warn.setWordWrap(True)
+        self.lb_embedded_warn.setStyleSheet("color: #b00;")
+        self.lb_embedded_warn.setVisible(False)
+        self.ck_ocr.toggled.connect(self._on_ocr_toggled)
         # r92 P1：只检测 + 计数，不改动图像；放在所有 OCR 早退分支之前。
         # r125：网格行号改为按控件数动态推导，不再依赖「恰好补齐某一行」。
         self.ck_detect_seals = QCheckBox("报告疑似印章区域（只提示）")
@@ -1100,8 +1107,7 @@ class MainWindow(QMainWindow):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(2)
         checks = (self.ck_redact_filenames,
-                  self.ck_recursive, self.ck_ocr, self.ck_meta, self.ck_com,
-                  self.ck_process_images, self.ck_process_pdf, self.ck_process_ofd,
+                  self.ck_recursive, self.ck_meta, self.ck_com,
                   self.ck_detect_seals, self.ck_ocr_sidecar,
                   self.ck_ocr_sidecar_images, self.cb_material_profile,
                   self.ck_formula_transform)
@@ -1114,6 +1120,23 @@ class MainWindow(QMainWindow):
         face_row.addWidget(self.cb_face_mode, 1)
         grid.addLayout(face_row, (len(checks) + 1) // 2, 0, 1, 2)
         outer.addLayout(grid)
+
+        # r447：OCR 相关开关集中一处（总开关→扫描件→文字版），去掉原
+        # 「处理 PDF/OFD」开关（PDF/OFD 始终处理）。联动与警告见 _on_ocr_toggled。
+        g_ocr = QGroupBox("扫描件与 OCR")
+        ocr_box = QVBoxLayout(g_ocr)
+        ocr_box.setContentsMargins(8, 4, 8, 4)
+        ocr_box.setSpacing(2)
+        ocr_row = QHBoxLayout()
+        ocr_row.addWidget(self.ck_ocr)
+        ocr_row.addWidget(self.ck_process_scans)
+        ocr_box.addLayout(ocr_row)
+        side_row = QHBoxLayout()
+        side_row.addWidget(self.ck_ocr_sidecar)
+        side_row.addWidget(self.ck_ocr_sidecar_images)
+        ocr_box.addLayout(side_row)
+        ocr_box.addWidget(self.lb_embedded_warn)
+        outer.addWidget(g_ocr)
 
         # PDF 子分组：与常规项分离，避免「跳过 PDF」和「PDF 模式」并列
         # 造成误解（都跳过 PDF 了还配 PDF 模式，是矛盾的两个选项）
@@ -2988,11 +3011,12 @@ class MainWindow(QMainWindow):
         # 0 表示自动（r73：按物理内存在 redact_pdf 选取 180/200/240），>0 手动覆盖
         cfg.pdf_dpi = self.sp_pdf_dpi.value() or None
         cfg.use_com = self.ck_com.isChecked()
-        # r90：GUI 用正向开关「处理 X 文件」，勾选=处理；
-        # 内部字段仍是 skip_*（默认 False = 处理）。
-        cfg.skip_images = not self.ck_process_images.isChecked()
-        cfg.skip_pdf = not self.ck_process_pdf.isChecked()
-        cfg.skip_ofd = not self.ck_process_ofd.isChecked()
+        # r447：PDF/OFD 始终处理（GUI 不再暴露开关，内部字段写死 False）；
+        # 扫描件开关统一管独立图片文件（skip_images）与 PDF 扫描页（use_ocr
+        # 为总闸，见 ck_ocr 联动）。OCR 关闭时扫描件开关已被联动取消。
+        cfg.skip_images = not self.ck_process_scans.isChecked()
+        cfg.skip_pdf = False
+        cfg.skip_ofd = False
         cfg.detect_seals = self.ck_detect_seals.isChecked()
         cfg.ocr_sidecar = self.ck_ocr_sidecar.isChecked()          # 扫描型 PDF
         cfg.ocr_sidecar_images = self.ck_ocr_sidecar_images.isChecked()  # 独立图片
@@ -3149,6 +3173,27 @@ class MainWindow(QMainWindow):
         self._retired_workers.append(w)
         self._run_start = time.time()
         w.start()
+
+    def _on_ocr_toggled(self, checked: bool) -> None:
+        """r447：OCR 总开关联动扫描件开关与内嵌图片警告。
+
+        关 OCR → 扫描件开关自动取消并禁用（没有 OCR 无法识别扫描页/图片），
+        同时显示「内嵌图片原样保留、产物禁止外发」的红色警告；
+        开 OCR → 扫描件开关恢复可用（不自动勾选，尊重用户选择）。
+        """
+        if not checked:
+            self.ck_process_scans.setChecked(False)
+            self.ck_process_scans.setEnabled(False)
+            self.ck_ocr_sidecar.setChecked(False)
+            self.ck_ocr_sidecar.setEnabled(False)
+            self.ck_ocr_sidecar_images.setChecked(False)
+            self.ck_ocr_sidecar_images.setEnabled(False)
+            self.lb_embedded_warn.setVisible(True)
+        else:
+            self.ck_process_scans.setEnabled(True)
+            self.ck_ocr_sidecar.setEnabled(True)
+            self.ck_ocr_sidecar_images.setEnabled(True)
+            self.lb_embedded_warn.setVisible(False)
 
     def _toggle_pause(self) -> None:
         """r352：切换暂停/恢复。挂起运行中子进程，方便临时用电脑。"""

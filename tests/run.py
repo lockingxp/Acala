@@ -2590,27 +2590,19 @@ def test_format_switch_defaults():
     check("r363 默认跳过 OFD（skip_ofd=True）", cfg.skip_ofd is True,
           str(cfg.skip_ofd))
 
-    # GUI 层：三个正向开关默认不勾选
+    # GUI 层：r447 起 PDF/OFD 始终处理（无开关），独立图片与 PDF 扫描页
+    # 合并为「扫描件」开关。 GUI 的完整语义验证在 test_r447_gui_switch_layout，
+    # 这里只验证配置层的老契约（CLI --skip-* 兼容仍在，见下）。
     import re as _re
     gui_src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "redact", "gui.py"), encoding="utf-8").read()
-    for attr, label in (("ck_process_images", "处理图片文件"),
-                         ("ck_process_pdf", "处理 PDF 文件"),
-                         ("ck_process_ofd", "处理 OFD 文件")):
-        has = _re.search(r"self\.%s = QCheckBox\([^)]*%s"
-                         % (attr, _re.escape(label)), gui_src)
-        check("GUI 存在正向开关 %s（%s）" % (attr, label), has is not None,
-              attr)
-        if has:
-            seg = gui_src[has.start():has.start() + 400]
-            unchecked = _re.search(r"self\.%s\.setChecked\(False\)" % attr, seg)
-            check("r363 %s 默认不勾选" % attr, unchecked is not None, label)
-
-    # GUI → config 映射为取反
-    map_ok = all(
-        ("cfg.skip_%s = not self.ck_process_%s.isChecked()" % (k, k))
-        in gui_src for k in ("images", "pdf", "ofd"))
-    check("GUI 正向开关正确映射到 skip_*（取反）", map_ok)
+    check("r447 GUI 无旧 PDF/OFD/图片开关",
+          all(("self.%s" % a) not in gui_src
+              for a in ("ck_process_pdf", "ck_process_ofd", "ck_process_images")))
+    check("r447 GUI 扫描件开关映射 skip_images",
+          "cfg.skip_images = not self.ck_process_scans.isChecked()" in gui_src)
+    check("r447 GUI PDF/OFD 写死处理",
+          "cfg.skip_pdf = False" in gui_src and "cfg.skip_ofd = False" in gui_src)
 
     # CLI：--skip-* 保留兼容，--process-* 显式纳入
     cli_src = open(os.path.join(os.path.dirname(os.path.dirname(
@@ -16593,6 +16585,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r443_renamed_output_found",
     "test_r444_batch_workers_auto_tier",
     "test_r446_audit_fixes",
+    "test_r447_gui_switch_layout",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16676,6 +16669,7 @@ _TEST_COST: dict = {
     "test_r443_renamed_output_found": 1.0,
     "test_r444_batch_workers_auto_tier": 1.0,
     "test_r446_audit_fixes": 1.0,
+    "test_r447_gui_switch_layout": 1.0,
 }
 
 
@@ -18303,6 +18297,61 @@ def test_r446_audit_fixes() -> None:
         _reset()
         check("r446 跨批次登记已清空", _find(s) is None
               or _find(s).name == "当事人_脱敏.doc")
+
+
+def test_r447_gui_switch_layout() -> None:
+    """r447：GUI 开关重构的语义验证（offscreen 实例，非源码串断言）。"""
+    print("\n=== r447 GUI 开关重构 ===")
+    import os as _os
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication as _QA
+        from redact.gui import MainWindow as _MW
+    finally:
+        _sys.path.pop(0)
+
+    qapp = _QA.instance() or _QA([])
+    try:
+        win = _MW()
+        win.show()
+        # ① 旧开关删除、新开关存在
+        check("r447 扫描件开关存在", hasattr(win, "ck_process_scans"))
+        check("r447 PDF/OFD/图片旧开关已删",
+              not any(hasattr(win, x) for x in
+                      ("ck_process_pdf", "ck_process_ofd", "ck_process_images")))
+        # ② OCR 联动：关→扫描件取消+禁用、文字版禁用、警告显示
+        win.ck_process_scans.setChecked(True)
+        win.ck_ocr_sidecar.setChecked(True)
+        win.ck_ocr_sidecar_images.setChecked(True)
+        win.ck_ocr.setChecked(False)
+        check("r447 关OCR联动取消扫描件", not win.ck_process_scans.isChecked())
+        check("r447 关OCR禁用扫描件", not win.ck_process_scans.isEnabled())
+        check("r447 关OCR禁用OCR文字版",
+              not win.ck_ocr_sidecar.isEnabled()
+              and not win.ck_ocr_sidecar_images.isEnabled())
+        check("r447 关OCR显示内嵌图片警告", not win.lb_embedded_warn.isHidden())
+        # ③ 开 OCR 恢复可用、警告隐藏（不自动勾选扫描件）
+        win.ck_ocr.setChecked(True)
+        check("r447 开OCR恢复扫描件可用", win.ck_process_scans.isEnabled())
+        check("r447 开OCR隐藏警告", win.lb_embedded_warn.isHidden())
+        check("r447 开OCR不自动勾扫描件", not win.ck_process_scans.isChecked())
+        # ④ 配置映射：PDF/OFD 始终处理、扫描件开关映射 skip_images
+        win.ck_process_scans.setChecked(True)
+        cfg = win._config_from_ui()
+        check("r447 PDF/OFD 始终处理",
+              cfg.skip_pdf is False and cfg.skip_ofd is False)
+        check("r447 扫描件勾选→处理独立图片", cfg.skip_images is False)
+        win.ck_process_scans.setChecked(False)
+        cfg2 = win._config_from_ui()
+        check("r447 扫描件取消→跳过独立图片", cfg2.skip_images is True)
+        win.close()
+    except ImportError:
+        print("  PySide6 不可用，GUI 语义断言跳过")
 
 
 if __name__ == "__main__":
