@@ -977,8 +977,13 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                 _fp.close()
         scan_indices = [i for i in range(n_pages) if not is_text_pages[i]]
 
+        # r448：PDF 扫描页用独立字段 skip_scan_pages（CLI --process-pdf 只
+        # 打开本字段与 skip_pdf，不连带纳入独立图片）；GUI「处理扫描件」
+        # 开关同时映射本字段与 skip_images。关闭时扫描页不走 OCR、原样
+        # 保留并显式告警。文字页始终处理，不受此开关影响。
+        _scans_enabled = not getattr(cfg, "skip_scan_pages", True)
         # OCR 组件可用时再起池；否则扫描页整页原样保留并记备注
-        ocr_ok = getattr(cfg, "use_ocr", True) and _ocr_available()
+        ocr_ok = _scans_enabled and getattr(cfg, "use_ocr", True) and _ocr_available()
         if ocr_ok:
             # 主线程预热 OCR 引擎：_ENGINE 是模块级单例，若并行线程首次调用时
             # 各自重复初始化（竞态）会把并行收益完全抵消（实测串行 23s → 并行仍 ~23s）。
@@ -1107,10 +1112,11 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                 else:
                     # ---- 扫描页：预取窗口保证 OCR 已在并行；本轮涂黑后立即释放图像 ----
                     if ocr_pool is None:
-                        page_note = "扫描页 跳过（OCR 未启用/不可用）"
+                        page_note = "扫描页 跳过（未启用扫描件处理或 OCR 不可用）"
                         notes.append(
-                            f"第 {page_index + 1} 页：OCR 未启用/不可用，"
-                            f"未做扫描件脱敏，需人工确认")
+                            f"⚠ 第 {page_index + 1} 页：未启用扫描件处理或"
+                            f" OCR 未启用/不可用，原扫描页含未脱敏敏感信息"
+                            f"已保留，禁止外发，需人工确认")
                     else:
                         _fill_window()
                         if inflight:

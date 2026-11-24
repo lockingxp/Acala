@@ -3015,6 +3015,8 @@ class MainWindow(QMainWindow):
         # 扫描件开关统一管独立图片文件（skip_images）与 PDF 扫描页（use_ocr
         # 为总闸，见 ck_ocr 联动）。OCR 关闭时扫描件开关已被联动取消。
         cfg.skip_images = not self.ck_process_scans.isChecked()
+        # r448：GUI 扫描件开关同时管独立图片与 PDF 扫描页
+        cfg.skip_scan_pages = not self.ck_process_scans.isChecked()
         cfg.skip_pdf = False
         cfg.skip_ofd = False
         cfg.detect_seals = self.ck_detect_seals.isChecked()

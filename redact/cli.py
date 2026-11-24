@@ -657,6 +657,8 @@ def _run_redact(args) -> int:
     cfg.use_ocr = not args.no_ocr
     # r363：默认跳过三类；--process-* 显式纳入时取消跳过（--skip-* 保留兼容）
     cfg.skip_images = not args.process_images
+    # r448：--process-pdf 同时打开 PDF 扫描页处理（但不连带纳入独立图片）
+    cfg.skip_scan_pages = not args.process_pdf
     cfg.skip_pdf = not args.process_pdf
     cfg.skip_ofd = not args.process_ofd
     cfg.use_ner = args.ner

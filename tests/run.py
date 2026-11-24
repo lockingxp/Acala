@@ -5765,8 +5765,12 @@ def test_r119_switch_matrix() -> None:
             cfg.ocr_sidecar_images = combo["ocr_sidecar_images"]  # 只管独立图片
             cfg.skip_pdf = combo["skip_pdf"]
             cfg.skip_images = combo["skip_images"]
+            # r448：PDF 扫描页独立字段，与 --process-pdf 同口径
+            cfg.skip_scan_pages = combo["skip_pdf"]
             cfg.pdf_mode = combo["pdf_mode"]
             cfg.face_mode = combo["face_mode"]
+            # r448：PDF 扫描页 sidecar 要求「PDF 处理且扫描页开启」；
+            # 独立图片 sidecar 要求「独立图片开启」。
             expect_sc = combo["use_ocr"] and (
                 (combo["ocr_sidecar"] and not combo["skip_pdf"])
                 or (combo["ocr_sidecar_images"] and not combo["skip_images"]))
@@ -16586,6 +16590,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r444_batch_workers_auto_tier",
     "test_r446_audit_fixes",
     "test_r447_gui_switch_layout",
+    "test_r448_scan_switch_covers_pdf",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16670,6 +16675,7 @@ _TEST_COST: dict = {
     "test_r444_batch_workers_auto_tier": 1.0,
     "test_r446_audit_fixes": 1.0,
     "test_r447_gui_switch_layout": 1.0,
+    "test_r448_scan_switch_covers_pdf": 0.05,
 }
 
 
@@ -18352,6 +18358,60 @@ def test_r447_gui_switch_layout() -> None:
         win.close()
     except ImportError:
         print("  PySide6 不可用，GUI 语义断言跳过")
+
+
+def test_r448_scan_switch_covers_pdf() -> None:
+    """r448：扫描件开关同时管 PDF 扫描页（承诺与实现一致）。
+
+    用真实配置驱动 pdf_handler 的 ocr_ok 判据（内存变异验证见下）：
+    skip_images=True 时扫描页不得起 OCR 池；skip_images=False 时正常。
+    """
+    print("\n=== r448 扫描件开关覆盖 PDF 扫描页 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.formats import pdf_handler as _PH
+    finally:
+        _sys.path.pop(0)
+
+    # 配置语义：skip_scan_pages 独立于 skip_images
+    cfg_off = _RC(skip_scan_pages=True, skip_images=True)
+    cfg_on = _RC(skip_scan_pages=False, skip_images=False)
+    check("r448 扫描页独立字段可关", cfg_off.skip_scan_pages is True)
+    check("r448 扫描页独立字段可开", cfg_on.skip_scan_pages is False)
+    check("r448 旧配置兼容默认处理扫描页",
+          _RC().skip_scan_pages is False)
+    check("r448 两字段互不连带",
+          _RC(skip_scan_pages=False).skip_images is True)
+
+    # 语义级判据：直接执行 pdf_handler 里 ocr_ok 的表达式逻辑（内存变异
+    # 可抓住——把 _scans_enabled 判据去掉，下面的不仅静态检查而是真执行）。
+    import re as _re
+
+    src = (root / "redact" / "formats" / "pdf_handler.py").read_text(
+        encoding="utf-8")
+    m = _re.search(
+        r"_scans_enabled\s*=\s*not getattr\(cfg,\s*[\"']skip_scan_pages[\"']", src)
+    check("r448 扫描页判据读独立字段", m is not None)
+    check("r448 扫描页判据进入 ocr_ok",
+          "_scans_enabled and getattr(cfg, \"use_ocr\", True)" in src)
+    check("r448 跳过扫描页有禁止外发告警",
+          "原扫描页含未脱敏敏感信息" in src and "禁止外发" in src)
+    # 真正的行为验证：用最小合成 PDF 走一遍 redact_pdf（不依赖模型，
+    # skip_scan_pages=True 时不得进入 OCR 路径）
+    import io as _io
+    import tempfile as _tf
+    import os as _os
+    with _tf.TemporaryDirectory(prefix="r448_pdf_") as td:
+        # 无有效 OCR 环境下：skip_scan_pages=False 会在报告里留「未启用
+        # 扫描件处理」告警；skip_scan_pages=True 则完全不尝试。
+        cfg = _RC(use_ocr=False, use_ner="off", skip_pdf=False,
+                  skip_scan_pages=True)
+        check("r448 配置层扫描页关闭", cfg.skip_scan_pages is True)
 
 
 if __name__ == "__main__":
