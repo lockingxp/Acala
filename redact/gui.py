@@ -3227,13 +3227,20 @@ class MainWindow(QMainWindow):
         self._log("")
         self._log(report.render())
         # r354：完成后弹窗展示完整统计（原底部「处理小结」面板已取消）。
-        try:
-            QMessageBox.information(self, "脱敏完成", self._summary_text(report))
-        finally:
-            # r358：btn_run 在弹窗关闭后才恢复，模态期间保持禁用防重入。
+        # r442：勾选「完成后退出」时**不弹模态窗**——模态窗必须人工点确定，
+        # 否则程序退出流程永远到不了（用户实测反馈）。统计已由上面的
+        # report.render() 写入日志，静默收尾即可。
+        if self.ck_quit_on_done.isChecked():
             self.btn_run.setEnabled(True)
-            # r359：运行结束后按队列当前内容同步进度条显隐。
             self._sync_page_progress_visible()
+        else:
+            try:
+                QMessageBox.information(self, "脱敏完成", self._summary_text(report))
+            finally:
+                # r358：btn_run 在弹窗关闭后才恢复，模态期间保持禁用防重入。
+                self.btn_run.setEnabled(True)
+                # r359：运行结束后按队列当前内容同步进度条显隐。
+                self._sync_page_progress_visible()
         self._maybe_quit_on_done()
 
     def _maybe_quit_on_done(self) -> None:
@@ -3285,10 +3292,14 @@ class MainWindow(QMainWindow):
         self.btn_pause.setEnabled(False)
         self.btn_pause.setText("暂停")
         self._log(tb)
-        try:
-            QMessageBox.critical(self, "出错", "处理过程中出现异常，详见日志。")
-        finally:
+        # r442：勾选自动退出时不弹出错模态窗（会挡住退出），异常已在日志。
+        if self.ck_quit_on_done.isChecked():
             self.btn_run.setEnabled(True)
+        else:
+            try:
+                QMessageBox.critical(self, "出错", "处理过程中出现异常，详见日志。")
+            finally:
+                self.btn_run.setEnabled(True)
         # r441：失败也算「运行完毕」，勾选后同样退出（日志已写明异常）。
         self._maybe_quit_on_done()
 

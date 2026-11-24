@@ -18088,6 +18088,14 @@ def test_r441_embedded_image_and_quit() -> None:
           gui_src.count("self._maybe_quit_on_done()") >= 2)
     check("r441 退出用 QTimer 延后（线程安全）",
           "QTimer.singleShot(0, _quit)" in gui_src)
+    # r442：勾选后不得弹模态窗——模态窗挡住退出流程（用户实测）
+    check("r442 勾选后完成窗不弹",
+          'if self.ck_quit_on_done.isChecked():\n            self.btn_run.setEnabled(True)\n            self._sync_page_progress_visible()\n        else:\n            try:\n                QMessageBox.information'
+          in gui_src)
+    check("r442 勾选后出错窗不弹",
+          gui_src.count("if self.ck_quit_on_done.isChecked()") >= 2
+          and 'if self.ck_quit_on_done.isChecked():\n            self.btn_run.setEnabled(True)\n        else:\n            try:\n                QMessageBox.critical'
+          in gui_src)
 
     # ---- ④ 「受XX委托」前导剥离：脏键与干净键并存会让文件名召回歧义跳过 ----
     rules_src = (root / "redact" / "rules.py").read_text(encoding="utf-8")
