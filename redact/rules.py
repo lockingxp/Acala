@@ -300,6 +300,15 @@ COMMON_WORDS = {
     # 「白菊」（杭白菊品种，thulac NER 会把「杭白菊种植基地」里的「白菊」
     # 标成人名；规则口径的杭白菊/杭白挡词不经 NER 仲裁层，须挡词本身）。
     "白菊",
+    # r015：GIVEN_TAIL 新增尾字（朋/亭/邦）的配套挡词——预检 jieba 词典
+    # 姓+尾碰撞词，词义主导（地名/常用词/品牌）入挡；刘邦/肖邦为历史
+    # 名人按 r51「under-mask 更危险」先例放行不挡。
+    "兰亭", "华亭", "商亭", "龙亭",
+    "万邦", "全邦", "安邦", "杜邦",
+    # r015：锚定路右跨界守卫配套——「询问人李强签字」的锚定 3 字候选
+    # 「李强签」跨过「签字」词界（签不在尾字白名单，主路靠尾字门拒之，
+    # 锚定 relax 无尾字门，靠本守卫退档到 2 字真名）。
+    "签字",
     "参考", "谢谢", "使用", "业务", "情况", "问题", "结果", "内容", "事项", "程序",
     "应当", "可以", "不得", "具有", "提出", "作出", "取得", "从事", "违反", "构成",
     "涉嫌", "调查", "处罚", "责令", "限期", "改正", "整改", "起诉", "受理", "裁定", "判决",
@@ -466,6 +475,13 @@ GIVEN_TAIL = set(GIVEN_CHARS_1) | set(PERSON_TAIL_OK) | set(
     # r012（r012 审计 P1）：「曲*钊」（2024008 询问笔录(曲)，3 字名被 2 字
     # 回退截半 → 假名+真名尾拼接「曹云钊」）。预检姓+钊与常用词零碰撞。
     "钊"
+    # r015（r015 审计 P1）：3 字名被 2 字回退截半的三案同模式——
+    # 「杨正朋」（13杨正朋，尾字朋不在白名单）、「宋乐亭」（17大家乐，亭）、
+    # 「李恩邦」（29云邦，邦）。预检 jieba 词典姓+尾碰撞：朋零碰撞；
+    # 亭 4 词（兰亭/华亭/商亭/龙亭）、邦 6 词（万邦/全邦/安邦/杜邦/刘邦/肖邦）
+    # ——非人名词入 COMMON_WORDS 挡词（刘邦/肖邦为历史名人，按 r51
+    # 「under-mask 更危险」先例放行不挡）。
+    "朋亭邦"
 )
 
 # GIVEN_WORDS_2 的集合镜像（engine.py 仍需按索引取原 list 生成假名，故保留原序；
@@ -2807,6 +2823,12 @@ def _scan_role_anchored(folded: str, masked: str,
                     continue  # 候选含停用词掩码，非人名
                 if not _role_anchored_name_ok(seg, relax):
                     continue
+                # r015：右跨界守卫（与主路同款）——「询问人李强签字」的锚定
+                # 3 字候选「李强签」跨过「签字」词界（签+字成词），须退到
+                # 2 字真名。主路有此守卫而锚定路原无，r015 包含替换放大了
+                # 该缺陷（锚定 3 字会把正确的主路 2 字覆盖掉）。
+                if b < len(folded) and seg[-1] + folded[b] in _common_words_active():
+                    continue
                 if _overlaps_any(a, b, protected):
                     continue
                 if exclude is not None and _overlaps_any(a, b, exclude):
@@ -2928,6 +2950,11 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
         if not matched:
             i += 1
     # r005：角色锚定补召回（原告X/被告X/X诉Y），仅补主路漏检、不与已有命中重叠。
+    # r015 折叠：曾试「锚定严格包含主路即替换」修 2 字截断——但锚定 3 字
+    # relax 无尾字白名单，「询问人李强签字」会越界成「李强签」覆盖正确的
+    # 主路 2 字（r307 守卫测试实测）。截断改由 GIVEN_TAIL 补尾字（朋/亭/邦）
+    # 在主路根治，锚定路维持 r005 仅补漏检语义；右跨界守卫保留（词界处
+    # 退档，见锚定循环内 r015 注）。
     for h in _scan_role_anchored(folded, masked, exclude, protected):
         if not _overlaps_any(h.start, h.end, prepare_ranges(
                 [(x.start, x.end) for x in hits])):

@@ -90,6 +90,110 @@ for _s in _ORG_SUFFIXES_BY_LEN:
 _ORG_SUFFIX_BY_TAIL = {k: tuple(v) for k, v in _ORG_SUFFIX_BY_TAIL.items()}
 
 
+# ---------------------------------------------------------------- r015 裸字号召回
+
+# 字号召回的片段黑名单：LCS 片段若整体是行业词/机构后缀/区划名/超常用词，
+# 正文里同词的普通叙述（「购买化肥两袋」「这家超市」「烟台市辖区」）会被
+# 误脱——可读性损伤远大于漏脱收益（区划/行业词本身不是身份信息）。
+# 字号本身（烟百/春意/政华/同爱/润创）不在表内，正常召回。
+_ORG_FRAG_WORD_BLOCK = frozenset((
+    # 行业词（机构名中的经营内容，正文普通叙述高频）
+    "商贸", "工贸", "经贸", "贸易", "科技", "农业", "农村", "农资", "化肥",
+    "肥料", "农药", "种子", "种业", "饲料", "兽药", "农机", "建材", "建筑",
+    "装饰", "装修", "五金", "机电", "机械", "电子", "电器", "食品", "农产品",
+    "产品", "果品", "水产", "畜牧", "养殖", "种植", "批发", "零售", "经营",
+    "服务", "综合", "市场", "百货", "日用", "物流", "运输", "餐饮", "住宿",
+    "娱乐", "文化", "传媒", "广告", "教育", "培训", "咨询", "中介", "房产",
+    "物业", "保洁", "维修", "加工", "制造", "生产", "工程", "环保", "化工",
+    "石油", "塑料", "木材", "钢材", "生物", "医疗", "美容", "金融", "保险",
+    "担保", "租赁", "劳务", "家政", "开发", "建设", "发展", "投资", "合作",
+    "专业", "成员", "农民", "有限", "网点", "门店", "分店", "商场",
+    # 泛称/超常用词（单键场景唯一性守卫放行后的兜底）
+    "中国", "国家", "中央", "人民", "公用", "民营", "私营", "国有",
+))
+# 区划名（2 字简称形态；全称由 chunk 提取时的区划前缀剥离处理）：
+# 正文独立出现的行政区划属公开信息，不随字号传播（与产品「裸区划不脱」口径一致）。
+_ORG_FRAG_REGION_BLOCK = frozenset((
+    # 直辖市/省级行政区
+    "北京", "天津", "上海", "重庆", "河北", "山西", "辽宁", "吉林", "黑龙江",
+    "江苏", "浙江", "安徽", "福建", "江西", "山东", "河南", "湖北", "湖南",
+    "广东", "海南", "四川", "贵州", "云南", "陕西", "甘肃", "青海", "广西",
+    "西藏", "宁夏", "新疆", "内蒙古", "香港", "澳门", "台湾",
+    # 全国主要城市
+    "广州", "深圳", "南京", "苏州", "杭州", "成都", "武汉", "西安", "郑州",
+    "长沙", "沈阳", "大连", "长春", "昆明", "贵阳", "南宁", "海口", "太原",
+    "石家庄", "合肥", "福州", "南昌", "兰州", "乌鲁木齐", "银川", "西宁",
+    "拉萨", "青岛", "济南", "烟台", "威海", "潍坊", "淄博", "临沂", "济宁",
+    "泰安", "日照", "德州", "聊城", "滨州", "菏泽", "枣庄", "东营", "莱芜",
+    # 烟台县市/区划（案卷语料所在地）
+    "蓬莱", "登州", "龙口", "莱阳", "莱州", "招远", "栖霞", "海阳", "长岛",
+    "芝罘", "福山", "牟平", "莱山",
+))
+_ORG_FRAG_BLOCK = (_ORG_FRAG_WORD_BLOCK | _ORG_FRAG_REGION_BLOCK
+                   | frozenset(ORG_SUFFIXES))
+
+# 键卫生：机构名不含虚词/叙述动词——含即视为「整句被误切进键」的脏键
+# （「负责人隋忠刚陈述涉案农药产品为烟台烟百商贸有限公司」类），其片段
+# 多为 prose，会在正文大量误召（陈述/移送/线索…），不参与字号召回。
+# 全称召回（_add_known_org_spans）不受影响。
+_ORG_KEY_BAD_RE = re.compile(
+    r"[的了是在该其已未并与及或等被把从对向于之以则即将这那有个]"
+    r"|移送|线索|发现|现场|经营|销售|提取|函称|提供|派驻|涉嫌|涉案|责令"
+    r"|处罚|许可|登记|申请|办理|开展|实施|组织|指导|监督|检查|调查|询问"
+    r"|勘验|扣押|查封|没收|罚款|送达|告知|陈述|申辩|审核|批准|主要|相关"
+    r"|有关|负责|工作|情况|问题|当事人|单位"
+)
+
+# 区划前缀扫描：从键首连续剥「1~5 字 + 区划后缀」段（烟台市/蓬莱区/小门家镇/
+# 村里集镇/钟楼南路…）。不含 路/街/巷（地址型机构名一并剥到叶子）。
+_ORG_REGION_SCAN_RE = re.compile(
+    r"省|自治区|市|盟|区|县|旗|镇|乡|苏木|街道|办事处|村|社区|屯|寨|路|街|巷"
+)
+
+
+def _org_fragment_chunk(key: str) -> Optional[Tuple[str, int]]:
+    """从 ORG 键提取字号 chunk（区划前缀与机构后缀之间的部分）。
+
+    返回 (chunk, chunk 在键中的起点)；无字号（纯区划+后缀，如
+    「烟台市蓬莱区农业农村局」）或脏键返回 None——这类键没有可独立
+    传播的字号，其子串召回只会带来 prose 误召。
+
+    r015：裸字号召回（r012 P1 遗留）——「烟台烟百商贸有限公司」全称
+    已脱而对话中的裸字号「烟百」残留；chunk 提取后按 2-gram+LCS 在
+    正文字面补召，假名取值按键内偏移对齐（r198 等长保证）。
+    """
+    core = key
+    for suf in _ORG_SUFFIXES_BY_LEN:
+        if core.endswith(suf) and len(core) > len(suf):
+            core = core[:-len(suf)]
+            break
+    if _ORG_KEY_BAD_RE.search(core):
+        return None
+    # 连续剥「1~5 字 + 区划后缀」段：从 i 起找第一个段长合法的区划后缀
+    # （最左匹配可能是镇名首字，如「村里集镇」的「村」，须跳过零长度段）。
+    # 区划段可 consumes 整个 core（纯区划键）→ chunk 为空 → 上限挡下。
+    i, n = 0, len(core)
+    while i < n:
+        seg = None
+        for m in _ORG_REGION_SCAN_RE.finditer(core, i):
+            if m.start() - i > 5:
+                break
+            if m.start() - i >= 1:
+                seg = m
+                break
+        if seg is None:
+            break
+        i = seg.end()
+    chunk = core[i:]
+    if not (2 <= len(chunk) <= 10):
+        return None
+    # ≥2 汉字守卫：chunk 须含至少两个汉字——门牌号段（「262号」）、纯
+    # 字母字号（「3M」）不具字号语义，召回只会误伤同形门牌/型号。
+    if sum(1 for ch in chunk if "一" <= ch <= "鿿") < 2:
+        return None
+    return chunk, i
+
+
 # ---------------------------------------------------------------- 数据结构
 
 
@@ -272,11 +376,33 @@ def _geo_alias(content: str, table: Dict[int, Tuple[str, ...]],
     用 ``zlib.crc32`` 做确定性选择（非内置 ``hash``——后者每进程随机种子，
     会破坏跨进程/跨批次稳定性与映射表还原）。同一原文 → 同一假名，
     全文一致、可逆向映射。
+
+    r015：≥5 字内容无现成池时用 2/3 字假地名**拼合**（奇数长度末段取
+    3 字词，保证恰好填满）——长机构名内容字不再堕全「某」（用户
+    2026-11-24 可读性反馈：「烟台环众→某某某某」）。≤4 字维持既有
+    精确池（语料断言值不变）；拼合词随 content 与 variant 变化，
+    r395 撞车重试仍能真正改值。
     """
     pool = table.get(len(content))
-    if not pool:
-        return "某" * len(content)
-    return pool[(zlib.crc32(content.encode("utf-8")) + variant) % len(pool)]
+    if pool:
+        return pool[(zlib.crc32(content.encode("utf-8")) + variant) % len(pool)]
+    n = len(content)
+    if n < 5:
+        return "某" * n
+    base = zlib.crc32(content.encode("utf-8")) + variant
+    out: List[str] = []
+    i = 0
+    while n - i >= 2:
+        take = 3 if (n - i) == 3 else 2
+        seg_pool = table.get(take)
+        if not seg_pool:
+            break
+        w = seg_pool[(base + i * 0x9E37) % len(seg_pool)]
+        out.append(w[:take])
+        i += take
+    if not out or i != n:            # 池缺 2/3 字词（现池不会）→ 兜底全某
+        return "某" * n
+    return "".join(out)
 
 
 # 月份天数表（非闰年；闰年在 _days_in_month 内单独判）
@@ -910,12 +1036,22 @@ class PseudonymGenerator:
         r007：variant>0（撞车重试）且原文无省/市级时改用别名风格——
         同构机构（XX银行/XX超市）确定性派生会产出同一假名，重试必须
         真正改值，否则 12 次全同后堕成＊串（详见 _mask_structure_geo）。
+
+        r015：原文**无省/市字**的机构键基础路径也走地名别名风格——
+        全「某」无可读性（用户 2026-11-24 反馈：「烟台环众→某某某某」
+        实测；带市字的键本就有江城市这类假地名锚，无市字的键整串落「某」
+        桶失去全部可读性）。别名等长且随 variant 变化，r395 撞车重试
+        仍能真正改值。有省/市字的键维持 r390 口径不变。
         """
+        alias_base = "省" not in plain and "市" not in plain
         if variant:
-            alt = _mask_structure_geo(plain, variant, alias_content=True)
+            alt = _mask_structure_geo(plain, variant, alias_content=True,
+                                      industry_keep=True)
             if alt != plain:
                 return alt
-        return _mask_structure_geo(plain, variant)
+        return _mask_structure_geo(plain, variant,
+                                   alias_content=alias_base,
+                                   industry_keep=True)
 
     def _date(self, plain: str, seq: int) -> str:
         """日期：保持 年/月/日 结构与其余分隔符，数字位替换。
@@ -1154,6 +1290,27 @@ _ORG_TYPE_WORDS = frozenset({
     "公司", "合作社", "联合社", "集团", "大学", "学院", "学校", "医院",
 })
 
+# r015：行业词——机构名中「卖什么」的行业成分（商贸/农资/科技/化肥…）。
+# 用户 2026-11-24 反馈：假名保留行业词后读得出「这是干什么的」（如
+# 「烟台环众农资经销处→星海江中汉江经销处」的「农资」若被别名吞掉，
+# 产物读不出行业）。行业词是公开的类别信息、零定位力，与后缀同级保留。
+# 仅用于 _mask_structure_geo（pseudonym 假名路径）；mask 策略维持全某。
+_ORG_INDUSTRY_WORDS = frozenset((
+    "商贸", "工贸", "经贸", "贸易", "科技", "农业", "农资", "化肥", "肥料",
+    "农药", "种子", "种业", "饲料", "兽药", "农机", "建材", "建筑", "装饰",
+    "装修", "五金", "机电", "机械", "电子", "电器", "食品", "农产品", "产品",
+    "果品", "水产", "畜牧", "养殖", "种植", "批发", "零售", "经营", "服务",
+    "综合", "市场", "日用", "物流", "运输", "餐饮", "住宿", "娱乐", "文化",
+    "传媒", "广告", "教育", "培训", "咨询", "中介", "房产", "物业", "保洁",
+    "维修", "加工", "制造", "生产", "工程", "环保", "化工", "石油", "塑料",
+    "木材", "钢材", "生物", "医疗", "美容", "金融", "保险", "担保", "租赁",
+    "劳务", "家政", "开发", "建设", "发展", "投资", "专业", "合作", "信息",
+    "网络", "软件", "数据", "智能", "新能源",
+))
+# 长词优先（「农产品」先于「产品」），单条交替正则一次扫描。
+_ORG_INDUSTRY_RE = re.compile(
+    "|".join(sorted(map(re.escape, _ORG_INDUSTRY_WORDS), key=len, reverse=True)))
+
 # 按长度降序排列：`|`  Alternation 在每一匹配位置先试长的，
 # 保证「工业园区」先于「区」、「市政府」先于「市」。
 _STRUCTURE_TOKENS = tuple(sorted(
@@ -1188,13 +1345,18 @@ def _mask_structure_plain(plain: str) -> str:
 
 
 def _mask_structure_geo(plain: str, variant: int = 0,
-                        alias_content: bool = False) -> str:
+                        alias_content: bool = False,
+                        industry_keep: bool = False) -> str:
     """地址/机构假名（r390 可读地名版）：保留结构词；**省、市两级**内容字
     用虚构地名等长替换（长度无匹配「某」补位），其后的内容字一律「某」，
     等长保版式。
 
     规则（用户 2026-11-19 明确）：省市两级负责「像地名」的可读性，之后
     层级（区/县/镇/乡/村/路/门牌）定位力已足够低，一律「某」直到最后一级。
+
+    r015：industry_keep=True 时行业词（农资/商贸/科技…）与结构词同级
+    保留——仅机构路径启用（_org）；地址不启用（「文化东街」的「文化」
+    是街名内容字，保留会漏真实地名）。
 
     例：山东省烟台市蓬莱区大辛店镇   → 汉东省江城市某某区某某某镇
         烟台市蓬莱区市场监督管理局   → 江城市某某区某某某某某某局
@@ -1205,6 +1367,12 @@ def _mask_structure_geo(plain: str, variant: int = 0,
     for m in _STRUCTURE_RE.finditer(plain):
         for k in range(m.start(), m.end()):
             keep[k] = True
+    # r015：行业词保留（仅机构路径）——「农资/商贸/科技」类行业成分与
+    # 后缀同为公开类别信息，保留后假名读得出行业（用户反馈）。
+    if industry_keep:
+        for m in _ORG_INDUSTRY_RE.finditer(plain):
+            for k in range(m.start(), m.end()):
+                keep[k] = True
 
     # 省层结束位置：第一个「省」或「自治区」（含层级词本身）。
     prov_end = -1
@@ -1300,6 +1468,11 @@ class RedactionEngine:
         # pattern）——find 逐 run 调用召回，大文件数千 run × 数百键的
         # 现场正则编译曾把单文件卡到超时（02封廷业 实测）。
         self._known_key_patterns: Dict[str, object] = {}
+        # r015：裸字号召回的增量索引。引擎每案卷新建（pipeline），映射表
+        # 随文件处理增长，索引只补新增键的 2-gram（每 find 调用摊销 O(新键)，
+        # 避免 .doc 数千 run × 全量重建）。
+        self._frag_index: Dict[str, List[Tuple[str, str, int]]] = {}
+        self._frag_indexed: set = set()
         # 白名单合并表（默认 + 用户自定义），构造时算一次。
         # r293 / Z-0034：匹配时 text 侧做 strip_separators，白名单词必须
         # **同样归一**，否则用户词库里带分隔符的词（如「烟台市-蓬莱区」）
@@ -1789,6 +1962,9 @@ class RedactionEngine:
         # （超长机构名被 ADDRESS 认走中段、首尾源明文残留），按映射表
         # 已有键补召并让长键覆盖局部误切（详见 _add_known_org_spans）。
         self._add_known_org_spans(folded, mapping, spans)
+        # r015：裸字号召回——ORG 键字号 chunk 的 LCS 子串补召（全称
+        # 已脱而对话/截断形态里的裸字号残留，r012 P1）。
+        self._add_org_fragment_spans(folded, mapping, spans)
         # r432：证券代码联动脱敏（须在主循环之后——联动信号是映射表
         # 已有的 ORG 键，含本文档刚建立的同批先处理文件建立的）。
         self._add_security_code_spans(folded, mapping, spans)
@@ -2188,6 +2364,122 @@ class RedactionEngine:
                 bucket = self.detected.setdefault(etype, [])
                 if len(bucket) < 200:
                     bucket.append((plain, value, "known", 1.0))
+
+    def _index_org_fragments(self, mapping) -> None:
+        """r015：增量索引映射表中新增 ORG/ADDRESS 键的字号 chunk。
+
+        引擎每案卷新建、映射表随文件处理单调增长（get_or_create 只增），
+        索引按键文本去重后只补新键——.doc 逐 run 调 find 时全量重建是
+        r013 同款超时陷阱（数千 run × 数百键）。假名片段按键内偏移切自
+        映射值（r198 等长 + r390 结构对齐保证 chunk[x]↔value[off+x]）。
+        ADDRESS 键一并索引：地理前缀机制下同一门店可能被仲裁成 ADDRESS
+        （「烟台市蓬莱区春意超市」实测两态），纯地址键经区划扫描剥空后
+        无 chunk、门牌号片段被 ≥2 汉字守卫挡下，不会误召。
+        """
+        # 映射表对象身份检查：引擎若被复用到新映射（测试/deepcopy/load），
+        # 旧索引残留会让同片段命中两个映射的 chunk、被歧义守卫误杀——
+        # 换表即重建（真实管线每案新引擎+新映射，此处只作防御）。
+        if getattr(self, "_frag_mapping", None) is not mapping:
+            self._frag_mapping = mapping
+            self._frag_index = {}
+            self._frag_indexed = set()
+        for k, v in mapping.entries.items():
+            if k[0] not in ("ORG", "ADDRESS") or k[1] in self._frag_indexed:
+                continue
+            self._frag_indexed.add(k[1])
+            if len(k[1]) < 4 or len(v) != len(k[1]):
+                continue
+            ext = _org_fragment_chunk(k[1])
+            if ext is None:
+                continue
+            chunk, off = ext
+            fake = v[off:off + len(chunk)]
+            for j in range(len(chunk) - 1):
+                self._frag_index.setdefault(
+                    chunk[j:j + 2], []).append((chunk, fake, j))
+
+    def _add_org_fragment_spans(self, folded: "FoldedText", mapping,
+                                spans: List[Span]) -> None:
+        """r015：裸字号召回——ORG 键字号 chunk 的 LCS 子串补召（r012 P1）。
+
+        背景：全称「烟台烟百商贸有限公司」被 ORG 规则整体脱敏后，对话里
+        无后缀的裸字号「烟百」（『包场给烟百经营』）不在词典、规则层认不
+        出，正文残留明文；同批不一致（r012 审计 烟百/同爱/春意/政华化肥
+        四案实测）。全称召回（_add_known_org_spans）只认完整键，截断形态
+        （「对烟台市蓬莱区春意」「蓬莱市小门家镇政华化肥」）同样漏。
+
+        做法：映射表 ORG 键提取字号 chunk（剥区划前缀+机构后缀+脏键过滤，
+        见 _org_fragment_chunk），chunk 的 2-gram 建索引，正文逐位匹配后
+        向两侧扩展成最长公共子串（LCS，≥2 字），按 chunk 在键内偏移取
+        对应假名片段作替换值——与 r007 文件名回收（_mapping_recall_segment）
+        同机制、换到正文层。片段守卫五道：
+          * 歧义跳过——同段被多个 chunk 命中且假名片段不一致（「肥料」类
+            通用词散布多键）；
+          * 黑名单——行业词/机构后缀/区划名/超常用词不作片段（正文普通
+            叙述的「化肥」「超市」「烟台」不随字号误脱）；
+          * 纯 ASCII/数字片段不召回（无 CJK 的片段交给识别器与边界守卫）；
+          * 假名片段与原文同形时跳过（无变化不记 span）；
+          * 与已有 span 重叠一律跳过（填缝隙语义，全称召回优先）。
+        应用按片段长度降序、互不重叠（长片段优先，双字号文件名 r462 同款）。
+
+        安全性：chunk 只来自本卷已确认建键的 ORG（识别器产出），字号在
+        同卷指同一主体是案卷常态；假名片段取自同一映射值的对齐切片，
+        跨文件同源同假值。过度方向（春意类常用词恰为字号时被一并脱敏）
+        是保守方向，与 under-mask 相比可接受。
+        """
+        self._index_org_fragments(mapping)
+        if not self._frag_index:
+            return
+        covered = [(s.f_start, s.f_end) for s in spans]
+        text = folded.folded
+        n = len(text)
+        # 每个正文片段区间 → 候选假名片段集合（唯一性滤通用词，r007 同款）
+        span_reps: Dict[Tuple[int, int], set] = {}
+        for i in range(n - 1):
+            hits = self._frag_index.get(text[i:i + 2])
+            if not hits:
+                continue
+            for chunk, fake, off in hits:
+                a, b = i, off
+                while a > 0 and b > 0 and text[a - 1] == chunk[b - 1]:
+                    a -= 1
+                    b -= 1
+                c, d = i + 2, off + 2
+                while c < n and d < len(chunk) and text[c] == chunk[d]:
+                    c += 1
+                    d += 1
+                span_reps.setdefault((a, c), set()).add(fake[b:d])
+        if not span_reps:
+            return
+        applied: List[Tuple[int, int, str]] = []
+        for (a, c), reps in sorted(span_reps.items(),
+                                   key=lambda kv: -(kv[0][1] - kv[0][0])):
+            if len(reps) != 1:
+                continue
+            rep = next(iter(reps))
+            frag = text[a:c]
+            if rep == frag or frag in _ORG_FRAG_BLOCK:
+                continue
+            # ≥2 汉字：挡门牌号/型号片段（「262号」「3M」），见
+            # _org_fragment_chunk 同款守卫
+            if sum(1 for ch in frag if "一" <= ch <= "鿿") < 2:
+                continue
+            if any(a < ce and c > cs for cs, ce in covered):
+                continue
+            if any(a < cc and ac < c for ac, cc, _ in applied):
+                continue
+            applied.append((a, c, rep))
+        for a, c, rep in applied:
+            raw_s, raw_e = folded.to_raw_span(a, c)
+            raw_text = folded.raw[raw_s:raw_e]
+            replacement = rebuild_with_blank_pattern(raw_text, rep)
+            spans.append(
+                Span(a, c, "ORG", text[a:c], replacement, "known", 1.0)
+            )
+            self.stats["ORG"] = self.stats.get("ORG", 0) + 1
+            bucket = self.detected.setdefault("ORG", [])
+            if len(bucket) < 200:
+                bucket.append((text[a:c], rep, "known", 1.0))
 
     def _add_security_code_spans(self, folded: "FoldedText", mapping,
                                  spans: List[Span]) -> None:
