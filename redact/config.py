@@ -275,6 +275,10 @@ class RedactConfig:
     # 用 GUI 勾选「处理图片/PDF/OFD」或 CLI --process-images/--process-pdf/
     # --process-ofd 显式开启。三个开关语义统一（True=跳过）。
     skip_images: bool = True
+    # r448：PDF 扫描页独立跳过开关。与 skip_images（独立图片文件）分开，
+    # 避免 CLI --process-pdf 连带把独立图片也纳入。GUI「处理扫描件」开关
+    # 同时映射本字段与 skip_images；CLI --process-pdf 只取消本字段与 skip_pdf。
+    skip_scan_pages: bool = False
     skip_pdf: bool = True
     # r89/r90/r363：OFD 版式文档（党政机关电子公文/档案标准格式，GB/T 33190）。
     # r363 起与前两者一致：默认跳过（skip=True），显式开启才处理。
