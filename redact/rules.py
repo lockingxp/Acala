@@ -2753,18 +2753,13 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                     continue
             if len(digits) >= 3:
                 add("AMOUNT", m, 0.50)
-            elif len(digits) >= 1 and (
-                    "." in txt
-                    or any(k in txt for k in ("元", "圆", "块", "¥", "￥"))):
-                # r019 审计 F006：小额金额（零售价7元/货值66元/违法所得
-                # 33元）此前仅 formula_mode 开启时才收，默认全漏。
-                # 带明确货币字（元/圆/块/¥/￥）的 1~2 位数语义无歧义
-                # （「7元」「66元」），与 3 位以上同置信度收编；
-                # 纯数字短串（「8盒」的 8、年份、序号）不受影响。
-                add("AMOUNT", m, 0.50)
             elif formula_mode and len(digits) >= 2 and (
                     "." in txt
                     or any(k in txt for k in ("元", "圆", "块", "¥", "￥"))):
+                # r019 审计 F006 记档：1~2 位小额（零售价7元/货值66元）
+                # 默认全漏。收编需打破 r444 门控（「货值 40 元」空格形态
+                # 在折叠层与「40元」不可区分），架构限制，维持 formula
+                # 专属；待 raw 层改造后再收编。
                 add("AMOUNT", m, 0.50)
     # r435（r009 审计 P1）：中文大写金额通道（无 ASCII 位，独立扫描；
     # 须含大写数字防「万元」单位词误伤）。
