@@ -33,6 +33,10 @@ SALT = b"redaction-tool-mapping-v1"
 # 语义上必然指向同一人，假名必须一致。
 _SAME_PSEUDO_TYPES = frozenset({"PERSON", "OFFICER_NAME"})
 
+# r456：ORG 尾部简称归并的最短简称长度。简称须 ≥2 字才考虑归并——
+# 1 字串（如「店」「厂」）是通用后缀字，归并必然误伤。
+_ORG_ALIAS_MIN_LEN = 2
+
 # r339：映射表密码强度规则。映射表是可重识别的核心敏感资产，落盘 AES 加密
 # 的密钥由密码 scrypt 派生，弱密码可离线爆破。规则刻意克制：
 #   - 至少 8 位（短密码扛不住离线爆破）；
@@ -284,6 +288,19 @@ class MappingStore:
                 self._by_original.setdefault(key[1], {})[entity_type] = _hit
                 return _hit
         plain = "".join(ch for ch in original if not ch.isspace())
+        # r456：ORG 尾部简称归并（详见 _ORG_ALIAS_MIN_LEN 与 _org_alias_slice 注）。
+        # 仅在键纯中文（归一化后等于去空白原文）时启用——保证「归一化键上的
+        # 偏移」与「假名上的偏移」逐字对齐，切片不会错位。归并命中时不调
+        # factory、不占新假名，直接复用全称假名的尾段（同源同假值）。
+        if (entity_type == "ORG" and len(plain) >= _ORG_ALIAS_MIN_LEN
+                and key[1] == plain):
+            alias = self._org_alias_slice(key[1])
+            if alias is not None:
+                self.entries[key] = alias
+                self.order.append(key)
+                self._sorted_pairs_cache = None  # r416：写路径失效
+                self._by_original.setdefault(key[1], {})[entity_type] = alias
+                return alias
         # r198：seq 改为「按实体确定性派生」（见 _stable_seq），取代原
         # len(self.order)+1 的进程本地发现顺序计数器。同一实体（含归一化等价
         # 的 "张  伟"=="张伟"）在任何进程 / 分片 / 批处理顺序下必得同一 seq →
@@ -295,6 +312,53 @@ class MappingStore:
         self._sorted_pairs_cache = None  # r416：写路径失效
         self._by_original.setdefault(key[1], {})[entity_type] = value  # r450：索引
         return value
+
+    def _org_alias_slice(self, short_key: str) -> Optional[str]:
+        """r456：ORG 尾部简称归并——在已有 ORG 键里找以 short_key 结尾的
+        最长「全称」，返回其假名的对应**尾段切片**；无合适候选返回 None。
+
+        背景（r017/r018 审计 F007 连续点名）：同一机构的全称与尾部简称
+        （「烟台百大化肥店」/「百大化肥店」）各自生成独立假名，文书读者
+        会误以为是两家机构——同卷人物/机构一致性噪声。归并后简称复用
+        全称假名的尾段，读者从假名即可看出「同一家」。
+
+        守卫（r455 搜索轮 entity-resolve 设计 + 本轮保守收紧）：
+          * 仅 ORG→ORG：类型不兼容的实体永不合并（entity-resolve 核心守卫）；
+          * 简称必须是全称的**后缀**（endswith）：「全称→去区划简称」是
+            真实别名形态；「华源公司 vs 华源盛」这类**前缀重叠型不同
+            机构**被天然挡住（不是后缀）；
+          * 全称严格更长、且其假名与原文等长（防御历史表不规则条目——
+            等长是假名生成硬要求，违反者切片偏移不可信，宁可不归并）；
+          * 人工补录键（manual_keys）不作为全称源：人工指定的假名是
+            明确意图，被切片改写会破坏复核结论；
+          * 多个候选取**最长**全称（canonical 最长键，r455 笔记）；
+          * 切片不得等于简称原文（假名=原文=没脱，防御性兜底）。
+
+        级联一致性无需特殊处理：后缀的后缀仍是后缀，k3∈k2∈k1 时 k3
+        直接切最长全称 k1 的尾段，与 k2 的切片天然构成尾段关系。
+        复杂度：仅新 ORG 键生成时遍历一次 entries（案卷级数百键微秒级），
+        精确 endswith 无需 blocking 索引。
+        """
+        best_key: Optional[str] = None
+        best_fake: Optional[str] = None
+        for (etype, k1), fake in self.entries.items():
+            if etype != "ORG" or not fake:
+                continue
+            if (etype, k1) in self.manual_keys:
+                continue
+            if len(k1) <= len(short_key) or len(fake) != len(k1):
+                continue
+            if not k1.endswith(short_key):
+                continue
+            if best_key is None or len(k1) > len(best_key):
+                best_key, best_fake = k1, fake
+        if best_key is None:
+            return None
+        off = len(best_key) - len(short_key)
+        sliced = best_fake[off: off + len(short_key)]
+        if not sliced or sliced == short_key:
+            return None
+        return sliced
 
     # ------------------------------------------------------------ 序列化
 
