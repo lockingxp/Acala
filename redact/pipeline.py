@@ -222,6 +222,21 @@ def _count_seal_notes(results: Sequence) -> int:
     return total
 
 
+def _count_scan_unredacted(results: Sequence) -> int:
+    """汇总「扫描页未脱敏 N 页」计数（r450）。
+
+    pdf_handler 在扫描页因未启用扫描件处理/OCR 不可用而原样保留时，收尾写
+    一条固定格式 notes；此处按格式取数，供报告与跨进程标量回传（只传整数）。
+    """
+    total = 0
+    for r in results:
+        for note in getattr(r, "notes", ()) or ():
+            m = re.search(r"扫描页未脱敏 (\d+) 页", str(note))
+            if m:
+                total += int(m.group(1))
+    return total
+
+
 def _count_face_notes(results: Sequence) -> tuple[int, int]:
     """汇总「疑似人脸区域：N 处」与「已像素级涂黑 N 处」（r95）。
 
@@ -349,6 +364,8 @@ class BatchReport:
     degraded_ner: int = 0
     # r115：剔除的文本型水印框数（>0 表示 OCR 输入侧已滤掉斜向重复水印）
     watermark_dropped: int = 0
+    # r450：未脱敏的扫描页数（>0 表示原扫描页含未脱敏信息已保留，禁止外发）
+    scan_unredacted: int = 0
     # r88：本次自适应档的决策信息（档位 / 理由 / 机器画像）
     ner_info: dict = field(default_factory=dict)
     mapping_files: List[str] = field(default_factory=list)
@@ -1670,6 +1687,7 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         grp.strategy = cfg.strategy
         grp.write_mapping = should_write
         grp.seal_regions = _count_seal_notes(grp.results)
+        grp.scan_unredacted = _count_scan_unredacted(grp.results)
         grp.face_mode = getattr(cfg, "face_mode", "off")
         grp.face_regions, grp.face_masked = _count_face_notes(grp.results)
         # r97：该输出根的 futures 已全部完成，映射表稳定，此处做产物自检。
@@ -1710,6 +1728,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                 "audit_skipped": grp.audit_skipped,
                 "audit_errors": grp.audit_errors,
                 "audit_no_text": grp.audit_no_text,
+                # r450：未脱敏扫描页数（整数，零原文）→ 父编排器聚合
+                "scan_unredacted": grp.scan_unredacted,
             }
             for root, grp in per_group.items()
         }
@@ -1724,6 +1744,7 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         report.audit_errors += _grp.audit_errors
         report.audit_no_text += _grp.audit_no_text
     report.seal_regions = _count_seal_notes(report.results)
+    report.scan_unredacted = _count_scan_unredacted(report.results)
     report.face_mode = getattr(cfg, "face_mode", "off")
     report.face_regions, report.face_masked = _count_face_notes(report.results)
     report.elapsed = time.time() - report.started

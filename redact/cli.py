@@ -752,6 +752,17 @@ def _run_redact(args) -> int:
               f"工具跳过 {skipped}")
         print("（隔离文件见各 _batch_logs_* 目录，可二次处理；"
               "断点续跑：重跑同一命令自动跳过已完成项）")
+        # r450：扫描页未脱敏告警必须显式打印——分片子进程里的 notes 不回传，
+        # 父侧只能经 root_stats 拿到整数计数，此处是命令行用户唯一的可见处。
+        _su = 0
+        for _st in (summary.get("root_stats") or {}).values():
+            try:
+                _su += int((_st or {}).get("scan_unredacted", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+        if _su:
+            print(f"⚠ 警告：{_su} 页扫描页未脱敏（原页含未脱敏信息已保留，"
+                  f"产物禁止外发，需人工处理）")
         if getattr(args, "audit_ledger", ""):
             print("[LEDGER] 分片批处理模式暂不写审计台账（该路径无完整报告对象；"
                   "台账面向单进程批处理，可用 --no-batch-shard 走进程内路径）")

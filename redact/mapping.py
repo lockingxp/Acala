@@ -225,6 +225,12 @@ class MappingStore:
         # r416 提速：restore_text 每次调用全表 sorted（数百条×逐文本块），
         # 写入点（get_or_create / load）置 None 失效，读侧惰性重建。
         self._sorted_pairs_cache: Optional[list] = None
+        # r450 提速：原文 -> 人名族类型的反查索引。原实现每次新建人名假名
+        # 都全表扫描 entries.items() 找同原文的跨类型条目（r410 语义）——
+        # 案卷级（数百条）无所谓，但 3 万条级映射表上是 O(n²)（实测每次新建
+        # 0.19ms@2000 条 → 3 万条约 2.9ms，累计分钟级）。改为索引直查。
+        # 结构：normalized_original -> {entity_type: pseudonym}
+        self._by_original: Dict[str, Dict[str, str]] = {}
 
     # ------------------------------------------------------------ 查询/创建
 
@@ -264,12 +270,19 @@ class MappingStore:
         # 不做跨类型合并。遍历 O(n) 仅发生在新实体生成时，案卷级映射表
         # （数百条）实测微秒级，不在热路径。
         if entity_type in _SAME_PSEUDO_TYPES:
-            for (t, k), v in self.entries.items():
-                if k == key[1] and t in _SAME_PSEUDO_TYPES and t != entity_type:
-                    self.entries[key] = v
-                    self.order.append(key)
-                    self._sorted_pairs_cache = None  # r416：写路径失效
-                    return v
+            # r450：索引直查（O(1)）替代全表扫描（O(n)）——见 _by_original 注。
+            _hit = self._by_original.get(key[1], {}).get(entity_type)
+            if _hit is None:
+                for t, _v in self._by_original.get(key[1], {}).items():
+                    if t != entity_type and t in _SAME_PSEUDO_TYPES:
+                        _hit = _v
+                        break
+            if _hit is not None:
+                self.entries[key] = _hit
+                self.order.append(key)
+                self._sorted_pairs_cache = None  # r416：写路径失效
+                self._by_original.setdefault(key[1], {})[entity_type] = _hit
+                return _hit
         plain = "".join(ch for ch in original if not ch.isspace())
         # r198：seq 改为「按实体确定性派生」（见 _stable_seq），取代原
         # len(self.order)+1 的进程本地发现顺序计数器。同一实体（含归一化等价
@@ -280,6 +293,7 @@ class MappingStore:
         self.entries[key] = value
         self.order.append(key)
         self._sorted_pairs_cache = None  # r416：写路径失效
+        self._by_original.setdefault(key[1], {})[entity_type] = value  # r450：索引
         return value
 
     # ------------------------------------------------------------ 序列化
@@ -345,6 +359,8 @@ class MappingStore:
             key = (item["type"], normalize_for_key(item["original"]))
             store.entries[key] = item["pseudonym"]
             store.order.append(key)
+            # r450：重建原文反查索引（load 后新增人名假名要走 O(1) 直查）
+            store._by_original.setdefault(key[1], {})[key[0]] = item["pseudonym"]
             # r104：重建人工补录标记（旧版文件无此字段 -> 空集合，兼容）
             if item.get("manual"):
                 store.manual_keys.add(key)

@@ -126,7 +126,8 @@ python main.py materials        # 材料类型模板
 | `--pdf-dpi` | 光栅化分辨率，默认 200 |
 | `--ner` | `auto` / `dict` / `jieba` / `off` |
 | `--no-pseudonym-randomize` | 关闭批次间随机化，退回确定性假名 |
-| `--no-ocr` / `--skip-images` / `--skip-pdf` / `--skip-ofd` | 关闭对应处理（默认都处理） |
+| `--no-ocr` | 关闭 OCR：扫描页与独立图片不再识别，文档内嵌照片原样保留（产物禁止外发） |
+| `--skip-images` / `--skip-pdf` / `--skip-ofd` | 跳过独立图片 / PDF / OFD 文件（不生成脱敏稿）。**命令行默认三类都跳过**，需用 `--process-images` / `--process-pdf` / `--process-ofd` 显式纳入；图形界面则相反，PDF 与 OFD 始终处理，只有扫描件与图片由界面上的「处理扫描件」开关控制 |
 | `--officers` | 执法人员姓名，逗号分隔，任何位置强制脱敏 |
 | `--whitelist` / `--blacklist` / `--blacklist-file` | 豁免词 / 强制脱敏词 / 词库文件 |
 | `-p / --password` | 映射表密码（写映射表时必填，至少 8 位且含字母和数字） |
