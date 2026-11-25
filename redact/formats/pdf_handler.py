@@ -945,6 +945,9 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     n_clean = 0
     n_raster = 0
     n_overlay = 0
+    # r450：扫描页未脱敏页数（未启用扫描件处理或 OCR 不可用 → 原页保留）。
+    # 收尾汇总成固定格式 notes，供 pipeline 跨进程回传计数（只传整数）。
+    n_scan_unredacted = 0
     secrets: List[str] = []
     # r119/r125：OCR 文字版 sidecar——仅扫描页 OCR 文本（文字页本身有可复制
     # 文本层）。r125 起 ocr_sidecar 只管扫描型 PDF；独立图片由
@@ -1113,6 +1116,7 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                     # ---- 扫描页：预取窗口保证 OCR 已在并行；本轮涂黑后立即释放图像 ----
                     if ocr_pool is None:
                         page_note = "扫描页 跳过（未启用扫描件处理或 OCR 不可用）"
+                        n_scan_unredacted += 1
                         notes.append(
                             f"⚠ 第 {page_index + 1} 页：未启用扫描件处理或"
                             f" OCR 未启用/不可用，原扫描页含未脱敏敏感信息"
@@ -1224,6 +1228,11 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
         notes.append(f"{n_raster} 页为像素级光栅化脱敏（不可逆）。")
     if n_overlay:
         notes.append(f"{n_overlay} 页仅做覆盖层遮罩，底层文本仍在，需人工确认。")
+    # r450：未脱敏扫描页汇总（供 pipeline 计数并跨进程回传给批次报告）
+    if n_scan_unredacted:
+        notes.append(
+            f"⚠ 扫描页未脱敏 {n_scan_unredacted} 页"
+            f"（原页含未脱敏敏感信息已保留，禁止外发，需人工处理）")
 
     # r119/r124：OCR 文字版 sidecar（扫描页）。共享模块负责写前残留闸门
     # 与原子写；任何拒绝/失败都只写报告备注，绝不阻断主链路、绝不静默。

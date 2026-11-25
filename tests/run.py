@@ -16591,44 +16591,46 @@ _TEST_SEQUENCE: List[str] = [
     "test_r446_audit_fixes",
     "test_r447_gui_switch_layout",
     "test_r448_scan_switch_covers_pdf",
+    "test_r450_scan_unredacted_alert",
+    "test_r450_regression_arch_and_mapping",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
-    "test_core_engine": 0.02, "test_docx_e2e": 2.86, "test_docx_formula": 0.18, "test_pdf_restore": 0.23,
+    "test_core_engine": 0.02, "test_docx_e2e": 2.86, "test_docx_formula": 0.18, "test_pdf_restore": 0.6,
     "test_low_confidence_review": 0.00, "test_low_confidence_review_e2e": 0.15, "test_ner_layering_and_offsets": 1.32, "test_reclassify_and_tiebreak": 0.00,
-    "test_webgui_pure": 0.21, "test_neg_fuzz": 0.17, "test_neg_fuzz_ner": 0.7, "test_fake_audit": 0.02,
-    "test_perf_budget": 0.17, "test_ocr_enhance": 0.23, "test_ocr_advanced_preprocess": 35.01, "test_ocr_repair": 0.00,
-    "test_ocr_normalize": 0.08, "test_ocr_low_quality_gate": 23.23, "test_context_enhance": 0.00, "test_optional_cert_coord": 0.01,
+    "test_webgui_pure": 0.21, "test_neg_fuzz": 0.17, "test_neg_fuzz_ner": 5.0, "test_fake_audit": 0.02,
+    "test_perf_budget": 0.17, "test_ocr_enhance": 0.23, "test_ocr_advanced_preprocess": 45.7, "test_ocr_repair": 0.00,
+    "test_ocr_normalize": 0.08, "test_ocr_low_quality_gate": 44.4, "test_context_enhance": 0.00, "test_optional_cert_coord": 0.01,
     "test_gui_types_box": 0.93, "test_scan_pollution_skip": 0.67, "test_audit_e2e": 0.42, "test_id_card_suspect": 0.20,
-    "test_ocr_degraded_notice": 0.00, "test_adaptive_ner_tier": 0.00, "test_ofd_support": 0.25, "test_ofd_image": 6.37,
-    "test_xlsx_image": 7.38, "test_tiff_multipage": 12.84, "test_rtf": 0.16, "test_ner_tier_labels_unique": 0.01,
+    "test_ocr_degraded_notice": 0.00, "test_adaptive_ner_tier": 0.00, "test_ofd_support": 0.25, "test_ofd_image": 7.6,
+    "test_xlsx_image": 7.4, "test_tiff_multipage": 17.2, "test_rtf": 0.16, "test_ner_tier_labels_unique": 0.01,
     "test_format_switch_defaults": 0.01, "test_gui_layout_structure": 0.00, "test_surname_strategy": 0.05, "test_report_disclosure_notice": 0.00,
     "test_seal_detection": 0.13, "test_no_mapping_by_default": 0.22, "test_r94_speed_round_fixes": 3.13, "test_r95_ofd_and_faces": 0.67,
     "test_r97_output_audit": 0.22, "test_r98_audit_index": 0.07, "test_r99_sync_desktop": 2.90, "test_r100_cnfont": 0.77,
     "test_review_workbench": 0.41, "test_webgui_review": 0.46, "test_review_edge_cases": 1.87, "test_manual_fill": 1.13,
     "test_manual_suspect_no_contradiction": 0.29, "test_blacklist_wordlist": 0.22, "test_r109_gui_wordlist_ui": 0.26, "test_about_and_strategy": 0.26,
-    "test_r110_adaptive_workers": 0.22, "test_r111_pdf_threadsafe_cancel": 0.32, "test_r113_unicode_hardening": 0.01, "test_r115_watermark_filter": 2.06,
-    "test_r117_amount_and_dates": 2.43, "test_r119_birthday_link": 0.01, "test_r119_ocr_sidecar": 3.53, "test_r119_switch_matrix": 33.95,
-    "test_r121_material_routing": 0.99, "test_r124_image_ocr_sidecar": 3.71, "test_r125_split_ocr_sidecar": 14.64, "test_r128_pdfium_status": 0.27,
+    "test_r110_adaptive_workers": 0.22, "test_r111_pdf_threadsafe_cancel": 0.32, "test_r113_unicode_hardening": 0.01, "test_r115_watermark_filter": 3.3,
+    "test_r117_amount_and_dates": 2.43, "test_r119_birthday_link": 0.01, "test_r119_ocr_sidecar": 7.8, "test_r119_switch_matrix": 48.0,
+    "test_r121_material_routing": 0.99, "test_r124_image_ocr_sidecar": 5.2, "test_r125_split_ocr_sidecar": 12.6, "test_r128_pdfium_status": 0.27,
     "test_r235_onnx_status": 0.03, "test_r180_origin_provenance": 0.07, "test_r131_review_enhance": 0.56, "test_r133_atomic_and_progress_limits": 0.57,
     "test_r136_formula_transform": 0.09, "test_r137_formula_hardening": 0.01, "test_r328_gui_advanced_switches": 0.36, "test_r329_gui_theme": 0.34,
     "test_r330_overlaps_optimized_equivalence": 0.16, "test_r331_jieba_backend": 0.03, "test_r138_no_scrollbars_and_readme": 0.35, "test_r139_cross_industry_materials": 0.34,
     "test_r140_material_profile_ui": 0.32, "test_r151_offline_integrity": 0.27, "test_r152_integrity_ui_and_dep_review": 0.55, "test_structural_residual": 0.13,
-    "test_r161_deep_residual": 0.18, "test_r163_report_json": 0.10, "test_r164_presets": 0.03, "test_r171_reliability": 3.29,
-    "test_r173_sharded_batch": 0.06, "test_r353_selection_mark": 0.07, "test_r354_batch_report_aggregate": 0.09, "test_r174_shard_byte_equality": 18.82,
-    "test_r197_shard_split_equality": 26.08, "test_r199_shard_crossproc": 49.57, "test_r201_seq_collision_resistance": 0.67, "test_r176_folder_naming": 0.27,
-    "test_pptx": 0.13, "test_gif_multipage": 12.21, "test_odf": 0.16, "test_html": 0.18,
+    "test_r161_deep_residual": 0.18, "test_r163_report_json": 0.10, "test_r164_presets": 0.03, "test_r171_reliability": 3.5,
+    "test_r173_sharded_batch": 0.06, "test_r353_selection_mark": 0.07, "test_r354_batch_report_aggregate": 0.09, "test_r174_shard_byte_equality": 16.4,
+    "test_r197_shard_split_equality": 27.0, "test_r199_shard_crossproc": 41.4, "test_r201_seq_collision_resistance": 0.67, "test_r176_folder_naming": 0.27,
+    "test_pptx": 0.13, "test_gif_multipage": 37.6, "test_odf": 0.16, "test_html": 0.18,
     "test_eml": 0.26, "test_r355_msg": 0.28, "test_r356_qthread_and_pdfium_lock": 0.09, "test_r357_embedded_image_fail_closed": 0.13,
     "test_r358_diag_and_button_timing": 0.08, "test_svg": 0.16, "test_xml": 0.18, "test_svg_harden": 0.34,
     "test_html_harden": 0.34, "test_r204_prune_stale": 0.02, "test_r205_pdf_full_rewrite": 0.18, "test_r205_ocr_models_pinned": 0.01,
     "test_r205_nfkc_pre_detection": 0.00, "test_r209_strip_link_annotations": 0.18, "test_r213_strip_dangerous_annotations": 0.17, "test_r218_map_stats": 0.95,
     "test_r222_audit_ledger": 0.26, "test_r226_evidence_bundle": 0.36, "test_r239_ner_degraded_notice": 0.00, "test_r244_residual_count_bars": 0.00,
-    "test_r259_pypdf_floor": 0.00, "test_r261_tmp_cleanup": 0.13, "test_r265_batch_dir_cleanup": 0.13, "test_r269_state_write_concurrency": 6.65,
+    "test_r259_pypdf_floor": 0.00, "test_r261_tmp_cleanup": 0.13, "test_r265_batch_dir_cleanup": 0.13, "test_r269_state_write_concurrency": 3.4,
     "test_r273_overlap_trim": 0.00, "test_r277_image_metadata_strip": 0.29, "test_r279_cpu_tier_arm": 0.00, "test_r284_ner_label_guard_removed": 0.00,
     "test_r289_six_entity_assertions": 0.00, "test_r293_merge_same_type": 0.00, "test_r297_birth_date_validation": 0.00, "test_r301_whitelist_separator_normalization": 0.00,
     "test_r305_invisible_chars": 0.00, "test_r307_address_person_false_positive": 0.00, "test_r334_pseudonym_randomization": 0.00, "test_r335_mapping_requires_password": 0.78,
     "test_r336_ai_restoration": 0.00, "test_r337_seal_grading_and_trad_dict": 0.01, "test_r339_password_strength": 0.05, "test_r341_pseudonym_randomize_switch": 0.54,
-    "test_r359_zh_and_state_guards": 1.33, "test_zh_output": 0.96, "test_r362_noise_fixes_and_controls": 0.01, "test_r364_dual_machine_owner": 12.3,
+    "test_r359_zh_and_state_guards": 1.33, "test_zh_output": 0.96, "test_r362_noise_fixes_and_controls": 0.01, "test_r364_dual_machine_owner": 9.7,
     "test_r365_todo_input_handwritten_zone": 1.93, "test_j0177_pseudonym_irreversibility": 0.01, "test_j0175_pseudonym_conflict": 0.01, "test_j0176_mosaic_risk": 0.01,
     "test_j0004_pdf_signature_warning": 0.04, "test_j0043_xlsx_pivot_cache": 0.12, "test_j0008_ofd_signature_warning": 0.00, "test_j0033_identifiability": 0.01,
     "test_j0204_ocr_confusable_id": 0.00, "test_j0198_minority_translit_name": 0.00, "test_j0205_j0192_document_ids": 0.00, "test_j0208_processing_labels": 0.00,
@@ -16636,7 +16638,7 @@ _TEST_COST: dict = {
     "test_j0390_geo_alias": 0.00, "test_r395_geo_collision_retry": 0.00, "test_j0391_ole_leak_gate": 0.14, "test_j0392_mapping_reuse_and_dates": 0.04,
     "test_j0392_docx_field_and_empty_audit": 0.11, "test_j0393_evidence_verify": 0.57, "test_r394_cli_evidence_passthrough": 0.14, "test_r396_empty_salt_roundtrip": 0.00,
     "test_r410_isolated_date_and_cross_type": 0.00, "test_r398_date_pseudonym_determinism": 0.00, "test_r400_ole_offset_deadcode": 0.10, "test_r401_audit_ole_offset": 0.08,
-    "test_r406_restore_text_and_exit_code": 0.05, "test_r407_mapping_atomic_and_watchdog": 0.32, "test_r404_watermark_perf_and_validation": 4.47, "test_r411_gui_worker_offload": 0.03,
+    "test_r406_restore_text_and_exit_code": 0.05, "test_r407_mapping_atomic_and_watchdog": 0.32, "test_r404_watermark_perf_and_validation": 4.1, "test_r411_gui_worker_offload": 0.03,
     "test_r411_webgui_jobs_eviction": 0.01,
     "test_r412_noise_iteration_r003": 0.5,
     "test_r419_open_handle_leaks": 0.2,
@@ -16673,9 +16675,11 @@ _TEST_COST: dict = {
     "test_r441_embedded_image_and_quit": 1.0,
     "test_r443_renamed_output_found": 1.0,
     "test_r444_batch_workers_auto_tier": 1.0,
-    "test_r446_audit_fixes": 1.0,
-    "test_r447_gui_switch_layout": 1.0,
-    "test_r448_scan_switch_covers_pdf": 0.05,
+    "test_r446_audit_fixes": 11.0,
+    "test_r447_gui_switch_layout": 4.7,
+    "test_r448_scan_switch_covers_pdf": 8.7,
+    "test_r450_scan_unredacted_alert": 3.9,
+    "test_r450_regression_arch_and_mapping": 1.0,
 }
 
 
@@ -16701,6 +16705,26 @@ _HEAVY_TESTS: frozenset = frozenset({
 # 内嵌子进程的三项（r199/r197/r174）也在此列——集中串行可避免嵌套进程风暴
 # （实测分散到三片各 1 个：全量 448s → 597s）。
 _CPU_BOUND: frozenset = frozenset(_HEAVY_TESTS) | frozenset({
+    "test_r199_shard_crossproc",
+    "test_r197_shard_split_equality",
+    "test_r174_shard_byte_equality",
+})
+
+# r450：真·核独占项（并发加速比 ≥ 1.0，即与其它任务同跑不吃亏也不占优）。
+# 依据（本机 4 逻辑核实测，各项「单跑 vs 与一路并发」之比）：
+#   r199_shard_crossproc 1.01、r197_shard_split_equality 1.03、
+#   tiff_multipage 1.07、ofd_image 1.22、r269_state_write 1.00、
+#   xlsx_image 0.98、r171_reliability 0.97、r404_watermark 0.94、
+#   r125_split_ocr_sidecar 0.94、r364_dual_machine_owner 0.89、
+#   r119_switch_matrix 0.89 —— 这些与其它任务同跑不吃亏，放进并行池。
+#   真正独占的只有跨进程/嵌套子进程三项（并发比 ≈1.0 且内部起子进程，
+#   与并行分片同开会形成嵌套进程风暴）。
+# r424 旧定案把 20 项全部串行，是基于「它们单测即可吃满 4 核」的粗粒度
+# 判断；r450 逐项并发比实测显示其中 8 项并行反而快 26%~34%（如
+# ocr_advanced_preprocess 26.6s→19.7s、gif_multipage 28.7s→20.1s、
+# r174 16.4s→10.7s、ocr_low_quality_gate 18.5s→13.0s）。
+# 故改为：核独占组串行（不与并行池同时开工），其余全部进并行池按实测成本分片。
+_KERNEL_EXCLUSIVE: frozenset = frozenset({
     "test_r199_shard_crossproc",
     "test_r197_shard_split_equality",
     "test_r174_shard_byte_equality",
@@ -16883,17 +16907,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("----- 本地成本表已更新：%s -----" % _CM.COST_FILE)
         return 0
 
-    # 混合架构（r424 实测定案）：Phase 1 串行跑 **CPU 密集**重测试，
-    # Phase 2 并行跑其余轻测试。
-    # 依据（实测数据，4 核机）：
-    #   * 20 项重测试（OCR 真实推理 / native 位图 / 跨进程分片）串行成本 277s；
-    #     它们单测即可吃满 4 核，3 片并行时互相争抢 → 并行实测 215s **比串行还慢**。
-    #   * 其余 160 项轻测试串行 219s，3 片并行理论 73s —— 这部分才真正吃并行红利。
-    #   * 混合 makespan 理论 350s vs 全并行基线 448s。
-    #   * 教训：并行不是越多越好；CPU 密集项串行反而更快（内嵌子进程测试同理，
-    #     集中串行可避免嵌套进程风暴）。
-    cpu_bound = [n for n in seq if n in _CPU_BOUND]
-    parallel_set = [n for n in seq if n not in _CPU_BOUND]
+    # 混合架构（r424 实测定案，r450 按逐项并发比实测修订）：
+    #   * Phase 1 串行跑**真·核独占**项（并发加速比 ≥1.0，且内部起子进程），
+    #     避免与并行分片同时开工造成嵌套进程风暴；
+    #   * Phase 2 并行跑其余全部测试（含原「CPU 密集」20 项中的 17 项）——
+    #     r450 逐项实测显示其中 8 项并行反而快 26%~34%。
+    #   * 依据（r450 本机实测，「单跑 vs 与一路并发」之比，<1 = 并行更快）：
+    #     ocr_advanced_preprocess 0.74、gif_multipage 0.70、
+    #     ocr_low_quality_gate 0.70、r174_shard_byte_equality 0.66、
+    #     r119_ocr_sidecar 0.60、neg_fuzz_ner 0.41 —— 并行明显更快；
+    #     r199_shard_crossproc 1.01、r197_shard_split_equality 1.03、
+    #     tiff_multipage 1.07、ofd_image 1.22 —— 并行无益或更慢，保留串行。
+    #   * 成本表已按实测重标（r450：Phase2 原预估 302s vs 实测 55s，
+    #     高估 5.5 倍，导致 LPT 假均衡），否则分片仍会失衡。
+    cpu_bound = [n for n in seq if n in _KERNEL_EXCLUSIVE]
+    parallel_set = [n for n in seq if n not in _KERNEL_EXCLUSIVE]
 
     if serial or len(seq) < 30:
         for name in seq:
@@ -16903,9 +16931,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
             fn()
     else:
-        # Phase 1：CPU 密集重测试串行（不与并行分片同时开工）
+        # Phase 1：真·核独占项串行（不与并行分片同时开工，避免嵌套进程风暴）
         if cpu_bound:
-            print("----- Phase 1：CPU 密集重测试串行执行（%d 项）-----" % len(cpu_bound))
+            print("----- Phase 1：核独占重测试串行执行（%d 项）-----" % len(cpu_bound))
             for name in cpu_bound:
                 fn = globals().get(name)
                 if fn is None:
@@ -18311,28 +18339,8 @@ def test_r446_audit_fixes() -> None:
         empty = _P(td) / "empty.docx"; empty.write_bytes(b"")
         check("r446 0 字节产物非有效输出", not _valid(str(empty)))
 
-    # ---- ③' 子代理3：GUI 静态串假断言 → offscreen 实例化语义断言 ----
-    # r449：try 只包 import——构造/GUI 断言的 ImportError 必须 FAIL，
-    # 不得被吞成静默 PASS（变异实证：patch 构造抛 ImportError 曾致 3 断言消失）。
-    try:
-        _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtWidgets import QApplication as _QA
-        from redact.gui import MainWindow as _MW
-    except ImportError as exc:
-        check("r446 GUI 依赖可用", False, f"PySide6 不可用：{exc}")
-        _MW = None
-    if _MW is not None:
-        qapp = _QA.instance() or _QA([])
-        win = _MW()
-        check("r446 GUI 完成后退出控件真实存在",
-              hasattr(win, "ck_quit_on_done")
-              and win.ck_quit_on_done.text() == "完成后退出")
-        check("r446 GUI 老式转换开关默认勾选",
-              hasattr(win, "ck_com") and win.ck_com.isChecked())
-        check("r446 GUI 分片并发范围含 0",
-              hasattr(win, "_advanced")
-              and win._advanced.get("batch_workers", 1) >= 0)
-        win.close()
+    # ---- ③' GUI 断言已并入 test_r447（同一进程只实例化一次 MainWindow，
+    # 省一次进程启动 + 模块 import；r450 实测每次约 4s）。
 
     # ---- ③ P1：跨批次 outputs 隔离 ----
     with _tf.TemporaryDirectory(prefix="r446_batch_") as td:
@@ -18374,6 +18382,15 @@ def test_r447_gui_switch_layout() -> None:
     check("r447 PDF/OFD/图片旧开关已删",
           not any(hasattr(win, x) for x in
                   ("ck_process_pdf", "ck_process_ofd", "ck_process_images")))
+    # r450：原 r446 的三条 GUI 契约断言并入此处（合并省一次实例化）
+    check("r446 GUI 完成后退出控件真实存在",
+          hasattr(win, "ck_quit_on_done")
+          and win.ck_quit_on_done.text() == "完成后退出")
+    check("r446 GUI 老式转换开关默认勾选",
+          hasattr(win, "ck_com") and win.ck_com.isChecked())
+    check("r446 GUI 分片并发范围含 0",
+          hasattr(win, "_advanced")
+          and win._advanced.get("batch_workers", 1) >= 0)
     # r449：默认态（OCR 开、扫描件关）必须提示 PDF 扫描页原样保留
     check("r449 默认态即警告扫描页未处理",
           not win.lb_embedded_warn.isHidden())
@@ -18449,6 +18466,7 @@ def test_r448_scan_switch_covers_pdf() -> None:
 
     def _run_probe(skip_scan_pages: bool):
         hits: list = []
+        notes_out: list = []
         with _patch.object(_PH, "_ocr_available",
                            lambda: hits.append("available") or True), \
              _patch.object(_ocr_mod, "get_engine",
@@ -18464,13 +18482,164 @@ def test_r448_scan_switch_covers_pdf() -> None:
                 w = _PdfWriter()
                 w.add_blank_page(width=200, height=200)
                 w.write(s)
-                _PH.redact_pdf(s, d, None, None, cfg, log=lambda *_: None)
-        return hits
+                _t, notes_out = _PH.redact_pdf(s, d, None, None, cfg,
+                                               log=lambda *_: None)
+        return hits, notes_out
 
-    off_hits = _run_probe(True)
+    off_hits, off_notes = _run_probe(True)
     check("r448 skip_scan_pages 关闭时不调 OCR", not off_hits, str(off_hits))
-    on_hits = _run_probe(False)
+    on_hits, _on_notes = _run_probe(False)
     check("r448 开启时 OCR 仍可用", "engine" in on_hits, str(on_hits))
+    # r450（并入）：同一次 PDF 渲染的产物即用于告警链路断言——省一次
+    # redact_pdf 渲染（每页渲染约 0.7s，重复渲染是全量门禁变慢的主因之一）。
+    check("r450 扫描页未脱敏有汇总 notes",
+          any("扫描页未脱敏" in n for n in off_notes), str(off_notes[:2]))
+    from redact.pipeline import _count_scan_unredacted as _cnt
+
+    class _R:
+        def __init__(self, ns):
+            self.notes = ns
+
+    check("r450 计数函数解析出页数",
+          _cnt([_R(off_notes)]) == 1, str(_cnt([_R(off_notes)])))
+    check("r450 无未脱敏时计数为 0", _cnt([_R(["普通备注"])]) == 0)
+
+
+def test_r450_regression_arch_and_mapping() -> None:
+    """r450：全量回归调度重构 + 映射表 O(n²) 索引修复的守门断言。"""
+    print("\n=== r450 回归架构与映射索引 ===")
+    import sys as _sys
+    import time as _time
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.mapping import MappingStore as _MS
+    finally:
+        _sys.path.pop(0)
+
+    # ① 调度：核独占集 = 嵌套子进程三项，其余重测试进并行池
+    check("r450 调度核独占仅三项",
+          len(_KERNEL_EXCLUSIVE) == 3, str(sorted(_KERNEL_EXCLUSIVE)))
+    check("r450 其余重测试进并行池",
+          len(_HEAVY_TESTS) - len(_KERNEL_EXCLUSIVE) >= 15,
+          f"{len(_HEAVY_TESTS)}-{len(_KERNEL_EXCLUSIVE)}")
+
+    # ② 映射表：索引直查替代全表扫描（O(n²) → O(1)）
+    st = _MS()
+    v1 = st.get_or_create("PERSON", "张骏良", lambda t, o, s: "假名A")
+    v2 = st.get_or_create("OFFICER_NAME", "张骏良", lambda t, o, s: "假名B")
+    check("r450 同人跨类型仍复用同假名", v1 == v2, f"{v1}/{v2}")
+
+    st2 = _MS()
+    for i in range(5000):
+        k = f"人名{i:06d}"
+        st2.entries[("PERSON", k)] = f"假名{i:06d}"
+        st2._by_original.setdefault(k, {})["PERSON"] = f"假名{i:06d}"
+    t0 = _time.perf_counter()
+    for i in range(300):
+        st2.get_or_create("PERSON", f"新人{i:06d}", lambda t, o, s: f"新假名{o}")
+    dt = _time.perf_counter() - t0
+    check("r450 映射新建 5000 条表下 <1ms/次", dt / 300 < 0.001,
+          f"{dt/300*1000:.3f}ms/次")
+
+    # ③ 索引与 entries 保持一致（load 后也能直查）
+    import tempfile as _tf
+    with _tf.TemporaryDirectory(prefix="r450map_") as td:
+        p = _P(td) / "m.map"
+        st3 = _MS()
+        st3.get_or_create("PERSON", "李四", lambda t, o, s: "假名李")
+        st3.save(str(p))
+        st4 = _MS.load(str(p))
+        check("r450 load 后索引已重建",
+              st4._by_original.get("李四", {}).get("PERSON") == "假名李",
+              str(st4._by_original))
+
+    # ④ 落盘聚合报告补扫描页告警 + 目录明细移出产物目录（r412 红线）
+    from redact.batch_runner import _write_batch_reports as _wbr
+    from redact.config import report_path_for as _rpf
+    import shutil as _sh
+    with _tf.TemporaryDirectory(prefix="r450rpt_") as td:
+        tmp = _P(td)
+        outroot = tmp / "case_脱敏"
+        outroot.mkdir()
+        logs = tmp / "logs"
+        logs.mkdir()
+        # 构造 dir+file 混合贡献且含扫描页计数，触发父侧聚合 + 明细快照恢复。
+        snap = logs / ("dir_report_" + __import__("hashlib").md5(
+            str(outroot).encode("utf-8")).hexdigest()[:10] + ".txt")
+        snap.write_text("DIR_DETAIL", encoding="utf-8")
+        summary = {"root_stats": {str(outroot): {
+            "files": 3, "ok": 3, "skipped": 0, "replaced": 5,
+            "audit_pass": 3, "audit_residual": 0, "audit_suspect": 0,
+            "audit_skipped": 0, "audit_errors": 0, "audit_no_text": 0,
+            "scan_unredacted": 2,
+            "modes": {"file", "dir"}, "contribs": 2}},
+            "file_lines": [(str(outroot), "a_脱敏.pdf", "done", 5)]}
+        _wbr(summary, logs, lambda m: None)
+        rpt = _P(_rpf(str(outroot)))
+        check("r450 聚合报告含扫描页未脱敏告警",
+              rpt.is_file() and "扫描页未脱敏" in rpt.read_text(encoding="utf-8"))
+        # 目录明细应落旁路「脱敏报告」目录，产物目录内部不得残留。
+        detail = rpt.parent / (rpt.stem + "_目录明细.txt")
+        check("r450 目录明细移出产物目录",
+              detail.is_file()
+              and detail.read_text(encoding="utf-8") == "DIR_DETAIL"
+              and not (outroot / "脱敏报告_目录明细.txt").exists())
+
+
+def test_r450_scan_unredacted_alert() -> None:
+    """r450：分片批处理下「扫描页未脱敏」告警必须对用户可见。
+
+    链路：pdf_handler 汇总 notes → pipeline._count_scan_unredacted →
+    root_stats（跨进程标量）→ batch_runner 聚合 → ShardedReport.render /
+    GUI 完成弹窗。任一段断掉，用户批量跑完就看不到告警。
+    """
+    print("\n=== r450 扫描页未脱敏告警可达 ===")
+    import os as _os
+    import sys as _sys
+    import tempfile as _tf
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.formats import pdf_handler as _PH
+        from redact.pipeline import _count_scan_unredacted as _cnt
+        from redact.batch_runner import ShardedReport as _SR
+    finally:
+        _sys.path.pop(0)
+
+    # r450：PDF 渲染部分已并入 test_r448（同一批渲染复用，省一次 redact_pdf）。
+    # 此处只验「计数 → 跨进程 root_stats → 父侧报告可见」的纯数据链路。
+    from redact.pipeline import _count_scan_unredacted as _cnt
+
+    class _R:
+        def __init__(self, ns):
+            self.notes = ns
+
+    check("r450 计数函数解析出页数",
+          _cnt([_R(["⚠ 扫描页未脱敏 3 页（原页含未脱敏敏感信息已保留，禁止外发）"])]) == 3)
+    check("r450 无未脱敏时计数为 0", _cnt([_R(["普通备注"])]) == 0)
+
+    # ② 跨进程回传：root_stats → ShardedReport → render 可见告警
+    summary = {"done": 10, "hold": 0, "skipped": 0, "replaced_total": 5,
+               "ok_count": 10, "mapping_files": [], "elapsed": 3.0,
+               "root_stats": {"/out": {"files": 10, "ok": 10,
+                                      "scan_unredacted": 3}}}
+    rep = _SR.from_summary(summary)
+    check("r450 父侧聚合计数", rep.scan_unredacted == 3,
+          str(rep.scan_unredacted))
+    text = rep.render()
+    check("r450 完成报告含未脱敏告警",
+          "扫描页未脱敏" in text and "禁止外发" in text, text[:120])
+    # 无未脱敏时不应出现该告警行
+    summary2 = dict(summary)
+    summary2["root_stats"] = {"/out": {"files": 10, "ok": 10}}
+    check("r450 无未脱敏不报告警",
+          "扫描页未脱敏" not in _SR.from_summary(summary2).render())
 
 
 if __name__ == "__main__":

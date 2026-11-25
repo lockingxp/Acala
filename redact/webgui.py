@@ -257,6 +257,7 @@ PAGE = r"""<!DOCTYPE html>
           <label style="font-weight:normal;display:block"><input id="verifyOutput" type="checkbox" checked> 产物原文残留验证（默认开）</label>
           <label style="font-weight:normal;display:block"><input id="contextEnhance" type="checkbox" checked> 上下文置信度增强（默认开）</label>
           <label style="font-weight:normal;display:block"><input id="pdfRasterScan" type="checkbox" checked> 扫描页自动转图涂黑（默认开）</label>
+          <label style="font-weight:normal;display:block"><input id="processScans" type="checkbox"> 处理扫描件（独立图片 + PDF 扫描页）——不勾选时独立图片不产出、PDF 扫描页原样保留（禁止外发）</label>
           <label style="font-weight:normal;display:block"><input id="pseudoRandom" type="checkbox" checked> 假名批次间随机化（默认开，r341；关闭=确定性假名，可跨批对照）</label>
         </details>
       </div>
@@ -480,6 +481,7 @@ function opts(){
     verify_output: document.getElementById('verifyOutput').checked,
     context_enhance: document.getElementById('contextEnhance').checked,
     pdf_rasterize_scan: document.getElementById('pdfRasterScan').checked,
+    process_scans: document.getElementById('processScans').checked,
     pseudonym_randomize: document.getElementById('pseudoRandom').checked,
     officers: document.getElementById('officers').value,
     blacklist: document.getElementById('blacklist').value,
@@ -1258,6 +1260,12 @@ def _build_cfg(opts: dict) -> RedactConfig:
     cfg.verify_output = _as_bool(opts.get("verify_output", _dc.verify_output))
     cfg.context_enhance = _as_bool(opts.get("context_enhance", _dc.context_enhance))
     cfg.pdf_rasterize_scan = _as_bool(opts.get("pdf_rasterize_scan", _dc.pdf_rasterize_scan))
+    # r450：网页端补「处理扫描件」开关——此前 Web 路径的 skip_images 恒为默认
+    # True，独立图片与 PDF 扫描页都无法处理且前端无入口。语义与桌面 GUI
+    # 一致：同时映射独立图片与 PDF 扫描页两个字段。
+    _scans = _as_bool(opts.get("process_scans", False))
+    cfg.skip_images = not _scans
+    cfg.skip_scan_pages = not _scans
     cfg.pseudonym_randomize = _as_bool(opts.get("pseudonym_randomize", True))
     cfg.use_ner = opts.get("ner", "auto")
     # r436：pdf_mode 只收枚举值。/api/path 的 JSON opts 可传任意类型，
@@ -1499,7 +1507,7 @@ def _process_upload(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
               "password", "ocr",
               "detect_seals", "write_mapping", "face_mode", "ocr_sidecar",
               "ocr_sidecar_images", "material_routing", "material_profile",
-              "formula_transform"):
+              "formula_transform", "process_scans"):
         if k in form and form[k] != "":
             merged[k] = form[k]
     merged["recursive"] = True

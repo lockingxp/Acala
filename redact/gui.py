@@ -3351,6 +3351,12 @@ class MainWindow(QMainWindow):
             lines.append(f"映射表：{len(report.mapping_files)} 个（请本机妥善保管）")
         else:
             lines.append("映射表：未生成（默认，产物不可还原）")
+        # r450：未脱敏扫描页数（分片路径经 root_stats 回传）——必须让用户在
+        # 完成弹窗里看到「产物含未脱敏扫描页、禁止外发」。
+        _su = int(getattr(report, "scan_unredacted", 0) or 0)
+        if _su:
+            lines.append(f"⚠ 警告：{_su} 页扫描页未脱敏（原页含未脱敏信息已保留，"
+                         f"产物禁止外发，需人工处理）")
         return "\n".join(lines)
 
     def _on_failed(self, tb: str) -> None:

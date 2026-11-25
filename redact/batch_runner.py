@@ -295,11 +295,13 @@ def _merge_root_stats(dst: Dict[str, Dict[str, object]],
             "files": 0, "ok": 0, "skipped": 0, "replaced": 0,
             "audit_pass": 0, "audit_residual": 0, "audit_suspect": 0,
             "audit_skipped": 0, "audit_errors": 0, "audit_no_text": 0,
+            # r450：未脱敏扫描页数（整数，零原文）
+            "scan_unredacted": 0,
             "modes": set(), "contribs": 0,
         })
         for k in ("files", "ok", "skipped", "replaced", "audit_pass",
                   "audit_residual", "audit_suspect", "audit_skipped",
-                  "audit_errors", "audit_no_text"):
+                  "audit_errors", "audit_no_text", "scan_unredacted"):
             try:
                 agg[k] += int((st or {}).get(k, 0) or 0)
             except (TypeError, ValueError):
@@ -339,7 +341,8 @@ def _write_batch_reports(summary: Dict[str, object], logs_dir: Path,
     - 输出根只被 1 个目录分片子进程贡献 → 子报告天然完整，保留不动；
     - 其余情况（文件分片、混合、多贡献）→ 父侧写聚合报告覆盖，逐文件明细
       来自父侧状态与子进程标量；目录分片子报告若有快照则以
-      ``脱敏报告_目录明细.txt`` 保留。
+      ``<输出根名>_目录明细.txt`` 保留在旁路「脱敏报告」目录（r450 起
+      与汇总报告同址，不再落进产物目录）。
     """
     if not write_report:
         return
@@ -364,7 +367,12 @@ def _write_batch_reports(summary: Dict[str, object], logs_dir: Path,
                 + ".txt")
             if snap.is_file():
                 try:
-                    shutil.copyfile(snap, rootp / "脱敏报告_目录明细.txt")
+                    # r450（r412 红线）：目录明细同样移出产物目录，
+                    # 落旁路「脱敏报告」目录，与汇总报告同址。
+                    rp0 = Path(report_path_for(str(rootp)))
+                    detail = rp0.parent / (rp0.stem + "_目录明细.txt")
+                    rp0.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(snap, detail)
                 except OSError:
                     pass
         files = int(agg.get("files", 0))
@@ -386,6 +394,12 @@ def _write_batch_reports(summary: Dict[str, object], logs_dir: Path,
         if any(v for _, v in audit_sums):
             out.append("产物残留自检：" + " / ".join(
                 f"{n} {v}" for n, v in audit_sums if v))
+        # r450：未脱敏扫描页告警进落盘聚合报告（与 ShardedReport.render 口径一致）。
+        scan_unred = int(agg.get("scan_unredacted", 0))
+        if scan_unred:
+            out.append(
+                f"⚠ 警告：{scan_unred} 页扫描页未脱敏"
+                "（原页含未脱敏信息已保留，产物禁止外发，需人工处理）")
         out.append("")
         flines = lines_by_root.get(root) or []
         if flines:
@@ -1550,6 +1564,8 @@ class ShardedReport:
         self.write_mapping = bool(write_mapping)
         self.stats: Dict[str, int] = {}
         self.mapping_files = list(mapping_files or [])
+        # r450：未脱敏扫描页数（来自子进程 root_stats 聚合）
+        self.scan_unredacted: int = 0
 
     @classmethod
     def from_summary(cls, summary, write_mapping: bool = True) -> "ShardedReport":
@@ -1558,7 +1574,7 @@ class ShardedReport:
         装配逻辑（字段映射与归一）收拢在 batch_runner 层，GUI View 只消费
         现成报告对象——原装配内联在 gui._run 的 fn 闭包里（View 层业务逻辑）。
         """
-        return cls(
+        rep = cls(
             done=summary["done"], hold=summary["hold"],
             skipped=summary["skipped"],
             replaced_total=summary["replaced_total"],
@@ -1567,6 +1583,15 @@ class ShardedReport:
             elapsed=summary.get("elapsed", 0.0),
             write_mapping=write_mapping,
         )
+        # r450：未脱敏扫描页数（只整数，零原文）——分片子进程里的告警原先
+        # 只落在 notes，父侧看不到；经 root_stats 回传后在此汇总并呈现，
+        # 确保用户批量跑完能知道产物含未脱敏扫描页、禁止外发。
+        for _st in (summary.get("root_stats") or {}).values():
+            try:
+                rep.scan_unredacted += int((_st or {}).get("scan_unredacted", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+        return rep
 
     def render(self) -> str:
         total = self._processed
@@ -1574,11 +1599,16 @@ class ShardedReport:
             mapping_line = f"映射表：{len(self.mapping_files)} 个（请本机妥善保管）"
         else:
             mapping_line = "映射表：未生成（默认，产物不可还原）"
-        return "\n".join([
+        lines = [
             "脱敏（大批量分片子进程）完成",
             "=" * 50,
             f"处理文件：{total} 个（成功 {self.ok_count}）",
             f"替换实体：{self.replaced_total} 处",
             f"耗时：{self.elapsed:.1f} 秒",
             mapping_line,
-        ])
+        ]
+        if self.scan_unredacted:
+            lines.append(
+                f"⚠ 警告：{self.scan_unredacted} 页扫描页未脱敏"
+                f"（原页含未脱敏信息已保留，产物禁止外发，需人工处理）")
+        return "\n".join(lines)
