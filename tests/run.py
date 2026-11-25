@@ -16603,6 +16603,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r453_cross_block_stitch",
     "test_r018_audit_fixes",
     "test_r019_audit_fixes",
+    "test_r456_org_alias_merge",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16698,6 +16699,7 @@ _TEST_COST: dict = {
     "test_r453_cross_block_stitch": 1.0,
     "test_r018_audit_fixes": 1.0,
     "test_r019_audit_fixes": 1.0,
+    "test_r456_org_alias_merge": 1.0,
 }
 
 
@@ -19325,6 +19327,93 @@ def test_r019_audit_fixes() -> None:
     h = hits("库存2盒，销售了8盒，2026年立案")
     check("r019 纯数字短串不误伤",
           not any(ty == "AMOUNT" for ty, _ in h), str(h))
+
+
+def test_r456_org_alias_merge() -> None:
+    """r456 大功能：ORG 尾部简称归并（同源假名切片）。
+
+    全称先建键后，尾部简称（去区划形态）复用全称假名的尾段切片，
+    消除「全称/简称双假名」一致性噪声（r017/r018 审计 F007 连续点名）。
+    守卫：仅后缀子串（endswith）、仅 ORG→ORG、≥2 字、人工补录键排除、
+    级联后缀一致、假名等长防御；detect_conflicts 不把有意归并报成别名。
+    """
+    print("\n=== r456 ORG 别名归并 ===")
+    from redact.config import RedactConfig
+    from redact.engine import PseudonymGenerator, RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.pseudonym_conflict import detect_conflicts
+    from redact.textnorm import FoldedText
+
+    gen = PseudonymGenerator()
+
+    # ① 核心归并：全称先建、尾部简称复用全称假名尾段
+    mp = MappingStore()
+    full = mp.get_or_create("ORG", "烟台百大化肥店", gen.generate)
+    short = mp.get_or_create("ORG", "百大化肥店", gen.generate)
+    check("r456 简称=全称尾段", short == full[-5:], (full, short))
+    check("r456 简称不等原文", short != "百大化肥店", short)
+    check("r456 切片等长", len(short) == 5, len(short))
+
+    # ② 方向守卫：简称先建、全称后来 → 各自独立假名（不回填已落盘假名）
+    mp2 = MappingStore()
+    s2 = mp2.get_or_create("ORG", "百大化肥店", gen.generate)
+    f2 = mp2.get_or_create("ORG", "烟台百大化肥店", gen.generate)
+    check("r456 先短后长不归并", s2 != f2, (s2, f2))
+
+    # ③ 类型守卫：PERSON 与 ORG 原文相同也不归并
+    mp3 = MappingStore()
+    f3 = mp3.get_or_create("ORG", "张三丰农资店", gen.generate)
+    p3 = mp3.get_or_create("PERSON", "张三丰农资店", gen.generate)
+    check("r456 跨类型不归并", p3 != f3[-6:], (f3, p3))
+
+    # ④ 长度守卫：1 字通用后缀字不归并
+    mp4 = MappingStore()
+    f4 = mp4.get_or_create("ORG", "百大化肥店", gen.generate)
+    s4 = mp4.get_or_create("ORG", "店", gen.generate)
+    check("r456 1字不归并", s4 != f4[-1:], (f4, s4))
+
+    # ⑤ 人工补录键不作为归并源
+    mp5 = MappingStore()
+    f5 = mp5.get_or_create("ORG", "百大化肥店", gen.generate)
+    mp5.manual_keys.add(("ORG", "百大化肥店"))
+    s5 = mp5.get_or_create("ORG", "化肥店", gen.generate)
+    check("r456 manual 源排除", s5 != f5[-3:], (f5, s5))
+
+    # ⑥ 级联：k3∈k2∈k1 全后缀 → 都切最长全称，互相仍构成尾段关系。
+    # 第三级须含字号（纯行业词「农资超市」的切片会撞 industry_keep 保留的
+    # 原文尾段，守卫正确拒绝归并——假名=原文=没脱，属预期防御）。
+    mp6 = MappingStore()
+    f6 = mp6.get_or_create("ORG", "蓬莱区百大农资超市", gen.generate)
+    m6 = mp6.get_or_create("ORG", "百大农资超市", gen.generate)
+    s6 = mp6.get_or_create("ORG", "大农资超市", gen.generate)
+    check("r456 级联取最长全称", m6 == f6[-6:] and s6 == f6[-5:], (f6, m6, s6))
+    check("r456 级联互为尾段", s6 == m6[-5:], (m6, s6))
+
+    # ⑦ detect_conflicts：归并特征（原文后缀+假名尾段）不报 alias
+    rep = detect_conflicts(mp6)
+    check("r456 归并不报 alias", not rep.aliases, str(rep.aliases))
+    # ⑧ 非归并别名（前缀包含）仍照报
+    mp7 = MappingStore()
+    mp7.get_or_create("PERSON", "张伟", gen.generate)
+    mp7.get_or_create("PERSON", "张伟律师", gen.generate)
+    rep7 = detect_conflicts(mp7)
+    check("r456 非归并仍报 alias", len(rep7.aliases) == 1, str(rep7.aliases))
+
+    # ⑨ 引擎链路：_resolve_value 走同一归并
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+    mp8 = MappingStore()
+    v1 = eng._resolve_value("ORG", "烟台百大化肥店", mp8)
+    v2 = eng._resolve_value("ORG", "百大化肥店", mp8)
+    check("r456 resolve 链路同源", v2 == v1[-5:], (v1, v2))
+
+    # ⑩ 假名等长防御：历史表不规则条目（假名≠原文长度）不切片
+    mp9 = MappingStore()
+    mp9.entries[("ORG", "烟台百大化肥店")] = "短假名"
+    mp9.order.append(("ORG", "烟台百大化肥店"))
+    s9 = mp9.get_or_create("ORG", "百大化肥店", gen.generate)
+    check("r456 不等长防御", s9 != "短假名"[-5:], s9)
 
 
 if __name__ == "__main__":

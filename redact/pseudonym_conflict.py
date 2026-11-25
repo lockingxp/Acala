@@ -115,6 +115,14 @@ def detect_conflicts(mapping: Any) -> ConflictReport:
                 # 包含关系（长度差 >= 1，短的是长的前缀或子串）
                 shorter, longer = (ka, kb) if len(ka) <= len(kb) else (kb, ka)
                 if len(shorter) >= 2 and shorter in longer:
+                    # r456：尾部简称归并特征——短原文是长原文的**后缀**、
+                    # 且短假名是长假名的**尾段**：这是 mapping 层有意的
+                    # 同源切片（全称/简称同假名源），不是「疑似别名未
+                    # 合并」，跳过不报。注意 fa/fb 与 ka/kb 的对应方向：
+                    # shorter/longer 按长度重排过，假名须取对应那个。
+                    sf, lf = (fa, fb) if shorter == ka else (fb, fa)
+                    if longer.endswith(shorter) and lf.endswith(sf):
+                        continue
                     sig = tuple(sorted((shorter, longer)))
                     if sig not in seen:
                         seen.add(sig)
