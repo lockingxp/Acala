@@ -134,6 +134,12 @@ COMMON_WORDS = {
     "怎么", "以及", "并且", "但是", "其中", "其他", "以上", "以下", "关于", "单位",
     "负责", "农业", "农村", "机关", "违法", "没收", "扫码", "提示", "欢迎", "查询",
     "常用", "支付",  # 跨界守卫用：「支付功能」的付功、「常用微」等词内误切
+    # r017 审计 F006/F009：执法案卷高频词被 NER/主路当人名（「车辆超」
+    # 尾字超∈名尾表短路放行、《公共场所卫生管理条例》的「卫生」类）。
+    # 2 字整词入挡 + 3 字跨界（「车辆超」core[:2]=车辆）一并拦截；
+    # 「王健康」类 3 字真名 core[:2]=王健 ∉ 表，不受影响。
+    "车辆", "健康", "提供", "官网", "相关", "行为", "超限", "公路",
+    "桥梁", "检测", "养成", "总结", "改进",
     "师傅",  # 「傅」入 SURNAMES 后的配套守卫：「师傅傅…」不从「傅」起跳误切
     # 既有 FP 修复（600 轮否定 fuzz 暴露）：「丛」「费」本就在姓表，
     # 「灌木丛生/茅草丛生」的「丛生」、「花费金额」的「费金」被误报为人名。
@@ -585,6 +591,11 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
     # 同时含处所量纲字与方位字，不是人名（见模块级守卫注释）。
     if not _PLACE_NOUN_CHARS.isdisjoint(core) and not _PLACE_DIR_CHARS.isdisjoint(core):
         return False
+    # r017 审计 F006 复核延伸：「梁上或」（公路桥梁上或者）——3 字候选
+    # 中字为典型方位字是跨界误切（梁上|或）；真名中字几乎不用这四个字
+    # （前/后保住「王前进」类真名；中/东南西北保住王中华/李东海类）。
+    if len(core) == 3 and core[1] in "上下里外":
+        return False
     # 少数民族姓名（含 ·）按专有结构直接放行，跳过汉字姓氏/尾字校验
     if NAME_DOT not in text:
         if core[:2] in COMPOUND_SURNAMES:
@@ -624,7 +635,8 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
                          and core[1] not in "〇一二三四五六七八九十零"
                          and core[1:] not in _common_words_active()
                          and core[:2] not in _common_words_active()
-                         and core[-1] not in _DOC_STRUCT_TAILS)):
+                         and core[-1] not in _DOC_STRUCT_TAILS
+                         and core[-1] not in _DIV_TAILS)):
             return False
     return True
 
@@ -634,7 +646,7 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
 #   语义是处所或趋向短语（「路上」「安街上」「米后右」「路前行」「钟楼北」），
 #   不是人名。真名几乎不会同时含两类字（极罕见组合如「楼南」按误报收益取舍）。
 # 注意：纯方位字（「向南」姓向+南）不含处所字，不受本守卫影响。
-_PLACE_NOUN_CHARS = set("路街巷弄桥道镇乡村屯庄楼院室店厂米吨秒")
+_PLACE_NOUN_CHARS = set("路街巷弄桥道镇乡村屯庄楼院室店厂米吨秒梁")
 _PLACE_DIR_CHARS = set("上下左右前后里外中东南西北")
 
 # r016：文书结构尾字——「万良富诉吴建案」的「案」是标题结构字不是名尾，
@@ -644,6 +656,9 @@ _PLACE_DIR_CHARS = set("上下左右前后里外中东南西北")
 # 被切成「王立」+「章同志」双碎片，比误脱更糟）；「记录/出庭/审讯」
 # 类常用词由 3 字放行条款的常用词检查（core[1:]/core[:2]）拦截。
 _DOC_STRUCT_TAILS = set("案书状笔表函令决稿条款项页节")
+# r017 审计 F003：行政区划尾字——「曲靖市」被人名路放行（靖∈名尾表+
+# 市∅文书表）后，同句真区划「麒麟区」反而漏检。真名不以区划字收尾。
+_DIV_TAILS = set("省市区县镇乡村州盟旗")
 
 
 # 缓存包装：工程实践里「同一原始值的判定结果是确定的」，因此对纯函数
@@ -1159,7 +1174,9 @@ RE_CASE_NO = re.compile(
 RE_DOC_NO = re.compile(
     r"(?:编号为|编号[:：]\s*|单号[:：]\s*|N[oO]\.?\s*)"
     + r"("
-    + r"[A-Za-z][A-Za-z0-9\-]{2,30}?\d[A-Za-z0-9\-]*"   # 字母起头、含数字、可带连字符的编号
+    # r017 审计 F010：纯数字证号（「NO.23011282」动物检疫证号）——
+    # 旧式首字限字母，纯数字编号整段漏检；首字放宽为字母/数字。
+    + r"[A-Za-z0-9][A-Za-z0-9\-]{1,30}?\d[A-Za-z0-9\-]*"
     + r")"
     + r"(?![A-Za-z0-9])"
 )
@@ -1315,7 +1332,10 @@ RE_AMOUNT = re.compile(
     # 不是金额（它是损坏日期/IP/版本号形态，归 IP_ADDR/DATE 路径处理）。
     # 千分位分支不受影响（逗号分隔者本身就是金额写法）。
     r"(?:[¥￥]\s*)?(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d{4,}|\d{1,3})"
-    r"(?:\.\d{1,2})?(?![\d.])\s*(?:元|万元|亿元|圆|块)?"
+    # r017 审计 F004：小数位 1~6——政府采购合同「0.003000万元」6 位小数
+    # （万元计价保精度）整段漏检；前导/后随数字边界不变，版本号/损坏
+    # 日期（1.2.3 / 9758.89.89）仍被 ?![\d.] 排除。
+    r"(?:\.\d{1,6})?(?![\d.])\s*(?:元|万元|亿元|圆|块)?"
 )
 
 # r435（r009 审计 P1）：中文大写金额——「叁佰壹拾捌元整」完全漏检，与同句
@@ -1475,6 +1495,19 @@ _VILLAGE_COMMON = frozenset({
 # 区划尾（「莱阳市/北京市/朝阳区」）；不含「村」——村名锚由裸村名
 # 分支自管（_addr_anchor_near 前窗）。
 _GROUP1_DIV_RE = re.compile(r"[一-龥]{2,6}(?:省|市|县|区|镇|乡|旗|盟|街道)")
+
+
+# r017 审计 F003：纯区划链（「曲靖市麒麟区」「仙游县榜头镇」）——
+# 分支A 强制门牌尾（ADDR_SUFFIX_RE），纯区划链完全不覆盖；采购公告/
+# 导航栏的区镇名整段残留（源∩产物）。两级链（市+区/县+镇）是完整
+# 行政区划形态，免锚；单级（「榜头镇」）须锚防「城区/辖区」泛称。
+_DIV_CHAIN_RE = re.compile(
+    r"[一-龥]{2,6}(?:省|市|县|区|镇|乡|街道)"
+    r"(?:[一-龥]{2,6}(?:省|市|县|区|镇|乡|街道|社区))?"
+)
+# 代词首字（「我县城区」「该市郊区」类泛指不是具体地址）；「本溪市」
+# 类真地名第二字非区划字，不受影响。
+_DIV_PRONOUN_RE = re.compile(r"[我该本你他她其此这那每某全各][省市县区镇乡村]")
 
 
 def _addr_anchor_near(folded: str, pos: int) -> bool:
@@ -2576,6 +2609,27 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                     or name[-2:] in _VILLAGE_COMMON:
                 continue
             if not _addr_anchor_near(folded, s):
+                continue
+            hits.append(RuleHit("ADDRESS", s, e, name, 0.63))
+        # r017 审计 F003：纯区划链（市+区/县+镇）——两级链免锚，单级须锚
+        for m in _DIV_CHAIN_RE.finditer(folded):
+            s, e = m.span()
+            name = m.group(0)
+            if legal_protected and _overlaps_any(s, e, legal_protected):
+                continue
+            if _overlaps_any(s, e, [(h.start, h.end) for h in hits
+                                    if h.type in ("ORG", "ADDRESS")]):
+                continue
+            if _DIV_PRONOUN_RE.match(name):
+                continue
+            # 泛指/占位成分不是具体地址：「烟台市辖区」（{2,6} 前缀可吞
+            # 区划字，烟台市辖+区）、「XX市某区」「XX市城区」类。
+            if any(g in name for g in ("某", "辖区", "城区", "乡村",
+                                       "城镇", "郊区", "农村")):
+                continue
+            # 两级链（含两个区划词）形态完整免锚；单级须前窗锚
+            n_div = len(re.findall(r"(?:省|市|县|区|镇|乡|街道|社区)", name))
+            if n_div < 2 and not _addr_anchor_near(folded, s):
                 continue
             hits.append(RuleHit("ADDRESS", s, e, name, 0.63))
 
