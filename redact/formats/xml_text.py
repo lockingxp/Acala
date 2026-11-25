@@ -119,6 +119,21 @@ def redact_mixed(root, engine, mapping,
     return total
 
 
+def iter_mixed_blocks(root, block_tags: Sequence[str] = (),
+                      skip_tags: Sequence[str] = ()) -> List[str]:
+    """只读：按 redact_mixed 同款分组返回每块的拼接文本（r450 预扫描用）。
+
+    与 _apply_block 的 joined 完全一致（同序同拼接），保证两遍处理的主遍
+    find() 候选缓存按文本命中；不写盘、不改树。
+    """
+    out: List[Tuple[object, object, str, str]] = []
+    _collect(root, root, block_tags, skip_tags, out)
+    groups: Dict[object, List[str]] = {}
+    for owner, _seg_el, _field, text in out:
+        groups.setdefault(owner, []).append(text)
+    return ["".join(texts) for texts in groups.values()]
+
+
 def redact_mixed_bytes(data: bytes, engine, mapping, *,
                        block_tags: Sequence[str] = (),
                        skip_tags: Sequence[str] = (),

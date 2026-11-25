@@ -16593,6 +16593,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r448_scan_switch_covers_pdf",
     "test_r450_scan_unredacted_alert",
     "test_r450_regression_arch_and_mapping",
+    "test_r451_prescan_full_coverage",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16680,6 +16681,7 @@ _TEST_COST: dict = {
     "test_r448_scan_switch_covers_pdf": 8.7,
     "test_r450_scan_unredacted_alert": 3.9,
     "test_r450_regression_arch_and_mapping": 1.0,
+    "test_r451_prescan_full_coverage": 1.0,
 }
 
 
@@ -16729,6 +16731,11 @@ _KERNEL_EXCLUSIVE: frozenset = frozenset({
     "test_r197_shard_split_equality",
     "test_r174_shard_byte_equality",
 })
+
+# r451：AB/BA 终验开关。REDACT_REGRESSION_LEGACY=1 时退回 r449 旧调度
+# （_CPU_BOUND 全部 20 项串行、其余并行），同一成本表下隔离「调度划分」
+# 这一个变量做新旧中位数对比；默认关闭，产品与日常回归零影响。
+_LEGACY_SCHED = os.environ.get("REDACT_REGRESSION_LEGACY") == "1"
 
 
 
@@ -16920,8 +16927,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     #     tiff_multipage 1.07、ofd_image 1.22 —— 并行无益或更慢，保留串行。
     #   * 成本表已按实测重标（r450：Phase2 原预估 302s vs 实测 55s，
     #     高估 5.5 倍，导致 LPT 假均衡），否则分片仍会失衡。
-    cpu_bound = [n for n in seq if n in _KERNEL_EXCLUSIVE]
-    parallel_set = [n for n in seq if n not in _KERNEL_EXCLUSIVE]
+    if _LEGACY_SCHED:
+        # r451 AB/BA：旧调度（r449）——_CPU_BOUND 全部串行
+        cpu_bound = [n for n in seq if n in _CPU_BOUND]
+    else:
+        cpu_bound = [n for n in seq if n in _KERNEL_EXCLUSIVE]
+    parallel_set = [n for n in seq if n not in set(cpu_bound)]
 
     if serial or len(seq) < 30:
         for name in seq:
@@ -16974,7 +16985,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if p.is_alive():
                 p.terminate()
                 p.join(timeout=10)
-        acc = [0, 0, 0]
+        acc = [_PASS, _FAIL, _SKIP]
         for i, (sh, p) in enumerate(zip(shards, procs)):
             res = by_index.get(i)
             head = sh[0] if sh else None
@@ -16994,6 +17005,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             acc[0] += p_
             acc[1] += f_
             acc[2] += s_
+        # r451：Phase 1 串行项在父进程内 check() 的计数必须保留——原实现
+        # acc 从 0 起算后整体覆盖 _PASS/_FAIL/_SKIP，串行项的断言数被静默
+        # 丢弃（r449 时代 20 项串行少报约 634 次断言，表现为「通过数」随
+        # 调度变化；AB/BA 终验时两臂 2474 vs 3093 暴露此问题）。
         _PASS, _FAIL, _SKIP = acc
 
     dt = time.perf_counter() - t0
@@ -18640,6 +18655,188 @@ def test_r450_scan_unredacted_alert() -> None:
     summary2["root_stats"] = {"/out": {"files": 10, "ok": 10}}
     check("r450 无未脱敏不报告警",
           "扫描页未脱敏" not in _SR.from_summary(summary2).render())
+
+
+def test_r451_prescan_full_coverage() -> None:
+    """r451：预扫描覆盖面扩展 + 裸 8 位邮件头修复。
+
+    两个动机：
+      1) 并行主遍共享映射表，预扫描未覆盖格式的键只能在主遍建（先后不定），
+         后建键无法回填先处理的同形值——under-mask 随并行回归。r450 前预扫
+         只盖 docx(document.xml)/doc/txt；docx 页眉页脚、xlsx、pptx notes、
+         odf/html/eml/msg/svg/xml 全裸奔。本测试对每个格式埋独有 token，
+         断言预扫描都能扫到（含富文本拼接、混合内容 text+tail 同序）。
+      2) 裸 8 位中文邮件头时 email 解析器返回 Header 对象，主处理器与预扫
+         描都会在 FoldedText 处 TypeError、整文件判失败——转 str 修复。
+    """
+    print("\n=== r451 预扫描全覆盖 ===")
+    import os as _os
+    import tempfile as _tf
+    import zipfile as _zip
+    from pathlib import Path as _P
+
+    from redact.pipeline import _prescan_folded
+    from redact.textnorm import FoldedText
+
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    T = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+
+    def mkzip(path, parts):
+        with _zip.ZipFile(path, "w") as z:
+            for n, d in parts:
+                z.writestr(n, d)
+
+    def tokens(src):
+        return "".join(f.folded for f in _prescan_folded(src))
+
+    with _tf.TemporaryDirectory(prefix="r451prescan_") as td:
+        os_cwd = _os.getcwd()
+        _os.chdir(td)          # 样本落临时目录，零污染工作区
+        try:
+            # docx：主文 + 页眉 + 页脚（r450 前页眉页脚是盲区）
+            mkzip("t.docx", [
+                ("word/document.xml",
+                 f'<w:document xmlns:w="{W}"><w:body><w:p><w:r><w:t>DOCMAIN王五</w:t></w:r></w:p></w:body></w:document>'),
+                ("word/header1.xml",
+                 f'<w:hdr xmlns:w="{W}"><w:p><w:r><w:t>DOchead赵六</w:t></w:r></w:p></w:hdr>'),
+                ("word/footer1.xml",
+                 f'<w:ftr xmlns:w="{W}"><w:p><w:r><w:t>DOCfoot孙七</w:t></w:r></w:p></w:ftr>'),
+            ])
+            tk = tokens("t.docx")
+            check("r451 docx 主文+页眉+页脚全覆盖",
+                  all(x in tk for x in ("DOCMAIN王五", "DOchead赵六", "DOCfoot孙七")))
+
+            # xlsx：sharedStrings（含富文本 run 拼接）+ 内联块 + 公式 + 字符串缓存
+            mkzip("t.xlsx", [
+                ("xl/sharedStrings.xml",
+                 f'<sst xmlns="{S}"><si><t>XLSshared周九</t></si>'
+                 f'<si><r><t>富文本吴十</t></r><r><t>第二段</t></r></si></sst>'),
+                ("xl/worksheets/sheet1.xml",
+                 f'<worksheet xmlns="{S}"><sheetData><row>'
+                 f'<c t="inlineStr"><is><t>XLSinline郑十一</t></is></c>'
+                 f'<c><f>DATE(2026,1,1)</f><v t="str">XLSstrval王十二</v></c>'
+                 f'</row></sheetData></worksheet>'),
+            ])
+            tk = tokens("t.xlsx")
+            check("r451 xlsx 四类文本面全覆盖",
+                  all(x in tk for x in ("XLSshared周九", "富文本吴十第二段",
+                                        "XLSinline郑十一", "DATE(2026,1,1)",
+                                        "XLSstrval王十二")))
+
+            # pptx：slide + notes（r450 前 notes 是盲区）
+            mkzip("t.pptx", [
+                ("ppt/slides/slide1.xml",
+                 f'<p:sld xmlns:p="p" xmlns:a="{A}"><a:p><a:r><a:t>PPTslide钱十三</a:t></a:r></a:p></p:sld>'),
+                ("ppt/notesSlides/notesSlide1.xml",
+                 f'<p:notes xmlns:p="p" xmlns:a="{A}"><a:p><a:t>PPTnotes冯十四</a:t></a:p></p:notes>'),
+            ])
+            tk = tokens("t.pptx")
+            check("r451 pptx slide+notes", "PPTslide钱十三" in tk and "PPTnotes冯十四" in tk)
+
+            # odf：混合内容 text+tail 拼接（与主遍同序）
+            mkzip("t.odt", [
+                ("content.xml",
+                 f'<office:document-content xmlns:office="o" xmlns:text="{T}">'
+                 f'<office:body><office:text><text:p>ODF段落褚十五 '
+                 f'<text:span>span卫十六</text:span> 尾随蒋十七</text:p>'
+                 f'</office:text></office:body></office:document-content>'),
+            ])
+            check("r451 odf 混合块同序拼接",
+                  FoldedText("ODF段落褚十五 span卫十六 尾随蒋十七").folded
+                  in tokens("t.odt"))
+
+            # html：title/p/div 块 + script 排除
+            _w("t.html", '<html><head><title>HTML标题沈十八</title>'
+               '<script>var x="SCRIPT韩十九";</script></head>'
+               '<body><p>段落杨二十 <b>粗体朱二十一</b> 尾随</p>'
+               '<div>块秦二十二</div></body></html>')
+            tk = tokens("t.html")
+            check("r451 html 块全覆盖",
+                  FoldedText("段落杨二十 粗体朱二十一 尾随").folded in tk
+                  and "HTML标题沈十八" in tk and "块秦二十二" in tk)
+            check("r451 html script 排除", "SCRIPT韩十九" not in tk)
+
+            # eml：良构 ASCII 头 + 分块正文（头/正文分别成块）
+            eml = ("From: Zhang San <you@example.com>\r\n"
+                   "Subject: phone 13800138000 here\r\n"
+                   "Content-Type: multipart/mixed; boundary=BB\r\n\r\n"
+                   "--BB\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+                   ).encode("ascii") + "EML正文冯二十五\r\n".encode("utf-8") + (
+                   "--BB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+                   ).encode("ascii") + "<p>EMLhtml陈二十六</p>\r\n--BB--\r\n".encode("utf-8")
+            _wb("t.eml", eml)
+            tk = tokens("t.eml")
+            check("r451 eml 头+plain+html 三面",
+                  FoldedText("phone 13800138000 here").folded in tk
+                  and "EML正文冯二十五" in tk and "EMLhtml陈二十六" in tk)
+
+            # eml 裸 8 位中文头：Header 对象修复（主处理器与预扫描同修）
+            _wb("t8.eml", ("From: 尤三十八 <you@example.com>\r\n"
+                           "Content-Type: text/plain\r\n\r\nEML裸头正文冯四十"
+                           ).encode("utf-8"))
+            try:
+                tk = tokens("t8.eml")
+                check("r451 eml 裸8位头不崩且正文可达",
+                      "EML裸头正文冯四十" in tk)
+            except Exception as exc:
+                check("r451 eml 裸8位头不崩且正文可达", False,
+                      f"{type(exc).__name__}: {exc}")
+
+            # 裸 8 位头端到端：redact_eml 不再整文件失败（r451 修复点）
+            from redact.config import RedactConfig
+            from redact.engine import RedactionEngine
+            from redact.mapping import MappingStore
+            from redact.formats.eml_handler import redact_eml
+            try:
+                cfg = RedactConfig()
+                eng = RedactionEngine(cfg, ner=None, logger=lambda s: None)
+                mp = MappingStore()
+                n = redact_eml("t8.eml", "t8_out.eml", eng, mp, cfg)
+                check("r451 redact_eml 裸8位头成功", _P("t8_out.eml").is_file(),
+                      f"替换 {n} 处")
+            except Exception as exc:
+                check("r451 redact_eml 裸8位头成功", False,
+                      f"{type(exc).__name__}: {exc}")
+
+            # svg / xml / md
+            _w("t.svg", '<svg xmlns="http://www.w3.org/2000/svg">'
+               '<text>SVG文本褚三十一</text><desc>描述卫三十二</desc>'
+               '<script>var bad="SCRIPT蒋三十三";</script></svg>')
+            tk = tokens("t.svg")
+            check("r451 svg 块+script 排除",
+                  "SVG文本褚三十一" in tk and "描述卫三十二" in tk
+                  and "SCRIPT蒋三十三" not in tk)
+
+            _w("t.xml", '<?xml version="1.0"?><root><item>XML节点沈三十四</item>'
+               '<item>再来杨三十五</item></root>')
+            check("r451 xml 整树一块",
+                  FoldedText("XML节点沈三十四再来杨三十五").folded in tokens("t.xml"))
+
+            _w("t.md", "# 标题朱三十六\n\n正文韩三十七\n")
+            tk = tokens("t.md")
+            check("r451 md 整文件", "标题朱三十六" in tk and "正文韩三十七" in tk)
+
+            # .wps OLE 态不崩（走 .doc 抽取路径）
+            _wb("t_ole.wps", b"\xd0\xcf\x11\xe0" + b"\x00" * 64)
+            try:
+                tokens("t_ole.wps")
+                check("r451 wps OLE 态不崩", True)
+            except Exception as exc:
+                check("r451 wps OLE 态不崩", False, f"{type(exc).__name__}: {exc}")
+        finally:
+            _os.chdir(os_cwd)
+
+
+def _w(name: str, text: str) -> None:
+    with open(name, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _wb(name: str, data: bytes) -> None:
+    with open(name, "wb") as fh:
+        fh.write(data)
 
 
 if __name__ == "__main__":

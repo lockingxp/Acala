@@ -55,6 +55,10 @@ def _redact_header_value(value: str, engine, mapping) -> Tuple[str, int]:
     """
     if not value:
         return value, 0
+    # r451：裸 8 位中文头（非 RFC2047 编码）时 email 解析器返回 Header 对象，
+    # 直接进 FoldedText 会在 finditer 处 TypeError、整文件判失败；转 str 修复。
+    if not isinstance(value, str):
+        value = str(value)
     # 复用既有纯文本脱敏核心（与 txt_handler / xlsx 同源），避免重复 FoldedText+find+apply
     engine_redacted, count = redact_text_in_memory(value, engine, mapping)
     masked = _mask_emails(engine_redacted)
