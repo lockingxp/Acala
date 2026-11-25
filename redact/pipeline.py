@@ -719,7 +719,13 @@ def _mapping_recall_segment(seg: str, mapping) -> str:
         return seg
     try:
         entries = [(k[1], v) for k, v in mapping.entries.items()
-                   if len(k[1]) >= 3 and len(v) == len(k[1])]
+                   if len(k[1]) >= 3 and len(v) == len(k[1])
+                   # r016：括号不成对的 ORG 键不回收（污染键——文件名括注
+                   # 被 ORG 卷入所建，其 2-gram 会把「调查笔录」类结构词
+                   # 误召回；与 engine._org_fragment_chunk 同款守卫）
+                   and not (k[0] == "ORG"
+                            and (k[1].count("(") != k[1].count(")")
+                                 or k[1].count("（") != k[1].count("）")))]
     except Exception:
         return seg
     if not entries:
@@ -728,7 +734,7 @@ def _mapping_recall_segment(seg: str, mapping) -> str:
     for orig, fake in entries:
         for j in range(len(orig) - 1):
             idx.setdefault(orig[j:j + 2], []).append((orig, fake, j))
-    # 每个候选片段（seg 区间）→ 替换片段集合
+    # 每个候选片段（seg 区间）→ (替换片段, 源键) 集合
     span_reps = {}
     for i in range(len(seg) - 1):
         for orig, fake, j in idx.get(seg[i:i + 2], ()):
@@ -741,22 +747,33 @@ def _mapping_recall_segment(seg: str, mapping) -> str:
                 c += 1
                 d += 1
             if c - a >= 2:
-                span_reps.setdefault((a, c), set()).add(fake[b:d])
+                span_reps.setdefault((a, c), set()).add((fake[b:d], orig))
     if not span_reps:
         return seg
-    # 最长且替换唯一的片段（唯一性滤掉通用词）。r462：一次收集全部唯一
-    # 片段、按长度降序应用于互不重叠区间——原实现只换最长一个，双字号
-    # 文件名（「康荀与妮丹」）会留第二个字号明文（半换半留，与 r007
-    # 「消除半换半留」的目标相悖）。片段在替换前全部算好，不会在假名上
-    # 二次匹配（假名也是 CJK，重跑会撞其他键的 2-gram 产生误回收）。
+    # 最长且替换唯一可辨的片段。r462：一次收集全部唯一片段、按长度降序
+    # 应用于互不重叠区间——原实现只换最长一个，双字号文件名（「康荀与妮丹」）
+    # 会留第二个字号明文（半换半留，与 r007「消除半换半留」的目标相悖）。
+    # 片段在替换前全部算好，不会在假名上二次匹配（假名也是 CJK，重跑会
+    # 撞其他键的 2-gram 产生误回收）。
+    # r016：唯一性判据细化——同源多键（长键包含短键，即同一实体的
+    # 「纯字号」与「区划+字号」两种映射形态，如「梦汐超市」与
+    # 「烟台市蓬莱区梦汐超市」对 seg 中「梦汐」各给「海河」与「某某」）
+    # 取**最短键**的替换（纯字号假名，可读性最好）；仅异源歧义（不同实体
+    # 共享 2-gram，如「XX超市」与「YY超市」共享「超市」）维持放弃。
     applied = []  # (a, c, rep)：互不重叠、各自唯一
     for (a, c), reps in sorted(span_reps.items(),
                                key=lambda kv: -(kv[0][1] - kv[0][0])):
         if len(reps) != 1:
-            continue
+            pairs = list(reps)
+            shortest = min(pairs, key=lambda p: len(p[1]))
+            if not all(shortest[1] in p[1] for p in pairs):
+                continue            # 异源歧义：不同实体共享片段，放弃
+            rep = shortest[0]       # 同源：取最短键（纯字号）替换
+        else:
+            rep = next(iter(reps))[0]
         if any(a < cc and ac < c for ac, cc, _ in applied):
             continue
-        applied.append((a, c, next(iter(reps))))
+        applied.append((a, c, rep))
     if not applied:
         return seg
     applied.sort()
@@ -777,11 +794,34 @@ def _redact_name_segment(seg: str, engine, mapping, log=None) -> str:
     得到同一个假名（跨文件一致）。识别不到实体时原样返回。
 
     r416：失败不再静默——redact_filenames 默认 True 后，回退原名等于
-    文件名明文外泄，必须显式告警让人工核查。
+    文件名明文外泄，必须显式让人工核查。
     r007：引擎识别之后叠加映射子串回收（_mapping_recall_segment）——
     文件名里的 2-4 字个体户字号（妮丹/康荀/英睿/禾瑞/友谊百货）没有
     行业后缀语境，规则认不出，但它们是正文映射键的子串。
+    r016：括号是文件名的结构分隔符（「调查笔录(于瑞莲)」的括号=人物
+    注记、「(9梦汐)事先告知」的括号=序号+字号），整段送引擎会把
+    「笔录(于瑞莲」整体当 ORG（ORG 正则字符类含括号），替换后左括号
+    丢失、右括号悬空。按括号切分，各子段独立脱敏再原样拼回括号。
     """
+    if not seg:
+        return seg
+    import re as _re
+    if _re.search(r"[()（）]", seg):
+        parts = _re.split(r"([()（）])", seg)
+        out = []
+        for p in parts:
+            if not p:
+                continue
+            if p in ("(", ")", "（", "）"):
+                out.append(p)
+            else:
+                out.append(_redact_name_segment_core(p, engine, mapping, log))
+        return "".join(out)
+    return _redact_name_segment_core(seg, engine, mapping, log)
+
+
+def _redact_name_segment_core(seg: str, engine, mapping, log=None) -> str:
+    """括号切分后的无括号子段脱敏（_redact_name_segment 的实现体）。"""
     if not seg:
         return seg
     try:

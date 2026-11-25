@@ -169,6 +169,12 @@ def _org_fragment_chunk(key: str) -> Optional[Tuple[str, int]]:
             break
     if _ORG_KEY_BAD_RE.search(core):
         return None
+    # r016：括号不成对的键不产 chunk——「笔录(友谊百货」类污染键（文件名
+    # 括注被 ORG 卷入所建）的 chunk 2-gram 会扩散（实测「调查笔录」被召回
+    # 成「调查汉江」）。源头由 rules.py 的 ORG 括号成对守卫拦截新键；此处
+    # 拦已污染旧表的扩散。
+    if core.count("(") != core.count(")") or core.count("（") != core.count("）"):
+        return None
     # 连续剥「1~5 字 + 区划后缀」段：从 i 起找第一个段长合法的区划后缀
     # （最左匹配可能是镇名首字，如「村里集镇」的「村」，须跳过零长度段）。
     # 区划段可 consumes 整个 core（纯区划键）→ chunk 为空 → 上限挡下。
@@ -892,7 +898,12 @@ class PseudonymGenerator:
         geo_idx = set()
         first_cjk = next((k for k, (t, tx) in enumerate(segs)
                           if t == "cjk" and not _is_skeleton(tx)), None)
-        if first_cjk is not None:
+        # r016：首 cjk 段同样过文种词守卫——「（农药）罚没〔2024〕18号」
+        # 的「罚没」是 first_cjk（前面只有括号段），无条件地域化会把
+        # 文种词「罚没」换成假地名（「西红」，6 文件实测）。r435 的
+        # issuperset 跳过只覆盖了年份前循环，未覆盖本路径。
+        if (first_cjk is not None
+                and not _CASE_PROC_CHARS.issuperset(segs[first_cjk][1])):
             geo_idx.add(first_cjk)
         year_seg = next((k for k, (t, tx) in enumerate(segs)
                          if (t == "d" and len(tx) == 4 and tx.startswith("20"))
@@ -2284,7 +2295,12 @@ class RedactionEngine:
         # 主识别（含连字符形态分隔符骨架重建）、PERSON 走 r006 传播，
         # 均排除防双召回冲突。
         keys = [(k[1], k[0]) for k, v in mapping.entries.items()
-                if k[0] not in ("CASE_NO", "PERSON") and len(k[1]) >= 4]
+                if k[0] not in ("CASE_NO", "PERSON") and len(k[1]) >= 4
+                # r016：括号不成对的 ORG 键不召回（污染键，见
+                # _org_fragment_chunk 同款守卫）
+                and not (k[0] == "ORG"
+                         and (k[1].count("(") != k[1].count(")")
+                              or k[1].count("（") != k[1].count("）")))]
         # 长键优先：先让超长 key 占位，短键因重叠被跳过
         keys.sort(key=lambda kv: (-len(kv[0]), kv[0]))
         # r013：pattern 缓存——find 逐 run 调用本函数，大文件数千 run ×
