@@ -1435,6 +1435,52 @@ RE_ADDRESS_A = re.compile(
     r")"
 )
 
+# ---------------------------------------------------------------- r452：地址私密层级
+# 依据 r452 搜索轮（funstory-ai/aifw 11 层级地址模型：隐私阈值=L5 门牌号起，
+# 小区/楼栋/楼层/房号须脱敏）+ r015/r016 审计证据（小区名/楼栋/镇村名残留，
+# r009 P2 遗留）。三型全部要求地址锚或强后缀，弱后缀（花园/广场/中心/大厦）
+# 的日常语义太常见（购物中心/花园餐厅/市民广场），无锚必误伤。
+_ADDR_PRIVACY_STRONG = frozenset({
+    "小区", "苑", "山庄", "别墅", "庄园", "园区", "庭院", "家园",
+})
+# 小区/POI 型（+可选楼栋尾）与独立楼栋型（前置数字，aifw 守卫）
+_ADDR_PRIVACY_RE = re.compile(
+    r"([一-龥A-Za-z0-9]{2,10})"
+    r"(小区|花园|广场|苑|大厦|公寓|庄园|园区|写字楼|商城|山庄|别墅|庭院|家园"
+    r"|府|馆|塔|阁|岛|居|庄村|城|庄)"
+    r"(?:(?:\d{1,3}|[一二三四五六七八九十]{1,3})(?:号楼|号院|栋|幢|座|单元|室))?"
+    r"|(?:\d{1,3}|[一二三四五六七八九十]{1,3})(?:号楼|号院|栋|幢|座)"
+)
+# 裸村名：1~4 字 + 村（r015 审计：果*/张*/乐*/姜*/白* 类村名残留）
+_VILLAGE_RE = re.compile(r"[一-龥]{1,4}村")
+# 通用村名/泛称（「农村」「村庄」类不是具体村名）
+_VILLAGE_COMMON = frozenset({
+    "农村", "村庄", "乡村", "村落", "村口", "村里", "村东", "村西", "村南",
+    "村北", "村民", "村镇", "村委", "村委会", "村部", "村小", "山村", "渔村",
+    "新农村", "村容", "村貌", "全村", "各村", "本村", "该村", "进村", "上岗村",
+})
+
+
+def _addr_anchor_near(folded: str, pos: int) -> bool:
+    """r452：pos 前 30 字窗口内是否有地址锚（区划词/道路/引导词）。
+
+    弱后缀（花园/广场/中心/大厦/城/馆/塔/阁/岛/居/庄/府）必须有锚才报，
+    防「购物中心」「花园餐厅」「城会玩」类日常语义误伤。"""
+    lo = max(0, pos - 30)
+    window = folded[lo:pos]
+    if not window:
+        return False
+    if _ADDR_ANCHOR_RE.search(window):
+        return True
+    return False
+
+
+_ADDR_ANCHOR_RE = re.compile(
+    r"(?:省|自治区|市|区|县|旗|镇|乡|街道|村|社区|屯|寨|组|队"
+    r"|路|街|道|巷|弄|大道|胡同|号|栋|幢|座|单元|室|层"
+    r"|位于|地址|住址|现住|住在|坐落于|地处|家|门牌|户籍地|籍贯|籍)"
+)
+
 # ---------------------------------------------------------------- 机构/地址：命中后前置清洗（去过度贪婪）
 #
 # 后缀正则容易把前文动词、甚至日期一并卷进实体区间，生成大段「某某某」且可能误伤
@@ -2451,6 +2497,66 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # 机构假名；同跨度已有 ORG 候选时仲裁合并，语义正确不再误当地址。
             if _ADDR_ORG_TAIL_RE.search(name):
                 hits.append(RuleHit("ORG", s, e, name, 0.62))
+                continue
+            hits.append(RuleHit("ADDRESS", s, e, name, 0.63))
+
+    # --- r452 大功能：地址私密层级扩展（小区/POI、独立楼栋、裸村名） ---
+    # 依据 r452 搜索轮（11 层级地址模型，隐私阈值=L5 门牌号起）+ r015/r016
+    # 审计证据（小区名/楼栋/镇村名残留，r009 P2 遗留）。三型全部要求
+    # **地址锚**（前 30 字窗口出现区划词/道路/引导词）——花园/广场/中心/
+    # 大厦这类弱后缀的日常语义太常见（购物中心/花园餐厅/市民广场），
+    # 无锚必误伤；强后缀（小区/苑/山庄/别墅/庄园/园区）自带地址语义可免锚。
+    if "ADDRESS" in enabled and has_addr_word:
+        for m in _ADDR_PRIVACY_RE.finditer(folded):
+            s, e = m.span()
+            name = m.group(0)
+            # r452：引导词剥离——group1 贪婪左滑会把「他住在/位于/坐落于」
+            # 卷进候选（「他住在阳光花园3号楼」整段匹配），剥离后锚窗口
+            # 才落在真实前文上。
+            for _lead in ("住在", "位于", "坐落", "地处", "家在", "家住", "住到",
+                          "现住", "住址", "地址", "户籍地", "门牌"):
+                _i = name.find(_lead)
+                if _i != -1 and _i < len(name) - 2:
+                    s += _i + len(_lead)
+                    name = name[_i + len(_lead):]
+                    break
+            if legal_protected and _overlaps_any(s, e, legal_protected):
+                continue
+            # r452：「人民政府/县政府」类机构尾「府」不是小区——match 全文
+            # 含「政府」时整段是机构名，交 ORG 通道处理。
+            if "政府" in m.group(0):
+                continue
+            # 与已有 ORG/ADDRESS 命中重叠则跳过（既有全称优先，本分支只填缝隙）
+            if _overlaps_any(s, e, [(h.start, h.end) for h in hits
+                                    if h.type in ("ORG", "ADDRESS")]):
+                continue
+            suffix = m.group(2) or ""
+            strong = suffix in _ADDR_PRIVACY_STRONG
+            # 锚判定：前文窗口 OR group1 自身含区划/道路/引导词——group1
+            # 贪婪左滑常把「莱阳市」这类区划吞进候选（「莱阳市姜格庄」），
+            # 区划词本身就是地址锚。
+            if not strong and not (
+                    _addr_anchor_near(folded, s)
+                    or _ADDR_ANCHOR_RE.search(m.group(1) or "")):
+                continue
+            # 楼栋型泛指排除：「这栋楼」「一栋楼」类（前 1 字是指示/数词泛指）
+            if suffix in ("号楼", "号院", "栋", "幢", "座", "排", "单元"):
+                prev = folded[s - 1:s]
+                if prev in ("这", "那", "每", "某", "一", "两", "半"):
+                    continue
+            hits.append(RuleHit("ADDRESS", s, e, name, 0.63))
+        # 裸村名型：[一-龥]{1,4}村，排除通用词，需锚或强村名结构
+        for m in _VILLAGE_RE.finditer(folded):
+            s, e = m.span()
+            name = m.group(0)
+            if legal_protected and _overlaps_any(s, e, legal_protected):
+                continue
+            if _overlaps_any(s, e, [(h.start, h.end) for h in hits
+                                    if h.type in ("ORG", "ADDRESS")]):
+                continue
+            if name in _VILLAGE_COMMON or name[1:] in _VILLAGE_COMMON:
+                continue
+            if not _addr_anchor_near(folded, s):
                 continue
             hits.append(RuleHit("ADDRESS", s, e, name, 0.63))
 
