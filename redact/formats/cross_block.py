@@ -23,10 +23,20 @@ from __future__ import annotations
 from typing import List, Sequence, Tuple
 
 from ..engine import Span
-from ..textnorm import FoldedText, _is_cjk
+from ..textnorm import FoldedText, _is_cjk, strip_separators
 
 # 交界处不允许的功能字（实体内部中段不会用这些字收尾/起首）
 _FUNC_CHARS = frozenset("的了是在和与及或为对被把从向到有过也很都还可将该某")
+# r453 审计：公文标签词（「送达文书名称」「企业名称」「案件名称」「字号名称」
+# 等）跨块拼接时，引擎把「文书名称」「业名称」拼成假人名——标签词不是
+# 实体，两侧的任一侧片段落在标签词/常用词表内即放弃缝合。
+_STRUCT_WORDS = frozenset({
+    "名称", "文书", "企业", "案件", "字号", "单位", "名称", "当事人",
+    "送达", "收件", "签字", "盖章", "性别", "民族", "出生", "住所",
+    "联系", "电话", "证件", "身份", "营业", "执照", "法定", "代表",
+    "经营", "范围", "注册", "统一", "社会", "信用代码", "信用",
+    "处理", "决定", "报告", "笔录", "审批", "意见", "告知", "公示",
+})
 
 
 def stitch_spans(folded_a: FoldedText, folded_b: FoldedText,
@@ -56,16 +66,49 @@ def stitch_spans(folded_a: FoldedText, folded_b: FoldedText,
     # 再折叠幂等：长度必须不变，否则坐标不可靠，保守跳过
     if len(win.folded) != len(tail) + len(head):
         return [], []
-    spans = engine.find(win, mapping) or []
+    # r453 审计：窗口 find 必须用临时映射！实测共享 mapping 会被窗口拼接
+    # 出的假实体（「案件名称烟台」）污染，后续块内 find 经
+    # _add_known_person_spans 召回产生「案件霖海」类 FP。
+    # 临时映射不继承原键（继承也会污染），仅用于本次窗口识别。
+    from ..mapping import MappingStore
+    spans = engine.find(win, MappingStore()) or []
     boundary = len(tail)
     left_off = len(ta) - len(tail)
     left: List[Span] = []
     right: List[Span] = []
+    win_len = len(win.folded)
     for sp in spans:
         if not (sp.f_start < boundary < sp.f_end):
             continue
+        # r453 审计核心判据：真正的腰斩实体在窗口两侧都**不贴边**——
+        #   s > 0        ：左片段不是从窗口首（=块尾窗口首）起，排除整块实体
+        #   e < win_len  ：右片段不吃到窗口尾（=下一块窗口尾），排除整块实体
+        # 实测 FP（「行政处罚决定书」「烟蓬农〔2026〕5号」「备注」）全部
+        # 是 s==0 或 e==win_len 的块内完整实体，被窗口拼接误当跨界。
+        if sp.f_start <= 0 or sp.f_end >= win_len:
+            continue
         k = boundary - sp.f_start
         if k <= 0 or k >= len(sp.text):
+            continue
+        # r453 审计：任一侧片段是公文标签词/常用词 -> 不是跨块实体
+        left_txt = strip_separators(sp.text[:k])
+        right_txt = strip_separators(sp.text[k:])
+        if (left_txt in _STRUCT_WORDS or right_txt in _STRUCT_WORDS
+                or left_txt.endswith(("名称", "文书", "企业", "案件", "字号"))
+                or right_txt.startswith(("名称", "文书", "企业", "案件"))):
+            continue
+        # 块尾若落在公文标签词内部（「案件名|称」「企业名|称」「文书名|称」
+        # 「字号名|称」「单位名|称」），跨界候选是标签碎片不是实体。
+        # 取交界前更长的窗口上下文判定，避免只看单字误杀真名。
+        tail_ctx = strip_separators(ta[max(0, len(ta) - 8):])
+        if any(w in tail_ctx[-6:] for w in ("案件", "企业", "文书", "字号",
+                                            "单位", "名称", "送达", "地址")):
+            # 但上下文含姓名锚（当事人/姓名/被询问人）时仍可能是真跨块人名
+            if not any(w in tail_ctx for w in ("当事人", "姓名", "询问人",
+                                               "被询问人", "法定代表人")):
+                continue
+        from ..rules import COMMON_WORDS
+        if left_txt in COMMON_WORDS or right_txt in COMMON_WORDS:
             continue
         left.append(Span(f_start=left_off + sp.f_start,
                          f_end=left_off + boundary,
