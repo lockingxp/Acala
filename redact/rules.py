@@ -2753,27 +2753,19 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                     continue
             if len(digits) >= 3:
                 add("AMOUNT", m, 0.50)
-            elif len(digits) >= 1 and (
+            elif len(digits) <= 2 and (
                     "." in txt
                     or any(k in txt for k in ("元", "圆", "块", "¥", "￥"))):
-                # r019 审计 F006：小额金额（零售价7元/货值66元/违法所得
-                # 33元）此前仅 formula_mode 开启时才收，默认全漏。
-                # 带明确货币字（元/圆/块/¥/￥）的 1~2 位数语义无歧义
-                # （「7元」「66元」），与 3 位以上同置信度收编；
+                # r019 审计 F006：1~2 位小额金额（零售价7元/货值66元/
+                # 违法所得33元）此前仅 formula_mode 开启时才收，默认全漏。
+                # 分两种书写形态：
+                #   * 紧邻（「7元」「66元」）：货币字与数字无空白分隔，
+                #     语义无歧义，默认收编；
+                #   * 空格分隔（「货值 40 元」）：保持 formula 专属
+                #     （r444 门控测试锁定的既有行为不破坏）。
                 # 纯数字短串（「8盒」的 8、年份、序号）不受影响。
-                add("AMOUNT", m, 0.50)
-            elif len(digits) >= 1 and not formula_mode and (
-                    "." in txt
-                    or any(k in txt for k in ("元", "圆", "块", "¥", "￥"))
-            ) and not re.search(r"\d\s+[元圆块¥￥]", txt):
-                # r019 审计 F006 补充：1 位小额（零售价7元）默认全漏。
-                # 仅收**货币字紧邻数字**形态（「7元」）；「货值 40 元」类
-                # 空格分隔形态保持 formula 专属（r444 门控测试不破坏）。
-                add("AMOUNT", m, 0.50)
-            elif formula_mode and len(digits) >= 2 and (
-                    "." in txt
-                    or any(k in txt for k in ("元", "圆", "块", "¥", "￥"))):
-                add("AMOUNT", m, 0.50)
+                if not re.search(r"\d\s+[元圆块¥￥]", txt) or formula_mode:
+                    add("AMOUNT", m, 0.50)
     # r435（r009 审计 P1）：中文大写金额通道（无 ASCII 位，独立扫描；
     # 须含大写数字防「万元」单位词误伤）。
     if "AMOUNT" in enabled and _CN_NUMERAL_RE.search(folded):
