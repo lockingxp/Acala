@@ -16596,6 +16596,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r451_prescan_full_coverage",
     "test_r016_audit_fixes",
     "test_r452_address_privacy",
+    "test_r452_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16686,6 +16687,7 @@ _TEST_COST: dict = {
     "test_r451_prescan_full_coverage": 1.0,
     "test_r016_audit_fixes": 1.0,
     "test_r452_address_privacy": 1.0,
+    "test_r452_audit_fixes": 1.0,
 }
 
 
@@ -18992,6 +18994,89 @@ def test_r452_address_privacy() -> None:
         h = hits(text)
         check("r452 FP 排除 %s" % text,
               not any(key in tx for _, tx in h), str(h))
+
+
+def test_r452_audit_fixes() -> None:
+    """r452 独立审计修复回归（P1×2 + P2×5）。
+
+    P1-1 ®/™ 压名窗口 6→2：句读隔开的真名不再被压（™ 案曾只出碎片）；
+    P1-2 group1 自锚定改严格区划形态：「我县/该市/全市/我市」代词+区划、
+        「回村/张家」动词地名碎片不再整段误锚（「我县城」「张某回村后
+        并未在家居」类系统性误脱）；
+    P2 独立楼栋型只收数字楼号（「一栋楼」泛指按设计排除，原守卫死代码）；
+    P2 泛指楼栋尾（「村委会旁一栋楼」）不当地址门牌；
+    P2 _DOC_STRUCT_TAILS 移除章/录/庭/讯（「王立章」不再切成双碎片）；
+    P2 同长双键 tie-break 全序化（ORG+ADDRESS 同文本假名不再随
+        PYTHONHASHSEED 漂移）。
+    """
+    print("\n=== r452 审计修复 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.pipeline import _mapping_recall_segment
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg, ner=None, logger=lambda s: None)
+    mp = MappingStore()
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text), mp)]
+
+    # P1-1：®/™ 句读隔开的少数民族真名整名命中（窗口 6 时整名被压/只出碎片）
+    for text, key in (
+            ("有效成分为福杉®。当事人库尔班·买买提到案。", "库尔班·买买提"),
+            ("该产品为福杉™。当事人阿依古丽·吐尔逊到场。", "阿依古丽·吐尔逊"),
+    ):
+        h = hits(text)
+        check("r452审计 ®后真名整名 %s" % key,
+              any(ty == "PERSON" and key in tx for ty, tx in h), str(h))
+    # 原 r016 用例不回归：商标紧邻的复配名仍不当人名
+    h = hits("商标为福杉®氟环·多菌灵5瓶")
+    check("r452审计 复配名挡词不回归",
+          not any(ty == "PERSON" for ty, _ in h), str(h))
+
+    # P1-2：代词+区划 / 动词+村 不再自锚成地址
+    for text in ("我县城区人口密集。", "该市城乡结合部整治推进。",
+                 "全县城乡建设稳步推进。", "我市城市规划已公布。",
+                 "张某回村后并未在家居住。", "他顺便回了张家庄。"):
+        h = hits(text)
+        check("r452审计 泛指区划不自锚 %s" % text,
+              not any(ty == "ADDRESS" for ty, _ in h), str(h))
+    # 真区划自锚不回归
+    h = hits("莱阳市姜格庄街道")
+    check("r452审计 真区划自锚保留",
+          any(ty == "ADDRESS" and "姜格庄" in tx for ty, tx in h), str(h))
+
+    # P2：独立楼栋泛指（汉字数词）不产生任何地址命中
+    for text in ("一栋楼全烧了。", "这栋楼全烧了。"):
+        h = hits(text)
+        check("r452审计 楼栋泛指无命中 %s" % text,
+              not any(ty == "ADDRESS" for ty, _ in h), str(h))
+    # P2：泛指楼栋尾不随通用地址整段误脱（「会旁一栋楼」类残留）
+    h = hits("张家庄村村委会旁一栋楼着火。")
+    check("r452审计 泛指楼栋尾不误脱",
+          not any("一栋" in tx for _, tx in h), str(h))
+    # 数字楼号不回归
+    h = hits("当事人经营场所位于幸福家园5栋")
+    check("r452审计 数字楼号保留",
+          any(ty == "ADDRESS" and "幸福家园5栋" in tx for ty, tx in h), str(h))
+
+    # P2：真名尾字「章」不再被文书结构表拦截（王立章 整名命中）
+    h = hits("王立章同志主持会议。")
+    check("r452审计 王立章整名",
+          any(ty == "PERSON" and "王立章" in tx for ty, tx in h), str(h))
+    # 文书结构尾守卫不回归（「吴建案」类仍拒绝整名）
+    h = hits("吴建案已办结。")
+    check("r452审计 文书结构尾不回归",
+          not any(ty == "PERSON" and tx == "吴建案" for ty, tx in h), str(h))
+
+    # P2：同长双键（同文本 ORG+ADDRESS）tie-break 确定性——ORG 假名胜出
+    mp2 = MappingStore()
+    mp2.entries[("ORG", "烟台支队")] = "铁峰大队"
+    mp2.entries[("ADDRESS", "烟台支队")] = "铁峰街道"
+    out = _mapping_recall_segment("烟台支队执法车", mp2)
+    check("r452审计 双键tie-break确定", out == "铁峰大队执法车", out)
 
 
 if __name__ == "__main__":

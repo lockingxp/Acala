@@ -718,7 +718,7 @@ def _mapping_recall_segment(seg: str, mapping) -> str:
     if not seg or mapping is None:
         return seg
     try:
-        entries = [(k[1], v) for k, v in mapping.entries.items()
+        entries = [(k[1], v, k[0]) for k, v in mapping.entries.items()
                    if len(k[1]) >= 3 and len(v) == len(k[1])
                    # r016：括号不成对的 ORG 键不回收（污染键——文件名括注
                    # 被 ORG 卷入所建，其 2-gram 会把「调查笔录」类结构词
@@ -731,13 +731,13 @@ def _mapping_recall_segment(seg: str, mapping) -> str:
     if not entries:
         return seg
     idx = {}
-    for orig, fake in entries:
+    for orig, fake, ktype in entries:
         for j in range(len(orig) - 1):
-            idx.setdefault(orig[j:j + 2], []).append((orig, fake, j))
+            idx.setdefault(orig[j:j + 2], []).append((orig, fake, j, ktype))
     # 每个候选片段（seg 区间）→ (替换片段, 源键) 集合
     span_reps = {}
     for i in range(len(seg) - 1):
-        for orig, fake, j in idx.get(seg[i:i + 2], ()):
+        for orig, fake, j, ktype in idx.get(seg[i:i + 2], ()):
             a, b = i, j
             while a > 0 and b > 0 and seg[a - 1] == orig[b - 1]:
                 a -= 1
@@ -747,7 +747,8 @@ def _mapping_recall_segment(seg: str, mapping) -> str:
                 c += 1
                 d += 1
             if c - a >= 2:
-                span_reps.setdefault((a, c), set()).add((fake[b:d], orig))
+                span_reps.setdefault((a, c), set()).add(
+                    (fake[b:d], orig, ktype))
     if not span_reps:
         return seg
     # 最长且替换唯一可辨的片段。r462：一次收集全部唯一片段、按长度降序
@@ -764,8 +765,15 @@ def _mapping_recall_segment(seg: str, mapping) -> str:
     for (a, c), reps in sorted(span_reps.items(),
                                key=lambda kv: -(kv[0][1] - kv[0][0])):
         if len(reps) != 1:
-            pairs = list(reps)
-            shortest = min(pairs, key=lambda p: len(p[1]))
+            # r452 审计 P2：同长键并列必须全序决出——set 迭代序随
+            # PYTHONHASHSEED 漂移，同一实体 ORG+ADDRESS 双键（「烟台支队」
+            # 同文本两类型注册）的假名跨运行不一致（e2e digest 漂移根源）。
+            # 类型偏好 ORG 优先（「支队/大队」是机构不是地址），再按键
+            # 文本、假名字典序，保证任何运行同一选择。
+            pairs = sorted(reps, key=lambda p: (len(p[1]),
+                                                0 if p[2] == "ORG" else 1,
+                                                p[1], p[0]))
+            shortest = pairs[0]
             if not all(shortest[1] in p[1] for p in pairs):
                 continue            # 异源歧义：不同实体共享片段，放弃
             rep = shortest[0]       # 同源：取最短键（纯字号）替换

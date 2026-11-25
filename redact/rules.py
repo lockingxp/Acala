@@ -639,7 +639,11 @@ _PLACE_DIR_CHARS = set("上下左右前后里外中东南西北")
 
 # r016：文书结构尾字——「万良富诉吴建案」的「案」是标题结构字不是名尾，
 # 3 字放行分支须排除（否则「吴建案」整名命中、多脱结构字）。
-_DOC_STRUCT_TAILS = set("案书状录笔表函令决稿条款项页章节庭讯")
+# r016：文书结构尾字（「吴建案/李判决」类「姓+文书字」不是人名）。
+# r452 审计 P2：移除「章/录/庭/讯」——它们同时是真名尾字（「王立章」
+# 被切成「王立」+「章同志」双碎片，比误脱更糟）；「记录/出庭/审讯」
+# 类常用词由 3 字放行条款的常用词检查（core[1:]/core[:2]）拦截。
+_DOC_STRUCT_TAILS = set("案书状笔表函令决稿条款项页节")
 
 
 # 缓存包装：工程实践里「同一原始值的判定结果是确定的」，因此对纯函数
@@ -1449,7 +1453,10 @@ _ADDR_PRIVACY_RE = re.compile(
     r"(小区|花园|广场|苑|大厦|公寓|庄园|园区|写字楼|商城|山庄|别墅|庭院|家园"
     r"|府|馆|塔|阁|岛|居|庄村|城|庄)"
     r"(?:(?:\d{1,3}|[一二三四五六七八九十]{1,3})(?:号楼|号院|栋|幢|座|单元|室))?"
-    r"|(?:\d{1,3}|[一二三四五六七八九十]{1,3})(?:号楼|号院|栋|幢|座)"
+    # r452 审计 P2：独立楼栋型只收**数字**楼号（「3号楼/11栋」）——
+    # 汉字数词（「一栋/两座」）是无限指泛指（「一栋楼着火了」），
+    # 不是可定位门牌；前置泛指守卫（这/那/每一…）因此成为死代码，删除。
+    r"|(?:\d{1,3})(?:号楼|号院|栋|幢|座)"
 )
 # 裸村名：1~4 字 + 村（r015 审计：果*/张*/乐*/姜*/白* 类村名残留）
 _VILLAGE_RE = re.compile(r"[一-龥]{1,4}村")
@@ -1458,7 +1465,16 @@ _VILLAGE_COMMON = frozenset({
     "农村", "村庄", "乡村", "村落", "村口", "村里", "村东", "村西", "村南",
     "村北", "村民", "村镇", "村委", "村委会", "村部", "村小", "山村", "渔村",
     "新农村", "村容", "村貌", "全村", "各村", "本村", "该村", "进村", "上岗村",
+    # r452 审计 P2：动词/代词+村（「张某回村」「到咱村」）不是具体村名
+    "回村", "我村", "某村", "俺村", "咱村", "到村", "离村", "驻村", "去村",
+    "过村", "沿村",
 })
+# r452 审计 P1：group1 自锚定必须形态完整——「我县/该市/全市/我市」类
+# 「代词+区划」与「回村/张家」类动词/地名碎片不是行政区划，泛搜会把
+# 「我县城」「张某回村后并未在家居」整段误锚成地址。仅接受 ≥2 汉字+
+# 区划尾（「莱阳市/北京市/朝阳区」）；不含「村」——村名锚由裸村名
+# 分支自管（_addr_anchor_near 前窗）。
+_GROUP1_DIV_RE = re.compile(r"[一-龥]{2,6}(?:省|市|县|区|镇|乡|旗|盟|街道)")
 
 
 def _addr_anchor_near(folded: str, pos: int) -> bool:
@@ -2482,6 +2498,11 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # 人名整体被仲裁挤掉（实测漏脱）。
             if _ADDR_PRONOUN_RE.search(name):
                 continue
+            # r452 审计 P2：泛指楼栋尾不是门牌地址——通用地址正则会把
+            # 「张家庄村村委会旁一栋楼」整段卷入（修剪后残「会旁一栋楼」
+            # 误脱）。「一/这/那/每/两/半/某+栋(楼)」是无限指楼栋。
+            if re.search(r"[这那每一两半某]栋楼?$", name):
+                continue
             # r006：法规固定搭配（县级以上人民政府等）不作为地址命中
             if legal_protected and _overlaps_any(s, e, legal_protected):
                 continue
@@ -2532,18 +2553,15 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 continue
             suffix = m.group(2) or ""
             strong = suffix in _ADDR_PRIVACY_STRONG
-            # 锚判定：前文窗口 OR group1 自身含区划/道路/引导词——group1
-            # 贪婪左滑常把「莱阳市」这类区划吞进候选（「莱阳市姜格庄」），
-            # 区划词本身就是地址锚。
+            # 锚判定：前文窗口 OR group1 自身含**形态完整的行政区划**——
+            # group1 贪婪左滑常把「莱阳市」这类区划吞进候选（「莱阳市姜格庄」），
+            # 区划词本身就是地址锚。r452 审计 P1：不能用泛区划正则——
+            # 「我县/该市/全市/我市」（代词+区划）与「回村」（动词+村）
+            # 会被误当锚，产生「我县城」「张某回村后并未在家居」类整段误脱。
             if not strong and not (
                     _addr_anchor_near(folded, s)
-                    or _ADDR_ANCHOR_RE.search(m.group(1) or "")):
+                    or _GROUP1_DIV_RE.search(m.group(1) or "")):
                 continue
-            # 楼栋型泛指排除：「这栋楼」「一栋楼」类（前 1 字是指示/数词泛指）
-            if suffix in ("号楼", "号院", "栋", "幢", "座", "排", "单元"):
-                prev = folded[s - 1:s]
-                if prev in ("这", "那", "每", "某", "一", "两", "半"):
-                    continue
             hits.append(RuleHit("ADDRESS", s, e, name, 0.63))
         # 裸村名型：[一-龥]{1,4}村，排除通用词，需锚或强村名结构
         for m in _VILLAGE_RE.finditer(folded):
@@ -2554,7 +2572,8 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if _overlaps_any(s, e, [(h.start, h.end) for h in hits
                                     if h.type in ("ORG", "ADDRESS")]):
                 continue
-            if name in _VILLAGE_COMMON or name[1:] in _VILLAGE_COMMON:
+            if name in _VILLAGE_COMMON or name[1:] in _VILLAGE_COMMON \
+                    or name[-2:] in _VILLAGE_COMMON:
                 continue
             if not _addr_anchor_near(folded, s):
                 continue
@@ -3033,7 +3052,11 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
         # 农药/化肥复配名「福杉®氟环·多菌灵」的成分名段被 · 路 当
         # 少数民族名换成人名假名（同文件「多菌灵」双假值，语义崩坏）。
         # 商标符号与人名互斥：真名前不会有注册商标标记。
-        if "®" in masked[max(0, s - 6):s] or "™" in masked[max(0, s - 6):s]:
+        # r452 审计 P1：窗口 6 过宽——「福杉®。当事人库尔班·买买提」
+        # 里 ® 与真名隔了句读+「当事人」，整名被压成漏脱（™ 同案只出
+        # 「古丽」碎片）。收紧为 2：只压商标符号**紧邻**（同 token 内）
+        # 的「·」串；中间隔句读/普通汉字的是不同语境，不压。
+        if "®" in masked[max(0, s - 2):s] or "™" in masked[max(0, s - 2):s]:
             continue
         hits.append(RuleHit("PERSON", s, e, seg, 0.58))
         dot_spans.append((s, e))
