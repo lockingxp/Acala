@@ -16602,6 +16602,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r017_audit_fixes",
     "test_r453_cross_block_stitch",
     "test_r018_audit_fixes",
+    "test_r019_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16696,6 +16697,7 @@ _TEST_COST: dict = {
     "test_r017_audit_fixes": 1.0,
     "test_r453_cross_block_stitch": 1.0,
     "test_r018_audit_fixes": 1.0,
+    "test_r019_audit_fixes": 1.0,
 }
 
 
@@ -19279,6 +19281,50 @@ def test_r018_audit_fixes() -> None:
     h = hits("当事人住在阳光花园3号楼")
     check("r018 真地址不回归",
           any(ty == "ADDRESS" and "阳光花园3号楼" in tx for ty, tx in h), str(h))
+
+
+def test_r019_audit_fixes() -> None:
+    """r019 独立审计修复回归（P1×1 + P2×3）。
+
+    F001(P1) 「相对人名称:」字段锚定 + 罕见姓祖 relax（祖丙路类整名残留）；
+    F004/F005(P2) NER 法条泛指保护（县级以上地方人民政府类 42 文件病句）；
+    F006(P2) 小额金额货币字收编（零售价7元/货值66元类全漏）。
+    """
+    print("\n=== r019 审计修复 ===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text), MappingStore())]
+
+    # F001：相对人名称字段锚定 + 罕见姓
+    h = hits("相对人名称:祖丙路违法事实:违反了《动物防疫法》")
+    check("r019 相对人名称锚定", any(ty == "PERSON" and "祖丙路" in tx
+                                     for ty, tx in h), str(h))
+    h = hits("当事人:兰先谈到案")
+    check("r019 当事人锚定罕见姓外名字",
+          any(ty == "PERSON" and "兰先谈" in tx for ty, tx in h), str(h))
+    # FP 守卫：锚定后机构名不误脱
+    h = hits("相对人名称:张三丰超市有限公司")
+    check("r019 锚定不吞机构名",
+          not any(ty == "PERSON" and "有限公司" in tx for ty, tx in h), str(h))
+
+    # F006：小额金额货币字收编
+    h = hits("零售价7元/盒，涉案货值66元；违法所得33元。并处5000元以上。")
+    got = {tx for ty, tx in h if ty == "AMOUNT"}
+    for money in ("7元", "66元", "33元", "5000元"):
+        check("r019 小额金额 %s" % money, money in got, str(got))
+    # FP 守卫：纯数字短串不受影响
+    h = hits("库存2盒，销售了8盒，2026年立案")
+    check("r019 纯数字短串不误伤",
+          not any(ty == "AMOUNT" for ty, _ in h), str(h))
 
 
 if __name__ == "__main__":
