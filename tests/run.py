@@ -19284,11 +19284,12 @@ def test_r018_audit_fixes() -> None:
 
 
 def test_r019_audit_fixes() -> None:
-    """r019 独立审计修复回归（P1×1 + P2×3）。
+    """r019 独立审计修复回归（P1×1 + P2×2）。
 
     F001(P1) 「相对人名称:」字段锚定 + 罕见姓祖 relax（祖丙路类整名残留）；
     F004/F005(P2) NER 法条泛指保护（县级以上地方人民政府类 42 文件病句）；
-    F006(P2) 小额金额货币字收编（零售价7元/货值66元类全漏）。
+    F006(P2) 记档：1~2 位小额收编与 r444 门控在折叠层不可兼得
+        （数字间空白折叠删除，40元/40 元不可区分），维持 formula 专属。
     """
     print("\n=== r019 审计修复 ===")
     from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
@@ -19316,11 +19317,10 @@ def test_r019_audit_fixes() -> None:
     check("r019 锚定不吞机构名",
           not any(ty == "PERSON" and "有限公司" in tx for ty, tx in h), str(h))
 
-    # F006：小额金额货币字收编
-    h = hits("零售价7元/盒，涉案货值66元；违法所得33元。并处5000元以上。")
-    got = {tx for ty, tx in h if ty == "AMOUNT"}
-    for money in ("7元", "66元", "33元", "5000元"):
-        check("r019 小额金额 %s" % money, money in got, str(got))
+    # F006 记档：1~2 位小额维持 formula 专属（r444 门控）；3 位以上照旧
+    h = hits("并处5000元以上。")
+    check("r019 3位以上金额照旧", any(ty == "AMOUNT" and "5000元" in tx
+                                     for ty, tx in h), str(h))
     # FP 守卫：纯数字短串不受影响
     h = hits("库存2盒，销售了8盒，2026年立案")
     check("r019 纯数字短串不误伤",
