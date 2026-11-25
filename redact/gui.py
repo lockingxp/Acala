@@ -1008,18 +1008,31 @@ class MainWindow(QMainWindow):
         self.ck_process_scans = QCheckBox("处理扫描件（独立图片 + PDF 扫描页）")
         self.ck_process_scans.setChecked(False)
         self.ck_process_scans.setToolTip(
-            "勾选才处理独立图片文件与 PDF 中文本层稀疏的扫描页（OCR 识别后"
-            "像素级涂黑）。文字型 PDF、OFD、Word 等文档始终处理，不受此开关"
-            "影响。需先开启上方 OCR 开关；关闭 OCR 会自动取消本项。")
-        # r447：内嵌图片原样保留的显式警告——关 OCR 时文档里的证件照片会
-        # 原样进产物（r446 已在实际产物写入时告警，这里在配置界面前置提示）。
+            "勾选：独立图片文件与 PDF 中文本层稀疏的扫描页都做 OCR 识别并"
+            "像素级涂黑（扫描页判定=无可复制文字的页）。\n"
+            "取消勾选：独立图片不生成脱敏稿、不进产物；但 PDF 扫描页因不能"
+            "单独删页，会原样留在脱敏稿中（含未脱敏图文、仅报告告警），"
+            "这类产物禁止外发。\n"
+            "文字型 PDF、OFD、Word 等文档始终处理，不受此开关影响。"
+            "需先开启上方 OCR 开关；关闭 OCR 会自动取消本项。")
+        # r447：内嵌图片/扫描页原样保留的显式警告——两种情况下产物都含
+        # 未脱敏敏感信息，禁止外发（r446 已在实际产物写入时告警，这里前置）。
         self.lb_embedded_warn = QLabel(
-            "⚠ 关闭 OCR 时，Word/PPT 等文档内嵌的照片会原样保留（含证件信息），"
-            "产物禁止外发；请开启 OCR 后重跑。")
-        self.lb_embedded_warn.setWordWrap(True)
+            "⚠ 有未脱敏内容原样留在产物中（禁止外发），详见此项提示")
+        self.lb_embedded_warn.setToolTip(
+            "两种未处理情形：\n"
+            "① 关闭 OCR：Word/PPT 等文档内嵌的照片（含证件信息）不脱敏；\n"
+            "② 取消「处理扫描件」：PDF 扫描页不脱敏并原样留在产物中，"
+            "独立图片则直接不进产物。\n"
+            "请开启 OCR 并勾选扫描件后重跑，再对外提供。")
+        self.lb_embedded_warn.setWordWrap(False)
         self.lb_embedded_warn.setStyleSheet("color: #b00;")
         self.lb_embedded_warn.setVisible(False)
         self.ck_ocr.toggled.connect(self._on_ocr_toggled)
+        self.ck_process_scans.toggled.connect(
+            lambda _checked: self._refresh_embedded_warning())
+        # 初始化即按默认态求值（OCR 开、扫描件关 → 扫描页未处理 → 警告应显示）
+        self._refresh_embedded_warning()
         # r92 P1：只检测 + 计数，不改动图像；放在所有 OCR 早退分支之前。
         # r125：网格行号改为按控件数动态推导，不再依赖「恰好补齐某一行」。
         self.ck_detect_seals = QCheckBox("报告疑似印章区域（只提示）")
@@ -3176,13 +3189,19 @@ class MainWindow(QMainWindow):
         self._run_start = time.time()
         w.start()
 
-    def _on_ocr_toggled(self, checked: bool) -> None:
-        """r447：OCR 总开关联动扫描件开关与内嵌图片警告。
+    def _refresh_embedded_warning(self) -> None:
+        """r449：OCR 关闭或扫描件关闭时都显示「原样保留、禁止外发」警告。
 
-        关 OCR → 扫描件开关自动取消并禁用（没有 OCR 无法识别扫描页/图片），
-        同时显示「内嵌图片原样保留、产物禁止外发」的红色警告；
-        开 OCR → 扫描件开关恢复可用（不自动勾选，尊重用户选择）。
+        两种未处理情形：①关 OCR→文档内嵌照片不脱敏；②关扫描件→PDF 扫描页
+        不脱敏（独立图片直接不进产物）。任一成立就警告，默认态（OCR 开、
+        扫描件关）也必须让用户看见——此前只在关 OCR 时显示，默认态无提示。
         """
+        unsafe = (not self.ck_ocr.isChecked()
+                  or not self.ck_process_scans.isChecked())
+        self.lb_embedded_warn.setVisible(bool(unsafe))
+
+    def _on_ocr_toggled(self, checked: bool) -> None:
+        """r447：OCR 总开关联动扫描件/文字版开关，并刷新风险警告。"""
         if not checked:
             self.ck_process_scans.setChecked(False)
             self.ck_process_scans.setEnabled(False)
@@ -3190,12 +3209,11 @@ class MainWindow(QMainWindow):
             self.ck_ocr_sidecar.setEnabled(False)
             self.ck_ocr_sidecar_images.setChecked(False)
             self.ck_ocr_sidecar_images.setEnabled(False)
-            self.lb_embedded_warn.setVisible(True)
         else:
             self.ck_process_scans.setEnabled(True)
             self.ck_ocr_sidecar.setEnabled(True)
             self.ck_ocr_sidecar_images.setEnabled(True)
-            self.lb_embedded_warn.setVisible(False)
+        self._refresh_embedded_warning()
 
     def _toggle_pause(self) -> None:
         """r352：切换暂停/恢复。挂起运行中子进程，方便临时用电脑。"""

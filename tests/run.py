@@ -18267,7 +18267,44 @@ def test_r446_audit_fixes() -> None:
               any("禁止外发" in x for x in logs), str(logs[:2]))
 
     # ---- ② P1：转换三态返回 + 空产物判失败 ----
-    check("r446 _run_worker 返回三态", _CC._run_worker.__annotations__.get("return") == "str")
+    # 语义 mock：patch subprocess.run 造四态，断言真返回值（非注解串）
+    import subprocess as _sp
+    from unittest.mock import patch as _patch
+
+    def _fake_run(rc: int = 0, timeout: bool = False):
+        def _run(*a, **kw):
+            if timeout:
+                raise _sp.TimeoutExpired(cmd="x", timeout=1)
+            class _P:
+                returncode = rc
+            return _P()
+        return _run
+
+    with _tf.TemporaryDirectory(prefix="r446_worker_") as td:
+        dst_ok = _P(td) / "ok.docx"
+        dst_ok.write_bytes(b"PK\x03\x04" + b"x" * 20)
+        # 正常：返回 ok
+        with _patch.object(_CC.subprocess, "run", _fake_run(0)), \
+             _patch.object(_CC, "cli_base_cmd", lambda: ["python"]):
+            check("r446 worker 正常返回 ok",
+                  _CC._run_worker("s.doc", str(dst_ok), "word", 5) == "ok")
+        # 超时：返回 timeout（不重试语义由 convert_one 保证）
+        with _patch.object(_CC.subprocess, "run", _fake_run(timeout=True)), \
+             _patch.object(_CC, "cli_base_cmd", lambda: ["python"]):
+            check("r446 worker 超时返回 timeout",
+                  _CC._run_worker("s.doc", str(dst_ok), "word", 5) == "timeout")
+        # 非零退出：返回 fail
+        with _patch.object(_CC.subprocess, "run", _fake_run(rc=1)), \
+             _patch.object(_CC, "cli_base_cmd", lambda: ["python"]):
+            check("r446 worker 非零退出返回 fail",
+                  _CC._run_worker("s.doc", str(dst_ok), "word", 5) == "fail")
+        # 0 字节产物：返回 fail（假成功守卫）
+        dst_empty = _P(td) / "empty.docx"
+        dst_empty.write_bytes(b"")
+        with _patch.object(_CC.subprocess, "run", _fake_run(0)), \
+             _patch.object(_CC, "cli_base_cmd", lambda: ["python"]):
+            check("r446 worker 0字节产物返回 fail",
+                  _CC._run_worker("s.doc", str(dst_empty), "word", 5) == "fail")
     src_t = "x.doc"
     check("r446 空产物非有效输出", not _valid(src_t))  # 不存在
     with _tf.TemporaryDirectory(prefix="r446_empty_") as td:
@@ -18275,10 +18312,16 @@ def test_r446_audit_fixes() -> None:
         check("r446 0 字节产物非有效输出", not _valid(str(empty)))
 
     # ---- ③' 子代理3：GUI 静态串假断言 → offscreen 实例化语义断言 ----
+    # r449：try 只包 import——构造/GUI 断言的 ImportError 必须 FAIL，
+    # 不得被吞成静默 PASS（变异实证：patch 构造抛 ImportError 曾致 3 断言消失）。
     try:
         _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication as _QA
         from redact.gui import MainWindow as _MW
+    except ImportError as exc:
+        check("r446 GUI 依赖可用", False, f"PySide6 不可用：{exc}")
+        _MW = None
+    if _MW is not None:
         qapp = _QA.instance() or _QA([])
         win = _MW()
         check("r446 GUI 完成后退出控件真实存在",
@@ -18290,8 +18333,6 @@ def test_r446_audit_fixes() -> None:
               hasattr(win, "_advanced")
               and win._advanced.get("batch_workers", 1) >= 0)
         win.close()
-    except ImportError:
-        print("  PySide6 不可用，GUI 语义断言跳过（静态断言仍覆盖）")
 
     # ---- ③ P1：跨批次 outputs 隔离 ----
     with _tf.TemporaryDirectory(prefix="r446_batch_") as td:
@@ -18301,8 +18342,7 @@ def test_r446_audit_fixes() -> None:
         _merge({"outputs": {str(s): str(old)}})
         check("r446 批次内登记生效", _find(s) is not None)
         _reset()
-        check("r446 跨批次登记已清空", _find(s) is None
-              or _find(s).name == "当事人_脱敏.doc")
+        check("r446 跨批次登记已清空", _find(s) is None)
 
 
 def test_r447_gui_switch_layout() -> None:
@@ -18318,46 +18358,57 @@ def test_r447_gui_switch_layout() -> None:
         _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication as _QA
         from redact.gui import MainWindow as _MW
+    except ImportError as exc:
+        check("r447 GUI 依赖可用", False, f"PySide6 不可用：{exc}")
+        return
     finally:
         _sys.path.pop(0)
 
+    # r449：断言区不再包 try/except ImportError——构造或方法内部的
+    # ImportError 必须让测试 FAIL，不得静默吞成 PASS。
     qapp = _QA.instance() or _QA([])
-    try:
-        win = _MW()
-        win.show()
-        # ① 旧开关删除、新开关存在
-        check("r447 扫描件开关存在", hasattr(win, "ck_process_scans"))
-        check("r447 PDF/OFD/图片旧开关已删",
-              not any(hasattr(win, x) for x in
-                      ("ck_process_pdf", "ck_process_ofd", "ck_process_images")))
-        # ② OCR 联动：关→扫描件取消+禁用、文字版禁用、警告显示
-        win.ck_process_scans.setChecked(True)
-        win.ck_ocr_sidecar.setChecked(True)
-        win.ck_ocr_sidecar_images.setChecked(True)
-        win.ck_ocr.setChecked(False)
-        check("r447 关OCR联动取消扫描件", not win.ck_process_scans.isChecked())
-        check("r447 关OCR禁用扫描件", not win.ck_process_scans.isEnabled())
-        check("r447 关OCR禁用OCR文字版",
-              not win.ck_ocr_sidecar.isEnabled()
-              and not win.ck_ocr_sidecar_images.isEnabled())
-        check("r447 关OCR显示内嵌图片警告", not win.lb_embedded_warn.isHidden())
-        # ③ 开 OCR 恢复可用、警告隐藏（不自动勾选扫描件）
-        win.ck_ocr.setChecked(True)
-        check("r447 开OCR恢复扫描件可用", win.ck_process_scans.isEnabled())
-        check("r447 开OCR隐藏警告", win.lb_embedded_warn.isHidden())
-        check("r447 开OCR不自动勾扫描件", not win.ck_process_scans.isChecked())
-        # ④ 配置映射：PDF/OFD 始终处理、扫描件开关映射 skip_images
-        win.ck_process_scans.setChecked(True)
-        cfg = win._config_from_ui()
-        check("r447 PDF/OFD 始终处理",
-              cfg.skip_pdf is False and cfg.skip_ofd is False)
-        check("r447 扫描件勾选→处理独立图片", cfg.skip_images is False)
-        win.ck_process_scans.setChecked(False)
-        cfg2 = win._config_from_ui()
-        check("r447 扫描件取消→跳过独立图片", cfg2.skip_images is True)
-        win.close()
-    except ImportError:
-        print("  PySide6 不可用，GUI 语义断言跳过")
+    win = _MW()
+    win.show()
+    # ① 旧开关删除、新开关存在
+    check("r447 扫描件开关存在", hasattr(win, "ck_process_scans"))
+    check("r447 PDF/OFD/图片旧开关已删",
+          not any(hasattr(win, x) for x in
+                  ("ck_process_pdf", "ck_process_ofd", "ck_process_images")))
+    # r449：默认态（OCR 开、扫描件关）必须提示 PDF 扫描页原样保留
+    check("r449 默认态即警告扫描页未处理",
+          not win.lb_embedded_warn.isHidden())
+    # ② OCR 联动：关→扫描件取消+禁用、文字版禁用、警告显示
+    win.ck_process_scans.setChecked(True)
+    win.ck_ocr_sidecar.setChecked(True)
+    win.ck_ocr_sidecar_images.setChecked(True)
+    win.ck_ocr.setChecked(False)
+    check("r447 关OCR联动取消扫描件", not win.ck_process_scans.isChecked())
+    check("r447 关OCR禁用扫描件", not win.ck_process_scans.isEnabled())
+    check("r447 关OCR禁用OCR文字版",
+          not win.ck_ocr_sidecar.isEnabled()
+          and not win.ck_ocr_sidecar_images.isEnabled())
+    check("r447 关OCR显示内嵌图片警告", not win.lb_embedded_warn.isHidden())
+    # ③ 开 OCR 恢复可用、警告隐藏（不自动勾选扫描件）
+    win.ck_ocr.setChecked(True)
+    check("r447 开OCR恢复扫描件可用", win.ck_process_scans.isEnabled())
+    # r449：警告口径扩展为「OCR 关 或 扫描件关」都警告——重开 OCR 但
+    # 扫描件仍未勾选时，PDF 扫描页依然原样保留，必须继续警告。
+    check("r449 开OCR但扫描件仍关仍警告",
+          not win.lb_embedded_warn.isHidden())
+    win.ck_process_scans.setChecked(True)
+    check("r449 OCR与扫描件全开才隐藏警告", win.lb_embedded_warn.isHidden())
+    win.ck_process_scans.setChecked(False)  # 恢复后续断言的默认态
+    check("r447 开OCR不自动勾扫描件", not win.ck_process_scans.isChecked())
+    # ④ 配置映射：PDF/OFD 始终处理、扫描件开关映射 skip_images
+    win.ck_process_scans.setChecked(True)
+    cfg = win._config_from_ui()
+    check("r447 PDF/OFD 始终处理",
+          cfg.skip_pdf is False and cfg.skip_ofd is False)
+    check("r447 扫描件勾选→处理独立图片", cfg.skip_images is False)
+    win.ck_process_scans.setChecked(False)
+    cfg2 = win._config_from_ui()
+    check("r447 扫描件取消→跳过独立图片", cfg2.skip_images is True)
+    win.close()
 
 
 def test_r448_scan_switch_covers_pdf() -> None:
@@ -18388,30 +18439,38 @@ def test_r448_scan_switch_covers_pdf() -> None:
     check("r448 两字段互不连带",
           _RC(skip_scan_pages=False).skip_images is True)
 
-    # 语义级判据：直接执行 pdf_handler 里 ocr_ok 的表达式逻辑（内存变异
-    # 可抓住——把 _scans_enabled 判据去掉，下面的不仅静态检查而是真执行）。
-    import re as _re
-
-    src = (root / "redact" / "formats" / "pdf_handler.py").read_text(
-        encoding="utf-8")
-    m = _re.search(
-        r"_scans_enabled\s*=\s*not getattr\(cfg,\s*[\"']skip_scan_pages[\"']", src)
-    check("r448 扫描页判据读独立字段", m is not None)
-    check("r448 扫描页判据进入 ocr_ok",
-          "_scans_enabled and getattr(cfg, \"use_ocr\", True)" in src)
-    check("r448 跳过扫描页有禁止外发告警",
-          "原扫描页含未脱敏敏感信息" in src and "禁止外发" in src)
-    # 真正的行为验证：用最小合成 PDF 走一遍 redact_pdf（不依赖模型，
-    # skip_scan_pages=True 时不得进入 OCR 路径）
-    import io as _io
+    # r449：静态源码串断言 → 语义 mock 行为验证。变异实证：删掉
+    # _scans_enabled 判据后，静态断言会漏报；下面探针能真抓到（OCR 被调用）。
     import tempfile as _tf
     import os as _os
-    with _tf.TemporaryDirectory(prefix="r448_pdf_") as td:
-        # 无有效 OCR 环境下：skip_scan_pages=False 会在报告里留「未启用
-        # 扫描件处理」告警；skip_scan_pages=True 则完全不尝试。
-        cfg = _RC(use_ocr=False, use_ner="off", skip_pdf=False,
-                  skip_scan_pages=True)
-        check("r448 配置层扫描页关闭", cfg.skip_scan_pages is True)
+    from unittest.mock import patch as _patch
+    from pypdf import PdfWriter as _PdfWriter
+    from redact.formats import ocr as _ocr_mod
+
+    def _run_probe(skip_scan_pages: bool):
+        hits: list = []
+        with _patch.object(_PH, "_ocr_available",
+                           lambda: hits.append("available") or True), \
+             _patch.object(_ocr_mod, "get_engine",
+                           lambda log=None: hits.append("engine") or object()), \
+             _patch.object(_ocr_mod, "word_boxes",
+                           lambda img, *a, **k: hits.append("boxes") or []):
+            cfg = _RC(skip_scan_pages=skip_scan_pages, use_ocr=True,
+                      use_ner="off", ocr_sidecar=False, pdf_mode="clean",
+                      skip_pdf=False)
+            with _tf.TemporaryDirectory(prefix="r448_pdf_") as td:
+                s = _os.path.join(td, "in.pdf")
+                d = _os.path.join(td, "out.pdf")
+                w = _PdfWriter()
+                w.add_blank_page(width=200, height=200)
+                w.write(s)
+                _PH.redact_pdf(s, d, None, None, cfg, log=lambda *_: None)
+        return hits
+
+    off_hits = _run_probe(True)
+    check("r448 skip_scan_pages 关闭时不调 OCR", not off_hits, str(off_hits))
+    on_hits = _run_probe(False)
+    check("r448 开启时 OCR 仍可用", "engine" in on_hits, str(on_hits))
 
 
 if __name__ == "__main__":
