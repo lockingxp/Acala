@@ -16594,6 +16594,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r450_scan_unredacted_alert",
     "test_r450_regression_arch_and_mapping",
     "test_r451_prescan_full_coverage",
+    "test_r016_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16682,6 +16683,7 @@ _TEST_COST: dict = {
     "test_r450_scan_unredacted_alert": 3.9,
     "test_r450_regression_arch_and_mapping": 1.0,
     "test_r451_prescan_full_coverage": 1.0,
+    "test_r016_audit_fixes": 1.0,
 }
 
 
@@ -18004,13 +18006,14 @@ def test_r015_audit_fixes() -> None:
               _rules.is_plausible_person_name(w) is True)
 
     # ---- ② 锚定路语义：仅补主路漏检（r005 原语义，r015 折叠保留） ----
-    # 「王俊鸢」类罕见尾字：主路 3 字被尾字门拒、2 字回退胜出——锚定路
-    # 不替换（包含替换会让锚定 3 字 relax 越界成「李强签」覆盖正确主路
-    # 2 字，r307 守卫测试实测）。罕见尾字截半留 P2，由 GIVEN_TAIL 逐字补。
+    # 「王俊鸢」类罕见尾字：r015 时代主路 3 字被尾字门拒、2 字回退胜出
+    # （截半 P2，由 GIVEN_TAIL 逐字补）。r016 改为 3 字整名放行
+    # （over-mask 优于截半 under-mask，见 rules.py r016 注释）——本断言
+    # 随之更新为整名 (3, 6)；锚定路不越界覆盖的守卫语义由下一断言继承。
     text = "当事人王俊鸢到场"
     hits = _rules._scan_persons(text, exclude=[])
     got = [(h.start, h.end, h.text) for h in hits if h.type == "PERSON"]
-    check("r015 锚定不越界覆盖主路", got == [(3, 5, "王俊")], str(got))
+    check("r016 锚定不越界覆盖主路（整名放行）", got == [(3, 6, "王俊鸢")], str(got))
     # 右跨界守卫：「询问人李强签字」锚定 3 字候选跨「签字」词界须退档
     from redact.rules import match_rules as _mr
     _cfg2 = _RC()
@@ -18837,6 +18840,102 @@ def _w(name: str, text: str) -> None:
 def _wb(name: str, data: bytes) -> None:
     with open(name, "wb") as fh:
         fh.write(data)
+
+
+def test_r016_audit_fixes() -> None:
+    """r016：噪声迭代审计修复七项的守门断言。
+
+    每项对应 audit.json 的确认 finding（复核实测复现后修复）：
+      F1 文件名 2 字号回收同源多键取最短键（「(9梦汐)事先告知」→「(9海河)…」）
+      F2 ORG 后缀表缺口（种子店/利店/植保/服务局/行政审批服务局/支队/工业园）
+      F3 3 字人名不再 2 字回退截半（祝海润/姚春腾/侯俊屏 整名替换）
+      F4 文件名括号分段（「调查笔录(于瑞莲)」→括号保留+人名脱敏）
+      F5 ORG 括号成对守卫（「笔录(于瑞莲」不成对不建键，污染不扩散）
+      F6 ® 商标语境的含「·」复配名不当人名（氟环·多菌灵）
+      F7 案号文种词「罚没」保留（first_cjk 路径补 issuperset 守卫）
+    """
+    print("\n=== r016 审计修复 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+    from redact.pipeline import _redact_name_segment, _mapping_recall_segment
+
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg, ner=None, logger=lambda s: None)
+    mp = MappingStore()
+
+    def hits(text):
+        return eng.find(FoldedText(text), mp)
+
+    # F2：后缀表缺口
+    for text, key in (("某某种子店", "种子店"), ("阳光利店", "利店"),
+                      ("烟台福田植保", "植保"),
+                      ("烟台市蓬莱区行政审批服务局", "服务局"),
+                      ("烟台支队来拿走了", "支队"),
+                      ("聊城高新区某某工业园", "工业园")):
+        h = [(s.type, s.text) for s in hits(text)]
+        check("r016 ORG 后缀命中 %s" % text,
+              any(key in t for _, t in h), str(h))
+
+    # F1：回收同源多键取最短键——「梦汐超市→海河」与
+    # 「烟台市蓬莱区梦汐超市→某某」竞争同一段「梦汐」时取短键替换
+    mp2 = MappingStore()
+    mp2.entries[("ORG", "梦汐超市")] = "海河超市"
+    mp2.entries[("ORG", "烟台市蓬莱区梦汐超市")] = "江城市某某区某某超市"
+    out = _mapping_recall_segment("(9梦汐)事先告知", mp2)
+    check("r016 回收同源多键取最短键", out == "(9海河)事先告知", repr(out))
+    # 异源歧义维持放弃：不同实体共享 2-gram
+    mp3 = MappingStore()
+    mp3.entries[("ORG", "甲乙超市")] = "丙丁超市"
+    mp3.entries[("ORG", "戊己超市")] = "庚辛超市"
+    out = _mapping_recall_segment("(9超市)事先告知", mp3)
+    check("r016 异源歧义仍放弃", out == "(9超市)事先告知", repr(out))
+
+    # F4+F5：文件名括号分段 + ORG 括号成对守卫
+    mp4 = MappingStore()
+    mp4.entries[("PERSON", "于瑞莲")] = "陶志珍"
+    out = _redact_name_segment("调查笔录(于瑞莲)", eng, mp4)
+    check("r016 文件名括号分段保留", out == "调查笔录(陶志珍)", repr(out))
+    h = [(s.type, s.text) for s in hits("调查笔录(于瑞莲)")]
+    check("r016 ORG 括号不成对拒绝",
+          not any(t == "ORG" and "(" in t for t in h), str(h))
+    # 已污染键（笔录(友谊百货）不再扩散——「调查笔录」不被召回
+    mp5 = MappingStore()
+    mp5.entries[("ORG", "笔录(友谊百货")] = "汉江鹤鸣川百货"
+    out = _mapping_recall_segment("调查笔录", mp5)
+    check("r016 污染键 2-gram 不回收", out == "调查笔录", repr(out))
+    h = [(s.type, s.text, s.source) for s in hits("调查笔录")]
+    check("r016 污染键不扩散到 find",
+          not any(t == "ORG" and "笔录" in t for t, _, _ in h), str(h))
+
+    # F3：3 字人名截半修复 + FP 守卫
+    for name in ("祝海润", "姚春腾", "侯俊屏", "陈凤荣", "刘文娟", "王为民"):
+        h = [(s.type, s.text) for s in hits("当事人" + name + "到案")]
+        check("r016 3 字名整名替换 %s" % name,
+              any(ty == "PERSON" and name in tx for ty, tx in h), str(h))
+    for bad in ("陈年老荣", "温馨提", "于本案", "路上行人", "村委会里"):
+        h = [(s.type, s.text) for s in hits("这是" + bad + "内容")]
+        check("r016 非人名 3 字不误脱 %s" % bad,
+              not any(ty == "PERSON" for ty, _ in h), str(h))
+
+    # F6：® 商标语境复配名挡词；少数民族真名不受影响
+    h = [(s.type, s.text) for s in hits("商标为福杉®氟环·多菌灵5瓶")]
+    check("r016 农药复配名不换人名",
+          not any(ty == "PERSON" for ty, _ in h), str(h))
+    h = [(s.type, s.text) for s in hits("当事人库尔班·买买提到案")]
+    check("r016 少数民族真名仍命中",
+          any(ty == "PERSON" and "库尔班·买买提" in tx for ty, tx in h), str(h))
+
+    # F7：案号文种词「罚没」保留
+    h = [(s.type, s.replacement) for s in hits("（农药）罚没〔2024〕18号")]
+    check("r016 案号文种词罚没保留",
+          any(ty == "CASE_NO" and "罚没" in rep for ty, rep in h), str(h))
+    # 原有地域段替换不回归
+    h = [(s.type, s.replacement) for s in hits("烟蓬农（种子）罚告听〔2026〕33号")]
+    check("r016 案号真地域段仍替换",
+          any(ty == "CASE_NO" and "烟蓬" not in rep and "罚告听" in rep
+              for ty, rep in h), str(h))
 
 
 if __name__ == "__main__":

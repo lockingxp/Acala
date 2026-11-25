@@ -606,9 +606,25 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
         # 末字必须是常见名字用字（挡掉「于本案」「温馨提」「谢您」这类姓氏+任意字）
         # J-0198：四字音译名（次仁罗布）的末字可能不在汉语名尾表，整体音译已过
         # 上面守卫，这里一并放行。
+        # r016（r016 审计 P1）：3 字候选（首字∈姓氏、中字∈名尾白名单）尾字
+        # 不在白名单时**不再拒绝**——拒绝会让扫描器由长到短回退取 2 字，
+        # 产物呈「假姓+真名尾」截半形态（本轮祝海润/姚春腾/侯俊屏/
+        # 陈凤荣/刘文娟 五案同模式；r015 起逐字补白名单已证无穷尽）。放行
+        # 整名替换是 over-mask 保守方向（r015 裸字号召回同款论证）。
+        # FP 收紧（r016 门禁 6 项回归实测）：「安建设/宗整理/边环境」类
+        # 「姓+常用词」串（后 2 字/前 2 字∈常用词表）不放行；「路五段」类
+        # 中字为数字（序数+量词的地址/序号碎片）不放行；「吴建案」类尾字
+        # 为文书结构字（X诉Y案/XX书/XX录的「案」）不放行——回退 2 字才是
+        # 测试锁定的人名边界。
         if (not is_minority_translit_name(core)
                 and core[-1] not in GIVEN_TAIL and core not in _GIVEN_WORDS_2_SET
-                and not (len(core) >= 3 and core[1:] in _GIVEN_WORDS_2_SET)):
+                and not (len(core) >= 3 and core[1:] in _GIVEN_WORDS_2_SET)
+                and not (len(core) == 3 and core[0] in SURNAMES
+                         and core[1] in GIVEN_TAIL
+                         and core[1] not in "〇一二三四五六七八九十零"
+                         and core[1:] not in _common_words_active()
+                         and core[:2] not in _common_words_active()
+                         and core[-1] not in _DOC_STRUCT_TAILS)):
             return False
     return True
 
@@ -620,6 +636,10 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
 # 注意：纯方位字（「向南」姓向+南）不含处所字，不受本守卫影响。
 _PLACE_NOUN_CHARS = set("路街巷弄桥道镇乡村屯庄楼院室店厂米吨秒")
 _PLACE_DIR_CHARS = set("上下左右前后里外中东南西北")
+
+# r016：文书结构尾字——「万良富诉吴建案」的「案」是标题结构字不是名尾，
+# 3 字放行分支须排除（否则「吴建案」整名命中、多脱结构字）。
+_DOC_STRUCT_TAILS = set("案书状录笔表函令决稿条款项页章节庭讯")
 
 
 # 缓存包装：工程实践里「同一原始值的判定结果是确定的」，因此对纯函数
@@ -2370,6 +2390,14 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                     continue
                 s = e - len(_clean_org)
                 name = _clean_org
+            # r016：括号不成对的 ORG 命中拒绝——ORG 正则字符类含「（）()」，
+            # 「笔录(于瑞莲」类左括号会被卷进机构名（右括号是边界），建立
+            # 「笔录(友谊百货」类污染键后其 2-gram 继续扩散（实测
+            # 「调查笔录」被召回成「调查汉江」）。文件名括注（人物注记/
+            # 序号）是结构分隔符不是机构名成分；正常含括号机构名
+            # 「XX公司（分公司）」成对保留。
+            if name.count("(") != name.count(")") or name.count("（") != name.count("）"):
+                continue
             if name in JUDICIAL_STOPWORDS:
                 continue
             # r006：法规固定搭配（县级以上人民政府等）不作为机构命中
@@ -2715,13 +2743,19 @@ def _tail_gate(name: str) -> bool:
     其余候选的尾字必须通过 GIVEN_TAIL / GIVEN_WORDS_2 任一守卫，
     否则 is_plausible 必在其最后的尾字分支拒绝。
     性能：_scan_persons 的多数候选（姓氏+任意字）在此挡掉，
-    省去 is_plausible 内两趟大词表交替正则搜索（停用词 + PERSON_DENY）。"""
+    省去 is_plausible 内两趟大词表交替正则搜索（停用词 + PERSON_DENY）。
+    r016：3 字候选（首字∈姓氏、中字∈GIVEN_TAIL）尾字不在白名单时放行
+    ——is_plausible 已同步放行（over-mask 优于截半 under-mask，见该处
+    注释），本预筛必须与之一致，否则 3 字候选在这里被挡、扫描器回退
+    2 字截半（祝海润/姚春腾/侯俊屏 五案实测）。"""
     if NAME_DOT in name:
         return True
     core = name.replace(NAME_DOT, "")
     if not core:
         return True  # 交由 is_plausible 拒（其内部 if not core: return False）
     if core[:2] in COMPOUND_SURNAMES:
+        return True
+    if (len(core) == 3 and core[0] in SURNAMES and core[1] in GIVEN_TAIL):
         return True
     return core[-1] in GIVEN_TAIL or core in _GIVEN_WORDS_2_SET \
         or (len(core) >= 3 and core[1:] in _GIVEN_WORDS_2_SET)
@@ -2888,6 +2922,12 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
         if _overlaps_any(s, e, protected):
             continue
         if exclude is not None and _overlaps_any(s, e, exclude):
+            continue
+        # r016（r016 审计 P2）：®/™ 商标语境的含「·」串不是人名——
+        # 农药/化肥复配名「福杉®氟环·多菌灵」的成分名段被 · 路 当
+        # 少数民族名换成人名假名（同文件「多菌灵」双假值，语义崩坏）。
+        # 商标符号与人名互斥：真名前不会有注册商标标记。
+        if "®" in masked[max(0, s - 6):s] or "™" in masked[max(0, s - 6):s]:
             continue
         hits.append(RuleHit("PERSON", s, e, seg, 0.58))
         dot_spans.append((s, e))
