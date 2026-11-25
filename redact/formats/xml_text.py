@@ -55,8 +55,12 @@ def _collect(el, owner, block_tags: Sequence[str], skip_tags: Sequence[str],
 
 
 def _apply_block(segs: Sequence[Tuple[object, object, str, str]],
-                 engine, mapping) -> int:
-    """对一块（同 owner 的若干段）拼接 -> 识别 -> 等长写回。返回替换数。"""
+                 engine, mapping, extra_spans: Sequence = ()) -> int:
+    """对一块（同 owner 的若干段）拼接 -> 识别 -> 等长写回。返回替换数。
+
+    r453：extra_spans 为相邻块缝合得到的跨块 span（折叠坐标），与块内
+    候选合并后一并写回；等长断言不变。
+    """
     if not segs:
         return 0
     joined = "".join(t for _, _, _, t in segs)
@@ -64,7 +68,10 @@ def _apply_block(segs: Sequence[Tuple[object, object, str, str]],
         return 0
 
     folded = FoldedText(joined)
-    spans = engine.find(folded, mapping)
+    spans = engine.find(folded, mapping) or []
+    if extra_spans:
+        from .cross_block import merge_stitch
+        spans = merge_stitch(spans, extra_spans)
     if not spans:
         return 0
 
@@ -113,9 +120,25 @@ def redact_mixed(root, engine, mapping,
     groups: Dict[object, List[Tuple[object, object, str, str]]] = {}
     for owner, seg_el, field, text in out:
         groups.setdefault(owner, []).append((owner, seg_el, field, text))
+    # r453：相邻块（owner 分组按文档插入顺序）跨块缝合
+    from .cross_block import stitch_spans
+    stitch: Dict[object, list] = {owner: [] for owner in groups}
+    owners = list(groups.keys())
+    for i in range(len(owners) - 1):
+        a, b = owners[i], owners[i + 1]
+        ja = "".join(t for _, _, _, t in groups[a])
+        jb = "".join(t for _, _, _, t in groups[b])
+        if not ja.strip() or not jb.strip():
+            continue
+        left, right = stitch_spans(FoldedText(ja), FoldedText(jb), engine, mapping)
+        if left:
+            stitch[a].extend(left)
+        if right:
+            stitch[b].extend(right)
+
     total = 0
-    for gsegs in groups.values():
-        total += _apply_block(gsegs, engine, mapping)
+    for owner, gsegs in groups.items():
+        total += _apply_block(gsegs, engine, mapping, stitch[owner])
     return total
 
 

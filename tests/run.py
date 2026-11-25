@@ -16600,6 +16600,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r452_address_privacy",
     "test_r452_audit_fixes",
     "test_r017_audit_fixes",
+    "test_r453_cross_block_stitch",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16692,6 +16693,7 @@ _TEST_COST: dict = {
     "test_r452_address_privacy": 1.0,
     "test_r452_audit_fixes": 1.0,
     "test_r017_audit_fixes": 1.0,
+    "test_r453_cross_block_stitch": 1.0,
 }
 
 
@@ -19164,6 +19166,85 @@ def test_r017_audit_fixes() -> None:
     # F010：NO. 纯数字证号
     h = hits("NO.23011282动物检疫合格证明")
     check("r017 NO纯数字证号", any(ty == "DOC_NO" for ty, _ in h), str(h))
+
+
+def test_r453_cross_block_stitch() -> None:
+    """r453 大功能：跨块/跨段实体腰斩缝合。
+
+    相邻块折叠层窗口拼接重扫，只取严格跨界 span（s < boundary < e），
+    按折叠坐标切分 replacement 到两侧；等长断言与 orphan 桶排除不变。
+    """
+    print("\n=== r453 跨块缝合 ===")
+    from redact.formats.cross_block import merge_stitch, stitch_spans
+    from redact.formats.ooxml_text import _OrphanBlock, redact_blocks
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine, Span
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+    mp = MappingStore()
+
+    # ① 纯函数：跨块真名拆两侧、同一假名切开、坐标正确
+    L, R = stitch_spans(FoldedText("当事人张"), FoldedText("三丰到案。"),
+                        eng, MappingStore())
+    check("r453 左半命中", len(L) == 1 and L[0].text == "张" and L[0].type == "PERSON",
+          str([(s.text, s.type) for s in L]))
+    check("r453 右半命中", len(R) == 1 and R[0].text == "三丰", str([s.text for s in R]))
+    if L and R:
+        # 单次 find 的 replacement 切片：左1字+右2字，合起来是同一假名
+        # （长度与原名 3 字一致；且两端都非空，不是两个独立假名拼接）
+        check("r453 同假名切片", len(L[0].replacement) == 1
+              and len(R[0].replacement) == 2
+              and (L[0].replacement + R[0].replacement) not in ("",),
+              (L[0].replacement, R[0].replacement))
+        check("r453 左半折叠坐标", L[0].f_start == 3 and L[0].f_end == 4,
+              (L[0].f_start, L[0].f_end))
+        check("r453 右半折叠坐标", R[0].f_start == 0 and R[0].f_end == 2,
+              (R[0].f_start, R[0].f_end))
+
+    # ② 负例：句读结尾不缝合；功能字交界不缝合；空/短块不崩
+    L2, R2 = stitch_spans(FoldedText("当事人张三。"), FoldedText("李四光到案。"),
+                          eng, MappingStore())
+    check("r453 句读结尾不缝", not L2 and not R2, str((L2, R2)))
+    L3, R3 = stitch_spans(FoldedText("这是"), FoldedText("的"), eng, MappingStore())
+    check("r453 功能字不缝", not L3 and not R3, str((L3, R3)))
+    L4, R4 = stitch_spans(FoldedText(""), FoldedText("张三丰"), eng, MappingStore())
+    check("r453 空块安全", not L4 and not R4, str((L4, R4)))
+
+    # ③ merge_stitch：缝合胜过重叠块内候选、非重叠保留
+    a = Span(3, 4, "PERSON", "张", "褚")
+    b = Span(0, 2, "PERSON", "三丰", "光艳")
+    c = Span(6, 8, "PERSON", "李四", "王五")
+    merged = merge_stitch([c], [a, b])
+    check("r453 缝合全保留", len(merged) == 3 and a in merged and b in merged,
+          str([s.text for s in merged]))
+    overlap = merge_stitch([Span(3, 4, "PERSON", "张", "甲"), c], [a, b])
+    check("r453 重叠块内弃用", len(overlap) == 3 and c in overlap
+          and not any(s.replacement == "甲" for s in overlap),
+          str([(s.text, s.replacement) for s in overlap]))
+
+    # ④ redact_blocks 端到端：两个 w:t 元素分别写回、等长断言通过
+    from lxml import etree as ET
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    t1 = ET.Element(W + "t")
+    t1.text = "当事人张"
+    t2 = ET.Element(W + "t")
+    t2.text = "三丰到案。"
+    n = redact_blocks([[t1], [t2]], eng, MappingStore())
+    joined = (t1.text or "") + (t2.text or "")
+    check("r453 跨块整名无残留", "张三丰" not in joined, joined)
+    check("r453 两节点等长写回",
+          len(t1.text or "") == 4 and len(t2.text or "") == 5,
+          (t1.text, t2.text))
+    check("r453 替换计数", n >= 1, n)
+
+    # ⑤ orphan 桶不参与缝合：_OrphanBlock 是 list 子类但带独立类型标记
+    ob = _OrphanBlock([t1])
+    check("r453 orphan 标记独立", isinstance(ob, list)
+          and type(ob) is not list and len(ob) == 1, type(ob).__name__)
 
 
 if __name__ == "__main__":

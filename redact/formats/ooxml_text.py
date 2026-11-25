@@ -61,25 +61,52 @@ def collect_blocks(root, text_tags: Sequence[str], block_tags: Sequence[str]) ->
 
     orphan = [e for e in root.iter() if e.tag in text_tags and id(e) not in covered]
     if orphan:
-        blocks.append(orphan)
+        blocks.append(_OrphanBlock(orphan))
     return blocks
+
+
+class _OrphanBlock(list):
+    """collect_blocks 的 orphan 兜底桶：聚合全文档零散文本节点，
+    在文档顺序上没有相邻语义，不参与 r453 跨块缝合。"""
 
 
 def redact_blocks(blocks: Iterable[Sequence], engine, mapping) -> int:
     """
     对每块：拼接 -> 折叠 -> 识别 -> 等长替换 -> 切回各节点。
+    r453：主遍前先做相邻块跨块缝合（窗口拼接重扫、只取严格跨界 span）。
     返回替换总数。
     """
-    total = 0
+    from .cross_block import merge_stitch, stitch_spans
+
+    blocks = [list(b) for b in blocks]
+    # 预扫描：每块的 pairs / joined / folded（缝合与主遍共用同一 FoldedText）
+    prepared = []
     for els in blocks:
-        els = list(els)
         pairs = [(e, e.text or "") for e in els]
         joined = "".join(t for _, t in pairs)
-        if not joined.strip():
-            continue
+        folded = FoldedText(joined) if joined.strip() else None
+        prepared.append((els, pairs, joined, folded))
 
-        folded = FoldedText(joined)
+    # 相邻块缝合：orphan 桶不参与（无文档相邻语义）
+    stitch: List[List] = [[] for _ in prepared]
+    for i in range(len(prepared) - 1):
+        fa, fb = prepared[i][3], prepared[i + 1][3]
+        if fa is None or fb is None:
+            continue
+        if isinstance(blocks[i], _OrphanBlock) or isinstance(blocks[i + 1], _OrphanBlock):
+            continue
+        left, right = stitch_spans(fa, fb, engine, mapping)
+        if left:
+            stitch[i].extend(left)
+        if right:
+            stitch[i + 1].extend(right)
+
+    total = 0
+    for idx, (els, pairs, joined, folded) in enumerate(prepared):
+        if folded is None:
+            continue
         spans = engine.find(folded, mapping)
+        spans = merge_stitch(spans or [], stitch[idx])
         if not spans:
             continue
 
