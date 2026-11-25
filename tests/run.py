@@ -16595,6 +16595,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r450_regression_arch_and_mapping",
     "test_r451_prescan_full_coverage",
     "test_r016_audit_fixes",
+    "test_r452_address_privacy",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16684,6 +16685,7 @@ _TEST_COST: dict = {
     "test_r450_regression_arch_and_mapping": 1.0,
     "test_r451_prescan_full_coverage": 1.0,
     "test_r016_audit_fixes": 1.0,
+    "test_r452_address_privacy": 1.0,
 }
 
 
@@ -18936,6 +18938,60 @@ def test_r016_audit_fixes() -> None:
     check("r016 案号真地域段仍替换",
           any(ty == "CASE_NO" and "烟蓬" not in rep and "罚告听" in rep
               for ty, rep in h), str(h))
+
+
+def test_r452_address_privacy() -> None:
+    """r452 大功能：地址私密层级扩展（小区/POI、独立楼栋、裸村名）。
+
+    依据 r452 搜索轮（11 层级地址模型，隐私阈值=L5 门牌号起）+ r015/r016
+    审计证据（小区名/楼栋/镇村名残留）。三型全部要求地址锚或强后缀：
+      * 弱后缀（花园/广场/中心/大厦/城/馆/塔/阁/岛/居/庄/府）必须锚
+        （前 30 字区划/道路/引导词，或 group1 自身含区划）——挡
+        「购物中心」「花园餐厅」「城会玩」类日常语义；
+      * 楼栋型必须前置数字（aifw 守卫），泛指（这栋楼/一栋楼）排除；
+      * 裸村名排除通用词（农村/村庄/村民…），需锚。
+    """
+    print("\n=== r452 地址私密层级 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg, ner=None, logger=lambda s: None)
+    mp = MappingStore()
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text), mp)]
+
+    # 真地址命中
+    for text, key in (
+            ("他住在阳光花园3号楼", "阳光花园3号楼"),
+            ("地址：山东省烟台市蓬莱区福苑小区甲3号", "福苑小区"),
+            ("现住威海市环翠区皇冠花园7号楼2单元", "皇冠花园"),
+            ("当事人经营场所位于幸福家园5栋", "幸福家园5栋"),
+            ("户籍地：果庄村", "果庄村"),
+            ("家住张家庄村的张某", "张家庄村"),
+            ("莱阳市姜格庄街道", "姜格庄"),
+    ):
+        h = hits(text)
+        check("r452 地址命中 %s" % text,
+              any(ty in ("ADDRESS", "ORG") and key in tx for ty, tx in h), str(h))
+
+    # FP 排除
+    for text, key in (
+            ("购物中心人很多", "购物中心"),
+            ("这栋楼全烧了", "这栋楼"),
+            ("一栋楼全烧了", "一栋楼"),
+            ("农村发展很快", "农村"),
+            ("村庄规划编制", "村庄"),
+            ("城会玩", "城"),
+            ("他去城里打工", "城里"),
+            ("陈年老荣", "陈"),
+    ):
+        h = hits(text)
+        check("r452 FP 排除 %s" % text,
+              not any(key in tx for _, tx in h), str(h))
 
 
 if __name__ == "__main__":
