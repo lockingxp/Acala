@@ -1639,6 +1639,12 @@ class RedactionEngine:
                     # 规则层 lazy 匹配会另行 salvage 出干净公司名。
                     if etype == "ORG" and _ORG_ROOM_NOISE_RE.search(text):
                         continue
+                    # r019 审计 F004/F005：法条泛指表述（「县级以上地方
+                    # 人民政府」「中央人民政府」）被 NER 当具体机构名，
+                    # 42 文件病句（「由县…人民政府农业主管部门」）。
+                    # 规则层已有 _LEGAL_PROTECT_RE 保护，NER 分支同口径。
+                    if etype == "ORG" and rules._LEGAL_PROTECT_RE.search(text):
+                        continue
                     if not self._allowed(etype, text):
                         continue
                     out.append(Candidate(etype, s, e, sc, "ner"))
