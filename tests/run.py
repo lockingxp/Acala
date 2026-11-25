@@ -15855,8 +15855,10 @@ def test_r007_case_subject_recall() -> None:
     # 个体户后缀（裸「店」因地名「大辛店」抢先最短匹配而不入表——
     # 「XX豆腐脑店」类非标行业为已知残留，见 dictionary.py r007 注）
     out, hits, _ = redact("当事人：丹东市振兴区张记豆腐脑店销售的豆浆不合格")
-    check("r007 豆腐脑店已知残留", out == "当事人：丹东市振兴区张记豆腐脑店销售的豆浆不合格",
-          out[:30])
+    # r017：区划链「丹东市振兴区」现属真地址已脱敏；残留语义收窄为
+    # 非标行业店名「张记豆腐脑店」（见 dictionary.py r007 注）。
+    check("r007 豆腐脑店已知残留",
+          "张记豆腐脑店" in out and "丹东市振兴区" not in out, out[:30])
     out, hits, _ = redact("当事人：孔娜秦强国中医诊所被查处")
     check("r007 诊所识别", "孔娜秦强" not in out and "诊所" in out, out[:26])
     out, hits, _ = redact("当事人：乐山市市中区孔英兰医疗美容诊所被查处")
@@ -16597,6 +16599,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r016_audit_fixes",
     "test_r452_address_privacy",
     "test_r452_audit_fixes",
+    "test_r017_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16688,6 +16691,7 @@ _TEST_COST: dict = {
     "test_r016_audit_fixes": 1.0,
     "test_r452_address_privacy": 1.0,
     "test_r452_audit_fixes": 1.0,
+    "test_r017_audit_fixes": 1.0,
 }
 
 
@@ -19077,6 +19081,89 @@ def test_r452_audit_fixes() -> None:
     mp2.entries[("ADDRESS", "烟台支队")] = "铁峰街道"
     out = _mapping_recall_segment("烟台支队执法车", mp2)
     check("r452审计 双键tie-break确定", out == "铁峰大队执法车", out)
+
+
+def test_r017_audit_fixes() -> None:
+    """r017 独立审计修复回归（P0×1 + P1×4 + P2×1）。
+
+    F001(P0) CSV 姓名列预注册：白名单外人名（兰承谈类）整列残留——
+        表头「姓名」列值预注册映射键，主遍补召；
+    F002(P1) 公安局族机构后缀（公安局/分局/派出所/烟草专卖局…）；
+    F003(P1) 纯区划链（曲靖市麒麟区/仙游县榜头镇）+ 区划尾人名守卫
+        （「曲靖市」不再被人名路抢走）+ 我县城区泛指仍排除；
+    F004(P1) AMOUNT 6 位小数（0.003000万元）；
+    F006/F009(P1/P2) 常用词扩表（车辆/健康/提供/官网…）+ 3 字中位
+        方位字守卫（梁上或类跨界误切）；
+    F010(P2) DOC_NO 纯数字证号（NO.23011282）。
+    """
+    print("\n=== r017 审计修复 ===")
+    import os
+    import tempfile
+
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+    from redact.formats.txt_handler import redact_text
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text, extra=None):
+        c = cfg
+        if extra:
+            c = RedactConfig()
+            c.use_ner = "off"
+            c.enabled = set(c.enabled) | extra
+            e2 = RedactionEngine(c, logger=lambda m: None)
+        else:
+            e2 = eng
+        return [(s.type, s.text) for s in e2.find(FoldedText(text), MappingStore())]
+
+    # F001：CSV 姓名列白名单外人名整列伪化
+    td = tempfile.mkdtemp()
+    src = os.path.join(td, "人名库.csv")
+    with open(src, "w", encoding="utf-8-sig") as fh:
+        fh.write("姓名,性别,身份证号,住址,电话\n"
+                 "兰承谈,男,110101199001011234,某省某市某路10号,13800138000\n"
+                 "陈俊利,女,110101199002023456,某省某市某路11号,13800138001\n")
+    dst = os.path.join(td, "人名库_脱敏.csv")
+    redact_text(src, dst, eng, MappingStore(), cfg)
+    with open(dst, encoding="utf-8") as fh:
+        out_csv = fh.read()
+    check("r017 CSV姓名列白名单外人名伪化", "兰承谈" not in out_csv, out_csv[:120])
+    check("r017 CSV姓名列正常伪名不回归", "陈俊利" not in out_csv, out_csv[:120])
+
+    # F002：公安局族机构
+    h = hits("招州市公安局悬赏通缉")
+    check("r017 公安局机构", any(ty == "ORG" and "公安局" in tx for ty, tx in h), str(h))
+    h = hits("烟台市公安局蓬莱分局")
+    check("r017 公安分局机构", any(ty == "ORG" and "分局" in tx for ty, tx in h), str(h))
+
+    # F003：纯区划链 + 区划尾人名守卫
+    h = hits("曲靖市麒麟区麒麟小学复印纸采购")
+    check("r017 区划链地址", any(ty == "ADDRESS" and "麒麟区" in tx for ty, tx in h), str(h))
+    check("r017 市名不再被人名抢走",
+          not any(ty == "PERSON" and "曲靖市" in tx for ty, tx in h), str(h))
+    h = hits("仙游县榜头镇")
+    check("r017 县镇链地址", any(ty == "ADDRESS" and "榜头镇" in tx for ty, tx in h), str(h))
+    h = hits("我县城区人口密集")
+    check("r017 我县城区泛指仍排除", not h, str(h))
+
+    # F004：AMOUNT 6 位小数
+    h = hits("合同金额：0.003000万元", extra={"AMOUNT"})
+    check("r017 万元6位小数金额", any(ty == "AMOUNT" for ty, _ in h), str(h))
+
+    # F006/F009：常用词跨界 FP
+    h = hits("车辆超限使用汽车渡船")
+    check("r017 车辆超不当人名", not any(ty == "PERSON" for ty, _ in h), str(h))
+    h = hits("公路桥梁上或者")
+    check("r017 梁上或不当人名", not any(ty == "PERSON" for ty, _ in h), str(h))
+
+    # F010：NO. 纯数字证号
+    h = hits("NO.23011282动物检疫合格证明")
+    check("r017 NO纯数字证号", any(ty == "DOC_NO" for ty, _ in h), str(h))
 
 
 if __name__ == "__main__":
