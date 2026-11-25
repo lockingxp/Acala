@@ -2762,14 +2762,6 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 # （「7元」「66元」），与 3 位以上同置信度收编；
                 # 纯数字短串（「8盒」的 8、年份、序号）不受影响。
                 add("AMOUNT", m, 0.50)
-            elif len(digits) >= 1 and not formula_mode and (
-                    "." in txt
-                    or any(k in txt for k in ("元", "圆", "块", "¥", "￥"))
-            ) and not re.search(r"\d\s+[元圆块¥￥]", txt):
-                # r019 审计 F006 补充：1 位小额（零售价7元）默认全漏。
-                # 仅收**货币字紧邻数字**形态（「7元」）；「货值 40 元」类
-                # 空格分隔形态保持 formula 专属（r444 门控测试不破坏）。
-                add("AMOUNT", m, 0.50)
             elif formula_mode and len(digits) >= 2 and (
                     "." in txt
                     or any(k in txt for k in ("元", "圆", "块", "¥", "￥"))):
