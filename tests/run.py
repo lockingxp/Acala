@@ -16601,6 +16601,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r452_audit_fixes",
     "test_r017_audit_fixes",
     "test_r453_cross_block_stitch",
+    "test_r018_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16694,6 +16695,7 @@ _TEST_COST: dict = {
     "test_r452_audit_fixes": 1.0,
     "test_r017_audit_fixes": 1.0,
     "test_r453_cross_block_stitch": 1.0,
+    "test_r018_audit_fixes": 1.0,
 }
 
 
@@ -19245,6 +19247,38 @@ def test_r453_cross_block_stitch() -> None:
     ob = _OrphanBlock([t1])
     check("r453 orphan 标记独立", isinstance(ob, list)
           and type(ob) is not list and len(ob) == 1, type(ob).__name__)
+
+
+def test_r018_audit_fixes() -> None:
+    """r018 独立审计修复回归（F002 地址吞谓语链）。
+
+    F001/F003/F004/F006 均由 r453 缝合临时映射隔离修复连带消除，
+    F005 属公开机构白名单设计，F007/F008 记档。
+    """
+    print("\n=== r018 审计修复 ===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text), MappingStore())]
+
+    # F002：POI 叶子后接谓语动词链不吞入地址
+    h = hits("的江城区水城新区李四光商店经营外包装未写农药登记证号")
+    check("r018 地址不吞谓语链",
+          not any("经营" in tx or "登记证号" in tx for _, tx in h), str(h))
+    check("r018 POI 叶子保留",
+          any(ty == "ADDRESS" and "李四光商店" in tx for ty, tx in h), str(h))
+    # 真地址不回归
+    h = hits("当事人住在阳光花园3号楼")
+    check("r018 真地址不回归",
+          any(ty == "ADDRESS" and "阳光花园3号楼" in tx for ty, tx in h), str(h))
 
 
 if __name__ == "__main__":

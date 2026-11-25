@@ -1974,6 +1974,13 @@ _ADDR_OVERMATCH_LEAF2_RE = re.compile(
     r"(?<=[村屯寨组队])"
     r"[一-龥]{1,3}(?:省|市|区|县|镇|乡|街道)"
 )
+# r018 审计 F002：POI 叶子（店/厂/场/超市/公司）后接谓语动词链——
+# 「…李四光商店经营外包装未写农药登记证号」被地址贪心中段整段吞入。
+# 真地址不含谓语动词，遇到即截断（仅收窄，真实叶子保留）。
+_ADDR_POI_PRED_RE = re.compile(
+    r"(?<=[店厂场馆店超])"
+    r"(?:经营|销售|生产|从事|未写|未标注|登记|使用|销售|违法)"
+)
 _ADDR_OVERMATCH_DOOR_RE = re.compile(
     r"(?<=[号栋幢单元室楼层户院])"
     r"[对在于是和与及或把被将为到从向于]?"
@@ -2075,7 +2082,8 @@ def _post_addr(name: str) -> Optional[str]:
     # r007：叶子终端之后的越界截断（详见 _ADDR_OVERMATCH_*_RE 注释）
     _cands_om = [m for m in (_ADDR_OVERMATCH_LEAF_RE.search(t),
                              _ADDR_OVERMATCH_LEAF2_RE.search(t),
-                             _ADDR_OVERMATCH_DOOR_RE.search(t)) if m]
+                             _ADDR_OVERMATCH_DOOR_RE.search(t),
+                             _ADDR_POI_PRED_RE.search(t)) if m]
     if _cands_om:
         _om = min(_cands_om, key=lambda mm: mm.start())
         t = t[:_om.start()]
