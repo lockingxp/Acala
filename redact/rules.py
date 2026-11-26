@@ -1270,7 +1270,10 @@ def _extend_case_prefix(folded: str, s: int, limit: int = 16) -> int:
         # 「院」前遇「本」即停；「人民法院(2025)…」的「院」同理停（法院名
         # 属机构实体由 ORG 路完整收治，不进案号区——否则 ORG 被 CASE_NO
         # 截成「XX区人」残串）。
-        if ch == "院" and ls >= 2 and folded[ls - 2] in ("本", "法"):
+        # r468 审计 P1：「察」并入——「烟台市人民检察院烟检刑诉〔2025〕…」
+        # 的院停只认本/法，左延展吞掉「民检察院」，ORG 被截成「烟台市人」
+        # 残串（正是本守卫要防的形态）；检察院与法院同由 ORG 路收治。
+        if ch == "院" and ls >= 2 and folded[ls - 2] in ("本", "法", "察"):
             break
         if ch in _PAREN_CLOSE:
             op = _match_open_paren(folded, ls - 1)
@@ -1400,8 +1403,25 @@ RE_SECURITY_CODE_BARE = re.compile(r"(?<![\d.第])(?:60|00|30|68|43|83|87)\d{4}(
 _SECURITY_SEGMENTS = frozenset({"60", "00", "30", "68", "43", "83", "87", "11", "12"})
 
 # 机构：后缀优先长匹配
+# r470 审计 P1：中心类后缀枚举不完——r021 只枚举双字前缀中心（管理中心/
+# 商贸中心…），实测「物流中心/食品中心/化工中心/服装中心/贸易中心/
+# 能源中心/建材中心/农药中心/机械制造中心」等行业词+中心整段漏识
+# （RE_ORG 无后缀锚不匹配）。通用分支 [一-龥]{2}中心 若直接并入
+# _ORG_SUFFIX_RE 会破坏 r435 门牌噪声 salvage 的 lazy 前提——
+# 「购物艺术中心L6层L602-L604号的武汉星熠辉娱乐有限公司」lazy 左端
+# 会先短命中「购物艺术中心」（艺术+中心），不再卷到公司后缀，
+# 地标名被独立假名化（r009 实测回归）。故独立成 RE_ORG_CENTER 第二
+# 正则：ORG 路先跑枚举主循环，中心循环只采纳与既有 ORG/ADDRESS 命中
+# 不重叠的缝隙（地标场景主循环已卷到公司，中心短命中重叠被弃）。
+# prose FP（「消息由信息中心」类）由 r469 key-hygiene + r470 salvage 兜底。
 _ORG_SUFFIX_RE = "|".join(re.escape(s) for s in sorted(ORG_SUFFIXES, key=len, reverse=True))
 RE_ORG = re.compile(r"[一-龥A-Za-z0-9（）()·\-]{2,24}?(?:" + _ORG_SUFFIX_RE + r")")
+RE_ORG_CENTER = re.compile(r"[一-龥A-Za-z0-9（）()·\-]{2,24}?(?:[一-龥]{2}中心)")
+# r470：机构后缀匹配（含「XX中心」通用分支）——hygiene 剥后缀与
+# salvage 尾段验证共用，与 _ORG_SUFFIX_RE（纯枚举，RE_ORG 用）并行；
+# 「物流中心」类新形态不在枚举表但必须可剥。
+_ORG_SUFFIX_TAIL_RE = re.compile(
+    "(?:" + _ORG_SUFFIX_RE + r"|[一-龥]{2}中心)$")
 
 # r435（r009 审计 P2）：机构命中里的门牌/楼层噪声——lazy 前缀含字母数字
 # （[一-龥A-Za-z0-9…]{2,24}），会从地标中段（「购物艺术中心」的「术」）
@@ -1439,6 +1459,38 @@ _ENTITY_PREFIX_NOISE_RE = re.compile(
     r"|20\d{2}年"
     r")"
 )
+
+# r468 审计 P1（r020 守卫的补救）：_ENTITY_PREFIX_NOISE_RE 的锚定备选
+# （^执行人 等）只认候选**起点**，中段出现的「被执行人」不受它管；
+# salvage 切点必须用**无锚**硬噪声表枚举，否则会把「被执行人」切成
+# 悬尾「人…」（实测 A1：按软表切点 salvage 出「人合肥众投…」脏键）。
+# 全部为非实体词素，真机构名/地址不含这些子串。
+_ORG_NOISE_HARD_RE = re.compile(
+    r"判决确定的|执行人|名下(?:所有)?位于|名下所有的"
+    r"|称在|销售给|了进口商|上缴至|20\d{2}年"
+)
+
+
+def _org_strip_prefix_noise(name: str, min_len: int = 4) -> Optional[str]:
+    """r468：r020 噪声守卫的 salvage——把含噪声命中收窄到干净实体尾段。
+
+    背景：RE_ORG/RE_ADDRESS 的 finditer 是**非重叠**扫描，左端 lazy 匹配
+    一旦消费了含噪声前缀的整段（「被执行人刘震与被执行人合肥众投新
+    材料有限公司」），守卫整段拒绝后内部干净机构名**永不重匹配**——
+    r020 注释声称的「lazy 匹配另行命中」不成立（实测恒丰银行/悠果园
+    公司明文泄漏）。本函数从左找第一个无硬噪声的切点：切点只取噪声
+    匹配**终点**（含 0），保证不把噪声词切成悬尾；尾段仍含噪声或不足
+    min_len 返回 None（调用方整段拒绝，与 r435 门牌噪声同策略）。
+    """
+    cuts = [0] + [m.end() for m in _ORG_NOISE_HARD_RE.finditer(name)]
+    for p in sorted(set(cuts)):
+        cand = name[p:]
+        if len(cand) < min_len:
+            break
+        if _ORG_NOISE_HARD_RE.search(cand):
+            continue
+        return cand
+    return None
 
 
 def _org_strip_room_noise(name: str) -> Optional[str]:
@@ -1564,8 +1616,13 @@ _GROUP1_DIV_RE = re.compile(r"[一-龥]{2,6}(?:省|市|县|区|镇|乡|旗|盟|�
 # 分支A 强制门牌尾（ADDR_SUFFIX_RE），纯区划链完全不覆盖；采购公告/
 # 导航栏的区镇名整段残留（源∩产物）。两级链（市+区/县+镇）是完整
 # 行政区划形态，免锚；单级（「榜头镇」）须锚防「城区/辖区」泛称。
+# r470 审计 P1：第一级 [一-龥]{2,6} 原本不排村级字——「大柳行村烟台市
+# 蓬莱区大辛店镇」被连吞成一级「大柳行村烟台市」（村当区划字）+
+# 二级「蓬莱区大辛店镇」，「村」进地址键（裸村名型 _VILLAGE_RE 本应
+# 单独收治「大柳行村」）。第一级排除村/组/队/寨/屯——「XX村」由
+# 裸村名型负责，区划链从高级头（市/区/县）起算。
 _DIV_CHAIN_RE = re.compile(
-    r"[一-龥]{2,6}(?:省|市|县|区|镇|乡|街道)"
+    r"(?:(?![村组队寨屯])[一-龥]){2,6}(?:省|市|县|区|镇|乡|街道)"
     r"(?:[一-龥]{2,6}(?:省|市|县|区|镇|乡|街道|社区))?"
 )
 # 代词首字（「我县城区」「该市郊区」类泛指不是具体地址）；「本溪市」
@@ -1611,7 +1668,7 @@ _ORG_LEAD_BLOCK = [
     "当事人", "根据", "依据", "按照", "关于", "对于", "由于", "未发现", "经查",
     "现查明", "执法人员", "调查", "申请人", "被申请人", "被处罚人", "处罚人",
     "本机关", "本局", "该局", "我局", "相对人", "结合", "鉴于", "通过",
-    "对", "向", "由", "经", "因", "在", "将", "把", "被", "为", "其", "此",
+    "对", "向", "由", "经", "因", "在", "将", "把", "为", "其", "此",
     "该", "这", "那",
     # r441：「受XX委托」「受XX指派」的「受」是介词前导——不剥会生成脏键
     # 「受烟台XX有限公司」，与干净键并存造成文件名裸字号召回双键歧义跳过
@@ -1663,7 +1720,12 @@ _ORG_LEAD_BLOCK = [
 # _trim_leading_org 每段会被迭代调用数十次，改后每次少一轮 O(len) 的
 # Python 级循环，实测每段节省可观的解释器开销。
 _ORG_LEAD_BLOCK_RE = re.compile(
-    r"^(?:" + "|".join(re.escape(b) for b in _ORG_LEAD_BLOCK) + r")"
+    r"^(?:" + "|".join(re.escape(b) for b in _ORG_LEAD_BLOCK)
+    # r470 审计 P1：单字「被」从块表移到这里——「被告济宁市宏图化工中心」
+    # 原被剥成「告济宁市宏图化工中心」（「被告」完整角色词被拆一半，
+    # 「告」悬尾进键）。负向 lookahead：被告/被诉/被申/被执行 不剥单字，
+    # 完整词由 _ENTITY_PREFIX_NOISE_RE（r020 表）与 r470 salvage 处理。
+    + r"|被(?![告诉申执]))"
 )
 _ORG_SPLIT_ADDR = set("村屯寨组队镇乡")
 
@@ -1723,7 +1785,7 @@ _LEAD_FUNCS = re.compile(
     # 205 处、「优化公司」——动词在机构后缀前被 lazy 前缀卷进命中，
     # 剥离后剩 2 字拒。排单字分支前（同「经营」教训）。
     r"同意|优化|"
-    r"对|由|经|因|在|将|把|被|为|其|此|该|这|那|自|至|从|让|使|请|拟|"
+    r"对|由|经|因|在|将|把|被(?![告诉申执])|为|其|此|该|这|那|自|至|从|让|使|请|拟|"
     # r007：人称代词与趋向动词——「我开了一家店」「他去药店买药」整串
     # 成 ORG 命中后代词/动词跟着店名一起被假名化（r007 实测）。
     # r435（r009 审计 P2）：复数代词必须排单字前——「我们是烟台市农业
@@ -1751,8 +1813,14 @@ _LEAD_FUNCS = re.compile(
 
 # 预编译（原为函数体内 re.sub/re.match 每次走 re 缓存查找，
 # _trim_leading_org 对每个机构/地址命中都会迭代调用多次）
+# r006：机构命中开头的日期/数字残留（「2024年5月XX公司」「（2024）XX公司」）。
+# r470 审计 P1：字符类原本允许纯汉字残留（「日/月/年」单字即可剥），
+# 实测「日照市康荀环保集团有限公司」首字「日」被当天数残留剥掉，
+# 产出「照市康荀…」断头键（r006 注释记过「一家农资店」的「一」同型坑，
+# 当时不救了「一」未救「日」）。日期残留必含数字/字母/左括号锚——
+# 纯汉字头（日照/一人/三立）是机构名字面，不剥。
 _LEAD_DATE_RESIDUE_RE = re.compile(
-    r"^[\dA-Za-z年月日时分秒（）()\-一二三四五六七八九十百千万零〇]+")
+    r"^(?=[\dA-Za-z（(])[\dA-Za-z年月日时分秒（）()\-一二三四五六七八九十百千万零〇]+")
 _LEAD_PUNCT_RE = re.compile(r"^[、，,。；;：: \t]+")
 _CJK_HEAD_2_4_RE = re.compile(r"^[一-龥]{2,4}")
 
@@ -1773,7 +1841,7 @@ _LEAD_FUNCS_STRICT = re.compile(
     r"证明|经营|购进|核查|知悉|须提供|变更为|"
     # r435：动词+机构后缀 FP（同 _LEAD_FUNCS：同意公司/优化公司）。
     r"同意|优化|"
-    r"对|由|经|因|在|将|把|被|为|其|此|该|这|那|自|至|从|让|使|请|拟|"
+    r"对|由|经|因|在|将|把|被(?![告诉申执])|为|其|此|该|这|那|自|至|从|让|使|请|拟|"
     # r007：人称代词与趋向动词（与 _LEAD_FUNCS 同步）——复数排单字前
     # （r435：「我们是烟台市」被单字「我」抢先拆分）。
     r"我们|你们|他们|她们|我|你|他|她|它|去|到|来|开设|开了|开办|"
@@ -1900,6 +1968,74 @@ _ORG_BARE_JUNK_RE = re.compile(
 _ORG_SUFFIX_SET = frozenset(ORG_SUFFIXES)
 _ORG_BANK_GENERIC_RE = re.compile(r"(?:开户|代收|收款|非税收入代收|指定)银行$")
 
+# r469 审计 P2：r021 中心类后缀扩容（管理中心/信息中心/商贸中心…）引入
+# prose 脏键——lazy 左滑把叙述成分卷进命中：「车辆归他的管理中心」「栋楼是
+# 社区管理中心」「消息由信息中心」整段命中进映射表（句式被掩毁 + r015
+# 子串召回扩散）。dictionary.py 注释声称 _ORG_KEY_BAD_RE 兜底，实际它只拦
+# 子串召回的 chunk（engine._org_fragment_chunk），不拦命中本身。
+# 判据用**中段虚词单字**：剥机构后缀、再剥内嵌「XX有限公司」段后，
+# 残余 core 含句法虚词即拒绝。表内只收与真实机构名无冲突的虚词——
+# 有/个（国有/个体）、未/之/向（未来/之光/向阳）等兼属内容字的已剔除，
+# 2 字叙述动词（组织/登记/工作/行政等）也剔除（「组织部/登记处/
+# 工作委员会/行政执法局」类真机构实测会被全量表误杀）。
+_ORG_CORE_TAIL_JUNK = "的了是在该其已并与及或等被把从对于以则即将这那由"
+_ORG_INNER_LTD_RE = re.compile(r"[一-龥]{2,12}有限公司")
+
+
+def _org_key_hygiene_bad(name: str) -> bool:
+    """r469：机构命中键卫生复核（详见 _ORG_CORE_TAIL_JUNK 注）。"""
+    core = name
+    _m = _ORG_SUFFIX_TAIL_RE.search(core)
+    if _m and _m.start() > 0:
+        core = core[:_m.start()]
+    core = _ORG_INNER_LTD_RE.sub("", core)
+    return bool(_ORG_CORE_TAIL_JUNK) and any(
+        ch in _ORG_CORE_TAIL_JUNK for ch in core)
+
+
+# r470 审计 P1：hygiene 纯拒绝引入 FN 回归——「与济宁市恒丰物流经营部」
+# 「系被告潍坊市悠果服装专业合作社」类含连接词/角色词前缀的 ORG 命中
+# 被整段拒绝（v1.0.230 无 hygiene 虽产脏键但至少脱敏；拒绝＝明文泄漏）。
+# 与 r468 prefix-noise salvage 同构：枚举噪声词匹配终点，取能产出干净
+# 尾段的最右切点（多字角色词优先于单字连接词，防「被告」被单字「被」
+# 切出「告」悬尾）。尾段须以机构后缀结尾、剥后缀 core≥4 字——
+# 「栋楼是社区管理中心」的「社区」类纯设施词头不过验，保持 r469 拒绝。
+_ORG_HYGIENE_NOISE_MULTI_RE = re.compile(
+    r"被执行人?|申请执行人?|被申请人?|申请人?|被上诉人|上诉人|申诉人"
+    r"|第三人|被告|原告|民事判决确定的|已经于|称为在|称在|标注了进口商"
+    r"|车辆归他的|栋楼是|消息由"
+)
+_ORG_HYGIENE_NOISE_SINGLE_RE = re.compile(
+    r"[与由系和及或把被将为到从向于以则即这那在]"
+)
+
+
+def _hygiene_clean_tail(tail: str) -> bool:
+    """salvage 尾段验证：有后缀、非裸后缀、core≥4 字、core 无虚词。"""
+    if len(tail) < 4:
+        return False
+    _m = _ORG_SUFFIX_TAIL_RE.search(tail)
+    if not _m or _m.start() == 0:
+        return False
+    core = tail[:_m.start()]
+    core = _ORG_INNER_LTD_RE.sub("", core)
+    if len(core) < 4:
+        return False
+    return not any(ch in _ORG_CORE_TAIL_JUNK for ch in core)
+
+
+def _org_strip_hygiene_noise(name: str) -> Optional[str]:
+    """r470：hygiene 拒绝前的 salvage，返回干净尾段或 None（详见上方注）。"""
+    for m in _ORG_HYGIENE_NOISE_MULTI_RE.finditer(name):
+        tail = name[m.end():]
+        if _hygiene_clean_tail(tail):
+            return tail
+    for m in _ORG_HYGIENE_NOISE_SINGLE_RE.finditer(name):
+        tail = name[m.end():]
+        if _hygiene_clean_tail(tail):
+            return tail
+    return None
+
 
 # r006：救济条款结构化前导剥离。RE_ORG 的左滑前缀（≤24 字）会把
 # 「也可以在六个月内依法直接向昌黎县人民法院」整句吞成一个机构命中；
@@ -2022,21 +2158,31 @@ def _trim_addr_tail(name: str) -> str:
 # 叶子终端（村/庄+方位、号/栋/室等门牌尾）之后地址已完整；其后若跟
 # 「连接词? + 新区划头」，截到该头之前。Python lookbehind 不允许变宽
 # 分支，按前置叶子宽度拆两条（村/庄+方位宽 2、门牌尾宽 1）。
+# r470 审计 P1：叶子类原含「区/社/庄」——「兰山区北沟镇」的「区北」被
+# 误当「叶子+方位」（村北/庄南），「沟镇」被当越界新区划截断，
+# 真地址右端整段丢失。与下方 _ADDR_OVERMATCH_LEAF2_RE 对齐：
+# 只收真终端级（村/屯/寨/组/队），「区」是链中级、「庄」是城市名尾
+# （石家庄市），均不可作切断锚点。
 _ADDR_OVERMATCH_LEAF_RE = re.compile(
-    r"(?<=[村庄社区屯寨组队][东西南北中侧])"
+    r"(?<=[村屯寨组队][东西南北中侧])"
     r"[对在于是和与及或把被将为到从向于]?"
-    r"[一-龥]{1,3}(?:省|市|区|县|镇|乡|街道)"
+    r"[一-龥]{1,3}(?:省|市|区|县)"
 )
 # r008（r007 审计 P1）：叶子终端**直接**接新区划头（无方位字）——
 # 「大柳行村烟台市蓬莱区」的地址贪心匹配吞过村级叶子、把后续机构名的
 # 行政前缀一并卷进地址（产物「村」后真地址整段残留或机构名整段泄漏）。
-# 村/组是最低行政级，其后紧跟省/市/区/县/镇/乡/街道必是新实体起点。
+# 村/组是最低行政级，其后紧跟省/市/区/县必是新实体起点。
 # 注意叶子集合只收**真终端级**（村/屯/寨/组/队）——「区」是链中级
 # （「蓬莱区大辛店镇」是合法连续地址，实测审计用例 c.docx）、「庄」
 # 是城市名尾（「石家庄市」），均不可作切断锚点。
+# r470 审计 P1：新区划头原含镇/乡/街道——「蓬莱区村里集镇解放路137号」
+# 的「村里集镇」是真镇名（烟台市蓬莱区村里集镇实际存在），「村」是
+# 镇名首字不是叶子，「里集镇」被当「村叶子+新区划头」截断，镇以下
+# 地址整段残留。村后跟镇/乡/街道是合法连续地址（镇辖村）或镇名首字，
+# 头表只收高级区划（省/市/区/县）——「大柳行村烟台市」类真越界仍截。
 _ADDR_OVERMATCH_LEAF2_RE = re.compile(
     r"(?<=[村屯寨组队])"
-    r"[一-龥]{1,3}(?:省|市|区|县|镇|乡|街道)"
+    r"[一-龥]{1,3}(?:省|市|区|县)"
 )
 # r018 审计 F002：POI 叶子（店/厂/场/超市/公司）后接谓语动词链——
 # 「…李四光商店经营外包装未写农药登记证号」被地址贪心中段整段吞入。
@@ -2051,7 +2197,7 @@ _ADDR_POI_PRED_RE = re.compile(
 _ADDR_OVERMATCH_DOOR_RE = re.compile(
     r"(?<=[号栋幢单元室楼层户院])"
     r"[对在于是和与及或把被将为到从向于]?"
-    r"[一-龥]{1,3}(?:省|市|区|县|镇|乡|街道)"
+    r"[一-龥]{1,3}(?:省|市|区|县)"
 )
 # r008：行政级/对比表述守卫（「省级」「市级」「市对区」「以上市」——
 # 省/市/区前是功能字而非专名，是级别词不是地名）。
@@ -2245,7 +2391,7 @@ def _clean(text: str) -> str:
 #   · RE_PLATE 第二字必为字母（has_alnum 门控）
 # 真实案卷门控否定率（tests/perf_breakdown.py）：ORG 87%、ADDR 80%、职务 92%。
 # 门控只做「否定跳过」，通过时行为与原正则完全一致（perf_diff 校验语义不变）。
-_GATE_ORG_SUF = re.compile(_ORG_SUFFIX_RE)
+_GATE_ORG_SUF = re.compile(_ORG_SUFFIX_RE + r"|[一-龥]{2}中心")
 _GATE_ADDR_WORD = re.compile(ADDR_SUFFIX_RE)
 _GATE_POSITION = re.compile("|".join(re.escape(w) for w in POSITION_WORDS))
 
@@ -2545,10 +2691,15 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
 
     # --- 机构（实体必含机构后缀，无后缀词的块直接跳过 finditer）
     if has_org_suf and "ORG" in enabled:
-        for m in RE_ORG.finditer(folded):
+        # r470：主循环原始匹配区间——中心循环的重叠判据（主循环 salvage
+        # 会收窄 name 区间，「购物艺术中心L6层…公司」salvage 后只剩尾部，
+        # 与中心短命中不重叠；但原始匹配含地标，中心命中必须让位）。
+        _org_raw_spans = []
+
+        def _emit_org(m):
             res = _apply_post(m.group(0), m, _post_org, 4)
             if res is None:
-                continue
+                return
             s, e, name = res
             # r435（r009 审计 P2）：门牌/楼层噪声——lazy 左端匹配会把噪声段
             # 连同公司后缀整段卷进；切到最后噪声片之后 salvage，失败才拒绝。
@@ -2557,16 +2708,35 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if _ORG_ROOM_NOISE_RE.search(name):
                 _clean_org = _org_strip_room_noise(name)
                 if _clean_org is None:
-                    continue
+                    return
                 s = e - len(_clean_org)
                 name = _clean_org
             # r020 审计 P1：边界吞字——lazy 左端把「执行人/申请执行人/
             # 民事判决确定的」等角色词前缀卷进机构名（「执行人刘震与被
             # 执行人合肥众投…」），错误键进映射表后 r015 子串召回把
-            # 「执行人」单独替换成假名切片（「被青港海」类破坏）。命中
-            # 即整段拒绝，lazy 匹配会从真正机构名起点另行命中。
+            # 「执行人」单独替换成假名切片（「被青港海」类破坏）。
+            # r468 审计 P1：不能整段拒绝——finditer 非重叠扫描会连内部
+            # 干净机构名一起跳过（恒丰银行/悠果园公司明文泄漏实测），
+            # 改为 salvage 收窄到干净尾段，收窄失败才拒绝。
             if _ENTITY_PREFIX_NOISE_RE.search(name):
-                continue
+                _clean_org = _org_strip_prefix_noise(name)
+                if _clean_org is None:
+                    return
+                s = e - len(_clean_org)
+                name = _clean_org
+            # r469 审计 P2：键卫生复核（详见 _ORG_CORE_TAIL_JUNK 注）——
+            # r021 中心类后缀扩容后 prose 脏键（「车辆归他的管理中心」类）
+            # 整段命中进映射表，剥后缀残余 core 含虚词/叙述动词即拒绝。
+            # r470 审计 P1：不能整段拒绝——「与济宁市恒丰物流经营部」类
+            # 含连接词/角色词前缀的命中拒绝即明文泄漏（v1.0.230 脏键但
+            # 至少脱敏）；与 r468 prefix-noise salvage 同构，切到噪声词
+            # 终点后的干净尾段，收窄失败才拒绝。
+            if _org_key_hygiene_bad(name):
+                _clean_org = _org_strip_hygiene_noise(name)
+                if _clean_org is None:
+                    return
+                s = e - len(_clean_org)
+                name = _clean_org
             # r016：括号不成对的 ORG 命中拒绝——ORG 正则字符类含「（）()」，
             # 「笔录(于瑞莲」类左括号会被卷进机构名（右括号是边界），建立
             # 「笔录(友谊百货」类污染键后其 2-gram 继续扩散（实测
@@ -2574,12 +2744,12 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # 序号）是结构分隔符不是机构名成分；正常含括号机构名
             # 「XX公司（分公司）」成对保留。
             if name.count("(") != name.count(")") or name.count("（") != name.count("）"):
-                continue
+                return
             if name in JUDICIAL_STOPWORDS:
-                continue
+                return
             # r006：法规固定搭配（县级以上人民政府等）不作为机构命中
             if legal_protected and _overlaps_any(s, e, legal_protected):
-                continue
+                return
             # r006：法院/政府类机构 0.64 压地址 0.63——救济句式
             # 「依法直接向昌黎县人民法院」会被地址通道左滑吞成
             # 「法直接向昌黎县人民法院」，法院/政府机构让 ORG 胜出后
@@ -2596,6 +2766,24 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                     hits.append(RuleHit("ADDRESS", s - len(atail), s,
                                         atail, 0.63))
 
+        for m in RE_ORG.finditer(folded):
+            _org_raw_spans.append(m.span())
+            _emit_org(m)
+        # r470：中心类通用分支第二循环——只填主循环（枚举后缀）没有
+        # 覆盖的缝隙。与主循环**原始匹配**或既有 ORG/ADDRESS 命中重叠的
+        # 中心短命中一律让位（「购物艺术中心L6层…公司」类地标场景
+        # 主循环已卷到公司后缀，中心短命中若采纳会把地标名独立
+        # 假名化，r009 契约破坏）。
+        for m in RE_ORG_CENTER.finditer(folded):
+            if any(not (m.end() <= rs or m.start() >= re_)
+                   for rs, re_ in _org_raw_spans):
+                continue
+            if _overlaps_any(m.start(), m.end(),
+                             [(h.start, h.end) for h in hits
+                              if h.type in ("ORG", "ADDRESS")]):
+                continue
+            _emit_org(m)
+
     # --- 地址（必含区划词或门牌尾词，无则跳过 finditer；
     #     分支B 门牌尾必含 \d，无数字段只跑分支A）
     if has_addr_word and "ADDRESS" in enabled:
@@ -2605,6 +2793,18 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if res is None:
                 continue
             s, e, name = res
+            # r468 审计 P1：r020 噪声守卫漏护规则 ADDRESS 路——NER 路与
+            # ORG 路都有 _ENTITY_PREFIX_NOISE_RE 守卫，唯此处没有，实测
+            # 「执行人程云名下位于合肥市瑶海区」脏键原样进映射表（r015
+            # 子串召回把「执行人」切片替换，产「被青港海」类破坏）。
+            # 同款守卫 + 尾段 salvage：收窄到区划锚起的干净地址，前缀
+            # 角色词/人名保持可读（人名由 PERSON 路另行收治）。
+            if _ENTITY_PREFIX_NOISE_RE.search(name):
+                _clean_addr = _org_strip_prefix_noise(name)
+                if _clean_addr is None:
+                    continue
+                s = e - len(_clean_addr)
+                name = _clean_addr
             if name in JUDICIAL_STOPWORDS:
                 continue
             # 「我辖区/本辖区/该辖区」是指示代词+泛称（谓语宾语），不是可定位的
