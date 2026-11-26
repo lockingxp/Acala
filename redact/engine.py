@@ -48,7 +48,7 @@ from .textnorm import (
 from .rules import (is_plausible_person_name, make_id_region_code,
                     RE_SECURITY_CODE_BARE, RE_SECURITY_CODE_BOND,
                     RE_SECURITY_CODE_SUFFIXED, _BOND_CONTEXT_WORDS,
-                    _ORG_ROOM_NOISE_RE)
+                    _ENTITY_PREFIX_NOISE_RE, _ORG_ROOM_NOISE_RE)
 from . import material, wordlist
 
 _USCC_CHARSET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
@@ -1644,6 +1644,14 @@ class RedactionEngine:
                     # 42 文件病句（「由县…人民政府农业主管部门」）。
                     # 规则层已有 _LEGAL_PROTECT_RE 保护，NER 分支同口径。
                     if etype == "ORG" and rules._LEGAL_PROTECT_RE.search(text):
+                        continue
+                    # r020 审计 P1：NER 边界吞字——ORG/ADDRESS 候选以
+                    # 「执行人/申请执行人/民事判决确定的」等非实体前缀
+                    # 开头（错误键进映射表 → r015 子串召回把「执行人」
+                    # 单独替换成假名切片，产物「被青港海」类破坏）。
+                    # 整段拒绝，规则层 lazy 匹配另行 salvage 干净实体。
+                    if etype in ("ORG", "ADDRESS") \
+                            and _ENTITY_PREFIX_NOISE_RE.search(text):
                         continue
                     if not self._allowed(etype, text):
                         continue
