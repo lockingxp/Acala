@@ -108,6 +108,18 @@ def redact_text(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 
 
 def _read(path: str) -> str:
+    # r466 修复：UTF-16 BOM 优先探测——原编码链（utf-8-sig/utf-8/gbk/
+    # cp1252）对 UTF-16 文件（Windows 记事本「Unicode」存档常见）会在
+    # gbk 处「成功」解码出 NUL 夹字乱码。UTF-16 BOM（FF FE / FE FF）
+    # 先行显式解码，BOM 交给 utf-16 编解码器自行剥离。
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(2)
+        if head in (b"\xff\xfe", b"\xfe\xff"):
+            with open(path, "r", encoding="utf-16") as fh:
+                return fh.read()
+    except OSError:
+        pass
     for enc in ("utf-8-sig", "utf-8", "gbk", "cp1252"):
         try:
             with open(path, "r", encoding=enc) as fh:
