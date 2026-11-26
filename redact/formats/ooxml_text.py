@@ -78,7 +78,11 @@ def redact_blocks(blocks: Iterable[Sequence], engine, mapping) -> int:
     """
     from .cross_block import merge_stitch, stitch_spans
 
-    blocks = [list(b) for b in blocks]
+    # r466 修复：list(b) 会把 _OrphanBlock 降级成普通 list，下方
+    # isinstance(blocks[i], _OrphanBlock) 恒为 False——orphan 桶「不参与
+    # 跨块缝合」的守卫完全失效，零散文本节点会与最后一个正常块拼窗口
+    # 出假实体（r453 自己的防御被自己的复制语句拆掉）。保留子类类型。
+    blocks = [b if isinstance(b, _OrphanBlock) else list(b) for b in blocks]
     # 预扫描：每块的 pairs / joined / folded（缝合与主遍共用同一 FoldedText）
     prepared = []
     for els in blocks:

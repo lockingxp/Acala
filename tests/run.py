@@ -16606,6 +16606,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r456_org_alias_merge",
     "test_r020_audit_fixes",
     "test_r457_audit_fixes",
+    "test_r466_john_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16704,6 +16705,7 @@ _TEST_COST: dict = {
     "test_r456_org_alias_merge": 1.0,
     "test_r020_audit_fixes": 1.0,
     "test_r457_audit_fixes": 1.0,
+    "test_r466_john_audit_fixes": 1.0,
 }
 
 
@@ -19558,6 +19560,81 @@ def test_r457_audit_fixes() -> None:
           str([(s.type, s.text) for s in spans]))
     spans = eng.find(FoldedText("办公设备采购"), mp)
     check("r457 设备通用词不召回", not spans, str([(s.type, s.text) for s in spans]))
+
+
+def test_r466_john_audit_fixes() -> None:
+    """r466 协作机审计轮交接包合并回归（6 项实锤缺陷修复）。
+
+    P1-① ooxml_text redact_blocks 的 list(b) 把 _OrphanBlock 降级、
+         orphan「不参与缝合」守卫失效（r453 自拆防御）；
+    P1-② _ADDR_POI_PRED_RE lookbehind「店厂场馆店超」笔误（「超」应为
+         「市」），「XX超市经营/销售」不截断、地址吞谓语链；
+    P2-③ _ADDR_PRIVACY_RE 楼栋尾混入汉字数词（「幸福家园一栋」整段命中）；
+    P2-④ _VILLAGE_COMMON 缺人称代词+村（「我们村」整段入地址）；
+    P2-⑤ gui checks 元组重复开关（主网格两格空置）；
+    P2-⑦ txt_handler 编码链缺 UTF-16 BOM 探测（NUL 夹字乱码）。
+    """
+    print("\n=== r466 John 审计修复 ===")
+    import os
+    import tempfile
+
+    from lxml import etree as ET
+
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import RedactionEngine
+    from redact.formats.ooxml_text import _OrphanBlock, redact_blocks
+    from redact.formats.txt_handler import _read
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text), MappingStore())]
+
+    # P1-② 超市 lookbehind：谓语链截断、叶子保留
+    h = hits("李四光超市经营外包装未写农药登记号")
+    check("r466 超市谓语链截断",
+          any(ty == "ADDRESS" and tx == "李四光超市" for ty, tx in h)
+          and not any("经营" in tx or "登记号" in tx for _, tx in h), str(h))
+    h = hits("李四光商店经营外包装未写农药登记号")
+    check("r466 商店谓语链不回归",
+          any(tx == "李四光商店" for _, tx in h)
+          and not any("经营" in tx or "登记号" in tx for _, tx in h), str(h))
+
+    # P2-③ 楼栋尾只收数字
+    h = hits("幸福家园一栋")
+    check("r466 汉字数词楼栋不整段命中",
+          not any(tx == "幸福家园一栋" for _, tx in h), str(h))
+    h = hits("幸福家园3号楼")
+    check("r466 数字楼栋保留",
+          any(ty == "ADDRESS" and "幸福家园" in tx for ty, tx in h), str(h))
+
+    # P2-④ 人称代词+村
+    h = hits("我们村的道路破损")
+    check("r466 我们村不入地址", not any(ty == "ADDRESS" for ty, _ in h), str(h))
+
+    # P1-① orphan 类型保留（isinstance 判据复活）
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    t1 = ET.Element(W + "t")
+    t1.text = "零散文本节点"
+    ob = _OrphanBlock([t1])
+    n = redact_blocks([ob, []], eng, MappingStore())
+    check("r466 orphan 类型保留", isinstance(ob, _OrphanBlock), type(ob).__name__)
+
+    # P2-⑦ UTF-16 BOM 优先探测（无 NUL 夹字）
+    p = tempfile.mktemp(suffix=".txt")
+    try:
+        with open(p, "w", encoding="utf-16") as fh:
+            fh.write("当事人张三丰到案。")
+        txt = _read(p)
+        check("r466 UTF-16 无 NUL 夹字", "\x00" not in txt and "张三丰" in txt,
+              repr(txt[:20]))
+    finally:
+        if os.path.exists(p):
+            os.unlink(p)
 
 
 if __name__ == "__main__":

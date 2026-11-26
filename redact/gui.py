@@ -1119,10 +1119,13 @@ class MainWindow(QMainWindow):
         # 差异下也不触发水平滚动条。
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(2)
+        # r466 修复：ck_ocr_sidecar / ck_ocr_sidecar_images 已移入下方
+        # g_ocr 的 side_row（r447「OCR 开关集中一处」），不再进主网格——
+        # 原实现两处都 addWidget，Qt 后加者胜，主网格 (3,1)/(4,0) 两格
+        # 空置、face_row 行号按 9 个控件推导与实际 7 个不符。
         checks = (self.ck_redact_filenames,
                   self.ck_recursive, self.ck_meta, self.ck_com,
-                  self.ck_detect_seals, self.ck_ocr_sidecar,
-                  self.ck_ocr_sidecar_images, self.cb_material_profile,
+                  self.ck_detect_seals, self.cb_material_profile,
                   self.ck_formula_transform)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
