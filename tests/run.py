@@ -16611,6 +16611,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r470_fuzz_fn_fixes",
     "test_r466_john_audit_fixes",
     "test_r021_audit_fixes",
+    "test_r022_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16714,6 +16715,7 @@ _TEST_COST: dict = {
     "test_r469_org_key_hygiene": 1.0,
     "test_r470_fuzz_fn_fixes": 1.0,
     "test_r021_audit_fixes": 1.0,
+    "test_r022_audit_fixes": 1.0,
 }
 
 
@@ -19981,6 +19983,73 @@ def test_r021_audit_fixes() -> None:
     check("r021 青岛富硕子串召回",
           any(s.type == "ORG" and s.text == "青岛富硕" for s in spans),
           str([(s.type, s.text) for s in spans]))
+
+
+def test_r022_audit_fixes() -> None:
+    """r022 独立审计修复回归（P1 残留四形态：模板区划/热线/商厦/兽医站）。
+
+    ① 单级区划裸出现——RE_ADDRESS 分支A 要求「区划+地址后缀」连用，
+    模板句「三、蓬莱区所有…」7 案卷信用修复告知书一致残留；补
+    _DIV_SINGLE_RE（2-3 字专名+区/县，前一字挡词表拦泛称，分数 0.55
+    低于 ORG 0.62 防机构名争抢）。② ORG 后缀缺「政务服务热线/商厦/
+    兽医站」——12345 热线（17大家乐 2 文件）、振华商厦（2024008）、
+    小门家兽医站（20242026）三案残留。
+    """
+    print("\n=== r022 审计修复 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg, ner=None)
+
+    def hits(text):
+        return [(s.type, s.text)
+                for s in eng.find(FoldedText(text), MappingStore())]
+
+    # ① 单级区划：模板句单独区划名收治
+    h = hits("三、蓬莱区所有线上线下信用修复及培训均为公益性质")
+    check("r022 模板句单级区划收治",
+          any(t == "ADDRESS" and t2 == "蓬莱区" for t, t2 in h), str(h))
+    # ② 热线机构——r006 公共服务热线保护表设计为整体保留（12345 是
+    # 公开服务号非个人隐私），不收「政务服务热线」后缀（收则 ORG 整体
+    # 命中把号码一并假名化，r006 用例实测 FAIL）；无命中即保留。
+    h = hits("烟台市12345政务服务热线办理单")
+    check("r022 热线机构按 r006 设计保留",
+          not any(t == "ORG" for t, _ in h), str(h))
+    # ③ 商厦机构整体收治
+    h = hits("举报人称从蓬莱振华商厦购买肥料")
+    check("r022 商厦机构收治",
+          any(t == "ORG" and "振华商厦" in t2 for t, t2 in h), str(h))
+    # ④ 兽医站（镇级站所整体收治，镇名随机构脱敏）
+    h = hits("询问地点：烟台市蓬莱区小门家兽医站")
+    check("r022 兽医站机构收治",
+          any(t == "ORG" and "小门家兽医站" in t2 for t, t2 in h), str(h))
+    # ⑤ 泛称挡词（FP 防线——辖区/景区/山区/厂区/各区/老城区不误脱）
+    for text in ("我辖区村民均已搬迁", "这个景区游客很多",
+                 "城郊山区道路狭窄", "厂区内的设备已查封",
+                 "本市各区县均开展宣传", "老城区改造工程"):
+        h = hits(text)
+        check("r022 泛称不误脱 %s" % text, not h, str(h))
+    # ⑥ 单级区划不与机构名争抢（后缀带出的整体机构仲裁胜出）
+    h = hits("蓬莱区市场监督管理局查处")
+    check("r022 机构名整体优先",
+          any(t == "ORG" and t2 == "蓬莱区市场监督管理局"
+              for t, t2 in h), str(h))
+    # ⑦ 长 ORG 假名拼合段间去重——「四川省兰月科技有限公司」类长串
+    # 假名不再「汉东」×6（r022 P2 级联观感根因：_geo_alias 拼合各段
+    # 独立选词无去重，特定 seq 下 6 段全碰撞同一词）。
+    from redact.engine import _geo_alias, _PSEUDO_CITIES
+    dup_found = 0
+    for content in ("氯吡脲可溶液剂乳油（兰月", "烟台环众农业资料",
+                    "蓬莱市大辛店镇康荀农资"):
+        name = _geo_alias(content, _PSEUDO_CITIES)
+        segs = [name[i:i + 2] for i in range(0, len(name) - 1, 2)]
+        if len(segs) != len(set(segs)):
+            dup_found += 1
+    check("r022 长假名拼合段间去重", dup_found == 0,
+          "重复段样本数=%d" % dup_found)
 
 
 if __name__ == "__main__":
