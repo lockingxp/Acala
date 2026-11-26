@@ -16604,6 +16604,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r018_audit_fixes",
     "test_r019_audit_fixes",
     "test_r456_org_alias_merge",
+    "test_r020_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16700,6 +16701,7 @@ _TEST_COST: dict = {
     "test_r018_audit_fixes": 1.0,
     "test_r019_audit_fixes": 1.0,
     "test_r456_org_alias_merge": 1.0,
+    "test_r020_audit_fixes": 1.0,
 }
 
 
@@ -19414,6 +19416,92 @@ def test_r456_org_alias_merge() -> None:
     mp9.order.append(("ORG", "烟台百大化肥店"))
     s9 = mp9.get_or_create("ORG", "百大化肥店", gen.generate)
     check("r456 不等长防御", s9 != "短假名"[-5:], s9)
+
+
+def test_r020_audit_fixes() -> None:
+    """r020 独立审计修复回归（P0 漏脱×7 + FP×4 + 案号同键）。
+
+    P0 漏脱根因：计∉姓表（计云杰）、菁/久/帅∉名尾白名单（魏菁/时永久/
+    张大帅）、中位禁用字「中」「月」无豁免（黄中兴/吴月英）、姓位禁用字
+    「时」无豁免（时永久）。
+    FP 根因：morpheme 缺证明/承包/整数（明李政/包土地/计整数）、NER
+    ORG/ADDRESS 边界吞「执行人/申请执行人/民事判决确定的」前缀（被青港海）。
+    案号同键：CASE_NO 左延展吞「本院/人民法院」的「院」致同案号两套假案号。
+    """
+    print("\n=== r020 审计修复 ===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text), MappingStore())]
+
+    # --- P0 漏脱 ---
+    h = hits("蓬莱市小门家镇于庄老九化肥经销处（时永久）：")
+    check("r020 时永久括号形态", any(ty == "PERSON" and "时永久" in tx
+                                     for ty, tx in h), str(h))
+    h = hits("被调查（询问）人姓名：时永久")
+    check("r020 时永久字段形态", any(ty == "PERSON" and "时永久" in tx
+                                     for ty, tx in h), str(h))
+    h = hits("当事人：计云杰")
+    check("r020 计云杰当事人", any(ty == "PERSON" and "计云杰" in tx
+                                   for ty, tx in h), str(h))
+    h = hits("追加计云杰为本案的被执行人。")
+    check("r020 计云杰正文", any(ty == "PERSON" and "计云杰" in tx
+                                 for ty, tx in h), str(h))
+    h = hits("向原告魏菁支付")
+    check("r020 魏菁原告", any(ty == "PERSON" and "魏菁" in tx
+                               for ty, tx in h), str(h))
+    h = hits("黄中兴诉管家秀民间借贷纠纷")
+    check("r020 黄中兴原告", any(ty == "PERSON" and "黄中兴" in tx
+                                 for ty, tx in h), str(h))
+    h = hits("证明李政华母亲吴月英承包土地情况")
+    check("r020 吴月英亲属", any(ty == "PERSON" and "吴月英" in tx
+                                 for ty, tx in h), str(h))
+    h = hits("还有10袋卖给张大帅")
+    check("r020 张大帅买家", any(ty == "PERSON" and "张大帅" in tx
+                                 for ty, tx in h), str(h))
+
+    # --- FP 修复 ---
+    h = hits("承包土地情况")
+    check("r020 包土地不命中", not any(ty == "PERSON" for ty, _ in h), str(h))
+    h = hits("证明李政华母亲")
+    check("r020 明李政不命中", not any(ty == "PERSON" and "明李政" in tx
+                                       for ty, tx in h), str(h))
+    h = hits("金额合计整数，罚款催缴通知。")
+    check("r020 计整数不命中", not any(ty == "PERSON" and "计整数" in tx
+                                       for ty, tx in h), str(h))
+    h = hits("申请执行人刘震与被执行人合肥众投信息科技有限公司")
+    check("r020 执行人前缀不吞 ORG",
+          not any(ty == "ORG" and "执行人" in tx for ty, tx in h), str(h))
+
+    # --- 案号同键 ---
+    h1 = hits("(2025)渝0154民初89号 黄中兴诉管家秀")
+    h2 = hits("本院(2025)渝0154民初89号")
+    c1 = [tx for ty, tx in h1 if ty == "CASE_NO"]
+    c2 = [tx for ty, tx in h2 if ty == "CASE_NO"]
+    check("r020 标题/本院案号同键", c1 and c2 and c1[0] == c2[0], (c1, c2))
+    h3 = hits("向烟台市芝罘区人民法院(2025)烟民初1号起诉")
+    check("r020 法院名完整收治",
+          any(ty == "ORG" and tx == "烟台市芝罘区人民法院" for ty, tx in h3)
+          and any(ty == "CASE_NO" and tx == "(2025)烟民初1号"
+                  for ty, tx in h3), str(h3))
+    # 机关代字案号不回归
+    h4 = hits("烟蓬农（肥料）罚告〔2026〕2号")
+    check("r020 机关代字案号不回归",
+          any(ty == "CASE_NO" and "烟蓬农" in tx for ty, tx in h4), str(h4))
+
+    # --- FP 守卫（禁用字豁免不扩面）---
+    h = hits("时间时刻时光机时分秒万元万家乐")
+    check("r020 时/万豁免不扩面", not any(ty == "PERSON" for ty, _ in h), str(h))
+    h = hits("中兴公司上市")
+    check("r020 中兴公司仍为 ORG", any(ty == "ORG" and "中兴" in tx
+                                       for ty, tx in h), str(h))
 
 
 if __name__ == "__main__":
