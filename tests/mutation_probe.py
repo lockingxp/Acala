@@ -198,6 +198,97 @@ def main() -> int:
         lambda seq, jobs: [list(seq)] + [[] for _ in range(jobs - 1)],
         "test_r419_shards_never_empty"))
 
+    # ── r468 审计轮：新增 3 个变异 ──────────────────────────────
+    # 变异 13：salvage 恒拒（回退 v1.0.233「整段拒绝」行为）→
+    # r468 的「ORG 收窄/ADDRESS 脏键收窄」断言拦截（FN 泄漏复活即 FAIL）。
+    results.append(probe(
+        "噪声 salvage 恒拒", R, "_org_strip_prefix_noise",
+        lambda name, min_len=4: None, "test_r468_noise_salvage"))
+
+    # 变异 14：salvage 恒等（脏键原样放行，守卫失效）→
+    # r468 的「不含执行人/名下位于」反脏键断言拦截。
+    results.append(probe(
+        "噪声 salvage 恒等", R, "_org_strip_prefix_noise",
+        lambda name, min_len=4: name, "test_r468_noise_salvage"))
+
+    # 变异 15：院停回退（只认本/法，漏「察」）→ r468 检察院断言拦截。
+    # 忠实复制 _extend_case_prefix，唯一变异点：停集合去掉「察」。
+    def _extend_case_prefix_no_cha(folded, s, limit=16):
+        ls = s
+        run = 0
+        while ls > 0 and run < limit:
+            ch = folded[ls - 1]
+            if ch == R.PLACEHOLDER:
+                break
+            if ch == "院" and ls >= 2 and folded[ls - 2] in ("本", "法"):
+                break
+            if ch in R._PAREN_CLOSE:
+                op = R._match_open_paren(folded, ls - 1)
+                if op < 0:
+                    break
+                inner = folded[op:ls]
+                if len(inner) > 12 or R.PLACEHOLDER in inner:
+                    break
+                if any(c in inner for c in "。！？；，、："):
+                    break
+                run += ls - op
+                ls = op
+                continue
+            if ch in R._PAREN_OPEN:
+                break
+            if not R._is_cjk_char(ch):
+                break
+            if ch in R._LEAD_VERB_SET and ch not in R.CASE_PROC_CHARS:
+                break
+            ls -= 1
+            run += 1
+        return ls
+
+    results.append(probe(
+        "院停漏察", R, "_extend_case_prefix",
+        _extend_case_prefix_no_cha, "test_r468_noise_salvage"))
+
+    # 变异 16（r469 审计轮）：键卫生守卫失效（恒 False）→
+    # r469 的三条 prose 脏键「不命中」断言拦截。
+    results.append(probe(
+        "键卫生守卫失效", R, "_org_key_hygiene_bad",
+        lambda name: False, "test_r469_org_key_hygiene"))
+
+    # ── r470 审计轮：新增 5 个变异 ──────────────────────────────
+    # 变异 17：日期残留正则回退（去数字锚 lookahead）→
+    # r470「日照市首字不被日期残留剥掉」断言拦截。
+    import re as _re
+    results.append(probe(
+        "日期残留回退", R, "_LEAD_DATE_RESIDUE_RE",
+        _re.compile(r"^[\dA-Za-z年月日时分秒（）()\-一二三四五六七八九十百千万零〇]+"),
+        "test_r470_fuzz_fn_fixes"))
+
+    # 变异 18：LEAF2 新区划头回退（加回镇/乡/街道）→
+    # r470「村里集镇镇名不被截断」断言拦截。
+    results.append(probe(
+        "LEAF2 头表回退", R, "_ADDR_OVERMATCH_LEAF2_RE",
+        _re.compile(r"(?<=[村屯寨组队])[一-龥]{1,3}(?:省|市|区|县|镇|乡|街道)"),
+        "test_r470_fuzz_fn_fixes"))
+
+    # 变异 19：hygiene salvage 恒拒（回退 r469「整段拒绝」行为）→
+    # r470「与前缀/被告前缀 salvage 命中」断言拦截（FN 泄漏复活即 FAIL）。
+    results.append(probe(
+        "hygiene salvage 恒拒", R, "_org_strip_hygiene_noise",
+        lambda name: None, "test_r470_fuzz_fn_fixes"))
+
+    # 变异 20：hygiene salvage 恒等（脏键原样放行）→
+    # r470「prose 脏键仍拒绝」断言拦截。
+    results.append(probe(
+        "hygiene salvage 恒等", R, "_org_strip_hygiene_noise",
+        lambda name: name, "test_r470_fuzz_fn_fixes"))
+
+    # 变异 21：后缀尾验回退（去「XX中心」通用分支）→
+    # r470 中心类 salvage 命中断言拦截（「物流中心」类 FN 复活即 FAIL）。
+    results.append(probe(
+        "后缀尾验去中心", R, "_ORG_SUFFIX_TAIL_RE",
+        _re.compile("(?:" + R._ORG_SUFFIX_RE.rsplit("|", 1)[0] + r")$"),
+        "test_r470_fuzz_fn_fixes"))
+
     # 输出报告（只回摘要，写文件）
     killed = sum(1 for r in results if r["verdict"] == "KILLED")
     survived = [r for r in results if r["verdict"] == "SURVIVED"]

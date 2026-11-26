@@ -16606,6 +16606,9 @@ _TEST_SEQUENCE: List[str] = [
     "test_r456_org_alias_merge",
     "test_r020_audit_fixes",
     "test_r457_audit_fixes",
+    "test_r468_noise_salvage",
+    "test_r469_org_key_hygiene",
+    "test_r470_fuzz_fn_fixes",
     "test_r466_john_audit_fixes",
     "test_r021_audit_fixes",
 ]
@@ -16707,6 +16710,9 @@ _TEST_COST: dict = {
     "test_r020_audit_fixes": 1.0,
     "test_r457_audit_fixes": 1.0,
     "test_r466_john_audit_fixes": 1.0,
+    "test_r468_noise_salvage": 1.0,
+    "test_r469_org_key_hygiene": 1.0,
+    "test_r470_fuzz_fn_fixes": 1.0,
     "test_r021_audit_fixes": 1.0,
 }
 
@@ -19533,16 +19539,21 @@ def test_r457_audit_fixes() -> None:
         return [(s.type, s.text) for s in eng.find(FoldedText(text), MappingStore())]
 
     # 动词链前缀不再卷进 ORG
+    # r468 审计修正：原断言 `not any(ORG)` 把 v1.0.233「整段拒绝」的 FN
+    # 泄漏固化成期望值，与用例名「不吞 ORG」矛盾——正确语义是机构名
+    # **干净召回**（不含动词链前缀），而非整段漏脱。
     h = hits("鲍长林称在悠果园农业科技有限公司")
     check("r457 称在 prefix 不吞 ORG",
-          not any(ty == "ORG" for ty, _ in h)
+          any(ty == "ORG" and tx == "悠果园农业科技有限公司"
+              for ty, tx in h)
           and any(ty == "PERSON" and "鲍长林" in tx for ty, tx in h), str(h))
     h = hits("司销售给青岛富硕农业科技有限公司")
     check("r457 销售给 prefix 不吞 ORG",
           not any(ty == "ORG" and "销售给" in tx for ty, tx in h), str(h))
     h = hits("标注了进口商中国农业生产资料集团公司")
     check("r457 进口商 prefix 不吞 ORG 且商中国不命中",
-          not any(ty == "ORG" for ty, _ in h)
+          any(ty == "ORG" and tx == "中国农业生产资料集团公司"
+              for ty, tx in h)
           and not any(ty == "PERSON" and "商中国" in tx for ty, tx in h), str(h))
     h = hits("已经于2020年12月2日将罚款上缴至恒丰银行")
     check("r457 句子级日期链不吞 ORG",
@@ -19562,6 +19573,256 @@ def test_r457_audit_fixes() -> None:
           str([(s.type, s.text) for s in spans]))
     spans = eng.find(FoldedText("办公设备采购"), mp)
     check("r457 设备通用词不召回", not spans, str([(s.type, s.text) for s in spans]))
+
+
+def test_r468_noise_salvage() -> None:
+    """r468 审计轮：v1.0.230→v1.0.233 噪声守卫三缺陷修复回归。
+
+    P1-① ORG 噪声守卫整段拒绝 + finditer 非重叠扫描 → 内部干净机构名
+         永不重匹配（恒丰银行/悠果园公司明文泄漏）。修复：salvage 收窄。
+    P1-② 案号「院」停只认本/法漏「察」——「烟台市人民检察院烟检刑诉…」
+         ORG 被截成「烟台市人」残串。修复：院停补「察」。
+    P1-③ rules-ADDRESS 路无噪声守卫——「执行人程云名下位于合肥市瑶海区」
+         脏键原样进映射表（r015 子串召回产「被青港海」类破坏）。
+         修复：同款守卫 + salvage。
+    附：r457 两条断言把 FN 泄漏固化成期望值（与用例名「不吞 ORG」矛盾），
+    已修正为「干净召回」语义。
+    """
+    print("\n=== r468 噪声守卫 salvage ===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+    from redact.rules import _org_strip_prefix_noise
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text),
+                                                   MappingStore())]
+
+    # --- ① ORG salvage：脏前缀剥净、内部机构名干净召回 ---
+    h = hits("被执行人刘震与被执行人合肥众投新材料有限公司买卖合同纠纷一案。")
+    check("r468 双被执行人 ORG 收窄",
+          any(ty == "ORG" and tx == "合肥众投新材料有限公司"
+              for ty, tx in h)
+          and not any(ty == "ORG" and "执行人" in tx for ty, tx in h),
+          str(h))
+    # 注：「刘震」本身是既有 FN（震不在名尾白名单，单独语境亦不识别），
+    # 不在本轮修复面——按 r53 判官流程需单独量化 FP 面再放行。
+    h = hits("民事判决确定的龙岩食安达农业发展有限公司应付款项。")
+    check("r468 判决确定前缀 ORG 收窄",
+          any(ty == "ORG" and tx == "龙岩食安达农业发展有限公司"
+              for ty, tx in h)
+          and not any(ty == "PERSON" and "龙岩食" in tx for ty, tx in h),
+          str(h))
+    h = hits("已经于2020年12月2日将罚款上缴至恒丰银行。")
+    check("r468 日期链 ORG 尾段召回",
+          any(ty == "ORG" and tx == "恒丰银行" for ty, tx in h), str(h))
+
+    # --- ② 院停补「察」：检察院不再被截残串 ---
+    h = hits("烟台市人民检察院烟检刑诉〔2025〕90号起诉书。")
+    check("r468 检察院 ORG 完整",
+          any(ty == "ORG" and tx == "烟台市人民检察院"
+              for ty, tx in h), str(h))
+    check("r468 检察院案号不吞院",
+          any(ty == "CASE_NO" and tx == "烟检刑诉〔2025〕90号"
+              for ty, tx in h)
+          and not any(ty == "CASE_NO" and "民检察院" in tx
+                      for ty, tx in h), str(h))
+    # 本院/法院两型不回归（r020 原修复面）
+    h = hits("本院（2025）鲁0725民初1234号民事判决书。")
+    check("r468 本院案号仍停",
+          any(ty == "CASE_NO" and tx == "（2025）鲁0725民初1234号"
+              for ty, tx in h), str(h))
+
+    # --- ③ rules-ADDRESS 守卫 + salvage：脏键不再进映射表 ---
+    h = hits("执行人程云名下位于合肥市瑶海区的房产一套。")
+    check("r468 ADDRESS 脏键收窄",
+          any(ty == "ADDRESS" and tx == "合肥市瑶海区"
+              for ty, tx in h)
+          and not any(ty == "ADDRESS" and
+                      ("执行人" in tx or "名下位于" in tx)
+                      for ty, tx in h), str(h))
+    check("r468 地址前缀人名收治",
+          any(ty == "PERSON" and "程云" in tx for ty, tx in h), str(h))
+    # 脏键整体拒收（salvage 无干净尾段）不回归：坐落+年份链不再进映射表
+    h = hits("坐落于潍坊市2020年建成的幸福家园小区。")
+    check("r468 坐落年份脏键消失",
+          not any(ty == "ADDRESS" and "坐落于" in tx for ty, tx in h),
+          str(h))
+    check("r468 POI 仍被掩",
+          any(ty == "ADDRESS" and "幸福家园" in tx for ty, tx in h),
+          str(h))
+
+    # --- ④ salvage 单元：切点取噪声匹配终点，不产悬尾 ---
+    check("r468 salvage 悬尾防御",
+          _org_strip_prefix_noise("被执行人刘震与被执行人合肥众投新材料有限公司")
+          == "合肥众投新材料有限公司",
+          _org_strip_prefix_noise(
+              "被执行人刘震与被执行人合肥众投新材料有限公司"))
+    check("r468 salvage 全噪声拒收",
+          _org_strip_prefix_noise("上缴至2020年") is None,
+          _org_strip_prefix_noise("上缴至2020年"))
+    check("r468 salvage 短尾拒收",
+          _org_strip_prefix_noise("执行人银行") is None,
+          _org_strip_prefix_noise("执行人银行"))
+
+
+def test_r469_org_key_hygiene() -> None:
+    """r469 审计轮：r021 中心类后缀扩容引入的 prose 脏键修复回归。
+
+    r021 新增 管理中心/信息中心/商贸中心 等 ORG 后缀后，lazy 左滑把
+    叙述成分卷进命中：「车辆归他的管理中心」「栋楼是社区管理中心」
+    「消息由信息中心」整段命中进映射表（v1.0.230 无命中，实测新引入）。
+    dictionary.py 注释声称 _ORG_KEY_BAD_RE 兜底，实际它只拦子串召回
+    chunk（engine._org_fragment_chunk），不拦命中本身。修复：rules ORG
+    路键卫生复核——剥后缀+剥内嵌「XX有限公司」后残余 core 含虚词
+    （含补入的「由」）即整段拒绝。
+    """
+    print("\n=== r469 ORG 键卫生 ===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.rules import _org_key_hygiene_bad
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text),
+                                                   MappingStore())]
+
+    # --- prose 脏键不再命中（v1.0.230 对照确认新引入） ---
+    h = hits("车辆归他的管理中心调度。")
+    check("r469 他的管理中心不命中",
+          not any(ty == "ORG" for ty, _ in h), str(h))
+    h = hits("这栋楼是社区管理中心。")
+    check("r469 栋楼是不命中",
+          not any(ty == "ORG" for ty, _ in h), str(h))
+    h = hits("消息由信息中心发布。")
+    check("r469 消息由不命中",
+          not any(ty == "ORG" for ty, _ in h), str(h))
+
+    # --- r021 正例不回归（干净 core 照常命中） ---
+    h = hits("行政相对人名称：北京简时美皮肤管理中心")
+    check("r469 管理中心正例保留",
+          any(ty == "ORG" and "皮肤管理中心" in tx for ty, tx in h), str(h))
+    h = hits("蓬莱仙阁植物保护有限公司大辛店店")
+    check("r469 内嵌有限公司正例保留",
+          any(ty == "ORG" and "大辛店店" in tx for ty, tx in h), str(h))
+
+    # --- 单元：剥后缀 + 内嵌有限公司段 + 虚词判据 ---
+    check("r469 单元脏键-的",
+          _org_key_hygiene_bad("车辆归他的管理中心") is True,
+          _org_key_hygiene_bad("车辆归他的管理中心"))
+    check("r469 单元脏键-由",
+          _org_key_hygiene_bad("消息由信息中心") is True,
+          _org_key_hygiene_bad("消息由信息中心"))
+    check("r469 单元净键",
+          _org_key_hygiene_bad("北京简时美皮肤管理中心") is False,
+          _org_key_hygiene_bad("北京简时美皮肤管理中心"))
+    check("r469 单元内嵌有限公司不误杀",
+          _org_key_hygiene_bad("蓬莱仙阁植物保护有限公司大辛店店") is False,
+          _org_key_hygiene_bad("蓬莱仙阁植物保护有限公司大辛店店"))
+
+
+def test_r470_fuzz_fn_fixes() -> None:
+    """r470 审计轮：对抗语料 fuzz 实锤的 5 项 FN 修复回归。
+
+    ① _LEAD_DATE_RESIDUE_RE 字符类含「日」——「日照市康荀环保集团
+      有限公司」首字被当天数残留剥掉（产出「照市康荀…」断头键）；
+    ② _ADDR_OVERMATCH_LEAF_RE 叶子类含「区/社/庄」——「兰山区北沟镇」
+      的「区北」被误当叶子+方位，「沟镇」被当越界截断；
+    ③ _ADDR_OVERMATCH_LEAF2/DOOR 新区划头含镇/乡/街道——「村里集镇」
+      真镇名被「村叶子+新区划头」截断，镇以下地址整段残留；
+    ④ r469 hygiene 纯拒绝引入 FN——「与济宁市恒丰物流经营部」「系被告
+      潍坊市悠果服装专业合作社」整段漏脱（拒绝＝明文泄漏）；
+    ⑤ 中心类后缀枚举不完——「物流中心/食品中心/化工中心」等行业词+
+      中心整段漏识（RE_ORG 无后缀锚）。
+    """
+    print("\n=== r470 对抗语料 fuzz FN 修复 ===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.use_ner = "off"
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text),
+                                                   MappingStore())]
+
+    # --- ① 日期残留不剥机构名首字（「日」是地名首字非日期残留） ---
+    h = hits("嫌疑人肖子涵到案。日照市康荀环保集团有限公司销售农药。")
+    check("r470 日照市首字不被日期残留剥掉",
+          any(ty == "ORG" and tx == "日照市康荀环保集团有限公司"
+              for ty, tx in h), str(h))
+    h = hits("由日照市金海贸易有限公司未标注农机。")
+    check("r470 由前缀日照市完整",
+          any(ty == "ORG" and "日照市金海贸易有限公司" in tx
+              for ty, tx in h), str(h))
+
+    # --- ② 地址叶子表不含「区」（区北≠村北） ---
+    h = hits("住山东省泰安市兰山区北沟镇朝阳路295号。")
+    check("r470 兰山区北沟镇不被截断",
+          any(ty == "ADDRESS" and "北沟镇朝阳路295号" in tx
+              for ty, tx in h), str(h))
+
+    # --- ③ 村后跟镇名不是越界（村里集镇是真镇名） ---
+    h = hits("济宁市奎文区村里集镇解放路137号检查时发现。")
+    check("r470 村里集镇镇名不被截断",
+          any(ty == "ADDRESS" and "村里集镇解放路137号" in tx
+              for ty, tx in h), str(h))
+    # 真越界形态仍截（大柳行村+市头）
+    h = hits("大柳行村烟台市蓬莱区大辛店镇。")
+    check("r470 村后市头越界仍截",
+          not any(ty == "ADDRESS" and "大柳行村烟台市" in tx
+                  for ty, tx in h), str(h))
+
+    # --- ④ hygiene 拒绝前 salvage（连接词/角色词前缀收窄） ---
+    h = hits("罗震与济宁市恒丰物流经营部买卖合同纠纷。")
+    check("r470 与前缀 salvage 命中",
+          any(ty == "ORG" and tx == "济宁市恒丰物流经营部"
+              for ty, tx in h), str(h))
+    h = hits("建华与被告陶静、被告济宁市宏图化工中心产品责任纠纷。")
+    check("r470 被告前缀 salvage 命中",
+          any(ty == "ORG" and tx == "济宁市宏图化工中心"
+              for ty, tx in h), str(h))
+    h = hits("系被告潍坊市悠果服装专业合作社的经营场所。")
+    check("r470 系被告前缀 salvage 命中",
+          any(ty == "ORG" and tx == "潍坊市悠果服装专业合作社"
+              for ty, tx in h), str(h))
+
+    # --- ⑤ 行业词+中心通用分支 ---
+    for name in ["烟台市富硕物流中心", "济宁市众投食品中心",
+                 "济宁市宏图化工中心", "淄博市悠果能源中心",
+                 "日照市康荀机械制造中心"]:
+        h = hits(f"当事人到案。{name}经营农资。")
+        check(f"r470 中心类 {name} 命中",
+              any(ty == "ORG" and tx == name for ty, tx in h), str(h))
+    # 「在」前缀 salvage
+    h = hits("唐杰称其在济宁市众投食品中心购买了饲料。")
+    check("r470 在前缀 salvage 命中",
+          any(ty == "ORG" and tx == "济宁市众投食品中心"
+              for ty, tx in h), str(h))
+
+    # --- prose 脏键防线不回退（r469 行为保持） ---
+    h = hits("车辆归他的管理中心调度。")
+    check("r470 prose 脏键仍拒绝",
+          not any(ty == "ORG" for ty, _ in h), str(h))
+    h = hits("这栋楼是社区管理中心。")
+    check("r470 栋楼是仍拒绝",
+          not any(ty == "ORG" for ty, _ in h), str(h))
 
 
 def test_r466_john_audit_fixes() -> None:
