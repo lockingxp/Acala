@@ -19824,6 +19824,19 @@ def test_r470_fuzz_fn_fixes() -> None:
     check("r470 栋楼是仍拒绝",
           not any(ty == "ORG" for ty, _ in h), str(h))
 
+    # r470 合并修复：日期整段噪声——「未发现发现2025年10月22日…局」
+    # 的 salvage 曾只切到「2025年」，留下「10月22」被 ORG 主循环当
+    # 机构键（金案卷 e2e 日期被毁成假名串）。切点须落在整日期之后。
+    h = hits("未发现发现2025年10月22日烟台市农业农村局抽样的肥料产品")
+    check("r470 日期整段不被 ORG 吞",
+          not any(ty == "ORG" and "月" in tx for ty, tx in h), str(h))
+    check("r470 日期仍由 DATE 收治",
+          any(ty == "DATE" and "10月22日" in tx for ty, tx in h), str(h))
+    check("r470 日烟台市 ADDRESS 脏串消失",
+          not any(ty == "ADDRESS" and tx.startswith("日") for ty, tx in h), str(h))
+    check("r470 烟台市农业农村局干净命中",
+          any(ty == "ORG" and tx == "烟台市农业农村局" for ty, tx in h), str(h))
+
 
 def test_r466_john_audit_fixes() -> None:
     """r466 协作机审计轮交接包合并回归（6 项实锤缺陷修复）。
