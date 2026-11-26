@@ -503,7 +503,11 @@ _GIVEN_WORDS_2_SET = frozenset(GIVEN_WORDS_2)
 # relax 路放行——「法定代表人：」后接这些字时按人名处理。
 # r019 审计 F001 补：祖（平农罚案卷「相对人名称:祖丙路」整名残留，
 # 祖丙路的「丙/路」均不在名尾表，主路与锚定路皆拒）。
-_RARE_SURNAMES = frozenset("庚修祖")
+# r012：锚定路 relax 的罕见姓小集合（强字段锚下按人名放行）。
+# r021 审计 P0 补「冀/逯」——冀艳（被处罚人，r021 F006）、逯X
+# （法定代表人，r021 F008）整名残留；二字均真实姓氏（冀姓源出
+# 冀国、逯姓源出逯国），FP 面由锚定语境（字段标签+分隔符）约束。
+_RARE_SURNAMES = frozenset("庚修祖冀逯")
 
 
 def _is_plausible_person_name_uncached(text: str) -> bool:
@@ -3049,7 +3053,9 @@ _ROLE_ANCHOR_RE = re.compile(
     r"|经营者|员工|证人|当事人|姓名|原告|被告|代理人|委托人|负责人"
     # r019 审计 F001：「相对人名称:」字段标签（行政处罚相对人）——
     # 「祖丙路」类罕见姓+白名单外名字整名残留，锚定路原标签表没覆盖。
-    r"|相对人名称|相对人|当事人姓名)"
+    # r021 审计 P0：「被举报人/被处罚人」字段标签（执法/处罚文书高频）
+    # ——白录章/冀艳类整名残留（r021 F001/F006）。
+    r"|相对人名称|相对人|当事人姓名|被举报人|被处罚人)"
     # 分隔符仅认字段符（冒号/竖线/空白）与「数字+字段符」（当事人2：张三）；
     # 逗号/顿号是子句边界不是字段边界——「项目负责人，费尽心机」类若容忍
     # 逗号会把后续子句头切成人名（neg_fuzz 实测 FP）。姓名/案件名称是
@@ -3103,7 +3109,11 @@ def _role_anchored_name_ok(name: str, relax: bool = False) -> bool:
         return False
     if len(name) >= 3:
         middle = set(name[1:-1]) & PERSON_FORBIDDEN_CHARS
-        if middle - {"为"}:
+        # r021 审计 P0：中字「元」并入豁免——「徐元俊」（受委托人，7 文件
+        # 16 处残留）元为金额单位字被连坐禁用；真实人名中字「元」（元杰/
+        # 元辉/元俊）常见。FP 面：「X元Y」3 字且 Y∈名尾且 X∈姓——
+        # 「三元店」（一∉姓）等金额语境由姓位判据拦截。
+        if middle - {"为", "元"}:
             return False
     # 2 字候选仍守尾字白名单
     if len(name) == 2 and name[-1] not in GIVEN_TAIL and name not in _GIVEN_WORDS_2_SET:
@@ -3134,6 +3144,11 @@ def _scan_role_anchored(folded: str, masked: str,
                 seg = folded[a:b]
                 if masked[a:b] != seg:
                     continue  # 候选含停用词掩码，非人名
+                # r021 审计 P0：切片纯汉字守卫——锚定用手工切片（不受捕获组
+                # [一-鿿] 限制），「被处罚人：冀艳，」的 3 字切片「冀艳，」
+                # 把逗号切进候选（假名覆盖逗号、句子标点丢失）。候选须全汉字。
+                if not all("一" <= ch <= "鿿" for ch in seg):
+                    continue
                 if not _role_anchored_name_ok(seg, relax):
                     continue
                 # r015：右跨界守卫（与主路同款）——「询问人李强签字」的锚定
