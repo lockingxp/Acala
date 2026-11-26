@@ -16607,6 +16607,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r020_audit_fixes",
     "test_r457_audit_fixes",
     "test_r466_john_audit_fixes",
+    "test_r021_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16706,6 +16707,7 @@ _TEST_COST: dict = {
     "test_r020_audit_fixes": 1.0,
     "test_r457_audit_fixes": 1.0,
     "test_r466_john_audit_fixes": 1.0,
+    "test_r021_audit_fixes": 1.0,
 }
 
 
@@ -19635,6 +19637,76 @@ def test_r466_john_audit_fixes() -> None:
     finally:
         if os.path.exists(p):
             os.unlink(p)
+
+
+def test_r021_audit_fixes() -> None:
+    """r021 独立审计修复回归（P0 长尾：锚定标签/罕见姓/名尾/ORG 后缀）。
+
+    15 条 P0 复核（映射表核对）：锚定中字「元」禁用连坐（徐元俊）、
+    标签表缺「被举报人/被处罚人」（白录章/冀艳）、罕见姓缺「冀/逯/乌/菅」
+    （冀艳/逯X/乌力图/菅X）、ORG 后缀缺「管理中心/商贸中心/店店」（北京
+    简时美皮肤管理中心/北京茗芮兴旺商贸中心/大辛店店）、名尾缺「恭」
+    （林恭良）、「明」姓起跳致「明人林」占位跳过真名（morpheme 过滤在
+    扫描后的结构性缺陷）、锚定手工切片含标点（「冀艳，」逗号被假名覆盖）。
+    """
+    print("\n=== r021 审计修复 ===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import PseudonymGenerator, RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text), MappingStore())]
+
+    # 锚定标签+罕见姓+中字元豁免
+    h = hits("被举报人白录章进行调查询问")
+    check("r021 被举报人锚定", any(ty == "PERSON" and "白录章" in tx
+                                   for ty, tx in h), str(h))
+    h = hits("受委托人徐元俊身份证照片打印件1份")
+    check("r021 受委托人中字元豁免", any(ty == "PERSON" and "徐元俊" in tx
+                                         for ty, tx in h), str(h))
+    h = hits("被处罚人：冀艳，安全生产考核证书编号")
+    check("r021 被处罚人罕见姓冀", any(ty == "PERSON" and "冀艳" in tx
+                                       for ty, tx in h), str(h))
+    h = hits("法定代表人：逯明")
+    check("r021 法定代表人罕见姓逯", any(ty == "PERSON" and "逯明" in tx
+                                         for ty, tx in h), str(h))
+    h = hits("当事人：乌力图，法定代表人")
+    check("r021 罕见姓乌", any(ty == "PERSON" and "乌力图" in tx
+                               for ty, tx in h), str(h))
+    # 切片纯汉字守卫：逗号不被假名覆盖
+    h = hits("被处罚人：冀艳，安全生产考核证书编号")
+    check("r021 逗号不被覆盖", not any("，" in tx for _, tx in h), str(h))
+
+    # ORG 后缀补
+    h = hits("行政相对人名称：北京简时美皮肤管理中心")
+    check("r021 管理中心后缀", any(ty == "ORG" and "皮肤管理中心" in tx
+                                   for ty, tx in h), str(h))
+    h = hits("北京茗芮兴旺商贸中心(个体工商户)")
+    check("r021 商贸中心后缀", any(ty == "ORG" and "商贸中心" in tx
+                                   for ty, tx in h), str(h))
+    h = hits("蓬莱仙阁植物保护有限公司大辛店店")
+    check("r021 店店后缀", any(ty == "ORG" and "大辛店店" in tx
+                               for ty, tx in h), str(h))
+
+    # 名尾恭+明移除
+    h = hits("下落不明人林恭良")
+    check("r021 林恭良恭名尾", any(ty == "PERSON" and "林恭良" in tx
+                                   for ty, tx in h), str(h))
+    check("r021 明人林不命中", not any("明人林" in tx for _, tx in h), str(h))
+
+    # 子串召回（青岛富硕→雪岭苍原）
+    gen = PseudonymGenerator()
+    mp = MappingStore()
+    mp.get_or_create("ORG", "青岛富硕农业科技有限公司", gen.generate)
+    spans = eng.find(FoldedText("他是青岛富硕在胶东半岛的业务经理"), mp)
+    check("r021 青岛富硕子串召回",
+          any(s.type == "ORG" and s.text == "青岛富硕" for s in spans),
+          str([(s.type, s.text) for s in spans]))
 
 
 if __name__ == "__main__":
