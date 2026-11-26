@@ -16605,6 +16605,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r019_audit_fixes",
     "test_r456_org_alias_merge",
     "test_r020_audit_fixes",
+    "test_r457_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -16702,6 +16703,7 @@ _TEST_COST: dict = {
     "test_r019_audit_fixes": 1.0,
     "test_r456_org_alias_merge": 1.0,
     "test_r020_audit_fixes": 1.0,
+    "test_r457_audit_fixes": 1.0,
 }
 
 
@@ -19502,6 +19504,60 @@ def test_r020_audit_fixes() -> None:
     h = hits("中兴公司上市")
     check("r020 中兴公司仍为 ORG", any(ty == "ORG" and "中兴" in tx
                                        for ty, tx in h), str(h))
+
+
+def test_r457_audit_fixes() -> None:
+    """r457 审计轮修复回归：实体前缀噪声扩容 + 子串召回挡词表补通用词。
+
+    r456 归并审计（r021 映射表 111 归对/0 违例）发现吞尾 FP 键充当归并源：
+    「鲍长林称在悠果园…」「司销售给青岛富硕…」「标注了进口商中国农业…」
+    「已经于2020年12月2日将罚款上缴至恒丰银行」——动词链/日期前缀被
+    NER/规则卷进 ORG。子串召回挡词表缺「办公/设备/采购/教学」等通用词，
+    文件名「功能室设备采购项目合同」被误召成「功能室某某采购项目合同」。
+    """
+    print("\n=== r457 审计轮修复 ===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from redact.engine import PseudonymGenerator, RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    cfg.enabled = set(DEFAULT_ENABLED) | set(OPTIONAL_ENTITIES)
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+
+    def hits(text):
+        return [(s.type, s.text) for s in eng.find(FoldedText(text), MappingStore())]
+
+    # 动词链前缀不再卷进 ORG
+    h = hits("鲍长林称在悠果园农业科技有限公司")
+    check("r457 称在 prefix 不吞 ORG",
+          not any(ty == "ORG" for ty, _ in h)
+          and any(ty == "PERSON" and "鲍长林" in tx for ty, tx in h), str(h))
+    h = hits("司销售给青岛富硕农业科技有限公司")
+    check("r457 销售给 prefix 不吞 ORG",
+          not any(ty == "ORG" and "销售给" in tx for ty, tx in h), str(h))
+    h = hits("标注了进口商中国农业生产资料集团公司")
+    check("r457 进口商 prefix 不吞 ORG 且商中国不命中",
+          not any(ty == "ORG" for ty, _ in h)
+          and not any(ty == "PERSON" and "商中国" in tx for ty, tx in h), str(h))
+    h = hits("已经于2020年12月2日将罚款上缴至恒丰银行")
+    check("r457 句子级日期链不吞 ORG",
+          not any(ty == "ORG" and "上缴" in tx for ty, tx in h), str(h))
+    # 真机构不回归
+    h = hits("恒丰银行")
+    check("r457 真机构不回归", any(ty == "ORG" and tx == "恒丰银行"
+                                   for ty, tx in h), str(h))
+
+    # 子串召回挡词表补通用词（烟百真字号召回保住、设备不误召）
+    gen = PseudonymGenerator()
+    mp = MappingStore()
+    mp.get_or_create("ORG", "烟台烟百商贸有限公司", gen.generate)
+    spans = eng.find(FoldedText("包场给烟百经营"), mp)
+    check("r457 烟百真字号召回保住",
+          any(s.type == "ORG" and s.text == "烟百" for s in spans),
+          str([(s.type, s.text) for s in spans]))
+    spans = eng.find(FoldedText("办公设备采购"), mp)
+    check("r457 设备通用词不召回", not spans, str([(s.type, s.text) for s in spans]))
 
 
 if __name__ == "__main__":
