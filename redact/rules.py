@@ -1468,6 +1468,12 @@ _ENTITY_PREFIX_NOISE_RE = re.compile(
 _ORG_NOISE_HARD_RE = re.compile(
     r"判决确定的|执行人|名下(?:所有)?位于|名下所有的"
     r"|称在|销售给|了进口商|上缴至|20\d{2}年"
+    # r470 合并后修复：日期必须整段 swallow——只切到「2025年」会把
+    # 后面的「10月22日」留在尾段，_trim_leading_org 剥完后 ORG 主循环
+    # 的非重叠扫描把「10月22」当机构键输出（金案卷 e2e 实测
+    # 「2025年10月22日」→「2025年星海鹤鸣川日」，日期被毁）。
+    # 整日期（含月日）作为单一噪声片，切点在「日」后，不留数字残渣。
+    r"(?:[0-9]{1,2}月[0-9]{1,2}日)?"
 )
 
 
@@ -2127,7 +2133,15 @@ def _trim_addr_head(name: str) -> str:
     if m and m.start() > 0:
         prefix = name[: m.start()]
         if any(ch in _FUNC_CHARS for ch in prefix):
-            return name[m.start():]
+            start = m.start()
+            # r470 合并后修复：日期尾字被 _ADDR_TOKEN 的 [一-龥]{1,6}
+            # 吞进令牌起点（「...22日烟台市」→ 令牌「日烟台市」），
+            # 重定起点后留下「日烟台市农业农村」脏串。日期「日」前
+            # 若紧邻数字（月日链），把起点右移到真正的区划字。
+            while (start < len(name) and name[start] in "年月日"
+                   and start > 0 and name[start - 1].isdigit()):
+                start += 1
+            return name[start:]
     return name
 
 
