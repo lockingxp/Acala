@@ -1596,6 +1596,18 @@ _ADDR_PRIVACY_RE = re.compile(
 )
 # 裸村名：1~4 字 + 村（r015 审计：果*/张*/乐*/姜*/白* 类村名残留）
 _VILLAGE_RE = re.compile(r"[一-龥]{1,4}村")
+# r022 审计 P1：单级区划——2-3 字专名 + 区/县。左边界禁汉字/字母数字
+# （「XX区」前是动词/标点才起）；右边界放开（模板句「蓬莱区所有」
+# 后跟汉字）。泛称（辖区/景区/园区/社区/城区/厂区/校区…）由前一字
+# 挡词表拦截；「市」单级不做（本市/城市/都市 类泛称面太大）。
+_DIV_SINGLE_RE = re.compile(r"(?<![一-龥A-Za-z0-9])[一-龥]{2,3}[区县]")
+_DIV_SINGLE_BLOCK = frozenset(
+    "辖景园社城郊山矿林牧市县分战赛考商住验试开保风度业民产活公化育生"
+    "疗事戒航护管制冲渡缘中集华水火震灾安特经技军警库学医诊禁防盐渔垦"
+    "边海路桥街巷村屯寨组队户室号栋幢层间房铺厂店站场校部处所里外前后"
+    "左右上下东北南西北工老新旧"
+    # r022：代词/范围字——「本市各区/全县/该区/我区」类指示组合不是专名
+    "我该本你他她其此这那每某全各")
 # 通用村名/泛称（「农村」「村庄」类不是具体村名）
 _VILLAGE_COMMON = frozenset({
     "农村", "村庄", "乡村", "村落", "村口", "村里", "村东", "村西", "村南",
@@ -2928,6 +2940,23 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if n_div < 2 and not _addr_anchor_near(folded, s):
                 continue
             hits.append(RuleHit("ADDRESS", s, e, name, 0.63))
+
+        # r022 审计 P1：单级区划裸出现补召（须在 _DIV_CHAIN_RE 之后——
+        # 「仙游县榜头镇」两级链 0.63 整体优先，单级短命中若先入 hits
+        # 会因重叠让位把链命中挤掉，r017 县镇链实测回归）。分支A 要求
+        # 「区划+地址后缀」连用，模板句「三、蓬莱区所有…」7 案卷一致
+        # 残留；补 2-3 字专名+区/县 的单级命中。泛称由前一字挡词表拦截
+        # （辖区/景区/园区/社区/城区/山区/厂区/校区/本市各区…）。
+        # 分数 0.55 低于 ORG 0.62/链 0.63——只收治无竞争的裸区划。
+        for m in _DIV_SINGLE_RE.finditer(folded):
+            if m.group(0)[-2] in _DIV_SINGLE_BLOCK:
+                continue
+            if _overlaps_any(m.start(), m.end(),
+                             [(h.start, h.end) for h in hits
+                              if h.type in ("ORG", "ADDRESS")]):
+                continue
+            hits.append(RuleHit("ADDRESS", m.start(), m.end(),
+                                m.group(0), 0.55))
 
     # --- 人名（形态 + 姓氏）
     if "PERSON" in enabled:

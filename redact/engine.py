@@ -404,12 +404,23 @@ def _geo_alias(content: str, table: Dict[int, Tuple[str, ...]],
     base = zlib.crc32(content.encode("utf-8")) + variant
     out: List[str] = []
     i = 0
+    # r022 审计 P2：段间去重——拼合各段独立按 (base+i*0x9E37) 选词，
+    # 特定 seq 下 6 段可全碰撞同一词（实测「四川省兰月科技有限公司」
+    # 类 21 字 ORG 产出「汉东」×6，可读性崩塌）。同一次拼合内已用词
+    # 跳过、顺延候选（池 24 个 2 字词 ≥ 最多 10 段，不会耗尽）；确定性
+    # 保持：同一 content+variant 仍产出同一结果。
+    used_seg: set = set()
     while n - i >= 2:
         take = 3 if (n - i) == 3 else 2
         seg_pool = table.get(take)
         if not seg_pool:
             break
         w = seg_pool[(base + i * 0x9E37) % len(seg_pool)]
+        j = 0
+        while w in used_seg and j < len(seg_pool):
+            j += 1
+            w = seg_pool[(base + i * 0x9E37 + j) % len(seg_pool)]
+        used_seg.add(w)
         out.append(w[:take])
         i += take
     if not out or i != n:            # 池缺 2/3 字词（现池不会）→ 兜底全某
