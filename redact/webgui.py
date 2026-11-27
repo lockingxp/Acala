@@ -25,7 +25,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import tempfile
 import threading
 import webbrowser
@@ -34,8 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs
 
-from .config import (DEFAULT_ENABLED, ENTITY_LABELS, GUI_HIDDEN_TYPES, OUT_FILE_SUFFIX,
-                     VALID_FACE_MODES, VALID_PDF_MODES, VALID_STRATEGIES,
+from .config import (DEFAULT_ENABLED, ENTITY_LABELS, GUI_HIDDEN_TYPES, VALID_FACE_MODES, VALID_PDF_MODES, VALID_STRATEGIES,
                      RedactConfig)
 
 # 任务结果：job_id -> (zip_bytes, report_text, out_dir_or_none)
@@ -203,6 +201,7 @@ PAGE = r"""<!DOCTYPE html>
             <option value="mask">等长遮罩</option>
             <option value="per_type">按类型分别配置</option>
             <option value="surname">公示隐名（保留姓氏＋某，不可还原）</option>
+            <option value="placeholder">类型占位符（人名1/地址1/机构1）</option>
           </select></div>
         <div><label>公示场景</label><br>
           <label style="font-weight:normal"><input id="detectSeals" type="checkbox"> 报告疑似印章区域（只提示）</label></div>
@@ -1677,7 +1676,7 @@ def _process_review(parts: List[Tuple[Optional[str], Optional[str], bytes]], opt
 
     复用 apply_review：把决策改写为映射值后从源重跑，仅被改动的条目使用新值。
     """
-    from . import pipeline, review as review_mod
+    from . import review as review_mod
     from .review import ReviewDecision
 
     tmp = tmp_dir or ""  # 由 _tmp_cleanup 装饰器创建并负责清理

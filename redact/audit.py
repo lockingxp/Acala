@@ -25,7 +25,7 @@ import os
 import re as _re  # noqa: F401  (审计内部使用 _re 前缀)
 import sys
 import time as _time
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 # 可选依赖（PDF 文本周期性 / 办公文档 用），正常情况下都会装。
 try:
@@ -130,7 +130,6 @@ class AuditReport:
         return 0.0
 
     def render(self) -> str:
-        from .config import ENTITY_LABELS
 
         lines: List[str] = []
         lines.append("=" * 60)
@@ -414,7 +413,6 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
         plain_keys = [_norm(o) for (_t, o) in store.entries.keys()]
         report.mapping_keys_checked += len(plain_keys)
         plain_keys = [p for p in plain_keys if len(p) >= 2]
-        out_root = os.path.dirname(mp)
         for fp in out_files:
             if not os.path.isfile(fp):
                 continue

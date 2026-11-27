@@ -144,7 +144,6 @@ def build_parser() -> Any:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """命令行入口：0=无冲突，1=发现冲突，2=读取失败。"""
-    import sys
     from .mapping import MappingStore
     args = build_parser().parse_args(argv)
     try:

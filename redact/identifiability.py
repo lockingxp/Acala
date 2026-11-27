@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 # 准标识符模式（与 mosaic_risk 同口径，保守只认形态明确的）
 _PATTERNS = {

@@ -169,7 +169,6 @@ def build_parser() -> Any:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """命令行入口：返回 0=自检通过，1=未通过。"""
-    import sys
     args = build_parser().parse_args(argv)
     mapping = None
     salt = args.salt

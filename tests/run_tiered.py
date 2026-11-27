@@ -113,12 +113,16 @@ def changed_files() -> List[str]:
 
 
 def all_test_names() -> List[str]:
-    src = open(os.path.join(TESTS_DIR, "run.py"), encoding="utf-8").read()
-    # r419：run.py 里测试全是 `def test_xxx():`（0 缩进），序列表是常量
-    # 字符串；原正则 `^    (test_\w+)\(\)` 要求 4 空格+函数调用，每层
-    # --all/--tier fast/--tier heavy/--changed/--list 都选出 0 节，
-    # 门禁静默误通过。改成扫描 def 定义行，与 _TEST_SEQUENCE 实时更新。
-    return re.findall(r"^\s*def (test_\w+)\(", src, re.M)
+    # r483：测试已拆至 _tests_*.py 用例模块（run.py 只留调度器）——
+    # 扫描范围扩展到全部用例模块；r419 的 def 行扫描口径不变。
+    import glob as _glob
+    names: List[str] = []
+    paths = sorted(_glob.glob(os.path.join(TESTS_DIR, "_tests_*.py")))
+    paths.append(os.path.join(TESTS_DIR, "run.py"))
+    for p in paths:
+        src = open(p, encoding="utf-8").read()
+        names.extend(re.findall(r"^\s*def (test_\w+)\(", src, re.M))
+    return names
 
 
 def select(tier: str, changed: List[str]) -> Tuple[List[str], str]:

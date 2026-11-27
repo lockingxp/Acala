@@ -77,7 +77,9 @@ def redact_text_in_memory(raw: str, engine, mapping) -> "tuple[str, int]":
     if not spans:
         return raw, 0
     chars = list(raw)
-    count = apply_spans_to_chars(folded, spans, chars)
+    count = apply_spans_to_chars(
+        folded, spans, chars,
+        pad_equal_length=(getattr(engine.cfg, "strategy", "") != "placeholder"))
     return "".join(chars), count
 
 

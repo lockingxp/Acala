@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from .engine import RedactionEngine
+    from .formats import FileResult
+
 import copy
 import os
 import re
@@ -41,7 +46,7 @@ from .config import (
     report_path_for,
 )
 from .mapping import MappingStore, restore_text
-from .material import MATERIAL_CTX, detect_material, note_for, resolve_material
+from .material import MATERIAL_CTX, note_for, resolve_material
 
 # r436（r408 后启动提速专项）：engine（含 rules 正则表 0.48s）与 formats
 # （含 eml/email 0.33s）原先在模块级导入，gui→pipeline 把它们拖进「窗口
@@ -586,6 +591,12 @@ class BatchReport:
             lines.append("  本次策略：等长遮罩。替换不可逆，但未做重识别风险评价。")
         elif self.strategy == "per_type":
             lines.append("  本次策略：按类型混合（以各类型配置为准）。")
+        elif self.strategy == "placeholder":
+            # r483 审计 P2：占位符此前落入「等长假名替换」分支，口径失真
+            # （占位值不等长、版式跳动是该模式显式代价）。
+            lines.append("  本次策略：类型占位符（人名1/地址1/电话1/机构1）。")
+            lines.append("  占位值可凭映射表还原真实值；占位值与原文不等长，")
+            lines.append("  版式会跳动（该模式的显式代价）。")
         elif self.write_mapping:
             lines.append("  本次策略：等长假名替换。映射表可还原真实值。")
         else:
@@ -843,7 +854,12 @@ def _redact_name_segment_core(seg: str, engine, mapping, log=None) -> str:
                 return recalled
             return seg
         chars = list(seg)
-        apply_spans_to_chars(folded, spans, chars)
+        apply_spans_to_chars(
+            folded, spans, chars,
+            # r473：cfg 经 engine 代理取（_redact_name_segment_core 无 cfg
+            # 参数；_ThreadSafeEngine 已代理 cfg 属性）。
+            pad_equal_length=(getattr(getattr(engine, "cfg", None),
+                                      "strategy", "") != "placeholder"))
         out = "".join(chars)
         if out == seg:
             out = _mapping_recall_segment(seg, mapping)
@@ -1302,6 +1318,13 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
                             res.notes.append(
                                 f"临时文件清理失败：{os.path.basename(p)}（{exc}）")
             else:
+                # r473：占位符模式不等长，.doc 二进制是字节级等长结构
+                # （UTF-16 偏移表）——不等长会破坏 OLE 结构，fail-closed。
+                if getattr(cfg, "strategy", "") == "placeholder":
+                    raise ValueError(
+                        f"占位符替换模式不支持二进制 .doc（不等长会破坏文档结构）："
+                        f"{os.path.basename(src)}；请改用假名/遮罩策略，"
+                        f"或先将 .doc 转存为 .docx（或启用 WPS/Word 转换）")
                 n, notes = ole_handler.redact_ole(src, dst, engine, mapping, cfg, log)
                 res.replaced = n
                 res.notes.extend(notes)
@@ -1325,6 +1348,11 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
         elif kind == "ofd":
             # r89：OFD（GB/T 33190-2016 版式文档）——原地等长替换，
             # 字符数不变故版式与坐标不变；无文本层（扫描件）会替换 0 处。
+            # r473：占位符模式不等长，破坏版式坐标，fail-closed。
+            if getattr(cfg, "strategy", "") == "placeholder":
+                raise ValueError(
+                    f"占位符替换模式不支持 OFD 版式文档（不等长会破坏坐标）："
+                    f"{os.path.basename(src)}；请改用假名/遮罩策略")
             res.replaced = ofd_handler.redact_ofd(
                 src, dst, engine, mapping, cfg, log)
             res.ok = True
@@ -1479,6 +1507,13 @@ class _ThreadSafeEngine:
         # 只读不写映射，走 _lock 串行化即可（不占提交闸门）。
         with self._lock:
             return self._engine.candidates(folded, cfg, profile_tag)
+
+    @property
+    def cfg(self):
+        # r473：占位符模式在 handler 里读 engine.cfg.strategy 判断是否
+        # 等长重建——未代理导致多文件并行时 AttributeError（r012 同款
+        # 教训：单文件串行不暴露，并行批全炸）。只读透传，无锁需求。
+        return self._engine.cfg
 
     def release_file(self, idx: int) -> None:
         """文件处理完毕（无论是否真正调用过 find）释放其提交权，放行下一文件。
@@ -2143,6 +2178,54 @@ def run_restore(inputs: Sequence[str], cfg: RedactConfig, mapping_path: str,
 
     report.elapsed = time.time() - report.started
     return report
+
+
+def _restore_xlsx(src: str, dst: str, mapping) -> int:
+    """还原 xlsx 包内 XML 文本（sharedStrings/sheet 的 <t> 与内联串）。
+
+    与 _restore_docx 同构：逐块取文本 → restore_text 反向替换 → 写回。
+    <t> 节点是纯文本内容、无固定长度约束，占位符（不等长）与假名
+    （等长）统一回写——r483 审计 P1：曾照搬 docx 的等长守卫把占位符
+    还原整节点静默跳过（count=0 且 ok=True，用户误以为已还原）。
+    仅处理 .xlsx（.xlsm 含宏，run_restore 不分派，勿在此声称支持）。
+    """
+    import zipfile
+
+    from lxml import etree
+
+    from .formats.xlsx_handler import _T
+
+    os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        for name in zin.namelist():
+            info, data = zin.getinfo(name), zin.read(name)
+            low = name.lower()
+            if low.endswith(".xml") and (
+                    "sharedstrings" in low or "sheet" in low):
+                parser = etree.XMLParser(remove_blank_text=False,
+                                         remove_comments=False)
+                try:
+                    root = etree.fromstring(data, parser)
+                except Exception:
+                    zout.writestr(info, data)
+                    continue
+                changed = False
+                for el in root.iter(_T):
+                    text = el.text or ""
+                    if not text.strip():
+                        continue
+                    new = restore_text(text, mapping)
+                    if new == text:
+                        continue
+                    el.text = new
+                    count += 1
+                    changed = True
+                if changed:
+                    data = etree.tostring(root, xml_declaration=True,
+                                          encoding="UTF-8", standalone=True)
+            zout.writestr(info, data)
+    return count
 
 
 def _restore_docx(src: str, dst: str, mapping) -> int:

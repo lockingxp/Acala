@@ -1,0 +1,816 @@
+"""证件/号码/日期/金额正则与轻量校验函数（r481：从 rules.py 下沉）。
+
+门面 rules.py 在本模块依赖的 _PROVINCE_CODES / _valid_birth_date 定义
+之后才 re-export 本模块——单向依赖，无循环导入。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from .dictionary import (ADDR_SUFFIX_RE, ADDR_VILLAGE_ORIENT_RE,
+                         CASE_PROC_CHARS, OFFICER_ID_KEYWORDS, ORG_SUFFIXES)
+from .rules_person import (GS, GX, PLACEHOLDER, _D0, _D1, _D2, _DCN,
+                           _alt_pattern)
+from .rules import _PROVINCE_CODES, _valid_birth_date
+from .textnorm import cn_digits_to_arabic
+
+
+def _is_cjk_char(ch: str) -> bool:
+    """汉字判定（与 rules_role 同口径；正则段自身依赖，避免门面循环）。"""
+    if not ch:
+        return False
+    code = ord(ch)
+    return (0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF
+            or 0xF900 <= code <= 0xFAFF)
+
+
+# ---------------------------------------------------------------- 正则
+
+RE_ID_CARD = re.compile(
+    r"[1-9]\d{5}" + GS + r"(?:19|20)\d{2}" + GS + r"\d{2}" + GS + r"\d{2}" + GS + r"\d{3}" + GS + r"[\dXx]"
+)
+
+# 15 位旧版身份证（一代证，1999 年停发）：6 地区码 + 6 出生日期(YYMMDD，19YY)
+# + 3 顺序码，**无校验位**。前后向断言防命中 18 位号码的内部子串。
+RE_ID_CARD_15 = re.compile(r"(?<![\dXx])([1-9]\d{5}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3})(?![\dXx])")
+
+# 15 位号无校验位、纯数字流水串极易撞形（单据号/案卷号），必须上下文词守卫
+_ID15_CTX = ("身份证", "身份证明", "证件", "一代证", "旧证", "号码为")
+
+
+def is_valid_id_card_15(text: str) -> bool:
+    """15 位旧版身份证：省级区划码合法 + 出生日期合法（年份视作 19YY）。"""
+    s = re.sub(r"\D", "", cn_digits_to_arabic(text))
+    if len(s) != 15 or not re.match(r"^[1-9]\d{5}\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}$", s):
+        return False
+    if s[:2] not in _PROVINCE_CODES:
+        return False
+    # r297：15 位年份为 YY，按 19YY 还原后校验真实历法（此前只查形态）
+    return _valid_birth_date(1900 + int(s[6:8]), int(s[8:10]), int(s[10:12]))
+
+RE_PHONE_MOBILE = re.compile(
+    r"(?<!\d)[" + _D1 + r"][" + _D2 + r"][" + _DCN + r"]"
+    + GS + r"[" + _DCN + r"]{4}" + GS + r"[" + _DCN + r"]{4}"
+    + r"(?!\d)"
+)
+# +86 / 86 国际前缀（可与其后号码以空白/连字符分隔）；
+# 与国内 11 位候选重叠时由仲裁按「更长优先」取整段
+RE_PHONE_INTL = re.compile(
+    r"(?<![\d+])(?:\+?86)" + GS
+    + r"[" + _D1 + r"][" + _D2 + r"][" + _DCN + r"]" + GS
+    + r"[" + _DCN + r"]{4}" + GS + r"[" + _DCN + r"]{4}"
+    + r"(?!\d)"
+)
+RE_PHONE_LAND = re.compile(
+    r"(?<!\d)[" + _D0 + r"][" + _DCN + r"]{2,3}"
+    + GS + r"[" + _DCN + r"]{7,8}"
+    + r"(?!\d)"
+)
+RE_PHONE_400 = re.compile(r"(?<!\d)400" + GS + r"\d{3}" + GS + r"\d{4}(?!\d)")
+
+# r362：loose_detection 开启时的宽松手机号——允许多个分隔符（含空格/连字符
+# 混排），覆盖 OCR 把号码拆成「138-0013 8000」这类形态。默认不使用。
+_GS_LOOSE = r"[\s\-‐-―－]*"
+RE_PHONE_MOBILE_LOOSE = re.compile(
+    r"(?<!\d)[" + _D1 + r"][" + _D2 + r"][" + _DCN + r"]"
+    + _GS_LOOSE + r"[" + _DCN + r"]{4}" + _GS_LOOSE + r"[" + _DCN + r"]{4}"
+    + r"(?!\d)"
+)
+
+# 统一社会信用代码：GB 32100 字符集（无 I/O/S/V/Z）。OCR 扫描件常见小写，
+# 故正则同时收小写字母，由 is_valid_uscc 的 .upper() 归一化后校验。
+RE_USCC = re.compile(r"[0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{2}\d{6}[0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{10}")
+
+# 字符类门控（match_rules 热路径预筛，见 match_rules 注释）：单次 C 层搜索，
+# 门控否定 ⇒ 对应正则族必无匹配（单向安全，只跳过不可能命中的段落）。
+_GATE_DIGIT = re.compile(r"\d")
+_GATE_ALNUM = re.compile(r"[A-Za-z0-9]")
+# r113：连续中文数字（≥4 位，电话族下限是 11 位故 4 绝对安全）才唤醒
+# 电话族扫描——「一个」「第一」这类单字不触发，性能与门控否定率不退化。
+_GATE_CN_RUN = re.compile(r"[〇一二三四五六七八九]{4,}")
+
+RE_BANK_CARD = re.compile(r"[1-9]\d{12,19}")
+
+# r70：银行卡号空格/间隔号变体（OCR 扫描件常见「6222 0212 1212 3456」式分组）。
+# 每个数字组之间允许 0 或 1 个空格/·/-；数字总数 13~19，且必须过 Luhn。
+# 边界：左侧不得紧跟数字或空格（避免从更长数字串中部截取），右侧不得紧跟
+# 数字或空格（避免吞入后续数字）。Luhn 校验在 match_rules 中执行。
+RE_BANK_CARD_SP = re.compile(
+    r"(?<!\d)[1-9](?:[ \u00b7\-]?\d){12,18}(?!\d)"
+)
+
+RE_OFFICER_ID_CTX = re.compile(
+    r"(?:" + "|".join(OFFICER_ID_KEYWORDS) + r")"
+    r"[\x00\s:：是为]*"
+    r"(\d{9,20})"
+)
+
+RE_OFFICER_ID_BARE = re.compile(r"(?<!\d)(\d{11})(?!\d)")
+
+RE_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+" + GS + r"@" + GS + r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+# 网址：http(s):// 或 www. 起头；路径字符集不含 CJK 与中文标点，天然在中文边界截断
+RE_URL = re.compile(
+    r"(?:https?://|www\.)[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+(?::\d{1,5})?"
+    r"(?:/[A-Za-z0-9\-._~!$&'()*+,;=:@%?=&]*)?"
+)
+
+# IPv4：四段点分；匹配后再过 is_valid_ipv4（每段 0-255、无前导零）
+RE_IP = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+
+# 护照/通行证号：中国普通护照 E+8位；港澳居民来往内地通行证 H(港)/M(澳)+8位；
+# 台湾居民来往大陆通行证 T+8位（新版）、L+8位（旧版）。
+# 数字串本身太通用（单据流水、编号），必须附近出现证件语境词才收。
+RE_PASSPORT = re.compile(r"(?<![A-Za-z0-9])([EHMTehmt]\d{8})(?!\d)")
+_PASSPORT_CTX = ("护照", "通行证", "证件号码", "证件号", "证号")
+
+# J-0205/J-0192：证件号族补全（默认关，需上下文锚定防误报）。
+# 这些号码裸串与流水号/单据编号形态重叠，单独数字串误报率极高，
+# 故一律要求前文/近旁出现证件语境词才收（同 USCC/PASSPORT 守卫思路）。
+#   驾驶证号：第一代 9~12 位数字；第二代与身份证同形（已由 ID_CARD 覆盖），
+#             这里只收带「驾驶证」语境的 12~15 位档案号。
+#   纳税人识别号：15/17/18/20 位大写字母数字（统一社会信用代码已单列）。
+#   医保卡号：10 位数字；社保卡号 18 位与身份证同形（ID_CARD 覆盖）。
+#   职业资格证号：律师执业证（省简称+7~8位）/ 公证员/医师执业编码 / 人大代表证。
+RE_DRIVER_LICENSE = re.compile(r"(?<![0-9A-Za-z])([0-9]{12,15})(?![0-9A-Za-z])")
+RE_TAX_ID = re.compile(r"(?<![0-9A-Za-z])([0-9A-HJ-NPQRTUWXY]{15}|[0-9A-HJ-NPQRTUWXY]{17}|[0-9A-HJ-NPQRTUWXY]{18}|[0-9A-HJ-NPQRTUWXY]{20})(?![0-9A-Za-z])")
+RE_MEDICAL_ID = re.compile(r"(?<![0-9])([0-9]{10})(?![0-9])")
+RE_PROFESSIONAL_ID = re.compile(
+    r"(?<![0-9A-Za-z])"
+    r"(?:(?:[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼]"
+    r"[0-9A-Z]{6,14})|(?:\d{8,14}))"
+    r"(?![0-9A-Za-z])"
+)
+_DRIVER_LICENSE_CTX = ("驾驶证", "驾照", "驾驶执照", "机动车驾驶证")
+_TAX_ID_CTX = ("纳税人识别号", "纳税识别号", "税号", "纳税人识别号")
+_MEDICAL_ID_CTX = ("医保卡", "医保号", "医疗保障", "社保卡", "医保编号")
+_PROFESSIONAL_ID_CTX = ("执业证", "执业资格", "资格证", "公证员", "医师执业",
+                        "律师执业", "人大代表", "代表证号", "证书编号")
+
+# J-0163 竞品实体字典对照补齐（全部默认关 + 语境守卫，防误报）。
+# 来源：安华金和 DMS V3.2 敏感数据特征库与竞品对标情报；产品原有 USCC/护照/
+# 身份证/银行卡/车牌等已覆盖，这里补的是确实缺失的结构化强标识。
+# 每条都要求证件/设备语境词在近旁（±25 字），裸串不收（同 USCC 守卫思路）。
+RE_MAC = re.compile(r"(?<![0-9A-Fa-f:_\-])((?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2})(?![0-9A-Fa-f:_\-])")
+RE_VIN = re.compile(r"(?<![0-9A-Za-z])([A-HJ-NPR-Z0-9]{17})(?![0-9A-Za-z])")  # 车架号：不含 I/O/Q
+RE_IMEI = re.compile(r"(?<![0-9])([0-9]{14,15})(?![0-9])")                    # IMEI 15 / MEID 14
+RE_MILITARY_ID = re.compile(
+    r"(?<![一-龥0-9])((?:[陆海空武警]|解放军|[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼])"
+    r"字第?[0-9A-Z]{4,12}号?)(?![0-9A-Za-z])")
+RE_ORG_CODE = re.compile(r"(?<![0-9A-Za-z])([0-9A-Z]{9})(?![0-9A-Za-z])")     # 组织机构代码 9 位
+RE_BUSINESS_REG = re.compile(r"(?<![0-9])([0-9]{15})(?![0-9])")               # 工商注册号 15 位
+RE_HOME_PERMIT = re.compile(r"(?<![0-9])([0-9]{11})(?![0-9])")                 # 回乡证 11 位
+RE_CUSTOMS_NO = re.compile(r"(?<![0-9])([0-9]{18})(?![0-9])")                  # 海关编号 18 位
+RE_MED_INST = re.compile(r"(?<![0-9A-Za-z])([0-9A-Z]{10,18})(?![0-9A-Za-z])") # 医疗机构登记号
+_MAC_CTX = ("MAC", "mac", "网卡", "物理地址", "硬件地址")
+_VIN_CTX = ("车架", "VIN", "vin", "车辆识别", "车辆代号")
+_IMEI_CTX = ("IMEI", "imei", "MEID", "meid", "手机串号", "设备识别")
+_MILITARY_ID_CTX = ("军官证", "士兵证", "警官证", "部队", "军籍")
+_ORG_CODE_CTX = ("组织机构代码", "机构代码", "组织代码")
+_BUSINESS_REG_CTX = ("工商注册号", "注册号", "工商登记")
+_HOME_PERMIT_CTX = ("回乡证", "返乡证", "港澳居民来往")
+_CUSTOMS_NO_CTX = ("海关编号", "海关编码", "报关单", "进出口")
+_MED_INST_CTX = ("医疗机构登记", "医疗机构执业", "医院登记号")
+
+# IP 的上下文关键词（借鉴 USCC 守卫思路）：纯数字点分串可能是软件版本号
+# （如 2.3.1.4），必须附近出现网络语境词才收。
+_IP_CTX = ("IP", "ip", "Ip", "iP", "地址", "服务器", "主机", "网络",
+           "内网", "外网", "访问", "日志", "端口", "节点")
+
+# 上下文关键词 -> 单次正则交替（性能：见 _alt_pattern）
+_ID15_CTX_RE = _alt_pattern(_ID15_CTX)
+_PASSPORT_CTX_RE = _alt_pattern(_PASSPORT_CTX)
+_IP_CTX_RE = _alt_pattern(_IP_CTX)
+_DRIVER_LICENSE_CTX_RE = _alt_pattern(_DRIVER_LICENSE_CTX)
+_TAX_ID_CTX_RE = _alt_pattern(_TAX_ID_CTX)
+_MEDICAL_ID_CTX_RE = _alt_pattern(_MEDICAL_ID_CTX)
+_PROFESSIONAL_ID_CTX_RE = _alt_pattern(_PROFESSIONAL_ID_CTX)
+_MAC_CTX_RE = _alt_pattern(_MAC_CTX)
+_VIN_CTX_RE = _alt_pattern(_VIN_CTX)
+_IMEI_CTX_RE = _alt_pattern(_IMEI_CTX)
+_MILITARY_ID_CTX_RE = _alt_pattern(_MILITARY_ID_CTX)
+_ORG_CODE_CTX_RE = _alt_pattern(_ORG_CODE_CTX)
+_BUSINESS_REG_CTX_RE = _alt_pattern(_BUSINESS_REG_CTX)
+_HOME_PERMIT_CTX_RE = _alt_pattern(_HOME_PERMIT_CTX)
+_CUSTOMS_NO_CTX_RE = _alt_pattern(_CUSTOMS_NO_CTX)
+_MED_INST_CTX_RE = _alt_pattern(_MED_INST_CTX)
+
+
+def is_valid_ipv4(text: str) -> bool:
+    """严格 IPv4：四段、0-255、无前导零（01.2.3.4 视为非法写法）。"""
+    parts = text.split(".")
+    if len(parts) != 4:
+        return False
+    for p in parts:
+        if not p.isdigit() or (len(p) > 1 and p[0] == "0"):
+            return False
+        if int(p) > 255:
+            return False
+    return True
+
+RE_PLATE = re.compile(
+    r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼]"
+    r"[A-HJ-NP-Z]"
+    + GS + r"·?"                       # 省牌字母与号码间允许「·」（鲁F·12345警）
+    + r"[A-HJ-NP-Z0-9]{4,6}"
+    # 特型车牌尾缀：警（警车）/挂（挂车）/学（教练）/港/澳（跨境）——是号牌的一部分
+    r"(?:警|挂|学|港|澳)?"
+)
+
+# ---------------------------------------------------------------- r60 可选类型
+# 权属证书编号（默认关）：不动产权/房产/土地承包经营权等证书流水号。
+#   形态：鲁（2020）蓬莱区不动产权第0012345号 / 蓬房权证蓬莱字第012345号 /
+#         农地承包权（蓬莱）第370600123号。
+#   依据：《公安机关执法公开规定》第十五条、行政执法公示办法（福州）第七条
+#   均将「动产或不动产权属证书编号」列入文书公开删除清单。
+#   三重锚定防误伤：证书类关键词 + 年份括号（可选）/「第/字第/No」+ 4 位以上
+#   流水号 +「号」（可省）；扫描前再做关键词 C 层预筛（无关键词不跑正则）。
+RE_PROPERTY_CERT = re.compile(
+    # 前缀：省简称起头（鲁（2020）…）或空 —— 不用宽 CJK 前缀，防止把
+    # 「当事人持有/该户的」这类动词短语整段吞入脱敏区。
+    r"(?:[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][一-龥]{0,8})?"
+    r"(?:[（(][12]\d{3}[）)])?[一-龥]{0,6}"
+    r"(?:不动产权|房权证|房产证|房地产权|土地承包经营权|农地承包权|承包经营权"
+    r"|宅基地使用权|林权|草原使用权|海域使用权|房地证)"
+    r"[一-龥]{0,8}(?:[（(][一-龥0-9]{0,8}[）)])?[一-龥]{0,4}"
+    r"(?:字第|第|No\.?|no\.?)\s*\d{4,12}\s*号?"
+)
+_PROPERTY_KEYWORDS = (
+    "不动产权", "房权证", "房产证", "房地产权", "承包经营权", "农地承包权",
+    "宅基地使用权", "林权", "草原使用权", "海域使用权",
+    # r83 补漏（gap1）：「沪房地证字第…」的不动产权证简称，与「房权证」并存的实务形态。
+    "房地证",
+)
+
+# 经纬度坐标（默认关）：个保法「行踪轨迹」敏感个人信息。土地/渔业/草原执法
+# 勘验笔录常出现点位坐标。两种可靠形态：
+#   A. 中文标注对：北纬36.51度 东经117.23°（成对出现才收——单「北纬30度」
+#      在地理描述中常见，单独不构成行踪轨迹）；
+#   B. 纯数字对（逗号分隔）：36.5123,117.2345 —— 两侧均 ≥3 位小数排开金额/
+#      百分比（一般 1~2 位），纬度 0-90 / 经度 0-180 范围排开普通小数对。
+RE_COORD_CN = re.compile(
+    r"(?:北纬|南纬)\s*\d{1,2}(?:\.\d{1,6})?\s*[°度]?"
+    r"[^\u4e00-\u9fa5\d]{0,4}"
+    r"(?:东经|西经)\s*\d{1,3}(?:\.\d{1,6})?\s*[°度]?"
+)
+RE_COORD_PAIR = re.compile(
+    r"(?<![\d.])"
+    r"(?:[0-8]?\d|90)\.\d{3,6}"                    # 纬度 0-90，≥3 位小数
+    r"\s*[,，]\s*"
+    r"(?:1[0-7]\d|\d{1,2})\.\d{3,6}"               # 经度 0-180，≥3 位小数
+    r"(?![\d.])"
+)
+# 「纬度：37.865，经度：120.751」标签写法：标签必须一纬一经成对
+# （匹配后 Python 校验 group1/group3），单个「纬度37.5」不构成坐标对。
+RE_COORD_LABELED = re.compile(
+    r"(纬度|经度)\s*[:：]?\s*(\d{1,3}(?:\.\d{1,6})?)"
+    r"[^\u4e00-\u9fa5\d]{1,6}"
+    r"(纬度|经度)\s*[:：]?\s*(\d{1,3}(?:\.\d{1,6})?)"
+)
+
+# 案号：年份锚定，容忍标签/冒号/括号/折叠分隔符的各种写法。
+# 结构：(2026) 法院代字 案件类型 序号 号
+#   · 可选前缀「案号：」「案号:」；
+#   · 年份可用 （）() [ ] 〔〕 包裹；
+#   · 法院代字与案件类型之间允许出现 PDF 抽取产生的折叠分隔符(\x00)；
+#   · 序号后允许「之一/之三」等分案后缀。
+# 案号前缀左延展守卫：挡掉句首动词/连词，避免把「向当事人送达了」「当事人收到」
+# 整段吞入案号脱敏区（precision 守卫；recall 优先保证年份括号+序号+号本体必中）。
+# 延展在 match_rules 里「命中位置向左逐字扫描」实现（O(命中数×12)），不走正则前缀，
+# 否则每次全文扫描都做逐字负向前瞻，开销是 O(文本长)（曾实测 RE_CASE_NO.finditer 占满 5.6ms）。
+_LEAD_VERB = (
+    "到收了是即将已经由被对向与及该本各某此其在从把给为称叫系谓说名姓人员者的"
+    "送达接收查审调处作制据依按关于经因故并且而如若曾受获取使令命"
+    "了者地"
+)
+_LEAD_VERB_SET = frozenset(_LEAD_VERB)
+
+RE_CASE_NO = re.compile(
+    r"(?:案号[:：]?)?"                                   # 可选标签「案号：」——不进脱敏区
+    + GX                                                 # 标签与年份间的任意分隔
+    + r"("                                               # group 1：脱敏区从机关名/年份起
+    + r"(?:[（(][^（）()]{0,8}[）)])?"                   # 可选前置机关名，如（肥料）
+    + GX                                                 # 与前段间的分隔
+    + r"(?:[（(\[〔]\s*20\d{2}\s*[）)\]〕]"              # 年份 A：括号形态（2026 / 〔2026〕）
+    + r"|第\s*20\d{2}\s*年)"                             # 年份 B（r83 gap3）：无括号「第2025年」——
+                                                          # 强制年份前有「第」，避免「2025年5月1号」
+                                                          # 这类日期里的「1号」被当案号序号吞入
+    + r"[一-龥A-Za-z0-9\x00\-‐-―]{0,20}?"                # 法院代字 + 案件类型（含折叠分隔），允许为空
+    + r"\d{1,6}"                                         # 序号
+    + r"(?:\s*[-—－]\s*[？?＊*]\s*)?"                    # r412（r002 审计 #7）：缺日占位变体
+                                                          # 「8-？号」——源文即以？占位（OCR 不可读位），
+                                                          # 原正则要求序号后紧跟之/号而整体漏识别
+    + r"(?:之[一二三四五六七八九十百零\d]+)?"            # 之分案后缀
+    + r"\s*号"
+    + r")"
+)
+
+# 文书/证据编号：抽样单、检验报告等附随文书的流水号（如 YT2025076、
+# No.F-WT-2025-141）。须紧跟引导词，且引导词须带「为」或冒号，避免误伤
+# 「单据编号E12345678」「物流单号SF1234567890」这类普通单据/物流单号（非敏感）。
+RE_DOC_NO = re.compile(
+    r"(?:编号为|编号[:：]\s*|单号[:：]\s*|N[oO]\.?\s*)"
+    + r"("
+    # r017 审计 F010：纯数字证号（「NO.23011282」动物检疫证号）——
+    # 旧式首字限字母，纯数字编号整段漏检；首字放宽为字母/数字。
+    + r"[A-Za-z0-9][A-Za-z0-9\-]{1,30}?\d[A-Za-z0-9\-]*"
+    + r")"
+    + r"(?![A-Za-z0-9])"
+)
+
+# 无引导词的文书编号：形如「…每瓶300克。YT2025076的《……抽样单》记录…」——
+# 前面没有「编号为/No.」，靠「紧跟文书标题」这一上下文判定。
+# 形态收紧为「2~3 位大写字母 + 年份 + 2~6 位流水号」，且必须紧邻「的《」/「《」，
+# 因此不会误伤「订单号20261102001」「物流单号SF1234567890」「GB/T 15063-2020」。
+RE_DOC_NO_BARE = re.compile(
+    r"(?<![A-Za-z0-9\-])"                          # 左侧不是编号字符
+    + r"([A-Z]{2,3}(?:19|20)\d{2}\d{2,6})"         # 代字 + 年份 + 流水号
+    + r"(?![A-Za-z0-9\-])"                         # 右侧不是编号字符
+    + r"(?=的?《)"                                 # 紧跟文书标题
+)
+
+# --- 社交通信账号（微信号/QQ/支付宝等） ---
+# 强上下文守卫：必须有「微信号/QQ号/支付宝」等平台词 + 冒号（或「号」字），
+# 账号本体两种形态：①字母起头的 6~20 位 ID（微信 ID 规则，可带 _-）；
+# ②5~11 位纯数字（QQ 号）。自然语句（如「微信支付已开通」「加微信聊」）
+# 不满足「平台词+分隔符+账号形态」的三重条件，不会误报。
+RE_SOCIAL = re.compile(
+    r"(?:微信号?|微信账号|VX号?|vx号?|QQ号?|ｑｑ号?|扣扣号?|支付宝账号?|支付宝号)"
+    r"[:：\s]{0,2}"
+    r"("
+    r"[A-Za-z][A-Za-z0-9_\-]{5,19}"                # ① 字母起头 ID（微信风格）
+    r"|\d{5,11}"                                   # ② 纯数字（QQ 风格）
+    r")"
+    r"(?![A-Za-z0-9_\-])"
+)
+
+# --- 案号前缀左延展辅助 ---
+# 案号本体形如「烟农肥料交〔2026〕2号」「烟蓬农（肥料）罚告〔2026〕5号」：
+# 年份括号之前还有机关代字 + 案件类型，且类型中可能夹带括号（如「（肥料）」）。
+# RE_CASE_NO 只锚定年份起（保证召回与性能），前缀由下面两个函数逐字补齐。
+_PAREN_CLOSE = "）)"
+_PAREN_OPEN = "（("
+
+
+def _match_open_paren(folded: str, close_idx: int) -> int:
+    """close_idx 指向右括号，返回其配对左括号下标；无配对返回 -1。"""
+    depth = 0
+    i = close_idx
+    while i >= 0:
+        c = folded[i]
+        if c in _PAREN_CLOSE:
+            depth += 1
+        elif c in _PAREN_OPEN:
+            depth -= 1
+            if depth == 0:
+                return i
+        i -= 1
+    return -1
+
+
+def _extend_case_prefix(folded: str, s: int, limit: int = 16) -> int:
+    """从 s 向左延展案号的机关/类型前缀，返回新的起点下标。
+
+    规则：
+      · 遇占位符（已脱敏区）即停，不跨段吞字；
+      · 遇引导动词/助词（送达、向、本、了…）即停，避免把整句吞进脱敏区；
+      · 遇右括号时成对跨过（含括号内文字），使「烟蓬农（肥料）罚告」中的
+        「（肥料）」留在脱敏区内；
+      · 遇未闭合的左括号即停（属于外层包裹，如「（烟农肥料交〔2026〕2号）」）。
+    """
+    ls = s
+    run = 0
+    while ls > 0 and run < limit:
+        ch = folded[ls - 1]
+        if ch == PLACEHOLDER:
+            break
+        # r020 审计 P1（F017/F019/F020/F041 同型）：「本院(2025)X民初X号」
+        # 的「院」被左延展吞入案号脱敏区，键=「院(2025)…」与标题处裸案号
+        # 「(2025)…」不同键 → 同一案号两套假案号。自称「本院」不是机关名，
+        # 「院」前遇「本」即停；「人民法院(2025)…」的「院」同理停（法院名
+        # 属机构实体由 ORG 路完整收治，不进案号区——否则 ORG 被 CASE_NO
+        # 截成「XX区人」残串）。
+        # r468 审计 P1：「察」并入——「烟台市人民检察院烟检刑诉〔2025〕…」
+        # 的院停只认本/法，左延展吞掉「民检察院」，ORG 被截成「烟台市人」
+        # 残串（正是本守卫要防的形态）；检察院与法院同由 ORG 路收治。
+        if ch == "院" and ls >= 2 and folded[ls - 2] in ("本", "法", "察"):
+            break
+        if ch in _PAREN_CLOSE:
+            op = _match_open_paren(folded, ls - 1)
+            if op < 0:
+                break
+            inner = folded[op:ls]
+            if len(inner) > 12 or PLACEHOLDER in inner:
+                break
+            if any(c in inner for c in "。！？；，、："):
+                break
+            run += ls - op
+            ls = op
+            continue
+        if ch in _PAREN_OPEN:
+            break
+        if not _is_cjk_char(ch):
+            break
+        # r007：案号类型字（罚告听决处执监…）不当前导动词——「丹振市监
+        # 处罚〔2026〕34号」的「处」命中停用表会把延展截在「罚」，机关
+        # 代字「丹振市监」漏在门外，假名只换「罚」产出「处滨」缝补串。
+        if ch in _LEAD_VERB_SET and ch not in CASE_PROC_CHARS:
+            break
+        ls -= 1
+        run += 1
+    return ls
+
+RE_DATE = re.compile(
+    r"(?:19|20)\d{2}\s*[年\-/\.]\s*\d{1,2}\s*[月\-/\.]\s*\d{1,2}\s*日?"
+)
+
+# r006：时间段「A至B」——笔录时间段『1990年5月23日10时20分至8月19日11时30分』
+# 后半（至8月19日…）无年份，RE_DATE 不认、整段只脱前半（r005 审计 P2）。
+# 整体识别 A 至 B；后半的月/日/时/分与 A 共享语境。
+RE_DATE_RANGE = re.compile(
+    r"(?:19|20)\d{2}\s*[年\-/\.]\s*\d{1,2}\s*[月\-/\.]\s*\d{1,2}\s*日?"
+    r"(?:\s*\d{1,2}[时点]\s*\d{1,2}分?)?"
+    r"\s*至\s*"
+    r"\d{1,2}\s*月\s*\d{1,2}\s*日?"
+    r"(?:\s*\d{1,2}[时点]\s*\d{1,2}分?)?"
+)
+
+# r006：8 位紧凑日期（20250630）——字段表『处罚日期：20250630』会被
+# AMOUNT 通道当 8 位数字吃掉变成假金额（r005 审计 P2）。可解析为合法
+# yyyymmdd 的 8 位串按 DATE 处理；AMOUNT 侧同步排除（见 AMOUNT 扫描段）。
+RE_DATE_COMPACT = re.compile(r"(?<!\d)((?:19|20)\d{2}[01]\d[0-3]\d)(?!\d)")
+
+
+def _is_valid_compact_date(digits: str) -> bool:
+    if len(digits) != 8 or not digits.isdigit():
+        return False
+    y, m, d = int(digits[:4]), int(digits[4:6]), int(digits[6:])
+    return 1900 <= y <= 2100 and 1 <= m <= 12 and 1 <= d <= 31
+
+
+# r006：数量表达式保护——进销存语义『蚊香1件x120=120』里的数字被
+# AMOUNT 通道替换会破坏数量关系（r005 审计 P2）。表达式内的全部数字
+# 区间对 AMOUNT 跳过。
+_QTY_EXPR_RE = re.compile(
+    r"\d+\s*[件盒瓶斤箱袋头只亩株包桶台支辆间套张片份名次]"
+    r"\s*[xX×*]\s*\d+\s*=\s*\d+"
+)
+
+# r006：公共服务热线保护表——12345 政务热线/12315 市场监管/110 报警等
+# 是公共服务号码，零隐私价值；全开口径下被 AMOUNT 通道当裸数字吃掉
+# 且每处假值不同（r005 审计 P2）。带货币标记（元/万/¥）的金额照常
+# 替换（「罚款110元」不受保护表影响）。
+_HOTLINE_RE = re.compile(
+    r"(?<!\d)(?:110|114|119|120|122|12315|12333|12345|12348|12369|12379|"
+    r"96119)(?!\d)"
+)
+
+# 出生年月（无日）：仅出生语境下识别（原先是 match_rules 内每次调用重新
+# compile，现提到模块级编译一次——match_rules 是每段都跑的热路径）。
+RE_DATE_YM = re.compile(r"(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月(?!\s*\d{1,2}\s*日)")
+
+RE_AMOUNT = re.compile(
+    # r117：金额两种写法都要整段匹配、不被拆成两个实体：
+    #   ① 千分位：\d{1,3}(?:,\d{3})*   如 12,345.67
+    #   ② 连写：\d{4,}                 如 12345.67（旧版只匹配前 3 位，
+    #      把「12345.67 元」拆成「123」+「45.67 元」两个实体，中段漏脱）
+    # 分支顺序：长匹配（千分位/连写）必须在前，否则 \d{1,3} 会先吃掉前 3 位。
+    # 边界保护（r117 自查回归）：前导不能是「数字.」（如 损坏日期 9758.89.89、
+    # 版本号 1.2.3 的第二段），且整段后不能紧跟「.数字」——点分隔多段数字
+    # 不是金额（它是损坏日期/IP/版本号形态，归 IP_ADDR/DATE 路径处理）。
+    # 千分位分支不受影响（逗号分隔者本身就是金额写法）。
+    r"(?:[¥￥]\s*)?(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d{4,}|\d{1,3})"
+    # r017 审计 F004：小数位 1~6——政府采购合同「0.003000万元」6 位小数
+    # （万元计价保精度）整段漏检；前导/后随数字边界不变，版本号/损坏
+    # 日期（1.2.3 / 9758.89.89）仍被 ?![\d.] 排除。
+    r"(?:\.\d{1,6})?(?![\d.])\s*(?:元|万元|亿元|圆|块)?"
+)
+
+# r435（r009 审计 P1）：中文大写金额——「叁佰壹拾捌元整」完全漏检，与同句
+# 已替换的阿拉伯数字金额（￥318.00）矛盾时可反推真实金额（武汉公示 csv
+# 6 处实测）。必须含大写数字（零壹贰…玖）——纯「拾/佰/万元」是单位词
+# （「百万元」的「万元」）不算金额本体；结构字（拾佰仟万亿元角分整）保留。
+RE_AMOUNT_CN = re.compile(
+    r"(?:人民币)?[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,14}[元圆]"
+    r"(?:整|[零壹贰叁肆伍陆柒捌玖角分]{1,4})?"
+)
+_CN_NUMERAL_RE = re.compile(r"[零壹贰叁肆伍陆柒捌玖]")
+
+# r432：证券代码（联动脱敏口径，扫描在 engine._add_security_code_spans——
+# 联动信号是「本卷映射表已有 ORG 键」，属文档/批次级而非单文本级，
+# 故不走 match_rules 的 enabled 开关，由 engine 侧按映射表状态激活）。
+# 带交易所后缀形态：600000.SH / 000523.SZ / SZ300584 / sh600000 / BJ:833171。
+# 间隔用 [\x00\s]——folded 文本中空白是 \x00 哨兵（SEP）。
+RE_SECURITY_CODE_SUFFIXED = re.compile(
+    r"(?<![0-9A-Za-z])"
+    r"(?:(?:SH|SZ|SS|BJ)[\x00\s]*[:#]?[\x00\s]*(\d{6})"
+    r"|(\d{6})[\x00\s]*\.[\x00\s]*(?:SH|SZ|SS|BJ))"
+    r"(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+# 可转债/交割凭证：11/12 段 6 位（沪转债 11xxxx、深转债 12xxxx），
+# 需债券语境词在近邻（防误伤普通 6 位编号）。
+# 边界：前后不能是数字或小数点——「10.000000万」注册资本的小数部分
+# 不是证券码（r432 实测误伤案例）；「第000001号」类文书编号排除。
+RE_SECURITY_CODE_BOND = re.compile(r"(?<![\d.第])1[12]\d{4}(?![\d.号])")
+_BOND_CONTEXT_WORDS = ("转债", "债券", "可转", "换债", "赎回", "交割")
+# A 股段位裸码：60 沪主板 / 00 深主板 / 30 创业板 / 68 科创板 /
+# 43·83·87 北交所。仅联动/显式模式下使用（普通文书 6 位编号不误伤）。
+RE_SECURITY_CODE_BARE = re.compile(r"(?<![\d.第])(?:60|00|30|68|43|83|87)\d{4}(?![\d.号])")
+# 证券段位集合（含可转债 11/12）——AMOUNT 通道排除无货币标记的段位
+# 裸码用（r432：否则联动模式下代码先被 AMOUNT 吃掉，SECURITY_CODE
+# 因重叠被跳过；带元/万/¥ 者照常按金额）。
+_SECURITY_SEGMENTS = frozenset({"60", "00", "30", "68", "43", "83", "87", "11", "12"})
+
+# 机构：后缀优先长匹配
+# r470 审计 P1：中心类后缀枚举不完——r021 只枚举双字前缀中心（管理中心/
+# 商贸中心…），实测「物流中心/食品中心/化工中心/服装中心/贸易中心/
+# 能源中心/建材中心/农药中心/机械制造中心」等行业词+中心整段漏识
+# （RE_ORG 无后缀锚不匹配）。通用分支 [一-龥]{2}中心 若直接并入
+# _ORG_SUFFIX_RE 会破坏 r435 门牌噪声 salvage 的 lazy 前提——
+# 「购物艺术中心L6层L602-L604号的武汉星熠辉娱乐有限公司」lazy 左端
+# 会先短命中「购物艺术中心」（艺术+中心），不再卷到公司后缀，
+# 地标名被独立假名化（r009 实测回归）。故独立成 RE_ORG_CENTER 第二
+# 正则：ORG 路先跑枚举主循环，中心循环只采纳与既有 ORG/ADDRESS 命中
+# 不重叠的缝隙（地标场景主循环已卷到公司，中心短命中重叠被弃）。
+# prose FP（「消息由信息中心」类）由 r469 key-hygiene + r470 salvage 兜底。
+_ORG_SUFFIX_RE = "|".join(re.escape(s) for s in sorted(ORG_SUFFIXES, key=len, reverse=True))
+RE_ORG = re.compile(r"[一-龥A-Za-z0-9（）()·\-]{2,24}?(?:" + _ORG_SUFFIX_RE + r")")
+RE_ORG_CENTER = re.compile(r"[一-龥A-Za-z0-9（）()·\-]{2,24}?(?:[一-龥]{2}中心)")
+# r470：机构后缀匹配（含「XX中心」通用分支）——hygiene 剥后缀与
+# salvage 尾段验证共用，与 _ORG_SUFFIX_RE（纯枚举，RE_ORG 用）并行；
+# 「物流中心」类新形态不在枚举表但必须可剥。
+_ORG_SUFFIX_TAIL_RE = re.compile(
+    "(?:" + _ORG_SUFFIX_RE + r"|[一-龥]{2}中心)$")
+
+# r435（r009 审计 P2）：机构命中里的门牌/楼层噪声——lazy 前缀含字母数字
+# （[一-龥A-Za-z0-9…]{2,24}），会从地标中段（「购物艺术中心」的「术」）
+# 一直卷到公司后缀（「术中心L6层L602-L604号的XX公司」）。机构名不含
+# 楼层/室号/字母数字连号，命中即拒（规则层与 NER 层共用）。
+_ORG_ROOM_NOISE_RE = re.compile(
+    r"[A-Za-z]\d+|-\d+号|\d+(?:层|号楼|栋|幢|单元|室)"
+)
+
+# r020 审计 P1：NER 实体边界吞字——机构/地址候选以「执行人/申请执行人/
+# 民事判决确定的」等**非实体前缀**开头（NER 把角色词/连接词卷进实体）：
+#   「执行人湖北浅渊新材料有限公司」「申请执行人浙江洪昌企业管理有限公司」
+#   「民事判决确定的龙岩食安达农业发展有限公司」
+#   「执行人程云名下位于合肥市瑶海区…」（ADDRESS 吞人名+动词）
+# 这些错误键进映射表后，r015 子串召回把「执行人」等片段单独替换成假名
+# 切片，产物出现「被青港海」类破坏。真机构名/地址不以这些词开头或包含
+# 「名下位于」动词链，命中即整段拒绝（规则层 lazy 匹配另行 salvage 出
+# 干净实体——与 r435 门牌噪声同策略）。
+_ENTITY_PREFIX_NOISE_RE = re.compile(
+    r"(?:^(?:民事)?判决确定的"
+    r"|^(?:被?申请)?执行人"
+    r"|名下(?:所有)?位于"
+    r"|名下所有的"
+    # r457 审计轮：ORG 归并审计发现的动词链前缀（错误键作归并源，
+    # 把切片假名传染给真名键）——
+    #   「鲍长林称在悠果园农业科技有限公司」（人名+称在+公司）
+    #   「司销售给青岛富硕农业科技有限公司」（公司销售给+公司）
+    #   「标注了进口商中国农业生产资料集团公司」（标注了进口商+公司）
+    #   「已经于2020年12月2日将罚款上缴至恒丰银行」（句子级：日期+上缴至）
+    # 机构名不含「称在/销售给/了进口商/上缴至」与日期。
+    r"|称在"
+    r"|销售给"
+    r"|了进口商"
+    r"|上缴至"
+    r"|20\d{2}年"
+    # r022 审计 P2（2024005 农药案）：NER 把「现场发现当事人经营的
+    # 青岛XX生物科技有限公司」整段吞成 ORG（谓语链+机构），产物
+    # 「燕场州星海江中经营汉江燕州星海…」主语动作全丢。机构名不含
+    # 「现场发现/发现当事人/当事人经营的」等叙述谓语，命中即整段拒绝，
+    # 规则层 lazy 匹配另行 salvage 出干净机构名。
+    r"|现场发现"
+    r"|发现当事人"
+    r"|当事人经营的"
+    r")"
+)
+
+# r468 审计 P1（r020 守卫的补救）：_ENTITY_PREFIX_NOISE_RE 的锚定备选
+# （^执行人 等）只认候选**起点**，中段出现的「被执行人」不受它管；
+# salvage 切点必须用**无锚**硬噪声表枚举，否则会把「被执行人」切成
+# 悬尾「人…」（实测 A1：按软表切点 salvage 出「人合肥众投…」脏键）。
+# 全部为非实体词素，真机构名/地址不含这些子串。
+_ORG_NOISE_HARD_RE = re.compile(
+    r"判决确定的|执行人|名下(?:所有)?位于|名下所有的"
+    r"|称在|销售给|了进口商|上缴至|20\d{2}年"
+    # r470 合并后修复：日期必须整段 swallow——只切到「2025年」会把
+    # 后面的「10月22日」留在尾段，_trim_leading_org 剥完后 ORG 主循环
+    # 的非重叠扫描把「10月22」当机构键输出（金案卷 e2e 实测
+    # 「2025年10月22日」→「2025年星海鹤鸣川日」，日期被毁）。
+    # 整日期（含月日）作为单一噪声片，切点在「日」后，不留数字残渣。
+    r"(?:[0-9]{1,2}月[0-9]{1,2}日)?"
+)
+
+
+def _org_strip_prefix_noise(name: str, min_len: int = 4) -> Optional[str]:
+    """r468：r020 噪声守卫的 salvage——把含噪声命中收窄到干净实体尾段。
+
+    背景：RE_ORG/RE_ADDRESS 的 finditer 是**非重叠**扫描，左端 lazy 匹配
+    一旦消费了含噪声前缀的整段（「被执行人刘震与被执行人合肥众投新
+    材料有限公司」），守卫整段拒绝后内部干净机构名**永不重匹配**——
+    r020 注释声称的「lazy 匹配另行命中」不成立（实测恒丰银行/悠果园
+    公司明文泄漏）。本函数从左找第一个无硬噪声的切点：切点只取噪声
+    匹配**终点**（含 0），保证不把噪声词切成悬尾；尾段仍含噪声或不足
+    min_len 返回 None（调用方整段拒绝，与 r435 门牌噪声同策略）。
+    """
+    cuts = [0] + [m.end() for m in _ORG_NOISE_HARD_RE.finditer(name)]
+    for p in sorted(set(cuts)):
+        cand = name[p:]
+        if len(cand) < min_len:
+            break
+        if _ORG_NOISE_HARD_RE.search(cand):
+            continue
+        return cand
+    return None
+
+
+def _org_strip_room_noise(name: str) -> Optional[str]:
+    """r435：机构命中含门牌/楼层噪声时切到最后噪声片之后（仅收窄）。
+
+    lazy 左端匹配把「购物艺术中心L6层L602-L604号的武汉星熠辉娱乐有限公司」
+    整段卷成一条（左端在 购、后缀在 有限公司）；切到最后一个噪声片
+    （L602-L604 号段）之后、剥掉边界「号的栋层室单元」得到干净机构名。
+    切完仍含噪声或不足 4 字返回 None（调用方整段拒绝）。
+    """
+    last = None
+    for rm in _ORG_ROOM_NOISE_RE.finditer(name):
+        last = rm
+    if last is None:
+        return None
+    cand = name[last.end():].lstrip("号的栋层室单元")
+    if len(cand) >= 4 and not _ORG_ROOM_NOISE_RE.search(cand):
+        return cand
+    return None
+
+# 地址：至少含一级行政区划 / 道路门牌，且以地址后缀结尾
+RE_ADDRESS = re.compile(
+    # 分支A：前缀滑行 + 一级行政区划（省/市/区/县/镇/村…）+ 地址后缀（既有行为）
+    r"(?:"
+    r"[一-龥A-Za-z0-9]{2,20}?"
+    r"[一-龥]{2,10}(?:省|自治区|市|区|县|旗|镇|乡|街道|村|社区|屯|寨|组|队)"
+    r"[一-龥A-Za-z0-9]{0,30}"
+    # 终止部分二选一（r89）：
+    #   ① 新增（**必须在前**）：村/庄 + **后置**方位（…二村村南、…庄北、…村里…）
+    #      —— 实测漏脱点：旧规则以「村」收尾，其后的方位字落在匹配之外，
+    #      脱敏稿里残留「南」等字（泽丰/康荀共 27 处）。
+    #      为什么必须放前面：中段 `[一-龥A-Za-z0-9]{0,30}` 是贪婪的，会先把
+    #      「村」吃进中段；若 alternation 的「村」分支在前，它会先匹配成功、
+    #      整体匹配随即结束，「村南」分支永远轮不到 —— 故把长分支前置，
+    #      由回溯把「村南」让给终止组。
+    #   ② 既有：地址后缀 + 可选前置方位修饰（村东/号北/旁边…）
+    r"(?:"
+    r"(?:" + ADDR_VILLAGE_ORIENT_RE + r")"
+    r"|"
+    r"(?:" + ADDR_SUFFIX_RE + r")(?:[东西南北]侧?|旁|对面|附近|路口)?"
+    r")"
+    r")"
+    # 分支B：道路门牌型（「钟楼北路1号」等无行政区划前缀的孤立地址）
+    #  ├ 前缀（标签滑行）：仅 CJK/冒号/空白——绝不含字母数字，否则会
+    #    把前置证号实体（鲁F12345警 / 统一社会信用代码…）的尾巴卷进来，
+    #    生成重叠区间被仲裁挤掉，反而漏检。
+    #  ├ 道路通名：路/道/街/巷/弄/大道/胡同
+    #  └ 门牌尾（一式多节）：\d+号/号楼/栋/单元/室…——必须以数字起头，
+    #    故「走在幸福路上」「前方道路受阻」等无门牌叙述不会误报；
+    #    且尾巴不能跨越「在/与/及」等非数字字，避免把相邻地址连成一坨。
+    r"|(?:"
+    r"[一-龥：:\x00]{0,20}?"
+    r"[一-龥]{1,10}(?:路|道|街|巷|弄|大道|胡同)"
+    r"(?:\d{1,4}(?:号楼|号|栋|幢|单元|室|层|户|院|楼))+"
+    r"(?:[东西南北]侧?|旁|对面|附近|路口)?"
+    r")"
+)
+
+# 分支A 的独立形态（无门牌、纯行政区划型）。
+# 性能门控用：分支B 的门牌尾必含 \d，故段落完全无数字字符时分支B 必然失配，
+# 但其前缀 [一-龥：:\x00]{0,20}? 仍会从每个位置做 20 字回溯——实测在 88 字
+# 无数字段落上 RE_ADDRESS 占 match_rules 总耗时 58%。无数字段改用本正则
+# （只跑分支A），行为与整体正则在该段完全等价（B 失配的贡献为零），
+# 有数字段仍用整体 RE_ADDRESS。
+RE_ADDRESS_A = re.compile(
+    r"(?:"
+    r"[一-龥A-Za-z0-9]{2,20}?"
+    r"[一-龥]{2,10}(?:省|自治区|市|区|县|旗|镇|乡|街道|村|社区|屯|寨|组|队)"
+    r"[一-龥A-Za-z0-9]{0,30}"
+    r"(?:" + ADDR_SUFFIX_RE + r")"
+    r"(?:[东西南北]侧?|旁|对面|附近|路口)?"
+    r")"
+)
+
+
+
+__all__ = [
+    "RE_ID_CARD",
+    "RE_ID_CARD_15",
+    "_ID15_CTX",
+    "is_valid_id_card_15",
+    "RE_PHONE_MOBILE",
+    "RE_PHONE_INTL",
+    "RE_PHONE_LAND",
+    "RE_PHONE_400",
+    "_GS_LOOSE",
+    "RE_PHONE_MOBILE_LOOSE",
+    "RE_USCC",
+    "_GATE_DIGIT",
+    "_GATE_ALNUM",
+    "_GATE_CN_RUN",
+    "RE_BANK_CARD",
+    "RE_BANK_CARD_SP",
+    "RE_OFFICER_ID_CTX",
+    "RE_OFFICER_ID_BARE",
+    "RE_EMAIL",
+    "RE_URL",
+    "RE_IP",
+    "RE_PASSPORT",
+    "_PASSPORT_CTX",
+    "RE_DRIVER_LICENSE",
+    "RE_TAX_ID",
+    "RE_MEDICAL_ID",
+    "RE_PROFESSIONAL_ID",
+    "_DRIVER_LICENSE_CTX",
+    "_TAX_ID_CTX",
+    "_MEDICAL_ID_CTX",
+    "_PROFESSIONAL_ID_CTX",
+    "RE_MAC",
+    "RE_VIN",
+    "RE_IMEI",
+    "RE_MILITARY_ID",
+    "RE_ORG_CODE",
+    "RE_BUSINESS_REG",
+    "RE_HOME_PERMIT",
+    "RE_CUSTOMS_NO",
+    "RE_MED_INST",
+    "_MAC_CTX",
+    "_VIN_CTX",
+    "_IMEI_CTX",
+    "_MILITARY_ID_CTX",
+    "_ORG_CODE_CTX",
+    "_BUSINESS_REG_CTX",
+    "_HOME_PERMIT_CTX",
+    "_CUSTOMS_NO_CTX",
+    "_MED_INST_CTX",
+    "_IP_CTX",
+    "_ID15_CTX_RE",
+    "_PASSPORT_CTX_RE",
+    "_IP_CTX_RE",
+    "_DRIVER_LICENSE_CTX_RE",
+    "_TAX_ID_CTX_RE",
+    "_MEDICAL_ID_CTX_RE",
+    "_PROFESSIONAL_ID_CTX_RE",
+    "_MAC_CTX_RE",
+    "_VIN_CTX_RE",
+    "_IMEI_CTX_RE",
+    "_MILITARY_ID_CTX_RE",
+    "_ORG_CODE_CTX_RE",
+    "_BUSINESS_REG_CTX_RE",
+    "_HOME_PERMIT_CTX_RE",
+    "_CUSTOMS_NO_CTX_RE",
+    "_MED_INST_CTX_RE",
+    "is_valid_ipv4",
+    "RE_PLATE",
+    "RE_PROPERTY_CERT",
+    "_PROPERTY_KEYWORDS",
+    "RE_COORD_CN",
+    "RE_COORD_PAIR",
+    "RE_COORD_LABELED",
+    "_LEAD_VERB",
+    "_LEAD_VERB_SET",
+    "RE_CASE_NO",
+    "RE_DOC_NO",
+    "RE_DOC_NO_BARE",
+    "RE_SOCIAL",
+    "_PAREN_CLOSE",
+    "_PAREN_OPEN",
+    "_match_open_paren",
+    "_extend_case_prefix",
+    "RE_DATE",
+    "RE_DATE_RANGE",
+    "RE_DATE_COMPACT",
+    "_is_valid_compact_date",
+    "_QTY_EXPR_RE",
+    "_HOTLINE_RE",
+    "RE_DATE_YM",
+    "RE_AMOUNT",
+    "RE_AMOUNT_CN",
+    "_CN_NUMERAL_RE",
+    "RE_SECURITY_CODE_SUFFIXED",
+    "RE_SECURITY_CODE_BOND",
+    "_BOND_CONTEXT_WORDS",
+    "RE_SECURITY_CODE_BARE",
+    "_SECURITY_SEGMENTS",
+    "_ORG_SUFFIX_RE",
+    "RE_ORG",
+    "RE_ORG_CENTER",
+    "_ORG_SUFFIX_TAIL_RE",
+    "_ORG_ROOM_NOISE_RE",
+    "_ENTITY_PREFIX_NOISE_RE",
+    "_ORG_NOISE_HARD_RE",
+    "_org_strip_prefix_noise",
+    "_org_strip_room_noise",
+    "RE_ADDRESS",
+    "RE_ADDRESS_A",
+]

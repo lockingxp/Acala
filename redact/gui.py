@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .config import ENTITY_LABELS, OPTIONAL_ENTITIES, RedactConfig
+from .config import ENTITY_LABELS, RedactConfig
 from . import pipeline
 from . import __version__ as _PKG_VERSION
 
@@ -251,6 +251,22 @@ class DropListWidget(QListWidget):
 # ---------------------------------------------------------------- 工作线程
 
 
+def _dialog_button_row(save_text: str = "保存并关闭",
+                       cancel_text: str = "取消"
+                       ) -> tuple[QHBoxLayout, QPushButton, QPushButton]:
+    """对话框底部按钮行：右对齐 stretch + 主按钮 + 取消（r479 抽取自三处重复）。
+
+    只负责摆位与构造，信号连接与业务留在各对话框（View 层零业务下沉）。
+    """
+    bb = QHBoxLayout()
+    save = QPushButton(save_text)
+    cancel = QPushButton(cancel_text)
+    bb.addStretch(1)
+    bb.addWidget(save)
+    bb.addWidget(cancel)
+    return bb, save, cancel
+
+
 class Worker(QThread):
     logLine = Signal(str)
     progress = Signal(int, int, str)
@@ -427,7 +443,7 @@ class SelectionMarkDialog(QDialog):
         self.lbl_page.setText(f"第 {index + 1}/{self._page_count} 页 · 拖选取词")
 
     def _render_current(self):
-        from .selection_mark import render_page_image, DEFAULT_SCALE
+        from .selection_mark import render_page_image
         img = render_page_image(self._pdf_path, self._page_index,
                                 scale=self._scale)
         if img is None:
@@ -909,6 +925,10 @@ class MainWindow(QMainWindow):
         """
         g = QGroupBox("脱敏策略")
         f = QFormLayout(g)
+        # r473：策略增至 5 行——压缩行距与边距，保证配置区展开态不溢出
+        # 1px 触发滚动条（r329 零滚动条守护）。
+        f.setVerticalSpacing(2)
+        f.setContentsMargins(8, 4, 8, 4)
         self._strategy_data = {}
         self._strategy_buttons = QButtonGroup(self)
         self._strategy_buttons.setExclusive(True)
@@ -920,6 +940,10 @@ class MainWindow(QMainWindow):
             ("混合脱敏（姓名假名 / 证件号遮罩）", "per_type"),
             # r92：公示隐名（保留姓氏 + 某）。默认仍是 pseudonym，绝不改默认。
             ("公示隐名（保留姓氏＋某，不可还原）", "surname"),
+            # r473：类型占位符（人名1/地址1/机构1…）。可读性优先，
+            # 不等长版式会跳；.doc 二进制/OFD 在分发处 fail-closed 拒绝。
+            # 文案刻意短——配置区零横向滚动守护（r329）对最小宽度敏感。
+            ("类型占位符（人名1/地址1/机构1）", "placeholder"),
         ):
             rb = QRadioButton(label)
             if data == "pseudonym":
@@ -929,8 +953,10 @@ class MainWindow(QMainWindow):
             f.addRow(rb)
         g.setToolTip(
             "假名替换＝去标识化，可凭映射表还原；等长遮罩不可逆但未做匿名化评价；"
-            "公示隐名＝保留姓氏、其余逐字替换为「某」，同姓不同名会合并，不可还原。\n"
-            "三者都不是《个人信息保护法》意义上的匿名化，对外公示前须人工复核，"
+            "公示隐名＝保留姓氏、其余逐字替换为「某」，同姓不同名会合并，不可还原；"
+            "类型占位符＝「人名1/地址1/电话1/机构1」可读占位，不必严格等长"
+            "（版式会跳，.doc 二进制/OFD 版式文档不支持，会拒绝处理）。\n"
+            "各策略都不是《个人信息保护法》意义上的匿名化，对外公示前须人工复核，"
             "并另行处理肖像与印章。")
         self.ed_mask_char = QLineEdit("＊")
         self.ed_mask_char.setMaximumWidth(60)
@@ -1492,7 +1518,6 @@ class MainWindow(QMainWindow):
         # 真实 GUI 里不可用。提升为实例属性保住引用即可，布局结构不变。
         self._audit_group = QGroupBox("审计设置")
         self._audit_form = QFormLayout(self._audit_group)
-        g = self._audit_group
         f = self._audit_form
 
         # r152 修复：row_aud 原为局部 QHBoxLayout，函数返回后 Python 引用消失
@@ -2125,7 +2150,6 @@ class MainWindow(QMainWindow):
 
     def _review_ai_apply(self) -> None:
         """采纳选中行的 AI 建议：仅当用户显式点击才套用 recommended 决策。"""
-        from .review import ReviewDecision
 
         sug = getattr(self, "review_ai_suggestions", {}) or {}
         if not sug:
@@ -2567,110 +2591,34 @@ class MainWindow(QMainWindow):
         dlg.exec_()
 
     def _open_blacklist(self) -> None:
-        """r107：强制脱敏词库（黑名单）维护对话框。
-
-        词库存为本地纯文本文件（exe 同级 / 当前目录的 强制脱敏词库.txt），
-        跨批次持久生效；保存失败（如目录只读）弹明确警告，不静默丢词。
-        r109：用户词库文件不存在时预填注释示例（全注释 → 零生效词）。
-        """
+        """r107：强制脱敏词库（黑名单）维护对话框（r481：对话框构造见 ui 子模块）。"""
         from . import wordlist
+        from .ui.wordlist_dialogs import edit_wordlist, load_initial
 
         path = wordlist.default_path()
-        dlg = QDialog(self)
-        dlg.setWindowTitle("强制脱敏词库（黑名单）")
-        v = QVBoxLayout(dlg)
-        hint = QLabel(
+        hint = (
             "每行一个词，# 开头为注释，空行忽略。文件：\n%s\n"
             "按原样匹配（区分大小写与全/半角），允许字间 0~1 个空白/连字符；\n"
             "去分隔符后不足 2 字符的词自动忽略。识别器漏掉的命中会被强制\n"
             "遮罩，且优先于白名单豁免；与已识别区间重叠的出现按已替换处理。" % path)
-        hint.setWordWrap(True)
-        hint.setStyleSheet(_QSS_HINT)
-        v.addWidget(hint)
-        te = QPlainTextEdit()
-        te.setMinimumWidth(420)
-        te.setMinimumHeight(220)
-        try:
-            if os.path.isfile(path):
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    te.setPlainText(fh.read())
-            else:
-                te.setPlainText(wordlist.example_text())
-        except OSError:
-            pass
-        v.addWidget(te)
-        bb = QHBoxLayout()
-        save = QPushButton("保存并关闭")
-        cancel = QPushButton("取消")
-        bb.addStretch(1)
-        bb.addWidget(save)
-        bb.addWidget(cancel)
-        v.addLayout(bb)
-        save.clicked.connect(dlg.accept)
-        cancel.clicked.connect(dlg.reject)
-        if dlg.exec_() == QDialog.Accepted:
-            words = wordlist.prepare(wordlist.parse_lines(te.toPlainText().splitlines()))
-            try:
-                with open(path, "w", encoding="utf-8") as fh:
-                    if words:
-                        fh.write("\n".join(words) + "\n")
-                    else:
-                        fh.write("")
-                self._log(f"强制脱敏词库已保存：{path}（{len(words)} 个生效词）")
-            except OSError as exc:
-                QMessageBox.warning(self, "词库保存失败",
-                                    f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
+        edit_wordlist(self, title="强制脱敏词库（黑名单）", hint=hint, path=path,
+                      initial_text=load_initial(path, example=wordlist.example_text()),
+                      log=lambda m: self._log(
+                          m.replace("强制脱敏词库（黑名单）已保存", "强制脱敏词库已保存")))
 
     def _open_whitelist(self) -> None:
-        """r109：豁免词库（白名单）维护对话框——与黑名单风格统一。
-
-        词库存为本地纯文本文件（豁免词库.txt），跨批次持久生效；保存失败
-        弹明确警告，不静默丢词。
-        """
+        """r109：豁免词库（白名单）维护对话框——与黑名单风格统一。"""
         from . import wordlist
+        from .ui.wordlist_dialogs import edit_wordlist, load_initial
 
         path = wordlist.default_path(wordlist.WHITELIST_FILENAME)
-        dlg = QDialog(self)
-        dlg.setWindowTitle("豁免词库（白名单）")
-        v = QVBoxLayout(dlg)
-        hint = QLabel(
+        hint = (
             "每行一个词，# 开头为注释，空行忽略。文件：\n%s\n"
             "这些词整体不脱敏（如需要保留的机关全称）；空白按子串匹配。\n"
             "注意：强制脱敏词库的命中优先于白名单——必脱的词填黑名单。" % path)
-        hint.setWordWrap(True)
-        hint.setStyleSheet(_QSS_HINT)
-        v.addWidget(hint)
-        te = QPlainTextEdit()
-        te.setMinimumWidth(420)
-        te.setMinimumHeight(220)
-        try:
-            if os.path.isfile(path):
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    te.setPlainText(fh.read())
-        except OSError:
-            pass
-        v.addWidget(te)
-        bb = QHBoxLayout()
-        save = QPushButton("保存并关闭")
-        cancel = QPushButton("取消")
-        bb.addStretch(1)
-        bb.addWidget(save)
-        bb.addWidget(cancel)
-        v.addLayout(bb)
-        save.clicked.connect(dlg.accept)
-        cancel.clicked.connect(dlg.reject)
-        if dlg.exec_() == QDialog.Accepted:
-            words = wordlist.prepare(wordlist.parse_lines(te.toPlainText().splitlines()))
-            try:
-                with open(path, "w", encoding="utf-8") as fh:
-                    if words:
-                        fh.write("\n".join(words) + "\n")
-                    else:
-                        fh.write("")
-                self._log(f"豁免词库已保存：{path}（{len(words)} 个生效词）")
-            except OSError as exc:
-                QMessageBox.warning(self, "词库保存失败",
-                                    f"无法写入词库文件（目录可能只读）：\n{path}\n{exc}")
+        edit_wordlist(self, title="豁免词库（白名单）", hint=hint, path=path,
+                      initial_text=load_initial(path, example=""),
+                      log=lambda m: self._log(m.replace("豁免词库（白名单）已保存", "豁免词库已保存")))
 
     def _open_advanced(self) -> None:
         """r328 / Z-0043：高级选项对话框。
@@ -2763,12 +2711,7 @@ class MainWindow(QMainWindow):
         f.addRow("分片阈值（MB）：", sp_shard_mb)
         v.addLayout(f)
 
-        bb = QHBoxLayout()
-        save = QPushButton("保存并关闭")
-        cancel = QPushButton("取消")
-        bb.addStretch(1)
-        bb.addWidget(save)
-        bb.addWidget(cancel)
+        bb, save, cancel = _dialog_button_row()
         v.addLayout(bb)
         save.clicked.connect(dlg.accept)
         cancel.clicked.connect(dlg.reject)

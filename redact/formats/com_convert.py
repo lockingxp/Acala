@@ -26,7 +26,6 @@ PyInstaller exe，用户机没有 Python，不能直接 spawn 它。本模块把
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import subprocess
 import sys

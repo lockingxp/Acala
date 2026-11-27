@@ -501,7 +501,8 @@ def _repair_single(run: str):
     """对单个字母数字串尝试校验位纠错；无法确认则返回 None。"""
     if not run:
         return None
-    norm = lambda s: "".join(_REPAIR_FIX.get(ch, ch) for ch in s)
+    def norm(s: str) -> str:
+        return "".join(_REPAIR_FIX.get(ch, ch) for ch in s)
     try:
         from .. import rules
 

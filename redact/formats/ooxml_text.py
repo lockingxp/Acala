@@ -116,16 +116,30 @@ def redact_blocks(blocks: Iterable[Sequence], engine, mapping) -> int:
 
         chars = list(joined)
         original_len = len(chars)
-        n = apply_spans_to_chars(folded, spans, chars)
+        _eng_cfg = getattr(engine, "cfg", None)
+        n = apply_spans_to_chars(
+            folded, spans, chars,
+            pad_equal_length=(getattr(_eng_cfg, "strategy", "") != "placeholder"))
         if not n:
             continue
 
         # r95：等长硬断言。apply_spans_to_chars 的 rebuild_with_blank_pattern
         # 兜底不保证等长，一旦 chars 变长/变短，下面的按原长度切回就会错位。
+        # r473：占位符模式不严格等长（用户拍板）——整块替换后文本写回
+        # **首个文本节点**、其余清空（块内局部格式如局部粗体退化为块首
+        # 格式；正文块大多同格式，占位符场景可接受）。其余策略维持断言。
         if len(chars) != original_len:
-            raise LengthMismatchError(
-                f"替换串长度变化（{original_len} -> {len(chars)}）："
-                "等长是版式与 OFD DeltaX 坐标不变的前提，拒绝写入")
+            _eng_cfg = getattr(engine, "cfg", None)
+            if getattr(_eng_cfg, "strategy", "") != "placeholder":
+                raise LengthMismatchError(
+                    f"替换串长度变化（{original_len} -> {len(chars)}）："
+                    "等长是版式与 OFD DeltaX 坐标不变的前提，拒绝写入")
+            first_el = pairs[0][0]
+            first_el.text = "".join(chars)
+            for e, _orig in pairs[1:]:
+                e.text = ""
+            total += n
+            continue
 
         pos = 0
         for e, orig in pairs:

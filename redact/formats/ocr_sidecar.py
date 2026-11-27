@@ -58,7 +58,7 @@ class SidecarCheck:
         return self.high_hits > 0
 
 
-def redacted_line(text: str, spans) -> str:
+def redacted_line(text: str, spans, pad_equal_length: bool = True) -> str:
     """把一行 OCR 文本按同一批 spans 写回替换串，返回**脱敏后**的行。
 
     ``apply_spans_to_chars`` 等长写入，字符数不变；无命中的行原样保留
@@ -66,7 +66,8 @@ def redacted_line(text: str, spans) -> str:
     """
     chars = list(text)
     if spans:
-        apply_spans_to_chars(FoldedText(text), spans, chars)
+        apply_spans_to_chars(FoldedText(text), spans, chars,
+                             pad_equal_length=pad_equal_length)
     return "".join(chars)
 
 

@@ -10,7 +10,6 @@ docx / wps(OOXML) 脱敏。
 from __future__ import annotations
 
 import io
-import shutil
 import zipfile
 from ._common import clean_docprops, ensure_dest_dir, local_name
 from typing import Callable, List

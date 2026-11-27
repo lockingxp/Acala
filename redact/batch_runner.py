@@ -49,7 +49,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .atomic import atomic_write
 from .config import (IMAGE_EXT, OUT_DIR_SUFFIX, OUTPUT_EXT_MAP,
-                     REPORT_FILENAME, report_path_for)
+                     report_path_for)
 
 # ---------- 常量（r171 实战标定）----------
 WATCHDOG_STALL = 600          # 目录子进程多久无新进度行视为挂死（秒）

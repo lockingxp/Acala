@@ -12,16 +12,17 @@
 
 from __future__ import annotations
 
+import weakref
 import hashlib
 import re
 from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import date
+from datetime import date  # noqa: F401 — 测试 r398 猴补丁 engine.date
 from typing import Dict, List, Optional, Sequence, Tuple
 import zlib
 
-from .config import RedactConfig
+from .config import RedactConfig, placeholder_label
 from .dictionary import (
     ADDR_TAIL,
     ADMIN_LEVELS,
@@ -30,7 +31,6 @@ from .dictionary import (
     DEFAULT_WHITELIST,
     FAKE_SURNAMES,
     GIVEN_CHARS_1,
-    GIVEN_WORDS_2,
     NAME_DOT,
     ORG_SUFFIXES,
     surname_hidden_name,
@@ -384,6 +384,24 @@ _PSEUDO_CITIES: Dict[int, Tuple[str, ...]] = {
     3: ("鹿鸣原", "听涛湾", "栖梧谷", "云岭峰", "汀兰清", "鹤鸣川"),
     4: ("雪岭苍原", "漠北青川"),
 }
+
+# r474：拼合专用扩容池（≥5 字内容的段间拼合）。精确池（≤4 字内容）
+# 保持 _PSEUDO_CITIES 原样——r390/r006 锁值断言依赖其取模结果，扩池
+# 会改变模数连带全部既有假名。拼合段间去重（r022）+ 扩容双管齐下：
+# 原 2 字池仅 24 词，6 段拼合高概率重复（「汉江燕州星海江中汉江燕州」
+# 实测）；扩至 40/16 后去重空间充足。新词为生僻玉字/水意诗意向组合
+# （璇玑璐璋琰琅瑶瑾瑜 + 川州溪湾澜洲），逐一核对与现实县级以上
+# 区划无重名（r390 口径：层级组合出现，县区同名无碍）。
+_GEO_POOLS_EXT: Dict[int, Tuple[str, ...]] = {
+    2: _PSEUDO_CITIES[2] + (
+        "璇州", "玑川", "璐川", "璋州", "琰川", "琅溪",
+        "瑶湾", "瑾川", "瑜州", "淇澜", "溟川", "泓湾",
+        "潋川", "浥溪", "沄洲", "汐川"),
+    3: _PSEUDO_CITIES[3] + (
+        "碧漪湾", "青梧岭", "素湍滩", "紫澜湾", "漱玉川",
+        "枕流湾", "听澜湾", "栖云岫", "沐月洲", "潋碧原"),
+    4: _PSEUDO_CITIES[4],
+}
 # 案号机关段中疑似序数/层级字（一中/二审）：前 2 字规则不得吞掉，只换第 1 字。
 _CASE_DIGIT_CHARS = frozenset("一二三四五六七八九十百零壹贰叁肆伍陆柒捌玖拾")
 
@@ -410,24 +428,30 @@ def _geo_alias(content: str, table: Dict[int, Tuple[str, ...]],
         return "某" * n
     base = zlib.crc32(content.encode("utf-8")) + variant
     out: List[str] = []
+    used: set = set()
     i = 0
-    # r022 审计 P2：段间去重——拼合各段独立按 (base+i*0x9E37) 选词，
-    # 特定 seq 下 6 段可全碰撞同一词（实测「四川省兰月科技有限公司」
-    # 类 21 字 ORG 产出「汉东」×6，可读性崩塌）。同一次拼合内已用词
-    # 跳过、顺延候选（池 24 个 2 字词 ≥ 最多 10 段，不会耗尽）；确定性
-    # 保持：同一 content+variant 仍产出同一结果。
-    used_seg: set = set()
     while n - i >= 2:
         take = 3 if (n - i) == 3 else 2
-        seg_pool = table.get(take)
+        # r474：段池用扩容池（_GEO_POOLS_EXT），传入 table 仅作缺段兜底
+        # ——精确池取模语义不变（≤4 字内容与 r390/r006 锁值不受影响）。
+        seg_pool = _GEO_POOLS_EXT.get(take) or table.get(take)
         if not seg_pool:
             break
-        w = seg_pool[(base + i * 0x9E37) % len(seg_pool)]
-        j = 0
-        while w in used_seg and j < len(seg_pool):
-            j += 1
-            w = seg_pool[(base + i * 0x9E37 + j) % len(seg_pool)]
-        used_seg.add(w)
+        idx = (base + i * 0x9E37) % len(seg_pool)
+        w = seg_pool[idx]
+        # r022 P2（ZJL 断言实测）：拼合段间去重——2 字池仅 24 词，6 段
+        # 独立取模高概率重复（「汉江燕州星海江中汉江燕州」实测），读者
+        # 会误以为是重复地名。撞词时按 idx+off 顺延取未用词（确定性
+        # 不变：同 content 同结果）。r483 审计 P2：顺延扫全池（池 ≤40，
+        # 代价可忽略）——原固定 3 偏移在极端 4 连用窗口下会放弃去重。
+        # 全池耗尽（超长内容段数 > 池容量）时接受重复，防死循环。
+        _start = idx
+        while w in used:
+            idx = (idx + 1) % len(seg_pool)
+            w = seg_pool[idx]
+            if idx == _start:
+                break
+        used.add(w)
         out.append(w[:take])
         i += take
     if not out or i != n:            # 池缺 2/3 字词（现池不会）→ 兜底全某
@@ -1485,6 +1509,8 @@ class RedactionEngine:
         from . import rules as _rules
         _rules.configure_noise_fixes()
         self.pseudo = PseudonymGenerator()
+        # r475：占位符序号按标签计数缓存（弱键按 mapping 隔离，O(1) 新建）
+        self._placeholder_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self.stats: Dict[str, int] = {}
         # 每类命中的 (原文, 替换值, 来源, 置信度)——来源+置信度构成
         # Presidio「decision process」式的最小审计依据链
@@ -1976,7 +2002,14 @@ class RedactionEngine:
             # 模式对齐，再按原文逗号位置插回，避免「34,567.8 9」错位串。
             raw_s, raw_e = folded.to_raw_span(c.start, c.end)
             raw_text = folded.raw[raw_s: raw_e]
-            if c.type == "AMOUNT":
+            if self.cfg.strategy_for(c.type) == "placeholder":
+                # r473：占位符模式不严格等长（用户拍板）——占位值原样
+                # 写入，不走金额千分位/分隔符骨架/空白模式等长重建
+                # （等长截断会把「人名1」截成「人名」，序号语义丢失）。
+                # 与 _resolve_value 同用 strategy_for 口径（per_type
+                # 混配时两处判断一致）。
+                replacement = value
+            elif c.type == "AMOUNT":
                 skeleton = raw_text.replace(",", "")
                 aligned = rebuild_with_blank_pattern(
                     skeleton, value.replace(",", ""))
@@ -1991,7 +2024,7 @@ class RedactionEngine:
             else:
                 # 注意：替换串要按 **原始文本** 的空白模式重建。
                 # folded 里的 SEP 只是占位符，直接拿它当空白写回会把哨兵字符写进文件。
-                replacement = rebuild_with_blank_pattern(raw_text, value)
+                replacement = self._rebuild(raw_text, value)
             spans.append(
                 Span(c.start, c.end, c.type, text, replacement, c.source, c.score)
             )
@@ -2062,6 +2095,12 @@ class RedactionEngine:
         strategy = self.cfg.strategy_for(entity_type)
         if strategy == "mask":
             return self._masked(entity_type, plain)
+        if strategy == "placeholder":
+            # r473：类型占位符（人名1/地址1/电话1/机构1）。走同一映射表
+            # （同原文同占位值、跨文件一致、可还原），仅替换值形态不同。
+            # 序号按标签计数（_placeholder_factory），新建时才走工厂。
+            return mapping.get_or_create(
+                entity_type, plain, self._placeholder_factory(mapping))
         if strategy == "surname" and entity_type in ("PERSON", "OFFICER_NAME"):
             hidden = surname_hidden_name(plain)
             if hidden is not None:
@@ -2082,6 +2121,67 @@ class RedactionEngine:
             return mapping.get_or_create(
                 entity_type, plain, self._formula_amount_generate)
         return mapping.get_or_create(entity_type, plain, self.pseudo.generate)
+
+    def _rebuild(self, raw_text: str, value: str, entity_type: str = "") -> str:
+        """r473：替换串等长重建的统一出口。
+
+        占位符模式**不严格等长**（用户拍板）：占位值（人名1/地址1…）
+        原样写入，版式跳动是该模式的显式代价——等长截断会把「人名1」
+        截成「人名」，序号语义完全丢失，比版式跳动严重得多。
+        其余策略维持按原文空白模式等长重建（版式不变，.doc OLE 结构安全）。
+        与 _resolve_value 同用 strategy_for 口径（per_type 混配一致）。
+        """
+        if entity_type and self.cfg.strategy_for(entity_type) == "placeholder":
+            return value
+        if not entity_type and self.cfg.strategy == "placeholder":
+            return value
+        return rebuild_with_blank_pattern(raw_text, value)
+
+    def _placeholder_state(self, mapping) -> dict:
+        """r475：取 mapping 的占位计数缓存，entries 变化时自愈重算（O(n) 一次）。
+
+        弱键字典按 mapping 实例隔离——engine 重建/多 mapping 并存不串号；
+        snapshot len 与 entries 实际长度不符（外部直写如 review 补录、
+        新建写入）即全量重算一次，保证序号与真实条目数同步。
+        r483 审计 P2：重算按「占位形态的**去重值数**」而非条目行数——
+        r410 人名族跨类型复用（OFFICER_NAME 复用 PERSON 假名）会让同一
+        占位值占两行 entries，按行数计数会跳号（人名2 缺失）。
+        """
+        st = self._placeholder_cache.get(mapping)
+        cur = len(mapping.entries)
+        if st is None or st[0] != cur:
+            seen: Dict[str, set] = {}
+            for (t, _k), v in mapping.entries.items():
+                lb = placeholder_label(t)
+                # 仅计入占位形态值（^标签\d+$）——per_type 混配时假名
+                # 值（李洋类）不占占位序号。
+                if isinstance(v, str) and v.startswith(lb) \
+                        and v[len(lb):].isdigit():
+                    seen.setdefault(lb, set()).add(v)
+            counts = {lb: len(vs) for lb, vs in seen.items()}
+            st = (cur, counts)
+            self._placeholder_cache[mapping] = st
+        return st[1]
+
+    def _placeholder_factory(self, mapping):
+        """r473：占位符工厂（r475 提速：O(1) 计数 + 预测递增）。
+
+        get_or_create 仅在新建键时调用工厂（已有键直接命中返回），
+        工厂返回后 mapping 必写一条——故在此**预先递增**缓存计数与
+        长度快照，下次调用直接命中 O(1)；若写入未发生（异常路径），
+        len 与快照不符会自愈重算，不会串号。
+        """
+
+        def _gen(entity_type: str, plain: str, seq: int) -> str:
+            label = placeholder_label(entity_type)
+            counts = self._placeholder_state(mapping)
+            n = counts.get(label, 0) + 1
+            counts[label] = n
+            st = self._placeholder_cache[mapping]
+            self._placeholder_cache[mapping] = (st[0] + 1, counts)
+            return f"{label}{n}"
+
+        return _gen
 
     def _formula_amount_generate(self, entity_type: str, plain: str,
                                  seq: int) -> str:
@@ -2254,7 +2354,7 @@ class RedactionEngine:
                 value = self._resolve_value(etype, plain, mapping)
                 raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
                 raw_text = folded.raw[raw_s:raw_e]
-                replacement = rebuild_with_blank_pattern(raw_text, value)
+                replacement = self._rebuild(raw_text, value, etype)
                 spans.append(
                     Span(m.start(), m.end(), etype, text, replacement, "manual", 1.0)
                 )
@@ -2299,7 +2399,7 @@ class RedactionEngine:
                 value = self._resolve_value("PERSON", plain, mapping)
                 raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
                 raw_text = folded.raw[raw_s:raw_e]
-                replacement = rebuild_with_blank_pattern(raw_text, value)
+                replacement = self._rebuild(raw_text, value, "PERSON")
                 spans.append(
                     Span(m.start(), m.end(), "PERSON", text, replacement,
                          "known", 1.0)
@@ -2418,7 +2518,7 @@ class RedactionEngine:
                 value = self._resolve_value(etype, plain, mapping)
                 raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
                 raw_text = folded.raw[raw_s:raw_e]
-                replacement = rebuild_with_blank_pattern(raw_text, value)
+                replacement = self._rebuild(raw_text, value, etype)
                 spans.append(
                     Span(m.start(), m.end(), etype, text, replacement,
                          "known", 1.0)
@@ -2536,7 +2636,7 @@ class RedactionEngine:
         for a, c, rep in applied:
             raw_s, raw_e = folded.to_raw_span(a, c)
             raw_text = folded.raw[raw_s:raw_e]
-            replacement = rebuild_with_blank_pattern(raw_text, rep)
+            replacement = self._rebuild(raw_text, rep, "ORG")
             spans.append(
                 Span(a, c, "ORG", text[a:c], replacement, "known", 1.0)
             )
@@ -2641,7 +2741,7 @@ class RedactionEngine:
             value = self._resolve_value("CUSTOM", plain, mapping)
             raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
             raw_text = folded.raw[raw_s: raw_e]
-            replacement = rebuild_with_blank_pattern(raw_text, value)
+            replacement = self._rebuild(raw_text, value, "CUSTOM")
             spans.append(
                 Span(m.start(), m.end(), "CUSTOM", text, replacement,
                      "blacklist", 1.0)
@@ -2665,10 +2765,16 @@ class RedactionEngine:
 # ---------------------------------------------------------------- 应用替换
 
 
-def apply_spans_to_chars(folded: FoldedText, spans: Sequence[Span], chars: List[str]) -> int:
+def apply_spans_to_chars(folded: FoldedText, spans: Sequence[Span], chars: List[str],
+                         pad_equal_length: bool = True) -> int:
     """
     把 spans 的替换串写进 chars（原文的字符数组），返回替换个数。
     等长写入，chars 长度不变；调用方无需重新计算分段。
+
+    r473：pad_equal_length=False 时（占位符模式）替换串不等长——
+    倒序写入保证前面 span 的坐标不受影响，chars 总长度自然变化，
+    由调用方（ooxml 整块写回 / txt join）适配；其他模式保持等长
+    兜底重建（r95 防御不变）。
     """
     count = 0
     for span in sorted(spans, key=lambda s: s.f_start, reverse=True):
@@ -2677,6 +2783,11 @@ def apply_spans_to_chars(folded: FoldedText, spans: Sequence[Span], chars: List[
             continue
         new = span.replacement
         if len(new) != (re_ - rs):
+            if not pad_equal_length:
+                # r473：占位值原样写入（人名1/地址1…），序号语义优先
+                chars[rs:re_] = list(new)
+                count += 1
+                continue
             # 兜底：按原始片段的空白模式重新适配一次
             new = rebuild_with_blank_pattern(
                 "".join(chars[rs:re_]), "".join(ch for ch in new if not is_blank(ch))

@@ -42,6 +42,7 @@ from typing import Dict, List, Optional, Sequence
 from . import __version__ as TOOL_VERSION
 
 SCHEMA = "acala.ledger.v1"
+from .hashutil import sha256_file as _sha256_file
 PRIVACY_NOTE = (
     "本台账只含时间、策略快照、计数与哈希；不含实体原文、假名、命中明细"
     "或任何条目内容。路径字段按源路径原样保留，若路径本身含敏感信息请先行改名。"
@@ -50,18 +51,6 @@ PRIVACY_NOTE = (
 
 # ------------------------------------------------------------------ 哈希
 
-
-def _sha256_file(path: str) -> str:
-    if not path or not os.path.isfile(path):
-        return ""
-    h = hashlib.sha256()
-    try:
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-    except OSError:
-        return ""
-    return h.hexdigest()
 
 
 def _iter_files(paths: Sequence[str]):

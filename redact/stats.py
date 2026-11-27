@@ -17,15 +17,15 @@ CLI：
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
-from typing import Dict, Optional, Sequence
+from typing import Optional, Sequence
 
 from . import __version__ as TOOL_VERSION
 from .atomic import atomic_write
 from .config import ENTITY_LABELS
+from .hashutil import sha256_file as _sha256
 from .mapping import MappingStore
 
 SCHEMA = "acala.stats.v1"
@@ -33,18 +33,6 @@ PRIVACY_NOTE = (
     "本输出只含类型、计数与映射表文件哈希；不含实体原文、假名或任何条目内容。"
 )
 
-
-def _sha256(path: str) -> str:
-    if not path or not os.path.isfile(path):
-        return ""
-    h = hashlib.sha256()
-    try:
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-    except OSError:
-        return ""
-    return h.hexdigest()
 
 
 def _is_encrypted(path: str) -> bool:

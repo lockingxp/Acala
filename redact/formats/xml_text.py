@@ -77,15 +77,33 @@ def _apply_block(segs: Sequence[Tuple[object, object, str, str]],
 
     chars = list(joined)
     original_len = len(chars)
-    n = apply_spans_to_chars(folded, spans, chars)
+    n = apply_spans_to_chars(
+        folded, spans, chars,
+        pad_equal_length=(getattr(engine.cfg, "strategy", "") != "placeholder"))
     if not n:
         return 0
 
     # r95 同源：等长硬断言
+    # r473：占位符模式不严格等长（用户拍板）——整块替换后文本写回
+    # 首个文本段（按其 field 落 text/tail）、其余段清空；其余策略维持断言。
     if len(chars) != original_len:
-        raise LengthMismatchError(
-            f"替换串长度变化（{original_len} -> {len(chars)}）："
-            "等长是版式不变的前提，拒绝写入")
+        _eng_cfg = getattr(engine, "cfg", None)
+        if getattr(_eng_cfg, "strategy", "") != "placeholder":
+            raise LengthMismatchError(
+                f"替换串长度变化（{original_len} -> {len(chars)}）："
+                "等长是版式不变的前提，拒绝写入")
+        first_owner, first_el, first_field, _orig0 = segs[0]
+        new_full = "".join(chars)
+        if first_field == "text":
+            first_el.text = new_full
+        else:
+            first_el.tail = new_full
+        for _owner, seg_el, field, _orig in segs[1:]:
+            if field == "text":
+                seg_el.text = ""
+            else:
+                seg_el.tail = ""
+        return n
 
     pos = 0
     for seg_el, field, orig in ((s[1], s[2], s[3]) for s in segs):
