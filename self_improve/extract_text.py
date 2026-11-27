@@ -27,8 +27,8 @@ def extract(path: Path) -> str:
     Raises:
         ImportError: 产品模块不可用时
     """
+    from redact.formats import classify
     from redact.formats.output_audit import extract_output_text
-    from redact.pipeline import classify
 
     kind = classify(str(path))
     try:

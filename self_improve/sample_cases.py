@@ -27,7 +27,8 @@ CASE_ROOT = Path("./Desktop/案卷副本")
 WEB_ROOT = Path("./Desktop/网络资料")
 HISTORY = RUNS / "_sampled_history.json"
 SAMPLE_N = 20  # 2026-11-23 用户明令：每批固定 20 个目录
-EXCLUDE_PARTS = ("照片", "_DELETED", "_脱敏", "新建文件夹")
+CASE_QUOTA = 5  # 2026-11-27 用户明令：20 目录固定配比 案卷5+网络资料15
+EXCLUDE_PARTS = ("照片", "_DELETED", "_脱敏", "新建文件夹", "脱敏报告")
 # 网络资料取样的一级分类：真实公开语料目录（排除索引/元数据）
 WEB_CATEGORIES = ("人名数据", "机构名录", "地址数据", "执法案卷", "合同",
                   "常见脱敏对象分类")
@@ -114,38 +115,65 @@ def sample(round_no: int, n: int = SAMPLE_N, source: str = "all",
     """
     all_dirs, _ = _collect_dirs(source)
 
+    # 2026-11-27 用户明令：all 源按固定配比抽样——案卷 5 + 网络资料 15。
+    # 记录每目录来源，供审计区分案卷/公开语料口径。
+    if source == "all":
+        case_dirs, _ = _collect_dirs("case")
+        web_dirs, _ = _collect_dirs("web")
+        pool = [("case", p) for p in case_dirs] + [("web", p) for p in web_dirs]
+    else:
+        pool = [(source, p) for p in all_dirs]
+
     used: list[str] = []
     if HISTORY.is_file():
         used = json.loads(HISTORY.read_text(encoding="utf-8")).get("sampled", [])
 
-    all_cases = all_dirs
-    candidates = [p for p in all_cases if str(p) not in used]
+    candidates = [item for item in pool if str(item[1]) not in used]
     if max_files > 0 or min_files > 0:
         # r010/r011：先数文件再过滤（中等规模口径）。_collect_dirs 已排除索引/
         # 照片等，这里补齐文件数区间护栏——上限避巨无霸拖死脱敏，
         # 下限避空目录浪费样本位（r011 抽到 2 个 0 文件目录）。
         def _size_ok(p: Path) -> bool:
             cnt = sum(1 for f in p.rglob("*") if f.is_file()
-                      and not any(x in f.name for x in EXCLUDE_PARTS))
+                      and not any(x in str(f.relative_to(p))
+                                  for x in EXCLUDE_PARTS))
             return (max_files <= 0 or cnt <= max_files) and cnt >= min_files
         before = len(candidates)
-        candidates = [p for p in candidates if _size_ok(p)]
+        candidates = [item for item in candidates if _size_ok(item[1])]
         print(f"[规模过滤] {min_files}~{max_files or '∞'} 文件：{before} → {len(candidates)} 个候选")
     if len(candidates) < n:
         # 历史用尽：重置（从头再抽，但提示）
-        candidates = all_cases[:]
+        candidates = pool[:]
         print("[警告] 未抽语料不足，已重置历史")
 
     rng = random.Random(round_no)
-    picked = rng.sample(candidates, min(n, len(candidates)))
+    if source == "all":
+        # 固定配比：案卷 CASE_QUOTA 个 + 网络资料补足 n（n=20 → 5+15）
+        case_c = [p for s, p in candidates if s == "case"]
+        web_c = [p for s, p in candidates if s == "web"]
+        case_n = min(CASE_QUOTA, len(case_c))
+        web_n = min(n - case_n, len(web_c))
+        picked = rng.sample(case_c, case_n) + rng.sample(web_c, web_n)
+        rng.shuffle(picked)
+        quota = {"case": case_n, "web": web_n}
+        print(f"[配比] 案卷 {case_n} + 网络资料 {web_n}（固定 {CASE_QUOTA}+{n - CASE_QUOTA}）")
+    else:
+        picked = [p for _, p in rng.sample(candidates, min(n, len(candidates)))]
+        quota = None
 
     cases = []
     for p in picked:
+        # r486 审计 P0：按**相对路径**匹配排除词——「脱敏报告/」子目录下
+        # 的文件自身名字不含关键词，按 f.name 匹配会漏网（历史脱敏报告
+        # 含「原文->替换值」节选，混进语料会被审计当产物泄漏误报）。
         files = sorted(f for f in p.rglob("*") if f.is_file()
-                       and not any(x in f.name for x in EXCLUDE_PARTS))
+                       and not any(x in str(f.relative_to(p))
+                                   for x in EXCLUDE_PARTS))
+        src = next((s for s, q in pool if q == p), source)
         cases.append({
             "path": str(p),
             "name": p.name,
+            "source": src,
             "file_count": len(files),
             "files": [{"path": str(f.relative_to(p)), "sha256": _sha256(f)}
                       for f in files[:200]],  # 每案卷最多 200 文件的指纹
@@ -155,9 +183,10 @@ def sample(round_no: int, n: int = SAMPLE_N, source: str = "all",
         "round": round_no,
         "seed": round_no,
         "source": source,
+        "quota": quota,
         "case_root": str(CASE_ROOT),
         "web_root": str(WEB_ROOT),
-        "total_cases": len(all_cases),
+        "total_cases": len(all_dirs),
         "excluded_history": len(used),
         "cases": cases,
     }

@@ -46,6 +46,18 @@ def _verify_no_pollution(case: dict[str, Any]) -> bool:
     return True
 
 
+def _is_hist_report(p: Path) -> bool:
+    """r486 审计 P0：识别源语料里的历史脱敏报告（非真实语料）。
+
+    「脱敏报告/」子目录或 *报告*.txt / 不动脱敏报告* 命名——含
+    「原文->替换值」节选，镜像进 staged 会被审计当成产物泄漏误报。
+    """
+    if any(x == "脱敏报告" or x.endswith("报告") for x in p.parts[:-1]):
+        return True
+    n = p.name
+    return n.endswith("报告.txt") or n.endswith("_报告.txt") or "不动脱敏报告" in n
+
+
 def run_round(round_no: int, password: str = "AcalaSelfImp2026",
               all_entities: bool = True) -> dict[str, Any]:
     """对本轮全部抽样语料跑脱敏，返回 manifest。
@@ -80,9 +92,13 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         # 按文件而非按目录传，绕开混合案卷里的重格式。
         text_exts = {".docx", ".doc", ".wps", ".xlsx", ".xlsm", ".txt", ".md",
                      ".csv", ".xml", ".html", ".htm"}
+        # r486 审计 P0：历史脱敏报告排除（模块级 _is_hist_report，
+        # 「脱敏报告/」子目录或报告命名形态——不是真实语料，镜像进
+        # staged 会被审计当成产物泄漏误报，重脱敏亦无意义）。
         text_files = [src / f["path"] for f in case["files"]
                       if Path(f["path"]).suffix.lower() in text_exts
-                      and (src / f["path"]).is_file()]
+                      and (src / f["path"]).is_file()
+                      and not _is_hist_report(src / f["path"])]
         # 网络资料大目录（如「信披与公司文件」上千文件）全量喂会超时；
         # 按文件名排序取前 MAX_FILES_PER_CASE 个，保证迭代分钟级。
         text_files = sorted(text_files)[:MAX_FILES_PER_CASE]
