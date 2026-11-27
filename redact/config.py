@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 # ---------------------------------------------------------------- 实体类型
 
@@ -370,6 +371,11 @@ class RedactConfig:
     # 默认开；命中只记数量不记原文；图片/扫描页与 overlay 模式按设计跳过。
     # 关掉它不会改变脱敏结果，只少一层「看似成功但含原文」的防线。
     verify_output: bool = True
+    # P0 可读性（2026-11-27 用户令）：脱敏产物中假名的视觉样式。
+    # 键：bold / underline / italic（bool）、color（"#RRGGBB" 或 ""）。
+    # 空 dict = 全关（默认，产物与历史版本逐字节一致）。当前作用于 docx
+    # （run 级 rPr 注入）；txt 无样式概念、xlsx 后续版本跟进。
+    pseudonym_style: Dict[str, Any] = field(default_factory=dict)
     # r119：扫描型 PDF 附带 OCR 文字版——脱敏稿（位图，不可检索）旁再输出
     # 一个 <名>_脱敏_OCR.txt，内容为 OCR 识别文本**应用同一批 spans 后的
     # 脱敏文本**（不是原始 OCR 文本，否则等于把敏感信息另存一份明文）。
@@ -604,6 +610,20 @@ def load_config(path: str | None = None) -> RedactConfig:
     cfg.per_type_strategy = {
         k: v for k, v in cfg.per_type_strategy.items() if v in VALID_STRATEGIES
     }
+    # P0 可读性：pseudonym_style 结构校验——非 dict/键值非法一律丢弃该键，
+    # 全非法回退空（全关）。color 只认 #RRGGBB 六位十六进制。
+    if not isinstance(cfg.pseudonym_style, dict):
+        cfg.pseudonym_style = {}
+    _style = cfg.pseudonym_style
+    cfg.pseudonym_style = {}
+    for _k, _v in _style.items():
+        if _k in ("bold", "underline", "italic"):
+            if isinstance(_v, bool):
+                cfg.pseudonym_style[_k] = _v
+        elif _k == "color":
+            if (isinstance(_v, str) and re.fullmatch(
+                    r"#[0-9A-Fa-f]{6}", _v or "")):
+                cfg.pseudonym_style[_k] = _v.upper()
     return cfg
 
 

@@ -103,6 +103,12 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     # 关键字与列名本身不是实体、必然残留——它们对下游文本
                     # 提取可见（Word 界面不显示），整段清空即彻底无残留。
                     new_data = _strip_field_instructions(new_data, log)
+                    # P0 可读性（2026-11-27 用户令）：假名视觉样式注入。
+                    # 等长替换保住了原格式；本步再把含假名的 run 加粗/着色/
+                    # 下划线/斜体，让脱敏部分一眼可辨。默认全关（零产物变化）。
+                    if count and cfg.pseudonym_style:
+                        new_data = _style_pseudonym_runs(
+                            new_data, mapping, cfg.pseudonym_style, log)
                     data = new_data
                     total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
@@ -112,6 +118,65 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
 
                 zout.writestr(info, data)
     return total
+
+
+def _style_pseudonym_runs(data: bytes, mapping, style: dict,
+                          log=None) -> bytes:
+    """P0 可读性：给含假名的 run 注入视觉样式（加粗/颜色/下划线/斜体）。
+
+    等长替换保住了原文档格式；本步在替换完成后做第二遍扫描，把文本中
+    出现任一假名的 w:r 加上 rPr。run 级粒度：中文 docx 的 run 通常按
+    格式切分，假名多数独占 run；与原文同 run 时会连带加粗（v1 可容忍，
+    用户可关样式）。样式失败不阻断脱敏（尽力而为）。
+    """
+    from lxml import etree as _etree
+
+    try:
+        pats = sorted({v for v in mapping.entries.values()
+                       if isinstance(v, str) and len(v) >= 2},
+                      key=len, reverse=True)
+    except Exception:
+        return data
+    if not pats:
+        return data
+    try:
+        root = _etree.fromstring(data)
+    except Exception:
+        return data
+    changed = 0
+    for t in root.iter(_T):
+        txt = t.text
+        if not txt or not any(p in txt for p in pats):
+            continue
+        r = t.getparent()
+        if r is None or r.tag != "{%s}r" % W:
+            continue
+        rPr = r.find("{%s}rPr" % W)
+        if rPr is None:
+            rPr = _etree.Element("{%s}rPr" % W)
+            r.insert(0, rPr)
+        if style.get("bold") and rPr.find("{%s}b" % W) is None:
+            _etree.SubElement(rPr, "{%s}b" % W)
+        if style.get("italic") and rPr.find("{%s}i" % W) is None:
+            _etree.SubElement(rPr, "{%s}i" % W)
+        if style.get("underline") and rPr.find("{%s}u" % W) is None:
+            u = _etree.SubElement(rPr, "{%s}u" % W)
+            u.set("{%s}val" % W, "single")
+        color = style.get("color")
+        if color:
+            c = rPr.find("{%s}color" % W)
+            if c is None:
+                c = _etree.SubElement(rPr, "{%s}color" % W)
+            # OOXML w:color 的 val 是六位十六进制、无 # 前缀
+            c.set("{%s}val" % W, color.lstrip("#"))
+        changed += 1
+    if not changed:
+        return data
+    if log:
+        log(f"假名样式：{changed} 个 run 已应用 "
+            + ",".join(k for k, v in style.items() if v))
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8",
+                           standalone=True)
 
 
 def _strip_field_instructions(data: bytes, log=None) -> bytes:

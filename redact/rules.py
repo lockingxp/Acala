@@ -1012,6 +1012,20 @@ RE_OFFICER_NAME_CTX = re.compile(
     r"([一-龥]{2,4})"
 )
 
+# r486 审计 P1：负责人/法定代表人栏人名确定性规则——NER 对「法定代表人:
+# 某某」的短人名识别不稳定（r486 实测 4/30 处漏替：罕见姓+2 字名、表格
+# 单元格短名），同批其余同格式均已替换，形成「假信用代码+真人名」错配行。
+# 与 OFFICER_NAME_CTX 同构（标签+冒号+人名），按 PERSON 高分命中。
+_RESPONSIBLE_TITLE = (
+    r"法定代表人姓名|法定代表人|主要负责人|负责人|经营者|"
+    r"业主|投资人|执行董事|监事"
+)
+RE_RESPONSIBLE_CTX = re.compile(
+    r"(?:" + _RESPONSIBLE_TITLE + r")"
+    r"[\x00\s:：]*"
+    r"([一-龥]{2,4})(?![一-龥])"
+)
+
 # ---------------------------------------------------------------- 规则结果
 
 
@@ -1595,6 +1609,23 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         # 「阳区建」「路五」会被误切成 PERSON。ORG 已如此处理，地址同理。
         addr_ranges = [(h.start, h.end) for h in hits if h.type == "ADDRESS"]
         hits.extend(_scan_persons(folded, exclude=org_ranges + addr_ranges))
+        # r486 审计 P1：负责人/法定代表人栏人名确定性规则（高置信，
+        # 与 NER 候选同区间时仲裁按高分胜出；与 ORG/ADDRESS 区间重叠时
+        # 同样让位——表格键值行人名通常不在机构区间内，此守卫防误伤）。
+        # 守卫用轻口径（纯汉字 2-4 字 + 非 ORG 后缀结尾）：is_plausible
+        # 的字级守卫（姓氏表/禁用字）会拒掉「王醒/綦晓亮」等真实短名
+        # （r486 实测 4/30 漏替正是这批），标签上下文本身已是强信号。
+        for m in RE_RESPONSIBLE_CTX.finditer(folded):
+            s, e = m.start(1), m.end(1)
+            if any(not (e <= cs or s >= ce)
+                   for cs, ce in org_ranges + addr_ranges):
+                continue
+            name = m.group(1)
+            if name.endswith(tuple(ORG_SUFFIXES)):
+                continue
+            if not _CJK_CHAR_SET.issuperset(name):
+                continue
+            hits.append(RuleHit("PERSON", s, e, name, 0.92))
 
     # --- 执法人员姓名（上下文；职务词缺失的块跳过 CTX 正则）
     if "OFFICER_NAME" in enabled:

@@ -564,6 +564,10 @@ class MainWindow(QMainWindow):
             # r364：仅宽松识别可关（策略性变更）；其余三项纯 bug 修复已固化
             "loose_detection": _dc.loose_detection,
         }
+        # P0 可读性（2026-11-27 用户令）：假名视觉样式（加粗/颜色/下划线/斜体）。
+        # 会话级状态（与 _advanced 同模式），默认全关=产物逐字节不变；
+        # 三页（脱敏/还原/复核）按钮共享同一状态源。
+        self._pseudonym_style: dict = dict(_dc.pseudonym_style)
 
         tabs = QTabWidget()
         tabs.addTab(self._build_redact_tab(), "脱敏")
@@ -1155,6 +1159,16 @@ class MainWindow(QMainWindow):
                   self.ck_formula_transform)
         for i, c in enumerate(checks):
             grid.addWidget(c, i // 2, i % 2)
+        # P0 可读性：假名样式按钮放主网格 (3,1) 空置格——零新增行/列，
+        # 守住 r138/r90 零滚动布局（NER 行塞第 4 个按钮会撑宽 59px 触发
+        # 水平滚动条）。三页（脱敏/还原/复核）共享同一设置状态。
+        self.btn_pseudonym_style = QPushButton("假名样式…")
+        self.btn_pseudonym_style.setToolTip(
+            "脱敏产物中假名的视觉样式：加粗/颜色/下划线/斜体（当前作用于 "
+            "docx）。让脱敏部分一眼可辨，便于人工核对；默认全关，产物与"
+            "历史版本逐字节一致。三页（脱敏/还原/复核）共用同一设置。")
+        self.btn_pseudonym_style.clicked.connect(self._open_pseudonym_style)
+        grid.addWidget(self.btn_pseudonym_style, len(checks) // 2, 1)
         # r125：肖像行放到复选框之后的下一行，行号按控件数推导。此前硬编码
         # 为 4，r121 增加复选框后与末行两个控件同格重叠，这里一并修正。
         face_row = QHBoxLayout()
@@ -1487,6 +1501,14 @@ class MainWindow(QMainWindow):
             "粘贴 AI 返回的含假名文本，用产生该批假名的映射表换回原文；纯本地、不联网。")
         self.btn_ai_restore.clicked.connect(self._open_ai_restore_dialog)
         row_actions.addWidget(self.btn_ai_restore)
+        # P0 可读性：假名样式按钮（与脱敏页共享同一设置状态）。
+        self.btn_pseudonym_style_restore = QPushButton("假名样式…")
+        self.btn_pseudonym_style_restore.setToolTip(
+            "脱敏产物中假名的视觉样式（加粗/颜色/下划线/斜体），与脱敏页"
+            "「假名样式…」共用同一设置。")
+        self.btn_pseudonym_style_restore.clicked.connect(
+            self._open_pseudonym_style)
+        row_actions.addWidget(self.btn_pseudonym_style_restore)
         row_actions.addStretch(1)
         v.addLayout(row_actions)
 
@@ -1812,6 +1834,17 @@ class MainWindow(QMainWindow):
         row_src.addWidget(b_src)
         row_src.addWidget(b_src_file)
         f.addRow("源文件：", row_src)
+        # P0 可读性：假名样式按钮（与脱敏/还原页共享同一设置状态）。
+        row_style = QHBoxLayout()
+        self.btn_pseudonym_style_review = QPushButton("假名样式…")
+        self.btn_pseudonym_style_review.setToolTip(
+            "脱敏产物中假名的视觉样式（加粗/颜色/下划线/斜体），与脱敏页"
+            "「假名样式…」共用同一设置；复核稿重跑时同样生效。")
+        self.btn_pseudonym_style_review.clicked.connect(
+            self._open_pseudonym_style)
+        row_style.addWidget(self.btn_pseudonym_style_review)
+        row_style.addStretch(1)
+        f.addRow("假名样式：", row_style)
         v.addWidget(g)
 
         hb = QHBoxLayout()
@@ -2734,6 +2767,90 @@ class MainWindow(QMainWindow):
             self._shard_size_mb = float(sp_shard_mb.value())
             self._log("高级选项已更新（保存后对本次及后续脱敏生效）")
 
+    def _open_pseudonym_style(self) -> None:
+        """P0 可读性（2026-11-27 用户令）：假名样式对话框。
+
+        设置脱敏产物中假名的视觉样式（加粗/颜色/下划线/斜体），让脱敏
+        部分一眼可辨、便于人工核对。状态存 self._pseudonym_style，三页
+        （脱敏/还原/复核）按钮共享；默认全关时产物逐字节不变。
+        当前作用于 docx（run 级 rPr 注入）；txt 无样式概念。
+        """
+        dlg = QDialog(self)
+        dlg.setWindowTitle("假名样式（脱敏产物可读性）")
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "给脱敏产物中的假名套用视觉样式，让「哪些内容被脱敏过」一眼可辨。\n"
+            "当前作用于 docx 产物（run 级）；txt 等纯文本无样式概念。\n"
+            "默认全关：不勾选任何项时产物与历史版本逐字节一致。\n"
+            "同一设置在脱敏/还原/复核三页共用。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(_QSS_HINT)
+        v.addWidget(hint)
+
+        f = QFormLayout()
+        ck_bold = QCheckBox("加粗")
+        ck_bold.setChecked(bool(self._pseudonym_style.get("bold")))
+        ck_bold.setToolTip("假名以粗体显示（w:b）。")
+        ck_underline = QCheckBox("下划线")
+        ck_underline.setChecked(bool(self._pseudonym_style.get("underline")))
+        ck_underline.setToolTip("假名加下划线（w:u single）。")
+        ck_italic = QCheckBox("斜体")
+        ck_italic.setChecked(bool(self._pseudonym_style.get("italic")))
+        ck_italic.setToolTip("假名以斜体显示（w:i）。")
+        cb_color = QComboBox()
+        _COLORS = (
+            ("默认（不着色）", ""),
+            ("红", "#FF0000"),
+            ("蓝", "#0000FF"),
+            ("绿", "#008000"),
+            ("紫", "#800080"),
+            ("橙", "#FFA500"),
+        )
+        for _label, _hex in _COLORS:
+            cb_color.addItem(_label, _hex)
+        _cur = str(self._pseudonym_style.get("color") or "")
+        _idx = max(0, cb_color.findData(_cur))
+        cb_color.setCurrentIndex(_idx)
+        cb_color.setToolTip("假名文字颜色（w:color）。默认不着色。")
+        f.addRow("加粗：", ck_bold)
+        f.addRow("下划线：", ck_underline)
+        f.addRow("斜体：", ck_italic)
+        f.addRow("颜色：", cb_color)
+        v.addLayout(f)
+
+        note = QLabel(
+            "提示：样式只改变观感，不影响脱敏与还原逻辑；"
+            "映射表与报告不受影响。")
+        note.setWordWrap(True)
+        note.setStyleSheet(_QSS_HINT)
+        v.addWidget(note)
+
+        bb, save, cancel = _dialog_button_row()
+        v.addLayout(bb)
+        save.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() == QDialog.Accepted:
+            style = {}
+            if ck_bold.isChecked():
+                style["bold"] = True
+            if ck_underline.isChecked():
+                style["underline"] = True
+            if ck_italic.isChecked():
+                style["italic"] = True
+            color = str(cb_color.currentData() or "")
+            if color:
+                style["color"] = color
+            self._pseudonym_style = style
+            if style:
+                self._log("假名样式已更新：" + "、".join(
+                    (["加粗"] if style.get("bold") else [])
+                    + (["下划线"] if style.get("underline") else [])
+                    + (["斜体"] if style.get("italic") else [])
+                    + ([f"颜色 {style['color']}"] if style.get("color") else []))
+                    + "（对本次及后续脱敏的 docx 产物生效）")
+            else:
+                self._log("假名样式已全部关闭（产物与历史版本一致）")
+
     # ------------------------------------------------------------ 剪贴板脱敏
     # r158+：纯文本「剪贴板 → 脱敏 → 弹窗展示 + 自动回写剪贴板」闭环。
     # 与文件脱敏的区别（必须明确告知用户）：零落盘、不生成映射表 → 不可还原；
@@ -2993,6 +3110,8 @@ class MainWindow(QMainWindow):
         cfg.material_profile = "" if _mprofile == "__AUTO__" else _mprofile
         cfg.formula_transform = self.ck_formula_transform.isChecked()
         cfg.face_mode = self.cb_face_mode.currentData() or "off"
+        # P0 可读性：假名样式（默认空 dict=全关，产物逐字节不变）
+        cfg.pseudonym_style = dict(self._pseudonym_style)
         cfg.write_mapping = self.ck_write_mapping.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"
         # r328 / Z-0043：高级选项对话框状态（未调整时全部 = RedactConfig 默认值）

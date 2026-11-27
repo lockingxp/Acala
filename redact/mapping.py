@@ -23,11 +23,14 @@ from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .atomic import atomic_write
+from .dictionary import ORG_SUFFIXES
 from .rules import build_loose_pattern
 from .textnorm import normalize_for_key, rebuild_with_blank_pattern
 
 MAGIC = "REDACT-MAP-1"
 SALT = b"redaction-tool-mapping-v1"
+# r486：机构后缀精确集合（前缀/子串简称归并的守卫用）
+_ORG_SUFFIX_SET = frozenset(ORG_SUFFIXES)
 
 # r410：人名族类型——同一原文在这些类型间共享假名（同人同卷同假名）。
 # OFFICER_NAME（执法人员）与 PERSON（当事人）是同一自然人的两种识别口径，
@@ -344,6 +347,11 @@ class MappingStore:
           * 简称必须是全称的**后缀**（endswith）：「全称→去区划简称」是
             真实别名形态；「华源公司 vs 华源盛」这类**前缀重叠型不同
             机构**被天然挡住（不是后缀）；
+          * r486 审计扩展·**前缀简称**（startswith）：「北部资产经营
+            股份有限公司(以下简称北部资产)」的简称是全称**开头**字号，
+            endswith 覆盖不到（r486 地址数据实测数十处漏归并）。前缀
+            形态守卫加严：简称 ≥3 字（2 字前缀误并率高）、简称不含
+            机构后缀（纯字号才前缀归并）、且不在碎片黑名单；
           * 全称严格更长、且其假名与原文等长（防御历史表不规则条目——
             等长是假名生成硬要求，违反者切片偏移不可信，宁可不归并）；
           * 人工补录键（manual_keys）不作为全称源：人工指定的假名是
@@ -354,10 +362,11 @@ class MappingStore:
         级联一致性无需特殊处理：后缀的后缀仍是后缀，k3∈k2∈k1 时 k3
         直接切最长全称 k1 的尾段，与 k2 的切片天然构成尾段关系。
         复杂度：仅新 ORG 键生成时遍历一次 entries（案卷级数百键微秒级），
-        精确 endswith 无需 blocking 索引。
+        精确 endswith/startswith 无需 blocking 索引。
         """
         best_key: Optional[str] = None
         best_fake: Optional[str] = None
+        best_pos = -1
         for (etype, k1), fake in self.entries.items():
             if etype != "ORG" or not fake:
                 continue
@@ -365,14 +374,22 @@ class MappingStore:
                 continue
             if len(k1) <= len(short_key) or len(fake) != len(k1):
                 continue
-            if not k1.endswith(short_key):
+            # r486：子串包含匹配——「时任北部资产经营股份有限公司」含
+            # 「北部资产」（修饰前缀形态）、「北部资产经营股份有限公司」
+            # 含「北部资产」（前缀形态）、「烟台百大化肥店」含
+            # 「百大化肥店」（后缀形态）一律覆盖。假名与原文逐字等长，
+            # 位置切片在 chunk 边界内可靠。守卫只排除**本身就是机构
+            # 后缀**的串（「有限公司」单独出现不当前简称）。
+            if len(short_key) < 3 or short_key in _ORG_SUFFIX_SET:
+                continue
+            pos = k1.find(short_key)
+            if pos < 0:
                 continue
             if best_key is None or len(k1) > len(best_key):
-                best_key, best_fake = k1, fake
+                best_key, best_fake, best_pos = k1, fake, pos
         if best_key is None:
             return None
-        off = len(best_key) - len(short_key)
-        sliced = best_fake[off: off + len(short_key)]
+        sliced = best_fake[best_pos: best_pos + len(short_key)]
         if not sliced or sliced == short_key:
             return None
         return sliced
