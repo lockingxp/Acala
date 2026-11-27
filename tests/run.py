@@ -20051,6 +20051,28 @@ def test_r022_audit_fixes() -> None:
     check("r022 长假名拼合段间去重", dup_found == 0,
           "重复段样本数=%d" % dup_found)
 
+    # ⑧ 延后 P2 词表保护专项（复核确认项）
+    # NER 路 bug（现场发现吞谓语前缀）需要真 NER 才能复现，加载一次复用。
+    from redact.ner import get_ner
+    _ner = get_ner(cfg.use_ner, logger=lambda m: None)
+    eng_ner = RedactionEngine(cfg, ner=_ner)
+
+    def hits_ner(text):
+        return [(s.type, s.text)
+                for s in eng_ner.find(FoldedText(text), MappingStore())]
+
+    h = hits_ner("山东省农村信用社联合社出具证明")
+    check("r022 农村泛称不吞机构头",
+          not any("农村" in tx for _, tx in h), str(h))
+    h = hits_ner("发包人应当按照协商一致的意见履行合同")
+    check("r022 协商不误切人名", not h, str(h))
+    h = hits_ner("现场发现当事人经营的青岛海润生物科技有限公司")
+    check("r022 NER 不吞谓语前缀",
+          not any(t == "ORG" and "现场发现" in tx for t, tx in h), str(h))
+    h = hits_ner("委托价格认证中心进行价格认定")
+    check("r022 价格认定不被字号召回切碎",
+          not any(t == "ORG" and tx == "价格认" for t, tx in h), str(h))
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
