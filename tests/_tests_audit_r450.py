@@ -1662,6 +1662,83 @@ def test_r475_audit_fixes() -> None:
           any(ty == "ADDRESS" and tx == "蓬莱区" for ty, tx in h), str(h))
 
 
+def test_r486_audit_fixes() -> None:
+    """r486 噪声轮四修复：简称子串归并 / 法定代表人规则 / 案号下划线 / 报告排除。"""
+    print("\n=== r486 噪声轮修复 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.rules import RE_CASE_NO
+    from redact.textnorm import FoldedText
+
+    def _redact(text: str) -> tuple:
+        eng = RedactionEngine(RedactConfig())
+        mp = MappingStore()
+        f = FoldedText(text)
+        spans = eng.find(f, mp)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            out[s.f_start:s.f_end] = s.replacement
+        return "".join(out), spans, mp
+
+    # ① 简称子串归并（r486 扩展：修饰前缀/纯前缀/后缀三形态同源假名）
+    out1, spans1, mp1 = _redact(
+        "时任北部资产经营股份有限公司(以下简称北部资产)法定代表人。")
+    check("r486 修饰前缀简称被替换",
+          "北部资产" not in out1.replace("以下简称", ""), out1)
+    orgs1 = {s.text: s.replacement for s in spans1 if s.type == "ORG"}
+    full_fake = next((v for k, v in orgs1.items() if "北部资产经营" in k), "")
+    short_fake = orgs1.get("北部资产", "")
+    check("r486 简称归并到全称假名 chunk",
+          bool(full_fake) and short_fake == full_fake[2:6],
+          (full_fake, short_fake))
+    out2, _, _ = _redact("上海科技有限公司(以下简称上海科技)同涉本案。")
+    check("r486 纯前缀简称归并",
+          "上海科技" not in out2.replace("以下简称", "").replace("有限公司", ""),
+          out2)
+    out3, _, _ = _redact("烟台百大化肥店与百大化肥店均到场。")
+    check("r456 后缀简称归并不回归",
+          "百大化肥店" not in out3, out3)
+
+    # ② 法定代表人栏人名确定性规则
+    out4, spans4, _ = _redact("法定代表人: 綦晓亮，统一社会信用代码91370600MA3")
+    check("r486 法定代表人人名被替换", "綦晓亮" not in out4, out4)
+    check("r486 法定代表人规则高分",
+          any(s.score >= 0.9 for s in spans4 if s.type == "PERSON"),
+          [(s.text, s.score) for s in spans4])
+    out5, _, _ = _redact("负责人：盖竹春。")
+    check("r486 负责人人名被替换", "盖竹春" not in out5, out5)
+    out6, spans6, _ = _redact("法定代表人：某某有限公司")
+    check("r486 ORG 后缀不误当人名",
+          not any(s.type == "PERSON" for s in spans6), out6)
+
+    # ③ 案号下划线变体
+    check("r486 案号 _2_ 变体识别",
+          bool(RE_CASE_NO.search("烟蓬农（肥料）罚〔2024〕_2_号")))
+    check("r486 案号常规形态不回归",
+          bool(RE_CASE_NO.search("（2023）鲁0682民初1234号")))
+    check("r486 日期不误吞",
+          not RE_CASE_NO.search("2024年5月1号"))
+
+    # ④ 历史脱敏报告排除（迭代工具链）
+    from pathlib import Path
+    import importlib.util as _ilu
+    _rr_path = (Path(__file__).resolve().parents[1] / "self_improve"
+                / "run_redact.py")
+    spec = _ilu.spec_from_file_location("_rr", str(_rr_path))
+    _rr = _ilu.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(_rr)
+        hist = _rr._is_hist_report(Path("x/脱敏报告/债权申报公告.txt"))
+        hist2 = _rr._is_hist_report(Path("x/不动脱敏报告.txt"))
+        hist3 = _rr._is_hist_report(Path("x/询问笔录.docx"))
+        check("r486 历史报告目录排除", hist is True, hist)
+        check("r486 报告命名排除", hist2 is True, hist2)
+        check("r486 正常文书不排除", hist3 is False, hist3)
+    except Exception as exc:
+        check("r486 _is_hist_report 可加载", False, str(exc)[:100])
+
+
 __all__ = [
     "test_r450_scan_unredacted_alert",
     "test_r451_prescan_full_coverage",
@@ -1682,5 +1759,6 @@ __all__ = [
     "test_r021_audit_fixes",
     "test_r473_placeholder",
     "test_r022_audit_fixes",
-    "test_r475_audit_fixes"
+    "test_r475_audit_fixes",
+    "test_r486_audit_fixes"
 ]

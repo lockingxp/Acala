@@ -2057,6 +2057,12 @@ class RedactionEngine:
         # r015：裸字号召回——ORG 键字号 chunk 的 LCS 子串补召（全称
         # 已脱而对话/截断形态里的裸字号残留，r012 P1）。
         self._add_org_fragment_spans(folded, mapping, spans)
+        # r486 审计 P1：「以下简称X」括号内简称系统性漏替换——NER 对括注
+        # 简称的识别不稳定（同批有的归并、有的原文保留），且简称漏替换会
+        # 与已脱全称形成「假全称+真简称」错配。确定性规则兜底（填缝隙语义，
+        # 与 blacklist/manual 同构）：简称按 ORG 走 _resolve_value，自动
+        # 复用 r456 同源假名归并。
+        self._add_alias_spans(folded, mapping, spans)
         # r432：证券代码联动脱敏（须在主循环之后——联动信号是映射表
         # 已有的 ORG 键，含本文档刚建立的同批先处理文件建立的）。
         self._add_security_code_spans(folded, mapping, spans)
@@ -2707,6 +2713,43 @@ class RedactionEngine:
         # ③ 段位裸码（仅联动/显式模式——方法入口已把关）
         for m in RE_SECURITY_CODE_BARE.finditer(text):
             _emit(m, m.group(0))
+
+    def _add_alias_spans(self, folded: "FoldedText", mapping,
+                         spans: List[Span]) -> None:
+        """r486 审计 P1：「以下简称X」括号内简称确定性补召。
+
+        背景（r486 地址数据案卷）：NER 对「(以下简称北部资产)」括注简称
+        的识别不稳定——同批有的简称走了 r456 归并（假名尾段），有的原文
+        保留，形成「假全称+真简称」错配行（重识别线索）。
+
+        语义（填缝隙，与 blacklist/manual 完全一致）：
+          * 正则匹配「以下简称」后紧邻的 2-12 字非标点串（含引号形态）；
+          * 与任一已有 span 位置重叠的出现跳过（该区域已被整体替换）；
+          * 简称按 ORG 走 _resolve_value——r456 归并自动生效（简称与全称
+            同 chunk 同假名），读者看到「假全称(以下简称假简称)」前后一致。
+        """
+        if not hasattr(self, "_alias_re"):
+            self._alias_re = re.compile(
+                r"以下简称\s*[「『\"']?([一-鿿]{2,12})[」』\"']?")
+        covered = [(s.f_start, s.f_end) for s in spans]
+        for m in self._alias_re.finditer(folded.folded):
+            s, e = m.start(1), m.end(1)
+            if any(not (e <= cs or s >= ce) for cs, ce in covered):
+                continue
+            plain = m.group(1)
+            if not plain or plain in _ORG_FRAG_BLOCK:
+                continue
+            value = self._resolve_value("ORG", plain, mapping)
+            raw_s, raw_e = folded.to_raw_span(s, e)
+            raw_text = folded.raw[raw_s: raw_e]
+            replacement = self._rebuild(raw_text, value, "ORG")
+            spans.append(
+                Span(s, e, "ORG", plain, replacement, "alias", 1.0))
+            covered.append((s, e))
+            self.stats["ORG"] = self.stats.get("ORG", 0) + 1
+            bucket = self.detected.setdefault("ORG", [])
+            if len(bucket) < 200:
+                bucket.append((plain, value, "alias", 1.0))
 
     def _add_blacklist_spans(self, folded: "FoldedText", mapping,
                              spans: List[Span]) -> None:

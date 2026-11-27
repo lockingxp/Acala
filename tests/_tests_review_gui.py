@@ -2593,6 +2593,110 @@ def test_r117_amount_and_dates() -> None:
         check("普通计数数值不动", "42" in nums, f"nums={nums}")
 
 
+def test_r487_pseudonym_style() -> None:
+    """P0 可读性（2026-11-27 用户令）：假名视觉样式（docx + GUI 三页入口）。"""
+    print("\n=== 62. 假名样式（r487，P0 可读性）===")
+    import zipfile
+    from pathlib import Path
+
+    from redact.config import RedactConfig, load_config
+
+    # 1) config 默认全关（零产物变化口径）
+    dc = RedactConfig()
+    check("pseudonym_style 默认空 dict", dc.pseudonym_style == {},
+          repr(dc.pseudonym_style))
+
+    # 2) load_config 结构校验：非法键/值丢弃，color 只认 #RRGGBB
+    import json as _json
+    import tempfile as _tf
+    from pathlib import Path as _Path
+    _tmp = _Path(_tf.mkdtemp())
+    _cfgp = _tmp / "config.json"
+    _cfgp.write_text(_json.dumps({
+        "pseudonym_style": {"bold": True, "color": "red", "junk": 1,
+                            "underline": "yes"},
+    }, ensure_ascii=False), encoding="utf-8")
+    c2 = load_config(str(_cfgp))
+    check("非法键与非法 color 被丢弃、合法 bold 保留",
+          c2.pseudonym_style == {"bold": True}, repr(c2.pseudonym_style))
+    _cfgp.write_text(_json.dumps({
+        "pseudonym_style": {"color": "#FF0000", "underline": True},
+    }), encoding="utf-8")
+    c3 = load_config(str(_cfgp))
+    check("合法 color 归一大写保留",
+          c3.pseudonym_style == {"color": "#FF0000", "underline": True},
+          repr(c3.pseudonym_style))
+    _cfgp.write_text(_json.dumps({"pseudonym_style": "bold"}),
+                     encoding="utf-8")
+    c4 = load_config(str(_cfgp))
+    check("非 dict 回退空", c4.pseudonym_style == {},
+          repr(c4.pseudonym_style))
+
+    # 3) docx 样式注入：含假名 run 加 rPr，OOXML color 无 # 前缀
+    from redact.formats.docx_handler import _style_pseudonym_runs
+    from redact.mapping import MappingStore
+    m = MappingStore()
+    m.entries[("PERSON", "张三")] = "李四aa"
+    _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    xml = ('<?xml version="1.0"?><w:document xmlns:w="%s"><w:p><w:r><w:t>'
+           '当事人李四aa作案</w:t></w:r></w:p></w:document>' % _W).encode("utf-8")
+    out = _style_pseudonym_runs(xml, m, {"bold": True, "color": "#FF0000"})
+    s = out.decode("utf-8")
+    check("含假名 run 注入 rPr", "<w:rPr>" in s and "<w:b/>" in s, s[:200])
+    check("OOXML color 无 # 前缀", 'w:color w:val="FF0000"' in s, s[:200])
+    # 不含假名的文档原样返回
+    xml2 = ('<?xml version="1.0"?><w:document xmlns:w="%s"><w:p><w:r><w:t>'
+            '与假名无关</w:t></w:r></w:p></w:document>' % _W).encode("utf-8")
+    out2 = _style_pseudonym_runs(xml2, m, {"bold": True})
+    check("无假名文档原样返回", out2 == xml2)
+
+    # 4) 端到端：默认关时产物无 rPr 注入；开启后假名 run 带样式
+    from docx import Document as _Doc
+    src = _tmp / "t.docx"
+    d = _Doc()
+    d.add_paragraph("当事人张三于2024年1月1日在烟台市某某商店购买假化肥。")
+    d.save(src)
+    from redact.engine import RedactionEngine
+    from redact.formats.docx_handler import redact_docx
+    eng = RedactionEngine(RedactConfig())
+    mp = MappingStore()
+    dst_default = _tmp / "t_default_脱敏.docx"
+    redact_docx(str(src), str(dst_default), eng, mp, RedactConfig())
+    with zipfile.ZipFile(dst_default) as z:
+        x = z.read("word/document.xml").decode("utf-8")
+    check("默认关：产物无样式注入", "<w:rPr>" not in x, x[:150])
+    cfg_on = RedactConfig()
+    cfg_on.pseudonym_style = {"bold": True, "underline": True,
+                              "italic": True, "color": "#0000FF"}
+    eng2 = RedactionEngine(cfg_on)
+    mp2 = MappingStore()
+    dst_on = _tmp / "t_on_脱敏.docx"
+    redact_docx(str(src), str(dst_on), eng2, mp2, cfg_on)
+    with zipfile.ZipFile(dst_on) as z:
+        x2 = z.read("word/document.xml").decode("utf-8")
+    check("开启后产物含加粗/下划线/斜体/颜色",
+          all(t in x2 for t in ("<w:b/>", '<w:u w:val="single"/>',
+                                "<w:i/>", 'w:color w:val="0000FF"')),
+          x2[:200])
+
+    # 5) GUI 三页按钮（offscreen）
+    _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as exc:
+        skip("GUI 三页按钮", "PySide6 不可用：%s" % exc)
+        return
+    from redact.gui import MainWindow
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow()
+    check("脱敏页有假名样式按钮", hasattr(w, "btn_pseudonym_style"))
+    check("还原页有假名样式按钮",
+          hasattr(w, "btn_pseudonym_style_restore"))
+    check("复核页有假名样式按钮",
+          hasattr(w, "btn_pseudonym_style_review"))
+    check("三页共享同一状态源", w._pseudonym_style == {})
+
+
 __all__ = [
     "test_surname_strategy",
     "test_report_disclosure_notice",
@@ -2615,5 +2719,6 @@ __all__ = [
     "test_r111_pdf_threadsafe_cancel",
     "test_r113_unicode_hardening",
     "test_r115_watermark_filter",
-    "test_r117_amount_and_dates"
+    "test_r117_amount_and_dates",
+    "test_r487_pseudonym_style"
 ]

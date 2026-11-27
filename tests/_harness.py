@@ -507,6 +507,8 @@ _TEST_SEQUENCE: List[str] = [
     "test_r466_john_audit_fixes",
     "test_r021_audit_fixes",
     "test_r483_audit_p1_fixes",
+    "test_r487_pseudonym_style",
+    "test_r486_audit_fixes",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -614,6 +616,8 @@ _TEST_COST: dict = {
     "test_r475_audit_fixes": 1.0,
     "test_r021_audit_fixes": 1.0,
     "test_r483_audit_p1_fixes": 1.0,
+    "test_r487_pseudonym_style": 3.0,
+    "test_r486_audit_fixes": 2.0,
 }
 
 
