@@ -279,7 +279,7 @@ def test_no_mapping_by_default():
     check("GUI 复选框已接入配置", "self.ck_write_mapping.isChecked()" in gui_src)
     # r354/r364：完成弹窗改由 _summary_text 按 report.mapping_files 有无区分文案
     #（原 r202 的 map_note 局部变量已移除）。断言随产品演进；
-    # 此项来自云端 REDACTED_HOSTNAME 临时包的代码级合并（其余三项依分析未采纳）。
+    # 此项来自云端协作机临时包的代码级合并（其余三项依分析未采纳）。
     check("GUI 完成弹窗按映射表有无区分文案",
           "def _summary_text" in gui_src
           and "report.mapping_files" in gui_src

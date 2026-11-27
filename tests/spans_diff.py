@@ -13,7 +13,7 @@
 ----
     # 1) 先把某个历史版本还原成一个可导入的包目录（含 redact/ 子目录）
     python tests/spans_diff.py --old <旧版本包根目录> --new <当前包根目录> \
-                              --docs "C:/Users/john/Desktop/某案卷目录"
+                              --docs "<案卷目录>"
 
     # 也可以直接对比「当前源码」与「某次归档补丁」：
     #   旧版本 = _patch_baseline/snapshot 叠加 dist/archive/*.zip 里的 app/redact/*.py

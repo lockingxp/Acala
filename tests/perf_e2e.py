@@ -7,7 +7,13 @@ from redact import pipeline
 from redact.config import RedactConfig
 
 os.environ["RCS_RECBATCH"] = os.environ.get("RCS_RECBATCH", "4")
-DOCS = "C:/Users/john/Desktop/202605肥料环众"
+DOCS = os.environ.get("ACALA_BENCH_DOCS", "")
+if not DOCS:
+    print("需设 ACALA_BENCH_DOCS=<案卷目录>")
+    sys.exit(2)
+if not DOCS:
+    print("需设 ACALA_BENCH_DOCS=<案卷目录>")
+    sys.exit(2)
 
 def main():
     for _ in range(2):

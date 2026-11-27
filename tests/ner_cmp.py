@@ -68,7 +68,10 @@ def dump(mode, docs_dir):
 
 
 def main():
-    docs = r"C:/Users/john/Desktop/202605肥料环众"
+    docs = os.environ.get("ACALA_BENCH_DOCS", "")
+    if not docs:
+        print("需设 ACALA_BENCH_DOCS=<案卷目录>")
+        return
     print("=== 加载 dict 引擎 ===")
     d = dump("dict", docs)
     print(f"dict: {len(d)} span")

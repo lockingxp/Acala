@@ -21,7 +21,11 @@ from redact.mapping import MappingStore                    # noqa: E402
 from redact.textnorm import FoldedText                     # noqa: E402
 from redact.ner import get_ner                             # noqa: E402
 
-DOCS = sys.argv[1] if len(sys.argv) > 1 else "C:/Users/john/Desktop/202605肥料环众"
+DOCS = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ACALA_BENCH_DOCS", "")
+if not DOCS:
+    print("用法: 传案卷目录参数或设 ACALA_BENCH_DOCS 环境变量")
+    sys.exit(2)
+    sys.exit(2)
 
 cfg = RedactConfig()
 cfg.use_ner = "dict"

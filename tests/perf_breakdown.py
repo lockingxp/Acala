@@ -11,7 +11,13 @@ from redact.rules import (RE_ORG, RE_ADDRESS, RE_ADDRESS_A, RE_OFFICER_NAME_CTX,
                           _scan_persons, _mask_stopwords, _clean)
 from redact.textnorm import FoldedText
 
-DOCS = "C:/Users/john/Desktop/202605肥料环众"
+DOCS = os.environ.get("ACALA_BENCH_DOCS", "")
+if not DOCS:
+    print("需设 ACALA_BENCH_DOCS=<案卷目录>")
+    sys.exit(2)
+if not DOCS:
+    print("需设 ACALA_BENCH_DOCS=<案卷目录>")
+    sys.exit(2)
 
 
 def load_blocks():
