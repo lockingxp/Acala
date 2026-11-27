@@ -14,8 +14,7 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Union
 
 _SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"

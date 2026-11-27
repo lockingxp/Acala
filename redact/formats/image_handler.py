@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import io
 import re
-from ._common import ensure_dest_dir
+from ._common import ensure_dest_dir, find_spans_in_text as _find_spans
 from typing import Callable, List, Optional, Tuple
 
 from ..config import RedactConfig
@@ -42,11 +42,6 @@ def _strip_metadata(im) -> None:
         for key in _STRIP_META_KEYS:
             info.pop(key, None)
 
-
-
-def _find_spans(text: str, engine, mapping) -> List:
-    folded = FoldedText(text)
-    return engine.find(folded, mapping)
 
 
 def fail_closed_image_bytes(original: bytes, fmt_hint: str,
@@ -270,7 +265,6 @@ def _redact_multipage(img, dst: str, engine, mapping, cfg: RedactConfig,
 
     返回 (命中总数, 备注列表)。
     """
-    from PIL import Image
 
     notes: List[str] = []
     frames = []

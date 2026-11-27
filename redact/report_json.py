@@ -19,11 +19,11 @@ CLI：
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
 from typing import Any, Optional
+from .hashutil import sha256_file as _sha256
 
 SCHEMA = "acala.report.v1"
 
@@ -31,6 +31,7 @@ SCHEMA = "acala.report.v1"
 # 逐属性动作表口径）。只描述本批次采用的策略语义，不含任何原文/假名/映射表。
 _STRATEGY_LABEL = {
     "pseudonym": "PSEUDED",   # 等长可逆假名
+    "placeholder": "PSEUDED",  # 类型占位符（人名1），可逆假名化、不等长
     "mask": "MASKED",         # 等长遮罩（不可逆）
     "surname": "PSEUDED",     # 保留姓氏的公示隐名，属假名化
     "per_type": "MIXED",      # 按类型混合，逐类型标签见 per_type_labels
@@ -52,25 +53,14 @@ def _processing_labels(strategy: str, detected: dict) -> dict:
     per_type = {str(t): _STRATEGY_LABEL.get(strategy, "PSEUDED")
                 for t in sorted((detected or {}).keys())}
     return {"global": global_label, "per_type": per_type,
-            "note": "PSEUDED=可逆假名；MASKED=等长遮罩；REDACTED=删除；MIXED=按类型混合"}
+            "note": "PSEUDED=可逆假名（含类型占位符）；MASKED=等长遮罩；"
+                    "REDACTED=删除；MIXED=按类型混合"}
 PRIVACY_NOTE = (
     "本文件只含计数、状态、固定标识与文件哈希；不含实体原文、假名、映射表、"
     "低置信命中明细或备注正文。文件名按源 basename 原样保留，若文件名本身含"
     "敏感信息请先行改名。"
 )
 
-
-def _sha256(path: str) -> str:
-    if not path or not os.path.isfile(path):
-        return ""
-    h = hashlib.sha256()
-    try:
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-    except OSError:
-        return ""
-    return h.hexdigest()
 
 
 def _counts(d: Optional[dict]) -> dict:

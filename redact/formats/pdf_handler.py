@@ -32,10 +32,10 @@ import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..textnorm import FoldedText
-from ._common import ensure_dest_dir
+from ._common import ensure_dest_dir, find_spans_in_text as _find_spans_in_text
 from . import CancelledByUser
 # r124：OCR 文字版统一到共享模块（脱敏行生成 + 写前残留闸门 + 原子写），
 # 扫描页与独立图片不再各写一套。
@@ -435,7 +435,6 @@ def _paint_boxes(img, runs: Sequence[Tuple], cfg, page_h: float, scale: float) -
     from PIL import ImageDraw
 
     draw = ImageDraw.Draw(img)
-    img_h = img.size[1]
     hits = 0
     for box, _seg, sp in runs:
         if sp is None:
@@ -552,7 +551,9 @@ def _redact_image_with_boxes(img, boxes, engine, mapping, cfg, log=None,
         spans = _find_spans_in_text(text, engine, mapping)
         if out_lines is not None:
             # 文字版：同套 spans 应用到该行字符（等长写回，含原文空白模式）
-            out_lines.append(redacted_line(text, spans))
+            out_lines.append(redacted_line(
+                text, spans,
+                pad_equal_length=(cfg.strategy != "placeholder")))
         if not spans:
             continue
         xs = [p[0] for p in box]
@@ -705,11 +706,6 @@ def _verify_output(path: str, secrets: Sequence[str]) -> List[str]:
 
 
 # ---------------------------------------------------------------- 主入口
-
-
-def _find_spans_in_text(text: str, engine, mapping) -> List:
-    folded = FoldedText(text)
-    return engine.find(folded, mapping)
 
 
 def _scan_memory_profile() -> Dict:

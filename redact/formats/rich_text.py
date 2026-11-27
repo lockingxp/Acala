@@ -22,7 +22,7 @@ from __future__ import annotations
 import html as _html
 import re
 from html.parser import HTMLParser
-from typing import List, Sequence, Tuple
+from typing import List, Tuple
 
 from ..textnorm import FoldedText
 

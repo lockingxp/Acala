@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 # 准标识符模式（保守：只认形态明确的，避免把金额/案号误当日期）
 _QUASI_PATTERNS = {

@@ -14,7 +14,7 @@ import re
 import sys
 from typing import List, Optional, Sequence
 
-from .config import ENTITY_LABELS, OPTIONAL_ENTITIES, RedactConfig
+from .config import ENTITY_LABELS, RedactConfig
 # r415：pipeline 不在顶层导入——types/help/presets 等只读命令此前被动加载
 # 整条 pipeline 链（engine/formats/mapping/jieba/Qt），实测冷启动 3.02s 中
 # 1.24s（41%）是这份无用加载。仅在 redact/restore 两个函数内部局部导入，
@@ -103,9 +103,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("-i", "--input", action="append", required=True,
                    help="待处理的文件或文件夹，可重复传入")
     r.add_argument("-s", "--strategy", default="pseudonym",
-                   choices=["pseudonym", "mask", "per_type", "surname"],
+                   choices=["pseudonym", "mask", "per_type", "surname",
+                            "placeholder"],
                    help="pseudonym=假名替换(默认，可还原)；mask=等长遮罩(不可逆)；"
-                        "per_type=按类型分别配置；surname=公示隐名(保留姓氏+某，不可还原)")
+                        "per_type=按类型分别配置；surname=公示隐名(保留姓氏+某，不可还原)；"
+                        "placeholder=类型占位符(人名1/地址1/电话1/机构1，可读优先，"
+                        "版式会跳，.doc/OFD 不支持)")
     r.add_argument("-e", "--entities", default="",
                    help="要脱敏的实体类型，逗号分隔。留空=默认(不含日期/金额/账号)")
     r.add_argument("--all-entities", action="store_true",
@@ -302,7 +305,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("presets",
                    help="r164：列出场景化隐名预设（案卷流转 / 上网文书公开）及口径")
 
-    from .config import DEFAULT_ENABLED
 
     sub.add_parser("types", help="列出所有实体类型")
 
@@ -370,7 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _parse_entities(text: str, include_all: bool) -> List[str]:
-    from .config import DEFAULT_ENABLED, OPTIONAL_ENTITIES
+    from .config import DEFAULT_ENABLED
 
     if text.strip():
         wanted = [x.strip().upper() for x in text.split(",") if x.strip()]
@@ -548,6 +550,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 1
 
 
+def _cli_callbacks():
+    """CLI 统一进度/日志回调（r479：抽取自分片路径与主 redact 两处重复）。
+
+    输出前缀 "  进度 " 与 "    [页 " 被 batch_runner._PROG_RE /
+    PROGRESS_PREFIX 解析为看门狗心跳——必须逐字保持，不可改写。
+    """
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+
+    def progress(done: int, total: int, name: str) -> None:
+        print(f"  进度 {done}/{total} {name}", flush=True)
+
+    def page_progress(done: int, total: int, note: str) -> None:
+        print(f"    [页 {done}/{total}] {note}", flush=True)
+
+    return log, progress, page_progress
+
+
 def _should_shard(inputs: Sequence[str], threshold: int = 100,
                   size_mb: float = 1024.0) -> bool:
     """r178/r196/r197：单源委托给 batch_runner.should_shard（GUI 与 CLI 共用）。
@@ -571,14 +591,7 @@ def _run_redact(args) -> int:
 
         cfg = cfg_from_json(_P(args.config_json))
 
-        def log(msg: str) -> None:
-            print(msg, flush=True)
-
-        def progress(done: int, total: int, name: str) -> None:
-            print(f"  进度 {done}/{total} {name}", flush=True)
-
-        def page_progress(done: int, total: int, note: str) -> None:
-            print(f"    [页 {done}/{total}] {note}", flush=True)
+        log, progress, page_progress = _cli_callbacks()
 
         report = pipeline.run(args.input, cfg, log=log, progress=progress,
                               page_progress_callback=page_progress,
@@ -768,14 +781,7 @@ def _run_redact(args) -> int:
                   "台账面向单进程批处理，可用 --no-batch-shard 走进程内路径）")
         return 0 if done > 0 else 1
 
-    def log(msg: str) -> None:
-        print(msg, flush=True)
-
-    def progress(done: int, total: int, name: str) -> None:
-        print(f"  进度 {done}/{total} {name}", flush=True)
-
-    def page_progress(done: int, total: int, note: str) -> None:
-        print(f"    [页 {done}/{total}] {note}", flush=True)
+    log, progress, page_progress = _cli_callbacks()
 
     report = pipeline.run(args.input, cfg, log=log, progress=progress,
                           page_progress_callback=page_progress,

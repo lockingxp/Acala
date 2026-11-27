@@ -22,6 +22,16 @@ def ensure_dest_dir(dst: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
 
+def find_spans_in_text(text: str, engine, mapping) -> list:
+    """对一段纯文本跑识别，返回 folded 坐标的 spans（r479 抽取自
+    image_handler._find_spans 与 pdf_handler._find_spans_in_text —— 两处
+    函数体逐字相同）。engine 与 mapping 由调用方持有，此处不新建任何状态。
+    """
+    from ..textnorm import FoldedText
+
+    return engine.find(FoldedText(text), mapping)
+
+
 def local_name(tag) -> str:
     """取元素本地名；注释 / 处理指令（tag 为函数对象）返回空串。"""
     if not isinstance(tag, str):

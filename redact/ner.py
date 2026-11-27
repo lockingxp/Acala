@@ -18,24 +18,19 @@ NER 主要用于兜住「无结构的中文人名、合作社名、村镇地址�
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import shutil
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .dictionary import (
-    ADDR_SUFFIX_RE,
     COMPOUND_SURNAMES,
-    GIVEN_CHARS_1,
     JUDICIAL_STOPWORDS,
     NAME_DOT,
     ORG_SUFFIXES,
-    POSITION_WORDS,
     SURNAMES,
 )
-from .textnorm import SEP, is_blank
+from .textnorm import SEP
 
 # ---------------------------------------------------------------- 词典 NER
 

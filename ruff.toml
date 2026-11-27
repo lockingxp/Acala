@@ -1,0 +1,25 @@
+# Ruff 质量门禁（P2-a）：只查致命错误，不强制历史代码全绿。
+# 安装：pip install ruff（0.17.6 实测 wheel 9.9MB / 安装后 27MB）
+# 执行：ruff check desensitizer/redact --config ruff.toml
+# 新代码必须零 F 类错误；E4/E7/E9 为语法级硬错。
+
+target-version = "py313"
+line-length = 100
+
+[lint]
+select = [
+  "F",   # Pyflakes：未定义名 / 未使用导入 / 重复定义（致命）
+  "E4",  # import 位置错误
+  "E7",  # 语句级语法错
+  "E9",  # 解析/缩进错
+]
+
+[lint.per-file-ignores]
+# 测试骨架：大量动态 globals().get(name) 与子进程 -m，Ruff 会误报未使用。
+"desensitizer/tests/run.py" = ["F821"]
+# 门面 re-export：import * 与延迟 import 是刻意设计（保持外部调用点零改动）。
+"desensitizer/redact/rules.py" = ["F401", "F403", "F405", "E402"]
+"desensitizer/redact/formats/__init__.py" = ["F401", "E402"]
+# 延迟导入（函数内 import 避循环/降冷启动）——模块级符号在 TYPE_CHECKING 下声明。
+"desensitizer/redact/ledger.py" = ["E402"]
+"desensitizer/redact/webgui.py" = ["E402"]

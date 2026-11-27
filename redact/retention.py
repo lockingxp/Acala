@@ -29,21 +29,12 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from . import __version__ as TOOL_VERSION
+from .hashutil import sha256_file as _sha256
 from .mapping import MAGIC, _decrypt, _encrypt
 
 # 保管期限元数据在映射表 JSON 里的键名（与 pairs / session_salt 平级）
 RETENTION_KEY = "retention"
 
-
-def _sha256(path: str) -> str:
-    h = hashlib.sha256()
-    try:
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-    except OSError:
-        return ""
-    return h.hexdigest()
 
 
 def _read_data(path: str, password: str) -> Tuple[Dict[str, Any], bool]:

@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 # ---------------------------------------------------------------- 实体类型
 
@@ -96,7 +95,65 @@ GUI_HIDDEN_TYPES = frozenset({
 })
 
 # r92：四种脱敏策略。surname 为公示隐名（保留姓氏 + 某，不可还原）。
-VALID_STRATEGIES = ("pseudonym", "mask", "per_type", "surname")
+# r473：第五种 placeholder——类型占位符（人名1/地址1/电话1/机构1），
+# 可读性优先、不等长（版式会跳）；OLE .doc 二进制与 OFD 等长硬要求
+# 格式在 pipeline 分发处 fail-closed 拒绝。
+VALID_STRATEGIES = ("pseudonym", "mask", "per_type", "surname", "placeholder")
+
+# r473：占位符模式的类型短标签。与 ENTITY_LABELS（报告展示用长标签）
+# 分开：占位符要短（「电话1」不是「电话/手机号1」），且人名族
+# （PERSON/OFFICER_NAME）必须同标签——否则两类型各自计数会产出两个
+# 「人名1」，两个不同人被合并（同 r410 同人同假名的语义）。
+# 序号按**标签**共享计数，见 engine._placeholder_factory。
+PLACEHOLDER_LABELS: Dict[str, str] = {
+    "PERSON": "人名",
+    "OFFICER_NAME": "人名",
+    "ADDRESS": "地址",
+    "PHONE": "电话",
+    "ORG": "机构",
+    "ID_CARD": "证件号",
+    "OFFICER_ID": "执法证号",
+    "USCC": "信用代码",
+    "BANK_CARD": "银行卡号",
+    "ACCOUNT": "银行账号",
+    "CASE_NO": "案号",
+    "DOC_NO": "文书编号",
+    "PROPERTY_CERT": "权证编号",
+    "PLATE": "车牌号",
+    "EMAIL": "邮箱",
+    "URL": "网址",
+    "IP_ADDR": "IP地址",
+    "PASSPORT": "护照号",
+    "SOCIAL": "社交账号",
+    "DATE": "日期",
+    "AMOUNT": "金额",
+    "COORD": "坐标",
+    "SECURITY_CODE": "证券代码",
+    "DRIVER_LICENSE": "驾驶证号",
+    "TAX_ID": "税号",
+    "MEDICAL_ID": "医保号",
+    "PROFESSIONAL_ID": "资格证号",
+    "MAC": "MAC地址",
+    "VIN": "车架号",
+    "IMEI": "IMEI",
+    "MILITARY_ID": "军官证号",
+    "ORG_CODE": "机构代码",
+    "BUSINESS_REG": "注册号",
+    "HOME_PERMIT": "回乡证号",
+    "CUSTOMS_NO": "海关编号",
+    "MED_INST": "医疗机构登记号",
+    # 强制脱敏词（r107）：无类型语义，用通用标签
+    "CUSTOM": "敏感信息",
+}
+
+
+def placeholder_label(entity_type: str) -> str:
+    """占位符模式的类型短标签（r473）。
+
+    未知类型回退英文类型名——宁可占位符难看一点，也不静默把未知实体
+    并进「敏感信息」造成不同语义实体同标签撞号。
+    """
+    return PLACEHOLDER_LABELS.get(entity_type, entity_type)
 
 # r95：人脸处理三态。off=不检测（默认）；report=只报告疑似框；
 # mask=在输出副本上像素级涂黑（不可逆，可能盖住正文）。

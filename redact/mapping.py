@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Tuple
@@ -120,13 +121,29 @@ def restore_text(text: str, mapping: "MappingStore") -> str:
     （"张  伟" -> "李  洋"，两个空格被保留），所以直接用假名去匹配会失配。
     这里同样用「允许字符间有空白」的宽松模式去匹配，
     再按匹配到的实际文本重建原文 —— 于是 "李  洋" 会还原成 "张  伟"。
+
+    r473：占位符模式「人名1」vs「张伟」不等长，等长重建会把「人名1」
+    截成「李四在」类的残串——因此按 **value 与 key 是否等长** 分流：
+    假名模式（value 与 key 等长）一律按空白模式重建（got 可能携带
+    原文空白「李  洋」，重建还原「张  伟」——r473 曾误用 got 与 key
+    比长度，把带空白的合法假名命中也吞成 key，丢失原文空白，r483
+    审计 P1 实证修正）；占位符模式（不等长）直接用 key 整体替换。
     """
     pairs = mapping.sorted_pairs()  # r416：缓存排序（写路径失效）
     for (_etype, key), value in pairs:
         if not value:
             continue
         pattern = _loose_pattern_cached(value)
-        text = pattern.sub(lambda m: rebuild_with_blank_pattern(m.group(0), key), text)
+        equal_len = len(value) == len(key)
+
+        def _sub(m: "re.Match", _key: str = key,
+                 _equal: bool = equal_len) -> str:
+            got = m.group(0)
+            if _equal:
+                return rebuild_with_blank_pattern(got, _key)
+            return _key
+
+        text = pattern.sub(_sub, text)
     return text
 
 

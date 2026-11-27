@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from email import message_from_binary_file
 from email.message import Message
-from typing import Callable, List, Tuple
+from typing import Callable, Tuple
 
 from ..config import RedactConfig
 from . import html_handler

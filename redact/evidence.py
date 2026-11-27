@@ -55,7 +55,7 @@ import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import __version__ as TOOL_VERSION
-from .ledger import (PRIVACY_NOTE, SCHEMA as LEDGER_SCHEMA, _sha256_file,
+from .ledger import (PRIVACY_NOTE, _sha256_file,
                      verify)
 
 SCHEMA = "acala.evidence.v1"

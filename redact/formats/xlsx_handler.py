@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import clean_docprops, ensure_dest_dir, local_name
+from ._common import clean_docprops, ensure_dest_dir
 from typing import Callable
 
 from ..config import RedactConfig
@@ -203,7 +203,9 @@ def redact_plain_text(text: str, engine, mapping) -> tuple:
     chars = list(text)
     from ..engine import apply_spans_to_chars
 
-    n = apply_spans_to_chars(folded, spans, chars)
+    n = apply_spans_to_chars(
+        folded, spans, chars,
+        pad_equal_length=(getattr(engine.cfg, "strategy", "") != "placeholder"))
     return "".join(chars), n
 
 
