@@ -522,7 +522,17 @@ class RedactConfig:
 
     def strategy_for(self, entity_type: str) -> str:
         if self.strategy == "per_type":
-            return self.per_type_strategy.get(entity_type, "pseudonym")
+            st = self.per_type_strategy.get(entity_type, "pseudonym")
+            if st == "placeholder":
+                # r484：占位符仅支持全局策略。per_type 混配下某类型选
+                # placeholder 时，替换串不等长而各 handler 的 pad 标志按
+                # 全局 strategy 计算（per_type→pad=True），占位值会经
+                # rebuild_with_blank_pattern 截断/补＊、序号丢失（审计
+                # r483 findings[6]，仅程序构造可达——GUI per_type 面板
+                # 不暴露 placeholder）。回退 pseudonym（等长假名）与
+                # per_type 默认一致，pad 兜底对等长值无操作。
+                return "pseudonym"
+            return st
         return self.strategy
 
     def is_enabled(self, entity_type: str) -> bool:

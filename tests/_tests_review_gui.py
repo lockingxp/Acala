@@ -2044,8 +2044,11 @@ def test_about_and_strategy() -> None:
     # 内嵌副本必须已被 _pack_patch 刷新过（打包后 exe 的唯一文档来源）
     check("about 内嵌 README 非占位",
           len(about.README_DOC) > 500 and "占位" not in about.README_DOC)
+    # r484：判据由「占位」关键词改为版本条目头——r473 起更新记录正文
+    # 合法出现「占位符」字样，旧关键词会把已刷新的内嵌副本误判为占位。
     check("about 内嵌 WHATSNEW 非占位",
-          len(about.WHATSNEW_DOC) > 500 and "占位" not in about.WHATSNEW_DOC)
+          len(about.WHATSNEW_DOC) > 500
+          and "## v1.0." in about.WHATSNEW_DOC)
 
     # 打包器的刷新入口与行首锚定（docstring 亦提及标记名，find() 会误命中）
     pack_src = open(os.path.join(ROOT, "_pack_patch.py"), encoding="utf-8").read()

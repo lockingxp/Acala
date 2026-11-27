@@ -1435,6 +1435,29 @@ def test_r473_placeholder() -> None:
     out5, mp5 = run("烟台市农业农村局开展检查。")
     check("r473 机构占位", "机构1" in out5, out5)
 
+    # ---- r484：per_type 混配下 placeholder 回退（仅程序构造可达） ----
+    # 审计 r483 findings[6]：per_type_strategy 含 placeholder 时占位值
+    # 不等长、pad 按全局 strategy 计算（per_type→pad=True）走兜底截断，
+    # 序号丢失。strategy_for 读取点统一回退 pseudonym（等长假名）。
+    cfg_pt = RedactConfig()
+    cfg_pt.use_ner = "off"
+    cfg_pt.strategy = "per_type"
+    cfg_pt.per_type_strategy = {"PERSON": "placeholder", "ID_CARD": "mask"}
+    eng_pt = RedactionEngine(cfg_pt, logger=lambda m: None)
+    check("r484 strategy_for 回退 pseudonym",
+          cfg_pt.strategy_for("PERSON") == "pseudonym"
+          and cfg_pt.strategy_for("ID_CARD") == "mask")
+    mp_pt = MappingStore()
+    folded_pt = FoldedText("张伟与王五签订合同。")
+    spans_pt = eng_pt.find(folded_pt, mp_pt)
+    chars_pt = list("张伟与王五签订合同。")
+    apply_spans_to_chars(folded_pt, spans_pt, chars_pt, pad_equal_length=True)
+    out_pt = "".join(chars_pt)
+    check("r484 per_type+placeholder 不产出占位值",
+          "人名1" not in out_pt and out_pt != "张伟与王五签订合同。", out_pt)
+    check("r484 回退后假名等长不截断",
+          len(mp_pt.get("PERSON", "张伟")) == len("张伟"), out_pt)
+
     # ---- fail-closed：.doc 二进制与 OFD ----
     from redact import pipeline
     tmpdir = tempfile.mkdtemp(prefix="r473_")
