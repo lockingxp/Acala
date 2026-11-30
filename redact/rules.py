@@ -2028,6 +2028,11 @@ def _tail_gate(name: str) -> bool:
         return True
     if (len(core) == 3 and core[0] in SURNAMES and core[1] in GIVEN_TAIL):
         return True
+    # r614 审计：官方隐名形态「姓+某」「姓+某某」预筛放行（与 is_plausible
+    # r614 豁免分支保持一致——r016 教训：预筛与主判不一致会让扫描器回退
+    # 截半）。交 is_plausible 同款分支判定，后续守卫全部保留。
+    if core[-1] == "某" and core[0] in SURNAMES and len(core) in (2, 3):
+        return True
     return core[-1] in GIVEN_TAIL or core in _GIVEN_WORDS_2_SET \
         or (len(core) >= 3 and core[1:] in _GIVEN_WORDS_2_SET)
 
