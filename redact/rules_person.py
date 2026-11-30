@@ -649,7 +649,14 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
                          and core[1:] not in _common_words_active()
                          and core[:2] not in _common_words_active()
                          and core[-1] not in _DOC_STRUCT_TAILS
-                         and core[-1] not in _DIV_TAILS)):
+                         and core[-1] not in _DIV_TAILS)
+                # r614 审计实锤：官方隐名形态「姓+某」「姓+某某」（法释
+                # 〔2016〕19号第九条「保留姓氏，名字以『某』替代」）此前被
+                # 尾字白名单整类拒绝——900 份真实案卷 4 处「白某」明文穿透。
+                # 某+某非真实名用字、首字须为姓氏，FP 面实测 0/900；后续
+                # 禁用词/方位/文书结构守卫全部保留，仅免尾字白名单。
+                and not (core[-1] == "某" and core[0] in SURNAMES
+                         and len(core) in (2, 3))):
             return False
     return True
 

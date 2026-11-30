@@ -526,6 +526,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r585_org_lead_trim",
     "test_r612_judicial_name_split",
     "test_r613_regex_guard",
+    "test_r614_surname_anon",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -651,6 +652,7 @@ _TEST_COST: dict = {
     "test_r585_org_lead_trim": 1.0,
     "test_r612_judicial_name_split": 1.0,
     "test_r613_regex_guard": 1.0,
+    "test_r614_surname_anon": 1.0,
 }
 
 

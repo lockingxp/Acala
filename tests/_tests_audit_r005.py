@@ -2841,6 +2841,50 @@ def test_r563_product_formulation() -> None:
         check("r563 假名非原文", hit[0].replacement != hit[0].text)
 
 
+def test_r614_surname_anon() -> None:
+    """r614 审计：官方隐名形态「姓+某」「姓+某某」漏脱修复。
+
+    法释〔2016〕19号第九条隐名形态为「保留姓氏，名字以『某』替代」，
+    is_plausible 尾字白名单此前整类拒绝（900 份案卷 4 处「白某」穿透）。
+    修复：免尾字校验（后续守卫保留），司法系 interplay 不变。
+    """
+    print("\n=== r614 姓某形态修复 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.rules_person import is_plausible_person_name
+    from redact.textnorm import FoldedText
+
+    def find(text, enabled):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = list(enabled)
+        return [(s.type, s.text) for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())]
+
+    P = ["PERSON"]
+    PJ = ["PERSON", "OFFICER_NAME", "JUDICIAL_NAME"]
+
+    check("r614 王某走 PERSON",
+          any(t == "王某" for ty, t in find("当事人王某到庭。", P)))
+    check("r614 白某走 PERSON",
+          any(t == "白某" for ty, t in
+              find("我们依法就你举报白某无证开展动物诊疗活动。", P)))
+    check("r614 李某某走 PERSON",
+          any(t == "李某某" for ty, t in find("证人李某某到庭作证。", P)))
+    check("r614 is_plausible 放行姓某",
+          is_plausible_person_name("王某") and is_plausible_person_name("李某某"))
+    check("r614 某些不误伤",
+          not any(ty == "PERSON" for ty, t in find("某些产品已下架待检。", P)))
+    check("r614 司法区间姓某默认不脱敏",
+          not any(ty in ("PERSON", "OFFICER_NAME", "JUDICIAL_NAME")
+                  for ty, t in find("审判长王某主持庭审。", P[:2])))
+    check("r614 司法区间姓某显式开走司法类型",
+          any(ty == "JUDICIAL_NAME" and t == "王某"
+              for ty, t in find("审判长王某主持庭审。", PJ)))
+    check("r614 复姓+某不受影响",
+          any(t == "欧阳某某" for ty, t in find("证人欧阳某某到庭。", P)))
+
+
 def test_r613_regex_guard() -> None:
     """r613/J-0241：用户自定义正则的灾难性回溯预防（零依赖）。
 
@@ -3100,5 +3144,6 @@ __all__ = [
     "test_r585_audit_pseudo_cover",
     "test_r585_org_lead_trim",
     "test_r612_judicial_name_split",
-    "test_r613_regex_guard"
+    "test_r613_regex_guard",
+    "test_r614_surname_anon"
 ]
