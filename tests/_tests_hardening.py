@@ -343,6 +343,133 @@ def test_r204_prune_stale() -> None:
           sorted(n for n, _ in calls) == ["n1", "n2", "n3"], str(calls))
 
 
+
+def test_r547_upload_node_id() -> None:
+    """r547：_upload_drive CLI 透传 --node-id（覆盖同一节点）。
+
+    r544 实锤：node_id 仅函数层支持、CLI main 不接——交接包重传时
+    生成重复节点（旧节点须手动移回收区）。本测试锁死：
+      1. main 把 --node-id 值传给 upload_file；
+      2. upload_file 覆盖校验：服务端返回不同 node_id 时 raise
+         （防静默产生重复节点）。
+    """
+    print("\n=== r547 上传 CLI --node-id 透传 ===")
+    import sys as _sys
+    import tempfile as _tf
+    from importlib import reload as _reload
+    import _upload_drive as ud
+
+    _reload(ud)
+    captured = {}
+    orig_upload = ud.upload_file
+    orig_argv = _sys.argv
+    _fd, _tmp = _tf.mkstemp(suffix=".zip")
+    os.close(_fd)
+
+    def fake_upload(path, parent, title, node_id=""):
+        captured["args"] = (path, parent, title, node_id)
+        return node_id or "new_node"
+
+    ud.upload_file = fake_upload
+    _sys.argv = ["_upload_drive.py", _tmp, "parent_x",
+                 "标题_x", "--node-id", "node_9"]
+    try:
+        rc = ud.main()
+    finally:
+        ud.upload_file = orig_upload
+        _sys.argv = orig_argv
+    check("r547 main 退出码 0", rc == 0, str(rc))
+    check("r547 node_id 透传到 upload_file",
+          captured.get("args") == (_tmp, "parent_x", "标题_x", "node_9"),
+          str(captured))
+
+    # 不带 --node-id 时 node_id 为空串（新节点语义）
+    captured.clear()
+    ud.upload_file = fake_upload
+    _sys.argv = ["_upload_drive.py", _tmp, "parent_x", "标题_x"]
+    try:
+        ud.main()
+    finally:
+        ud.upload_file = orig_upload
+        _sys.argv = orig_argv
+    check("r547 缺省 node_id 空串",
+          (captured.get("args") or (None, None, None, None))[3] == "",
+          str(captured))
+    os.unlink(_tmp)
+
+    # upload_file 覆盖校验：服务端返回不同 node_id → raise
+    orig_run = ud._run
+
+    def fake_run(*a, **kw):
+        return 'KS_DRIVE_UPLOAD_OK {"node_block_id": "other_node"}'
+
+    ud._run = fake_run
+    try:
+        try:
+            ud.upload_file("x.zip", "p", "t", node_id="expected")
+            raised = False
+        except RuntimeError:
+            raised = True
+    finally:
+        ud._run = orig_run
+    check("r547 覆盖失败即 raise（防重复节点）", raised)
+
+
+def test_r559_xlsx_formula_cache() -> None:
+    """r559：xlsx 公式缓存值 <v> 脱敏（t="str" 在父 <c> 上）。
+
+    佳果缘金额计算.xlsx 实证 22 处高置信残留：拼接公式 B2&C2 的缓存值
+    <v> 含公司名+证号+批号整串明文。原代码查 <v> 自身的 t 属性（恒
+    None）——全部缓存值被跳过。修复后查父 <c> 的 t="str"。
+    """
+    print("\n=== r559. xlsx 公式缓存值脱敏 ===")
+    import zipfile as _zf
+    import tempfile as _tf
+    from pathlib import Path as _P
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.formats.xlsx_handler import redact_xlsx
+
+    td = _P(_tf.mkdtemp(prefix="r559_"))
+    src = td / "formula.xlsx"
+    dst = td / "formula_脱敏.xlsx"
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    sst = (f'<?xml version="1.0" encoding="utf-8"?>'
+           f'<sst xmlns="{ns}" count="2" uniqueCount="2">'
+           f'<si><t>瑞阳制药股份有限公司；</t></si>'
+           f'<si><t>1g（100万单位），国药准字H37021948；</t></si></sst>')
+    sheet = (f'<?xml version="1.0" encoding="utf-8"?>'
+             f'<worksheet xmlns="{ns}"><sheetData>'
+             f'<row r="2"><c r="A2" t="s"><v>0</v></c>'
+             f'<c r="B2" t="s"><v>1</v></c>'
+             f'<c r="D2" t="str"><f>B2&amp;C2</f>'
+             f'<v>瑞阳制药股份有限公司；1g（100万单位），国药准字H37021948；</v></c>'
+             f'</row></sheetData></worksheet>')
+    with _zf.ZipFile(src, "w") as z:
+        z.writestr("xl/workbook.xml", f'<?xml version="1.0"?><workbook xmlns="{ns}"/>')
+        z.writestr("xl/sharedStrings.xml", sst)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+
+    cfg = RedactConfig(use_ner="off", session_salt="")
+    # r559：AMOUNT/LICENSE_NO 属全类型口径（默认 17 类不含）——与
+    # real_case_e2e --all-types 同口径开启，否则缓存值证号不识别。
+    cfg.enabled = ["ORG", "AMOUNT", "LICENSE_NO", "DATE"]
+    eng = RedactionEngine(cfg, logger=lambda m: None)
+    n = redact_xlsx(str(src), str(dst), eng, MappingStore("", session_salt=""), cfg)
+    check("r559 替换总数 > 0", n > 0, str(n))
+    with _zf.ZipFile(dst) as z:
+        sheet_out = z.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        sst_out = z.read("xl/sharedStrings.xml").decode("utf-8")
+    check("r559 公式缓存值公司名已脱敏", "瑞阳制药" not in sheet_out,
+          sheet_out[:200])
+    check("r559 公式缓存值证号已脱敏", "H37021948" not in sheet_out,
+          sheet_out[:200])
+    check("r559 sharedStrings 公司名已脱敏", "瑞阳制药" not in sst_out,
+          sst_out[:160])
+    check("r559 公式结构保留（<f> 不破坏）",
+          "<f>B2&amp;C2</f>" in sheet_out, sheet_out[:200])
+
 def test_r205_pdf_full_rewrite() -> None:
     """r205：B3 审计守护——脱敏产物 PDF 必须全量重写（无增量 revision 残留）。
 
@@ -409,12 +536,12 @@ def test_r205_ocr_models_pinned() -> None:
     onnx_pat = ["ch_PP-OCRv3_det_infer.onnx", "ch_PP-OCRv3_rec_infer.onnx",
                 "ch_ppocr_mobile_v2.0_cls_infer.onnx"]
     has(onnx_pat, mtext, "OCR onnx 模型")
-    w_lines = [l for l in wtext.splitlines() if l.strip()]
-    m_lines = [l for l in mtext.splitlines() if l.strip()]
+    w_lines = [ln for ln in wtext.splitlines() if ln.strip()]
+    m_lines = [ln for ln in mtext.splitlines() if ln.strip()]
     check("r205 wheels 清单条目均为 SHA256",
-          all(sha_re.match(l) for l in w_lines), "存在非 SHA256 行")
+          all(sha_re.match(ln) for ln in w_lines), "存在非 SHA256 行")
     check("r205 models 清单条目均为 SHA256",
-          all(sha_re.match(l) for l in m_lines), "存在非 SHA256 行")
+          all(sha_re.match(ln) for ln in m_lines), "存在非 SHA256 行")
 
 
 def test_r205_nfkc_pre_detection() -> None:
@@ -2549,6 +2676,8 @@ __all__ = [
     "test_svg_harden",
     "test_html_harden",
     "test_r204_prune_stale",
+    "test_r547_upload_node_id",
+    "test_r559_xlsx_formula_cache",
     "test_r205_pdf_full_rewrite",
     "test_r205_ocr_models_pinned",
     "test_r205_nfkc_pre_detection",

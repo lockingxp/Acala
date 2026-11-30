@@ -12,7 +12,10 @@ from typing import Any, Dict, List, Optional, Sequence
 
 ENTITY_LABELS: Dict[str, str] = {
     "PERSON": "人名",
+    # r612：两系分治——行政执法系（默认开、脱敏）沿用 OFFICER_NAME；
+    # 司法监察系（默认关、不脱敏）新增 JUDICIAL_NAME，显式勾选才脱敏。
     "OFFICER_NAME": "执法人员姓名",
+    "JUDICIAL_NAME": "司法监察人员姓名",
     "OFFICER_ID": "执法证号",
     "ID_CARD": "身份证号",
     "PHONE": "电话/手机号",
@@ -52,6 +55,14 @@ ENTITY_LABELS: Dict[str, str] = {
     # 公司名（ORG）被脱敏时，该卷证券代码一并替换同假值（防公开行情
     # 反查）；显式勾选=全量识别。纯行情文本（无公司名脱敏）保留。
     "SECURITY_CODE": "证券代码",
+    # r488（2026-11-27 用户令）：农资/涉案物品四类，默认全关。
+    # PRODUCT 假名**类别保真**：农药假名仍是农药名、鱼的假名仍是鱼名
+    # （品类内等长替换，见 PseudonymGenerator._product）；证号三类走
+    # 同形态假名（数字位换数字、结构字保留，与 SOCIAL 同口径）。
+    "PRODUCT": "产品名",
+    "REG_NO": "登记证号",
+    "RECORD_NO": "备案号",
+    "LICENSE_NO": "许可证号",
     # r107：强制脱敏词库命中的词。不进 NER 识别链（无候选来源），
     # 只由词库匹配产生；不进类型开关区（见 GUI/WebGUI 的排除），
     # 替换走通用等长遮罩（PseudonymGenerator._generic）。
@@ -80,6 +91,9 @@ DEFAULT_ENABLED: List[str] = [
 ]
 
 OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD",
+                                # r612：司法监察系默认关（不脱敏），显式勾选才脱敏；
+                                # 自定义正则 CUSTOM 不在此列（非识别器）。
+                                "JUDICIAL_NAME",
                                 "DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID",
                                 "MAC", "VIN", "IMEI", "MILITARY_ID", "ORG_CODE",
                                 "BUSINESS_REG", "HOME_PERMIT", "CUSTOMS_NO", "MED_INST",
@@ -109,6 +123,9 @@ VALID_STRATEGIES = ("pseudonym", "mask", "per_type", "surname", "placeholder")
 PLACEHOLDER_LABELS: Dict[str, str] = {
     "PERSON": "人名",
     "OFFICER_NAME": "人名",
+    # r612：司法监察姓名是人名族，显式脱敏时占位同样标「人名」——
+    # 避免同一人在当事人/司法职务两处被编成两个不同序号。
+    "JUDICIAL_NAME": "人名",
     "ADDRESS": "地址",
     "PHONE": "电话",
     "ORG": "机构",
@@ -166,7 +183,7 @@ VALID_FACE_MODES = ("off", "report", "mask")
 VALID_PDF_MODES = ("clean", "raster", "overlay")
 
 # 哪些实体属于「姓名类」——surname 策略只对这两类生效，其余类型仍走假名。
-NAME_ENTITY_TYPES = ("PERSON", "OFFICER_NAME")
+NAME_ENTITY_TYPES = ("PERSON", "OFFICER_NAME", "JUDICIAL_NAME")
 
 # 遮罩策略下，各类型「保留头部/尾部」的原字符数。
 # 执法证号按要求设为 (0, 0)：尾部 2 位一律不保留，整串全遮。
@@ -182,6 +199,7 @@ MASK_KEEP: Dict[str, tuple] = {
     "ORG": (0, 0),
     "PERSON": (0, 0),
     "OFFICER_NAME": (0, 0),
+    "JUDICIAL_NAME": (0, 0),
     "EMAIL": (0, 0),
     "DATE": (0, 0),
     "AMOUNT": (0, 0),
@@ -255,7 +273,11 @@ EML_EXT = {".eml"}
 MSG_EXT = {".msg"}
 # r355：产物扩展名映射——MSG 重建为标准 RFC822，产物用 .eml（互操作性与
 # 可审计性更好；find_output / out_name_for 按此映射解析）。
-OUTPUT_EXT_MAP = {".msg": ".eml"}
+# r535：.doc/.wps（OLE 旧式文档）经 WPS/Word 转换脱敏后默认输出 .docx
+# 现代格式（doc_keep_legacy=True 可转回原格式，原路径保留）；
+# .msg -> .eml（重建为标准 RFC822）。命名链路（out_name_for /
+# batch_runner / find_output / unify_move）全部走本映射。
+OUTPUT_EXT_MAP = {".msg": ".eml", ".doc": ".docx", ".wps": ".docx"}
 # r176 格式扩展：SVG 矢量图
 SVG_EXT = {".svg"}
 # r176 格式扩展：通用 XML
@@ -373,9 +395,11 @@ class RedactConfig:
     verify_output: bool = True
     # P0 可读性（2026-11-27 用户令）：脱敏产物中假名的视觉样式。
     # 键：bold / underline / italic（bool）、color（"#RRGGBB" 或 ""）。
-    # 空 dict = 全关（默认，产物与历史版本逐字节一致）。当前作用于 docx
-    # （run 级 rPr 注入）；txt 无样式概念、xlsx 后续版本跟进。
-    pseudonym_style: Dict[str, Any] = field(default_factory=dict)
+    # r534（2026-11-29 用户令）：默认红色加粗——「哪些内容被脱敏过」
+    # 一眼可辨是默认体验；显式空 dict = 全关（产物与历史版本逐字节一致）。
+    # 当前作用于 docx（run 级 rPr 注入）；txt 无样式概念、xlsx 后续版本跟进。
+    pseudonym_style: Dict[str, Any] = field(
+        default_factory=lambda: {"bold": True, "color": "#FF0000"})
     # r119：扫描型 PDF 附带 OCR 文字版——脱敏稿（位图，不可检索）旁再输出
     # 一个 <名>_脱敏_OCR.txt，内容为 OCR 识别文本**应用同一批 spans 后的
     # 脱敏文本**（不是原始 OCR 文本，否则等于把敏感信息另存一份明文）。
@@ -419,6 +443,15 @@ class RedactConfig:
     # 强制脱敏词库.txt（exe/当前目录）读取，CLI 用 --blacklist-file。
     blacklist: List[str] = field(default_factory=list)
 
+    # r543：用户自定义正则（补漏模式，J-0248）。每项：
+    #   {"name": 规则名, "pattern": 正则串, "enabled": bool(默认 True)}
+    # 语义与 blacklist 同构（填缝隙）：识别器与全部补召层都没覆盖的
+    # 出现，由自定义正则补召，命中记 CUSTOM 走假名替换；与已有 span
+    # 重叠一律让位（主路/补召优先，自定义只补漏）。默认空列表 →
+    # 引擎行为零变化。pattern 非法（compile 失败）该条整条丢弃；
+    # GUI 管理对话框入库前做 compile 校验+样例计时预检（防 ReDoS）。
+    custom_patterns: List[Dict[str, Any]] = field(default_factory=list)
+
     # PDF 处理模式：
     #   clean   —— 真清洗（默认）。删除原文本绘制指令 + 重绘脱敏文本，
     #               底层不留原文，矢量图形与版式保留。
@@ -431,6 +464,9 @@ class RedactConfig:
     # 实例（见 com_convert.py），能脱敏.doc 内嵌照片且产物更干净；本机无
     # WPS/Word 时自动回退字节码等长替换，不影响可用性。
     use_com: bool = True                  # .doc 走本机 WPS/Word COM 转换
+    # r535：转换脱敏后产物格式——False（默认）输出 .docx 现代格式；
+    # True 转回 .doc 原格式输出（r441 之前的原路径保留，按需开）。
+    doc_keep_legacy: bool = False
 
     officer_names: List[str] = field(default_factory=list)
     whitelist: List[str] = field(default_factory=list)
@@ -561,6 +597,7 @@ def default_per_type_strategy() -> dict:
     return {
         "PERSON": "pseudonym",
         "OFFICER_NAME": "pseudonym",
+        "JUDICIAL_NAME": "pseudonym",
         "ORG": "pseudonym",
         "ADDRESS": "pseudonym",
         "ID_CARD": "mask",
@@ -611,9 +648,10 @@ def load_config(path: str | None = None) -> RedactConfig:
         k: v for k, v in cfg.per_type_strategy.items() if v in VALID_STRATEGIES
     }
     # P0 可读性：pseudonym_style 结构校验——非 dict/键值非法一律丢弃该键，
-    # 全非法回退空（全关）。color 只认 #RRGGBB 六位十六进制。
+    # 全非法回退默认（r534：红色加粗）。显式空 dict 保留 = 用户主动全关。
+    # color 只认 #RRGGBB 六位十六进制。
     if not isinstance(cfg.pseudonym_style, dict):
-        cfg.pseudonym_style = {}
+        cfg.pseudonym_style = {"bold": True, "color": "#FF0000"}
     _style = cfg.pseudonym_style
     cfg.pseudonym_style = {}
     for _k, _v in _style.items():
@@ -624,6 +662,39 @@ def load_config(path: str | None = None) -> RedactConfig:
             if (isinstance(_v, str) and re.fullmatch(
                     r"#[0-9A-Fa-f]{6}", _v or "")):
                 cfg.pseudonym_style[_k] = _v.upper()
+    # r543：custom_patterns 结构校验——非 list 清空；每项须为含非空
+    # name/pattern 的 dict，pattern compile 失败整条丢弃（引擎侧不再
+    # 二次兜底，GUI 入库前已做 compile 校验+样例计时预检）。enabled
+    # 非 bool 按True 处理（缺省开）。
+    # r613（J-0241）：嵌套量词（灾难性回溯必要结构）同样整条丢弃——
+    # 标准 re 无 timeout、离线 wheel 无 regex 模块，预防式拒收是零依赖
+    # 唯一稳妥解；GUI 录入时同步提示，避免运行期挂死。
+    if not isinstance(cfg.custom_patterns, list):
+        cfg.custom_patterns = []
+    _valid_pats = []
+    for _item in cfg.custom_patterns:
+        if not isinstance(_item, dict):
+            continue
+        _name = _item.get("name")
+        _pattern = _item.get("pattern")
+        if not isinstance(_name, str) or not _name.strip():
+            continue
+        if not isinstance(_pattern, str) or not _pattern:
+            continue
+        try:
+            re.compile(_pattern)
+        except re.error:
+            continue
+        from .regex_guard import has_nested_repeat
+        if has_nested_repeat(_pattern):
+            continue
+        _valid_pats.append({
+            "name": _name.strip(),
+            "pattern": _pattern,
+            "enabled": _item.get("enabled", True)
+            if isinstance(_item.get("enabled", True), bool) else True,
+        })
+    cfg.custom_patterns = _valid_pats
     return cfg
 
 
@@ -652,6 +723,7 @@ def save_config_template(path: str) -> None:
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,
         "use_com": True,                # r441：老式文档默认先转换再脱敏
+        "doc_keep_legacy": False,      # r535：产物默认 .docx 现代格式
         "officer_names": [],
         "whitelist": [],
         # r107：强制脱敏词库（默认空；GUI/ CLI 用词库文件维护）

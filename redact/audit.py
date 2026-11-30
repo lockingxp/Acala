@@ -402,6 +402,11 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
     whitelist_pats = build_whitelist_patterns(whitelist_words)
 
     # ---- 第一重：原文敏感串残留扫描 ----
+    # r585：命中口径与 pipeline 产物自检（output_audit.audit_output）合一——
+    # 边界守卫（r498/r523）+ 假名覆盖判定（r585）走同一核心
+    # find_residual_keys，CLI 报告与五态自检不再各报各的。
+    from .formats.output_audit import build_audit_context, find_residual_keys
+    from .textnorm import normalize_for_key
     for mp in mapping_files:
         try:
             store = MappingStore.load(mp, password)
@@ -410,41 +415,40 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
                 log(f"[audit] 映射表载入失败 {mp}：{exc}")
             report.suggestions.append(f"映射表载入失败：{mp} ({exc})")
             continue
-        plain_keys = [_norm(o) for (_t, o) in store.entries.keys()]
-        report.mapping_keys_checked += len(plain_keys)
-        plain_keys = [p for p in plain_keys if len(p) >= 2]
+        report.mapping_keys_checked += len(store.entries)
+        actx = build_audit_context(store)
         for fp in out_files:
             if not os.path.isfile(fp):
                 continue
-            flat = _norm(extract_text(fp))
-            if not flat or flat.startswith("__ERR__"):
+            raw = extract_text(fp)
+            if not raw or raw.startswith("__ERR__"):
                 # r401：不可判定 ≠ 通过。登记为 unverifiable，passed 判 False，
                 # 产物含明文也不会被静默放行（旧实现直接 continue）。
+                # r585 修正：错误前缀判定改在归一化**之前**——_norm 会把
+                # __ERR__ 小写化，旧判据永远不命中，本登记实为死代码。
                 if fp not in report.unverifiable:
                     report.unverifiable.append(fp)
                 if log:
                     log(f"  [无法判定] 抽取失败/空文本：{os.path.basename(fp)}")
                 continue
-            for p in plain_keys:
-                if not p:
-                    continue
-                if p in flat:
-                    ctx = _context_of(fp, p)
-                    kind = "whitelist" if any(pat.search(ctx) for pat in whitelist_pats) \
-                        else "leak"
-                    hit = AuditHit(fp, p, ctx, kind)
-                    if kind == "whitelist":
-                        report.white_listed.append(hit)
-                    else:
-                        report.leaks.append(hit)
-                    # r401：日志按实际 kind 分流（旧代码打印字面量
-                    # " else [leak]"，白名单命中也挂错联，泄漏命中无记录）。
-                    if log:
-                        tag = "白名单" if kind == "whitelist" else "⚠真泄漏"
-                        log(f"  [{tag}] {p} 在 {os.path.basename(fp)}")
-                    # 记录磁盘上的单份文件详细扫描结果
-                    report.files.setdefault(fp, {})
-                    report.files[fp][p] = kind
+            flat = normalize_for_key(raw)
+            for p in find_residual_keys(flat, actx):
+                ctx = _context_of(fp, p)
+                kind = "whitelist" if any(pat.search(ctx) for pat in whitelist_pats) \
+                    else "leak"
+                hit = AuditHit(fp, p, ctx, kind)
+                if kind == "whitelist":
+                    report.white_listed.append(hit)
+                else:
+                    report.leaks.append(hit)
+                # r401：日志按实际 kind 分流（旧代码打印字面量
+                # " else [leak]"，白名单命中也挂错联，泄漏命中无记录）。
+                if log:
+                    tag = "白名单" if kind == "whitelist" else "⚠真泄漏"
+                    log(f"  [{tag}] {p} 在 {os.path.basename(fp)}")
+                # 记录磁盘上的单份文件详细扫描结果
+                report.files.setdefault(fp, {})
+                report.files[fp][p] = kind
 
     # ---- 第二重：引擎重扫描 ----
     # 扫描“脱敏后”的文本时，已知假名与原文型实体混在一起（假名本身也是合法

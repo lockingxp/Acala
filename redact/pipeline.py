@@ -178,7 +178,7 @@ _DIRECT_IDENTIFIERS = frozenset({
     "OFFICER_ID", "PLATE", "IP_ADDR", "ACCOUNT", "URL", "DOC_NO", "SOCIAL",
 })
 _QUASI_IDENTIFIERS = frozenset({
-    "PERSON", "OFFICER_NAME", "ADDRESS", "DATE", "CASE_NO", "ORG",
+    "PERSON", "OFFICER_NAME", "JUDICIAL_NAME", "ADDRESS", "DATE", "CASE_NO", "ORG",
 })
 
 
@@ -293,7 +293,14 @@ def _attach_output_audit(grp: "BatchReport", mapping,
         if not res.ok or res.skipped or not res.output:
             continue
         try:
-            outcome = audit_output(res.output, classify(res.source),
+            # r535：kind 按「产物」实际类型判定，不再沿用源类型——
+            # .doc 源经转换脱敏后产物是 .docx（word_zip），按源类型会拿
+            # OLE 抽取器读 docx 产物，必然 error 误报；回退/keep_legacy
+            # 的 .doc 产物仍判 word_ole。产物类型不可识别时退回源类型。
+            out_kind = classify(res.output)
+            if out_kind == "unknown":
+                out_kind = classify(res.source)
+            outcome = audit_output(res.output, out_kind,
                                    mapping, cfg, context=context)
         except Exception as exc:
             # 自检自身异常也是可见失败，绝不静默算「通过」。
@@ -351,6 +358,89 @@ def _attach_output_audit(grp: "BatchReport", mapping,
                     grp.audit_structural_warn += 1
                 else:
                     res.audit_structural = "元数据自检：无 EXIF/ICC/XMP 残留"
+
+
+def _fix_pass_residuals(grp: "BatchReport", engine, mapping,
+                        cfg: RedactConfig, log=None) -> None:
+    """r523：产出后修复 pass——批尾用完整映射补召残留。
+
+    单遍架构的批序暴露：键由批内后处理文件创建时，先处理文件的召回
+    机会已过；批尾自检（r97）能发现残留但文件已写盘。本 pass 对可安全
+    重写的产物（首期仅 docx）用「只字面召回」受限引擎重跑替换：
+
+    - candidates 置空 ⇒ 不跑规则/NER，已替换的假名不会被二次识别
+      （find 内部为 self.candidates 实例调用，实例级置空即可）；
+    - 只补映射表已有键的字面出现——与自检残留是同一键集合，不引入
+      新识别面；
+    - 完整性门（差分还原）：restore(修复后文本) 必须等于 restore(原文
+      产物文本)。restore 对 mask 类替换不可逆、往返有系统性不完美，
+      但差分两侧用同一 restore 同一映射，系统性误差相消；若修复波及
+      了任何既有假名（假名内嵌键被二次替换等），还原形态必然失配——
+      拒绝采纳、保留原产物；
+    - 复审状态如实回写，计数桶同步迁移（residual → 新状态）。
+    """
+    if not grp.audit_residual:
+        return
+    from .formats import classify, docx_handler
+    from .formats.output_audit import (audit_output, build_audit_context,
+                                       extract_output_text,
+                                       normalize_for_key)
+
+    context = build_audit_context(mapping)
+    for res in grp.results:
+        if getattr(res, "audit_status", "") != "residual":
+            continue
+        if not getattr(res, "ok", False) or not res.output:
+            continue
+        # r535：按产物类型判定（.doc 转换的 .docx 产物同样跑修复 pass）
+        if classify(res.output) != "word_zip" or not os.path.isfile(res.output):
+            continue
+        tmp = res.output + ".fixpass.tmp"
+        try:
+            raw_before = extract_output_text(res.output, "word_zip")
+            restored_before = normalize_for_key(restore_text(raw_before, mapping))
+            # 受限引擎：只走 manual/blacklist/person/org 字面召回族。
+            lit = engine.__class__(cfg, ner=None)
+            lit.candidates = lambda folded, c, tag=None: []
+            n = docx_handler.redact_docx(res.output, tmp, lit, mapping, cfg,
+                                         log)
+            if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+                raise ValueError("修复 pass 未产出文件")
+            raw_after = extract_output_text(tmp, "word_zip")
+            restored_after = normalize_for_key(restore_text(raw_after, mapping))
+            if restored_after != restored_before:
+                # 完整性门：修复波及了既有假名——保留原产物，如实记档。
+                res.notes.append("产出后修复 pass：完整性校验未通过，保留原产物")
+                continue
+            outcome = audit_output(tmp, "word_zip", mapping, cfg,
+                                   context=context)
+            os.replace(tmp, res.output)
+            res.replaced = getattr(res, "replaced", 0) + n
+            res.audit_status = outcome.status
+            res.audit_hits = outcome.hits
+            res.audit_note = outcome.note
+            grp.audit_residual -= 1
+            attr = {"pass": "audit_pass", "residual": "audit_residual",
+                    "suspect": "audit_suspect"}.get(outcome.status)
+            if attr:
+                setattr(grp, attr, getattr(grp, attr) + 1)
+            if outcome.status == "pass":
+                res.notes.append("产出后修复 pass：残留已清（批尾完整映射补召）")
+            else:
+                res.notes.append(
+                    "产出后修复 pass：已补召部分残留，复审 %s" % outcome.status)
+            if log:
+                log("产出后修复 pass：%s（%s）"
+                    % (os.path.basename(res.output), outcome.status))
+        except Exception as exc:  # noqa: BLE001
+            res.notes.append(
+                "产出后修复 pass 异常（保留原产物）：%s" % type(exc).__name__)
+        finally:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
 
 
 @dataclass
@@ -1297,16 +1387,30 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
                 try:
                     n = docx_handler.redact_docx(
                         tmp_docx, tmp_out, engine, mapping, cfg, log)
-                    if ole_handler.try_com_convert_back(tmp_out, dst, log):
-                        res.replaced = n
-                        res.ok = True
-                        res.notes.append("经本机 WPS/Word 转换处理")
+                    if getattr(cfg, "doc_keep_legacy", False):
+                        # r535 原路径保留：用户要求输出 .doc 原格式时，转回
+                        # OLE .doc（dst 名随 OUTPUT_EXT_MAP 是 .docx，此处
+                        # 换 .doc 后缀，产物名实一致）。
+                        dst_doc = os.path.splitext(dst)[0] + ".doc"
+                        if ole_handler.try_com_convert_back(tmp_out, dst_doc, log):
+                            res.replaced = n
+                            res.ok = True
+                            res.output = dst_doc
+                            res.notes.append("经本机 WPS/Word 转换处理（保留 .doc 原格式）")
+                        else:
+                            os.replace(tmp_out, dst)
+                            res.replaced = n
+                            res.ok = True
+                            res.notes.append(
+                                "转回 .doc 失败，已输出 .docx 内容")
                     else:
+                        # r535 默认：产物保留现代 .docx 格式（dst 已随
+                        # OUTPUT_EXT_MAP 映射为 .docx，直接落位，不再转回
+                        # 旧格式二次有损转换）。
                         os.replace(tmp_out, dst)
                         res.replaced = n
                         res.ok = True
-                        res.notes.append(
-                            "转换回 .doc 失败，已输出 .docx 内容（请改扩展名为 .docx）")
+                        res.notes.append("经本机 WPS/Word 转换处理，已输出 .docx")
                 finally:
                     # r94：异常路径也必须清理。tmp_docx 是转换后的原始
                     # .docx，含未脱敏原文，残留会污染输出目录并泄露原文。
@@ -1318,17 +1422,28 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
                             res.notes.append(
                                 f"临时文件清理失败：{os.path.basename(p)}（{exc}）")
             else:
-                # r473：占位符模式不等长，.doc 二进制是字节级等长结构
-                # （UTF-16 偏移表）——不等长会破坏 OLE 结构，fail-closed。
-                if getattr(cfg, "strategy", "") == "placeholder":
-                    raise ValueError(
-                        f"占位符替换模式不支持二进制 .doc（不等长会破坏文档结构）："
-                        f"{os.path.basename(src)}；请改用假名/遮罩策略，"
-                        f"或先将 .doc 转存为 .docx（或启用 WPS/Word 转换）")
-                n, notes = ole_handler.redact_ole(src, dst, engine, mapping, cfg, log)
+                # r612：.doc 默认已走 COM 转换→docx 路径；本机无 WPS/Word
+                # 回退 OLE 字节码时，apply_spans_to_chars 默认
+                # pad_equal_length=True 会把占位值等长补齐（截断/填＊），
+                # OLE 偏移表不受影响——故占位符模式**不再 fail-closed**。
+                # 代价：该回退分支的占位值可能被截断（如「人名1」→「人＊」），
+                # 可读性下降但产物可交付、结构安全；note 明确告知。
+                # r535：本机无 WPS/Word（或转换超时）回退字节码等长替换——
+                # 产物是 OLE .doc 内容，dst 名随映射表是 .docx，改名 .doc
+                # 保持名实一致；res.output 同步指向实际产物（r443 outputs
+                # 登记与 find_output 回退链均按实际落点识别）。
+                dst_ole = os.path.splitext(dst)[0] + ".doc"
+                n, notes = ole_handler.redact_ole(src, dst_ole, engine, mapping,
+                                                  cfg, log)
                 res.replaced = n
                 res.notes.extend(notes)
+                if getattr(cfg, "strategy", "") == "placeholder":
+                    res.notes.append(
+                        "本机无 WPS/Word，.doc 走等长字节码回退；"
+                        "占位符值已按原文长度补齐（可能被截断），如需完整"
+                        "占位形态请先转存 .docx 或启用 WPS/Word 转换")
                 res.ok = True
+                res.output = dst_ole
         elif kind == "sheet":
             # .xlsx 走 XML 直改；.xlsm 含宏，保留宏部件（vbaProject）不处理
             res.replaced = xlsx_handler.redact_xlsx(src, dst, engine, mapping, cfg, log)
@@ -1989,6 +2104,10 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         grp.face_regions, grp.face_masked = _count_face_notes(grp.results)
         # r97：该输出根的 futures 已全部完成，映射表稳定，此处做产物自检。
         _attach_output_audit(grp, mapping, cfg)
+        # r523：产出后修复 pass——批序暴露的残留（键由批内后处理文件
+        # 创建，先处理文件的召回机会已过）在映射表稳定后补召。必须在
+        # root_stats / report 聚合之前跑，迁移后的计数才如实进入报告。
+        _fix_pass_residuals(grp, engine, mapping, cfg, log)
         grp.elapsed = time.time() - report.started
         per_group[root] = grp
         for k, v in engine.stats.items():

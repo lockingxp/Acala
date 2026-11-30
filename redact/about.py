@@ -112,10 +112,15 @@ dist\不动脱敏\
 `MEDICAL_ID` 医保/社保卡号 · `PROFESSIONAL_ID` 职业资格证号 · `MAC` MAC 地址 ·
 `VIN` 车架号 · `IMEI` 设备识别码 · `MILITARY_ID` 军官证号 · `ORG_CODE` 组织机构代码 ·
 `BUSINESS_REG` 工商注册号 · `HOME_PERMIT` 回乡证号 · `CUSTOMS_NO` 海关编号 ·
-`MED_INST` 医疗机构登记号
+`MED_INST` 医疗机构登记号 · `JUDICIAL_NAME` 司法监察人员姓名
 
 > 日期、金额、权属证书、坐标默认**关闭**（脱掉会让脱敏稿失去案情可用性）；
 > 证件类边缘实体同理，需要时再开。
+>
+> r612 两系分治：行政执法人员姓名（`OFFICER_NAME`）默认脱敏；司法监察人员
+> 姓名（`JUDICIAL_NAME`，法院/检察/监察委/仲裁公证等职务称谓后的人名）
+> 默认**不脱敏**——司法职务后人名会主动避开通用 `PERSON` 规则，需显式
+> 勾选该类型才脱敏。
 
 ### 两个刻意的设计
 

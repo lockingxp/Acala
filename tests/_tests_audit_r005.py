@@ -1109,8 +1109,12 @@ def test_j0391_ole_leak_gate() -> None:
         text_leak = text + "另有一人身份证号 61010219800512678X。"
         raw_leak = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
                     + text_leak.encode("utf-16-le"))
-        # 构造「只换了电话、证件号未换」的产物字节，直接走写盘前校验
-        mixed = text_leak.replace("13800001111", "24681019357")
+        # 构造「只换了电话、证件号未换」的产物字节，直接走写盘前校验。
+        # r523：假名是随机的——必须用映射表里的真实电话假名构造部分
+        # 替换产物；硬编码串与随机假名不符时该串成了「未知号码」，
+        # 被当泄漏上报挤占 limit 名额，证件号泄漏被截断（本征 flaky）。
+        _phone_fake = mapping.entries.get(("PHONE", "13800001111"), "24681019357")
+        mixed = text_leak.replace("13800001111", _phone_fake)
         raw_mixed = (b"\xd0\xcf\x11\xe0" + b"\x00" * 60
                      + mixed.encode("utf-16-le"))
         leaks = ole_handler._scan_leaks(raw_mixed, engine, cfg, mapping)
@@ -1446,7 +1450,8 @@ def test_r411_gui_worker_offload() -> None:
 
     # ---- ① per_type 权威映射（config 层）----
     m = default_per_type_strategy()
-    check("r411 权威映射 12 项", len(m) == 12, str(len(m)))
+    # r612：司法监察系 JUDICIAL_NAME 加入人名族 → 12→13 项
+    check("r411 权威映射 13 项", len(m) == 13, str(len(m)))
     check("r411 姓名类=假名",
           all(m.get(t) == "pseudonym"
               for t in ("PERSON", "OFFICER_NAME", "ORG", "ADDRESS")))
@@ -1849,6 +1854,162 @@ def test_r015_org_fragment_recall() -> None:
     o, f = redact("包场给烟百经营", m7)
     check("r015 换表后召回恢复", "烟百" not in o and len(f) == 1,
           "%r %r" % (o[:20], f))
+
+
+def test_r530_skipchar_recall() -> None:
+    """r530 跳词召回：能力就绪、默认关闭（记档，待真实案例驱动）。
+
+    调研依据（2026-11-29 两轮源码调研）：sensitive-word（Java trie 跳词）、
+    sensitive_content_filter（DFA 跳干扰符）、jishi（地址正则容忍段间空白）、
+    cn_pii_anonymization（身份证正则容忍数字间空格）四项目互证
+    「容忍分隔符匹配」是脱敏领域成熟标配。当前
+    G = [\\x00\\-‐-―－]? 只认折叠哨兵+连字符。
+
+    复现结论（r530）：星号/中点分隔的已知键形态（「绿*藤*生*物」）在
+    build_loose_pattern 默认模式下漏召；但真实案卷抽样（r501-r527，
+    33 案满分、残留 0）**无此类形态漏召实证**，且中点人名形态已被
+    PERSON 主路覆盖（「绿·藤·生·物」按中点人名保守脱敏，既有行为）。
+    按「先复现再修、无收益不宣称」铁律，本轮只交付能力：
+    build_loose_pattern 的 extra_skip 参数（默认空 = 零行为变化），
+    引擎不启用；待真实案卷出现星号/中点键形态漏召再接 extra_skip。
+
+    * 能力：extra_skip 使星号/中点/混合形态命中（模式级）；
+    * 默认：不传 extra_skip 时行为与历史完全一致（回归）；
+    * 既有：中点分隔的 CJK 串被 PERSON 主路按人名保守脱敏（记录）。
+    """
+    print("\n=== r530 跳词召回：能力就绪、默认关闭 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.rules_role import build_loose_pattern as _blp
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    key = "绿藤生物"
+
+    def folded_of(text):
+        # 模式级验证须走折叠视图：空格折叠为 \x00 哨兵后才与 G 匹配
+        return _FT(text).folded
+
+    # ---- ① 能力：extra_skip 参数（默认关闭，待真实案例启用） ----
+    pat_on = _blp(key, loose=False, extra_skip=r"[*·]?")
+    for text in ("绿*藤*生*物", "绿·藤·生·物", "绿-藤*生 物"):
+        check("r530 能力 %r" % text,
+              bool(pat_on.search(folded_of(text))), text)
+    # 点号不进跳词集（版本号/小数/日期误连面大，设计如此）
+    check("r530 点号不在跳词集（设计）",
+          not pat_on.search(folded_of("绿.藤.生.物")), "绿.藤.生.物")
+
+    # ---- ② 默认：不传 extra_skip 与历史行为逐字一致 ----
+    pat_off = _blp(key, loose=False)
+    for text in ("绿藤生物", "绿 藤 生 物", "绿-藤-生-物", "绿　藤　生　物"):
+        check("r530 默认命中 %r" % text,
+              bool(pat_off.search(folded_of(text))), text)
+    for text in ("绿*藤*生*物", "绿·藤·生·物", "绿.藤.生.物"):
+        check("r530 默认不命中 %r" % text,
+              not pat_off.search(folded_of(text)), text)
+
+    # ---- ③ 引擎默认零漂移：星号形态不因本轮改动而召回 ----
+    cfg = _RC()
+    cfg.use_ner = "off"
+    cfg.enabled = list(
+        __import__("redact.config", fromlist=["ENTITY_LABELS"]).ENTITY_LABELS.keys())
+    eng = _RE(cfg, ner=None)
+
+    def redact(text, mapping):
+        t = _FT(text)
+        spans = eng.find(t, mapping)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            rs, re_ = t.to_raw_span(s.f_start, s.f_end)
+            out[rs:re_] = s.replacement
+        frags = [(t.raw[s.f_start:s.f_end], s.replacement)
+                 for s in spans if s.source == "known"]
+        return "".join(out), frags
+
+    m = _MS()
+    o, _ = redact("当事人：蓬莱市绿藤生物科技有限公司", m)
+    check("r530 全称建键", "绿藤生物" not in o, o[:26])
+    o, f = redact("绿*藤*生*物经销的肥料不合格", m)
+    check("r530 引擎默认星号不召回",
+          not f, "%r %r" % (o[:30], f))
+    # 既有行为记录：中点分隔的 CJK 串被 PERSON 主路按人名保守脱敏
+    # （「绿·藤·生·物」→ 中点保留的人名假名，宁多脱不少漏，方向正确）
+    o, f = redact("绿·藤·生·物经销的肥料不合格", m)
+    check("r530 中点人名既有保守脱敏",
+          "绿·藤·生·物" not in o, o[:30])
+
+
+def test_r537_known_cov_ordered() -> None:
+    """r537 审计：known PERSON 的 bisect 重叠检查要求 cov 有序。
+
+    manual（按键名序遍历）与 blacklist（按模式序）在 known 之前追加
+    span，**位置无序**——r534c 改 bisect 后未入口排序会重叠漏判
+    （known 与 manual 对同一区间双重替换）。修复后：任意追加顺序下
+    known 召回不得与已有 span 重叠，同一区间恰好一个 span。
+    """
+    print("\n=== r537 known 路径 cov 有序性 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    eng = _RE(cfg, ner=None)
+
+    def redact(text, mapping):
+        t = _FT(text)
+        spans = eng.find(t, mapping)
+        return spans
+
+    # 场景 A：同串既是 manual 又是 PERSON known 键——manual 先命中，
+    # known 重叠检查必须跳过（该区间恰好 1 个 span）。
+    m = _MS()
+    m.entries[("PERSON", "张三丰")] = "张某丰"
+    m.manual_keys.add(("PERSON", "张三丰"))
+    spans = redact("张三丰到案。", m)
+    hits = [s for s in spans if s.f_start == 0 and s.f_end == 3]
+    check("r537 同串 manual+known 恰一个 span", len(hits) == 1,
+          str([(s.f_start, s.f_end, s.source) for s in spans]))
+    ordered = sorted(spans, key=lambda s: s.f_start)
+    ok = all(ordered[i].f_end <= ordered[i + 1].f_start
+             for i in range(len(ordered) - 1))
+    check("r537 场景 A 全 span 不重叠", ok,
+          str([(s.f_start, s.f_end) for s in ordered]))
+
+    # 场景 B（乱序关键）：manual 键名序与文本位置序相反——
+    # sorted(manual_keys) = [李四, 张三丰]，文本里张三丰@0-3 在李四@4-6
+    # 之前 → cov 追加顺序 [(4,6),(0,3)] 无序，bisect 必须先排序才有效。
+    m2 = _MS()
+    m2.entries[("PERSON", "张三丰")] = "张某丰"
+    m2.entries[("PERSON", "李四")] = "李某"
+    m2.manual_keys.add(("PERSON", "张三丰"))
+    m2.manual_keys.add(("PERSON", "李四"))
+    spans2 = redact("张三丰和李四到案。", m2)
+    ordered2 = sorted(spans2, key=lambda s: s.f_start)
+    ok2 = all(ordered2[i].f_end <= ordered2[i + 1].f_start
+              for i in range(len(ordered2) - 1))
+    check("r537 场景 B 乱序 manual 下 known 不重叠", ok2,
+          str([(s.f_start, s.f_end, s.source) for s in ordered2]))
+    cnt = [s for s in spans2 if s.f_start == 0 and s.f_end == 3]
+    check("r537 张三丰区间恰一个 span", len(cnt) == 1,
+          str([(s.f_start, s.f_end, s.source) for s in spans2]))
 
 
 def test_r015_audit_fixes() -> None:
@@ -2497,6 +2658,414 @@ def test_r450_regression_arch_and_mapping() -> None:
               and not (outroot / "脱敏报告_目录明细.txt").exists())
 
 
+def test_r543_custom_patterns() -> None:
+    """r543：用户自定义正则补召（J-0248）。
+
+    引擎行为：默认空列表零变化；规则命中记 CUSTOM 假名替换；与主路
+    重叠让位；enabled=False 不跑。config 校验：非法条目整条丢弃。
+    GUI 静态守卫：管理对话框/入口按钮/配置贯通字符串在位（本机
+    PySide6 未装，GUI 运行时断言按惯例硬跳过）。
+    """
+    print("\n=== r543 用户自定义正则补召 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC, load_config as _lc
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT, strip_separators
+    finally:
+        _sys.path.pop(0)
+
+    text = ("经查，当事人张伟未取得农药经营许可证经营农药。"
+            "项目代号 ZX-2024-0817 号文件已下达。")
+
+    def _run(cfg):
+        eng = _RE(cfg, ner=None)
+        m = _MS()
+        spans = eng.find(_FT(text), m)
+        return eng, m, spans
+
+    # 1) 默认零变化
+    cfg0 = _RC()
+    cfg0.use_ner = "off"
+    _, _, spans0 = _run(cfg0)
+    check("r543 默认无 CUSTOM", not any(s.type == "CUSTOM" for s in spans0))
+    check("r543 默认主路 PERSON 正常",
+          any(s.type == "PERSON" for s in spans0))
+
+    # 2) 规则命中
+    cfg1 = _RC()
+    cfg1.use_ner = "off"
+    cfg1.custom_patterns = [
+        {"name": "项目代号", "pattern": r"ZX-\d{4}-\d{4}", "enabled": True}]
+    eng1, m1, spans1 = _run(cfg1)
+    zx = [s for s in spans1 if s.type == "CUSTOM" and "ZX-" in s.text]
+    check("r543 命中 CUSTOM 恰一处", len(zx) == 1,
+          str([(s.f_start, s.f_end, s.type) for s in spans1]))
+    if zx:
+        check("r543 source 记 custom", zx[0].source == "custom")
+        check("r543 replacement 非原文", zx[0].replacement != zx[0].text)
+        plain = strip_separators(zx[0].text)
+        hit = [v for k, v in m1.entries.items()
+               if k[0] == "CUSTOM" and k[1] == plain]
+        check("r543 映射表含 CUSTOM 键（可还原）", len(hit) == 1)
+    check("r543 stats 记账", eng1.stats.get("CUSTOM", 0) == 1)
+
+    # 3) 重叠让位（主路「张伟未」3 字 PERSON 优先，自定义「张伟」不叠加）
+    cfg2 = _RC()
+    cfg2.use_ner = "off"
+    cfg2.custom_patterns = [
+        {"name": "人名兜底", "pattern": r"张伟", "enabled": True}]
+    _, _, spans2 = _run(cfg2)
+    check("r543 主路 PERSON 保留",
+          any(s.type == "PERSON" and "张伟" in s.text for s in spans2))
+    check("r543 重叠区间无 CUSTOM 叠加",
+          not any(s.type == "CUSTOM" and "张伟" in s.text
+                  for s in spans2))
+
+    # 4) enabled=False 不跑
+    cfg3 = _RC()
+    cfg3.use_ner = "off"
+    cfg3.custom_patterns = [
+        {"name": "内部编号", "pattern": r"AAAAA-\d{4}-X", "enabled": False}]
+    _, _, spans3 = _run(cfg3)
+    check("r543 禁用规则不跑",
+          not any(s.type == "CUSTOM" and "AAAAA" in s.text for s in spans3))
+
+    # 5) config 校验
+    import json as _json
+    import tempfile as _tf
+    import os as _os
+    bad = {"custom_patterns": [
+        {"name": "", "pattern": "X"},
+        {"pattern": "Y"},
+        {"name": "坏", "pattern": "(?P<"},
+        "不是dict",
+        {"name": "好的", "pattern": r"OK\d+", "enabled": "yes"},
+    ]}
+    fd, tmp = _tf.mkstemp(suffix=".json")
+    try:
+        with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+            _json.dump(bad, fh, ensure_ascii=False)
+        cfg4 = _lc(tmp)
+        check("r543 非法条目全过滤", len(cfg4.custom_patterns) == 1,
+              str(cfg4.custom_patterns))
+        if cfg4.custom_patterns:
+            check("r543 enabled 非 bool 回退 True",
+                  cfg4.custom_patterns[0]["enabled"] is True)
+    finally:
+        _os.unlink(tmp)
+
+    # 6) GUI 静态守卫（源码字符串；本机 PySide6 未装不真跑）
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    check("r543 GUI 管理对话框在位", "_open_custom_patterns" in gui_src)
+    check("r543 GUI 入口按钮在位", "自定义正则（补漏）…" in gui_src)
+    check("r543 GUI 配置贯通在位", "cfg.custom_patterns = [dict(x) for x in self._custom_patterns]" in gui_src)
+    check("r543 GUI 样例计时预检在位", "疑灾难性回溯" in gui_src)
+
+
+def test_r563_product_formulation() -> None:
+    """r563：PRODUCT 剂型锚定 + 化学浓度路（佳果缘卷 under-mask 盲区）。
+
+    「0.5%氯吡脲可溶液剂」型品名（浓度%+成分名+剂型尾）词典无法穷举
+    成分名——剂型词右锚定向前吞（贪婪，首版非贪婪把「氯吡脲」截成
+    「吡脲」）；「18%d-柠檬烯」无剂型尾走化学浓度路（浓度必选防
+    「酸/酮」日常高频误伤）。category 品类保真（农药/肥料池）。
+    """
+    print("\n=== r563 PRODUCT 剂型锚定 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    cfg = _RC()
+    cfg.use_ner = "off"
+    cfg.enabled = ["PRODUCT", "PERSON", "ORG"]
+    eng = _RE(cfg, ner=None)
+
+    def spans_of(text):
+        m = _MS()
+        return eng.find(_FT(text), m)
+
+    # 1) 剂型路：整串（含浓度前缀）
+    sp = spans_of("0.5%氯吡脲可溶液剂")
+    hit = [s for s in sp if s.type == "PRODUCT"]
+    check("r563 剂型路整串命中", len(hit) == 1 and hit[0].text == "0.5%氯吡脲可溶液剂",
+          str([(s.type, s.text) for s in sp]))
+    check("r563 category 农药", hit and hit[0].category == "农药",
+          str(hit[0].category if hit else None))
+
+    # 2) 剂型路：无浓度形态（肥料池）
+    sp2 = spans_of("含腐植酸水溶肥料")
+    hit2 = [s for s in sp2 if s.type == "PRODUCT"]
+    check("r563 无浓度形态命中", hit2 and hit2[0].text == "含腐植酸水溶肥料",
+          str([(s.type, s.text) for s in sp2]))
+    check("r563 category 肥料", hit2 and hit2[0].category == "肥料",
+          str(hit2[0].category if hit2 else None))
+
+    # 3) 化学浓度路：浓度+拉丁后缀+连字符+烯尾
+    sp3 = spans_of("18%d-柠檬烯")
+    hit3 = [s for s in sp3 if s.type == "PRODUCT"]
+    check("r563 化学浓度路命中", hit3 and hit3[0].text == "18%d-柠檬烯",
+          str([(s.type, s.text) for s in sp3]))
+
+    # 4) 词典路：链霉素（兽药池，r563 补录）
+    sp4 = spans_of("注射用硫酸链霉素，1瓶")
+    hit4 = [s for s in sp4 if s.type == "PRODUCT"]
+    check("r563 词典路链霉素命中", hit4 and hit4[0].text == "链霉素",
+          str([(s.type, s.text) for s in sp4]))
+    check("r563 链霉素 category 兽药", hit4 and hit4[0].category == "兽药",
+          str(hit4[0].category if hit4 else None))
+
+    # 5) 误伤守卫：日常文本不命中
+    for text in ("这个方案可行性很高", "100%的努力", "他说得对"):
+        sp5 = spans_of(text)
+        check("r563 误伤守卫 %s" % text[:10],
+              not any(s.type == "PRODUCT" for s in sp5),
+              str([(s.type, s.text) for s in sp5]))
+
+    # 6) 假名品类保真（农药假名仍是农药名形态）
+    if hit:
+        check("r563 假名非原文", hit[0].replacement != hit[0].text)
+
+
+def test_r613_regex_guard() -> None:
+    """r613/J-0241：用户自定义正则的灾难性回溯预防（零依赖）。
+
+    Presidio 用 regex 模块 timeout，但本项目 C1 完全离线（wheel 五包无
+    regex）、C5 无重型依赖；改走预防式——检测嵌套量词（灾难性回溯的
+    必要结构），在 config 入库/引擎运行期/GUI 预检三处拒收。
+    实证：标准 re 的 (a+)+$ 在 27 字符输入 >3s、30 字符指数级挂死。
+    """
+    print("\n=== r613 正则回溯守卫 ===")
+    import json as _json
+    import os as _os
+    import tempfile as _tf
+    from redact.config import RedactConfig, load_config
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.regex_guard import has_nested_repeat
+    from redact.textnorm import FoldedText
+
+    # 1) 检测器真阳性 / 真阴性
+    for pat in (r"(a+)+$", r"(x+)*y", r"(a{2,})+b", r"((a+)+)+$"):
+        check("r613 嵌套检出 %s" % pat[:10], has_nested_repeat(pat))
+    for pat in (r"ZX-\d{4}-\d{4}", r"[A-Z]{3}\d{4}",
+                r"(?:AB|CD)+", r"(a|b)+c", r"[\u4e00-\u9fa5]{2,4}"):
+        check("r613 安全放行 %s" % pat[:10], not has_nested_repeat(pat))
+
+    # 2) config 入库：危险整条丢弃、安全保留
+    td = _tf.mkdtemp(prefix="r613_")
+    path = _os.path.join(td, "config.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        _json.dump({"custom_patterns": [
+            {"name": "危险", "pattern": r"(a+)+$"},
+            {"name": "安全", "pattern": r"ZX-\d{4}-\d{4}"},
+        ]}, fh)
+    cfg = load_config(path)
+    check("r613 入库拒危险", [i["name"] for i in cfg.custom_patterns] == ["安全"],
+          str([i["name"] for i in cfg.custom_patterns]))
+
+    # 3) 引擎运行期防御：绕过 config 直改 cfg 也被跳过
+    cfg2 = RedactConfig(use_ner="off", session_salt="")
+    cfg2.custom_patterns = [
+        {"name": "坏", "pattern": r"(a+)+$", "enabled": True}]
+    spans = RedactionEngine(cfg2, ner=None).find(
+        FoldedText("a" * 26 + "b"), MappingStore())
+    check("r613 运行期跳过嵌套", not any(s.type == "CUSTOM" for s in spans),
+          str([(s.type, s.text) for s in spans]))
+
+    # 4) 安全规则照常工作（零行为变化）
+    cfg3 = RedactConfig(use_ner="off", session_salt="")
+    cfg3.custom_patterns = [
+        {"name": "代号", "pattern": r"ZX-\d{4}-\d{4}", "enabled": True}]
+    spans3 = RedactionEngine(cfg3, ner=None).find(
+        FoldedText("代号ZX-2026-0011归档"), MappingStore())
+    check("r613 安全规则零误伤",
+          any(s.type == "CUSTOM" and s.text == "ZX-2026-0011" for s in spans3),
+          str([(s.type, s.text) for s in spans3]))
+
+
+def test_r585_audit_pseudo_cover() -> None:
+    """r585：审计假名覆盖判定（兽药卷 14 处假残留根因）。
+
+    页面分流把「安徽舒俊生物科技有限公司」切成段尾「安徽舒俊生」+
+    段首「物科技有限公司」，后者成为独立短键；其余文件里全名替换出的
+    假名「江城半岛生物科技有限公司」包含该短键——裸子串比对把假名
+    字面当残留报（实测 13 文件各 1 处高置信 residual）。修复：键的
+    全部合法出现都落在假名出现区间内时不计命中；任一出现独立存在
+    仍计（真残留宁可误报不可放过）。同轮修 audit_verify 第一重
+    __ERR__ 判定死代码（_norm 小写化使 startswith 永假）。
+    """
+    print("\n=== r585 审计假名覆盖判定 ===")
+    import tempfile as _tf
+    from pathlib import Path as _P
+    from redact.formats.output_audit import (
+        build_audit_context, find_residual_keys, audit_output)
+
+    class _Map:
+        entries = {
+            ("ORG", "安徽舒俊生物科技有限公司"): "江城半岛生物科技有限公司",
+            ("ORG", "物科技有限公司"): "某科技有限公司",
+        }
+
+    ctx = build_audit_context(_Map())
+    check("r585 上下文含全量假名集",
+          "江城半岛生物科技有限公司" in ctx.all_pseudos)
+
+    # 1) 产物只有假名：短键落在假名内部 → 不计命中
+    folded = "江城半岛生物科技有限公司生产的二氢吡啶铝箔袋包装"
+    check("r585 假名内部短键不报", find_residual_keys(folded, ctx) == [],
+          str(find_residual_keys(folded, ctx)))
+
+    # 2) 产物有原文：原文不是假名 → 照报（全名与其内短键都报）
+    folded2 = "安徽舒俊生物科技有限公司生产的二氢吡啶铝箔袋包装"
+    hits2 = find_residual_keys(folded2, ctx)
+    check("r585 真残留照报",
+          "安徽舒俊生物科技有限公司" in hits2 and "物科技有限公司" in hits2,
+          str(hits2))
+
+    # 3) 短键独立出现（未被假名覆盖）→ 仍报
+    folded3 = "某某物科技有限公司生产的二氢吡啶"
+    check("r585 独立短键仍报",
+          find_residual_keys(folded3, ctx) == ["物科技有限公司"],
+          str(find_residual_keys(folded3, ctx)))
+
+    # 4) 部分覆盖：一处假名内 + 一处独立 → 仍报
+    folded4 = ("江城半岛生物科技有限公司生产的二氢吡啶；"
+               "另有某物科技有限公司涉嫌生产假药")
+    check("r585 部分覆盖仍报",
+          "物科技有限公司" in find_residual_keys(folded4, ctx),
+          str(find_residual_keys(folded4, ctx)))
+
+    # 5) audit_output 端到端：假名同在产物 → pass
+    td = _P(_tf.mkdtemp(prefix="r585_"))
+    p = td / "a_脱敏.txt"
+    p.write_text("江城半岛生物科技有限公司生产的二氢吡啶", encoding="utf-8")
+    cfg = type("C", (), {"verify_output": True, "pdf_mode": "clean"})()
+    r = audit_output(str(p), "text", _Map(), cfg, context=ctx)
+    check("r585 audit_output 判 pass", r.status == "pass",
+          "%s %s" % (r.status, r.note))
+
+    # 6) r498 同构碰撞语义不被覆盖判定吞掉（键==假名等长非真包含）
+    class _Map2:
+        entries = {
+            ("DATE", "2024年6月5日"): "2025年8月2日",
+            ("AMOUNT", "2025年8月2日"): "1600.00元",
+        }
+    ctx2 = build_audit_context(_Map2())
+    check("r585 同构碰撞键仍登记", "2025年8月2日" in ctx2.collision_keys,
+          str(ctx2.collision_keys))
+    p2 = td / "b_脱敏.txt"
+    p2.write_text("定于2025年8月2日执行", encoding="utf-8")
+    r2 = audit_output(str(p2), "text", _Map2(), cfg, context=ctx2)
+    check("r585 同构碰撞降级 suspect 保持", r2.status == "suspect",
+          "%s %s" % (r2.status, r2.note))
+
+
+def test_r585_org_lead_trim() -> None:
+    """r585：机构前导叙述动词剥离（执法检查现场发现XX公司整段卷入）。
+
+    lazy RE_ORG 从「执」起跳把「执法检查现场发现」整段卷进机构键，
+    叙述语境被假名化摧毁（兽药卷证据提取单实测）。前导块补现场叙述
+    动词多字短语，剥到真实机构名为止；只收多字短语不收裸「发现」，
+    「发现者科技有限公司」类名字面不误伤。仅收窄不扩大。
+    """
+    print("\n=== r585 机构前导叙述动词剥离 ===")
+    from redact.rules import _post_org
+    from redact.ner import DictionaryNER
+
+    cases = [
+        ("执法检查现场发现安徽舒俊生物科技有限公司",
+         "安徽舒俊生物科技有限公司"),
+        ("现场检查发现鸿泰生物科技有限公司", "鸿泰生物科技有限公司"),
+        ("现场查获烟台环众农业服务有限公司", "烟台环众农业服务有限公司"),
+        ("发现者科技有限公司", "发现者科技有限公司"),
+        ("安徽舒俊生物科技有限公司", "安徽舒俊生物科技有限公司"),
+    ]
+    for raw, want in cases:
+        check("r585 前导剥离 %s" % raw[:8], _post_org(raw) == want,
+              str(_post_org(raw)))
+
+    n = DictionaryNER()
+    t = "执法检查现场发现安徽舒俊生物科技有限公司生产的二氢吡啶。"
+    orgs = [t[s:e] for (ty, s, e, sc) in n.predict(t) if ty == "ORG"]
+    check("r585 NER 通道同步收窄", orgs == ["安徽舒俊生物科技有限公司"],
+          str(orgs))
+
+
+def test_r612_judicial_name_split() -> None:
+    """r612：行政执法系 vs 司法监察系类型分治（J-0243 产品决策落地）。
+
+    行政执法系 OFFICER_NAME 默认开、脱敏；司法监察系 JUDICIAL_NAME
+    默认关、不脱敏——但必须主动抑制默认开 PERSON 对司法职务后人名
+    的误脱（「默认不脱敏」否则落空）。显式勾选后走 JUDICIAL_NAME
+    假名（与 PERSON 同族同假，可还原）。
+    """
+    print("\n=== r612 双系实体类型分治 ===")
+    from redact.config import (RedactConfig, ENTITY_LABELS, DEFAULT_ENABLED,
+                               OPTIONAL_ENTITIES, NAME_ENTITY_TYPES)
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+    from redact.dictionary import JUDICIAL_POSITION_WORDS
+
+    check("r612 类型已登记", "JUDICIAL_NAME" in ENTITY_LABELS
+          and ENTITY_LABELS["JUDICIAL_NAME"] == "司法监察人员姓名")
+    check("r612 默认关", "JUDICIAL_NAME" not in DEFAULT_ENABLED
+          and "JUDICIAL_NAME" in OPTIONAL_ENTITIES)
+    check("r612 人名族同假",
+          "JUDICIAL_NAME" in NAME_ENTITY_TYPES)
+    check("r612 司法称谓覆盖三系",
+          all(w in JUDICIAL_POSITION_WORDS for w in
+              ("审判长", "书记员", "公诉人", "监察专员", "仲裁员")))
+
+    text = ("审判长张伟宣布开庭，书记员李明记录。"
+            "执法人员王强到场检查。当事人李娜到庭。")
+
+    def spans(enable_judicial: bool):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = ["PERSON", "OFFICER_NAME"]
+        if enable_judicial:
+            cfg.enabled.append("JUDICIAL_NAME")
+        eng = RedactionEngine(cfg, ner=None)
+        return eng.find(FoldedText(text), MappingStore())
+
+    off = spans(False)
+    check("r612 默认司法姓名不脱敏",
+          not any(s.text in ("张伟", "李明") for s in off),
+          str([(s.type, s.text) for s in off]))
+    check("r612 默认行政姓名照脱",
+          any(s.text == "王强" for s in off),
+          str([(s.type, s.text) for s in off]))
+    check("r612 默认当事人照脱",
+          any(s.text == "李娜" for s in off),
+          str([(s.type, s.text) for s in off]))
+
+    on = spans(True)
+    jud = [(s.type, s.text) for s in on if s.type == "JUDICIAL_NAME"]
+    check("r612 显式启用走司法类型",
+          {name for _t, name in jud} == {"李明", "张伟"} and len(jud) == 2,
+          str([(s.type, s.text) for s in on]))
+    check("r612 显式启用行政不受影响",
+          any(s.text == "王强" for s in on),
+          str([(s.type, s.text) for s in on]))
+    check("r612 同原文同假名（跨类型族）",
+          len({s.replacement for s in off if s.text == "李娜"}) == 1)
+
+
 __all__ = [
     "test_r006_hotline_protection",
     "test_r432_security_code_linkage",
@@ -2523,5 +3092,13 @@ __all__ = [
     "test_r446_audit_fixes",
     "test_r447_gui_switch_layout",
     "test_r448_scan_switch_covers_pdf",
-    "test_r450_regression_arch_and_mapping"
+    "test_r450_regression_arch_and_mapping",
+    "test_r530_skipchar_recall",
+    "test_r537_known_cov_ordered",
+    "test_r543_custom_patterns",
+    "test_r563_product_formulation",
+    "test_r585_audit_pseudo_cover",
+    "test_r585_org_lead_trim",
+    "test_r612_judicial_name_split",
+    "test_r613_regex_guard"
 ]

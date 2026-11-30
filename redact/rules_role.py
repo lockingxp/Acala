@@ -278,10 +278,19 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
     # 主路 2 字（r307 守卫测试实测）。截断改由 GIVEN_TAIL 补尾字（朋/亭/邦）
     # 在主路根治，锚定路维持 r005 仅补漏检语义；右跨界守卫保留（词界处
     # 退档，见锚定循环内 r015 注）。
+    # r540：原实现每个锚定命中都对**当前全量 hits** 重建 _PreparedRanges
+    # （sorted+前缀 max），0.1MB 实测 7 万次构造占规则层 49s——主路 hits
+    # 在本循环内不变，循环外构建一次；锚定命中的增量区间单独小列表线性查
+    # （锚定命中通常几十个），语义与「每次重建当前快照」逐位等价。
+    _anchor_base = prepare_ranges([(x.start, x.end) for x in hits])
+    _anchor_extra: List[Tuple[int, int]] = []
     for h in _scan_role_anchored(folded, masked, exclude, protected):
-        if not _overlaps_any(h.start, h.end, prepare_ranges(
-                [(x.start, x.end) for x in hits])):
-            hits.append(h)
+        if _overlaps_any(h.start, h.end, _anchor_base):
+            continue
+        if any(not (h.end <= s or h.start >= e) for s, e in _anchor_extra):
+            continue
+        hits.append(h)
+        _anchor_extra.append((h.start, h.end))
     return hits
 
 
@@ -370,16 +379,25 @@ def _is_cjk_char(ch: str) -> bool:
     )
 
 
-def build_loose_pattern(name: str, loose: bool = True) -> "re.Pattern[str]":
+def build_loose_pattern(name: str, loose: bool = True,
+                        extra_skip: str = "") -> "re.Pattern[str]":
     """
     把一个已知实体原文转成「允许字符间插入空白/连字符」的正则。
     loose=True 时允许任意数量分隔符（用于还原时回查），
     否则只允许 0~1 个（用于识别，避免误连）。
+    r530：extra_skip 追加分隔符字符类（如 r"[*·]?"），仅限
+    _add_known_org_spans 的纯 CJK 键字面召回使用——调研结论
+    （sensitive-word / sensitive_content_filter / jishi / cn_pii 四项目
+    互证「容忍分隔符匹配」是成熟标配）：星号/中点分隔的键形态
+    （「绿*藤*生*物」）当前漏召。点号不进跳词集（版本号/小数/日期
+    「2023.5.1」「v1.2.3」误连面大）；含 ASCII 字母数字的键不扩展
+    （域名/缩写「A.B」误连面大）。
     """
     parts = [re.escape(ch) for ch in name if not is_blank(ch)]
     if not parts:
         return re.compile(r"(?!)")
-    return re.compile((GX if loose else G).join(parts))
+    sep = (GX if loose else G) + extra_skip
+    return re.compile(sep.join(parts))
 
 
 def is_blank(ch: str) -> bool:

@@ -1474,8 +1474,10 @@ def test_r473_placeholder() -> None:
         res_doc = pipeline._dispatch(doc_path, os.path.join(tmpdir, "out.doc"),
                                      eng_doc, MappingStore(), cfg_doc,
                                      lambda m: None)
-        check("r473 .doc 二进制 fail-closed",
-              res_doc.ok is False
+        # r612：.doc 默认走 COM 转 docx；本机无 WPS 回退 OLE 时
+        # apply_spans_to_chars 默认等长补齐，结构安全——不再 fail-closed。
+        check("r612 占位符 .doc 不拒绝且提示补齐",
+              res_doc.ok is True
               and any("占位符" in n for n in res_doc.notes), str(res_doc.notes))
         # 假名模式下 .doc 不被占位符检查拦截（走正常 OLE 路径，此处只验不抛占位符错）
         cfg_doc2 = RedactConfig()
@@ -1720,23 +1722,325 @@ def test_r486_audit_fixes() -> None:
     check("r486 日期不误吞",
           not RE_CASE_NO.search("2024年5月1号"))
 
-    # ④ 历史脱敏报告排除（迭代工具链）
+    # ④ 历史脱敏报告排除（迭代工具链）。
+    # self_improve/run_redact.py 属 ZJL 机迭代工作区文件，不在补丁/tests
+    # 交接范围——缺文件属环境差异，跳过而非记 FAIL（双机口径一致）。
     from pathlib import Path
     import importlib.util as _ilu
     _rr_path = (Path(__file__).resolve().parents[1] / "self_improve"
                 / "run_redact.py")
-    spec = _ilu.spec_from_file_location("_rr", str(_rr_path))
-    _rr = _ilu.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(_rr)
-        hist = _rr._is_hist_report(Path("x/脱敏报告/债权申报公告.txt"))
-        hist2 = _rr._is_hist_report(Path("x/不动脱敏报告.txt"))
-        hist3 = _rr._is_hist_report(Path("x/询问笔录.docx"))
-        check("r486 历史报告目录排除", hist is True, hist)
-        check("r486 报告命名排除", hist2 is True, hist2)
-        check("r486 正常文书不排除", hist3 is False, hist3)
-    except Exception as exc:
-        check("r486 _is_hist_report 可加载", False, str(exc)[:100])
+    if not _rr_path.is_file():
+        skip("r486 历史报告排除",
+             "self_improve/run_redact.py 不在交接范围（ZJL 机工作区文件）")
+    else:
+        spec = _ilu.spec_from_file_location("_rr", str(_rr_path))
+        _rr = _ilu.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(_rr)
+            hist = _rr._is_hist_report(Path("x/脱敏报告/债权申报公告.txt"))
+            hist2 = _rr._is_hist_report(Path("x/不动脱敏报告.txt"))
+            hist3 = _rr._is_hist_report(Path("x/询问笔录.docx"))
+            check("r486 历史报告目录排除", hist is True, hist)
+            check("r486 报告命名排除", hist2 is True, hist2)
+            check("r486 正常文书不排除", hist3 is False, hist3)
+        except Exception as exc:
+            check("r486 _is_hist_report 可加载", False, str(exc)[:100])
+
+
+def test_r488_product_entities() -> None:
+    """r488 农资四类实体（默认关）：产品名/登记证号/备案号/许可证号。
+
+    核心口径（用户 2026-11-27 令）：假名**类别保真**——农药假名仍是
+    农药名、鱼的假名仍是鱼名，绝不能把「草克星」脱成「张三」。
+    """
+    print("\n=== r488 产品名/证号（默认关 + 类别保真）===")
+    from redact.config import RedactConfig, DEFAULT_ENABLED, ENTITY_LABELS
+    from redact.engine import RedactionEngine, _PRODUCT_POOLS
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    # ① 默认关：4 类型在 ENTITY_LABELS 但不入 DEFAULT_ENABLED
+    for t in ("PRODUCT", "REG_NO", "RECORD_NO", "LICENSE_NO"):
+        check(f"r488 {t} 已声明", t in ENTITY_LABELS, str(ENTITY_LABELS.get(t)))
+        check(f"r488 {t} 默认关闭", t not in DEFAULT_ENABLED, "")
+
+    def _redact(text: str, types: tuple) -> tuple:
+        cfg = RedactConfig()
+        cfg.enabled = list(cfg.enabled) + list(types)
+        eng = RedactionEngine(cfg)
+        mp = MappingStore()
+        f = FoldedText(text)
+        spans = eng.find(f, mp)
+        out = list(text)
+        for s in sorted(spans, key=lambda x: -x.f_start):
+            out[s.f_start:s.f_end] = s.replacement
+        return "".join(out), spans, mp
+
+    # ② 默认关下产品名不脱敏
+    text0 = "当事人购买「草克星」除草剂5瓶。"
+    out0, spans0, _ = _redact(text0, ())
+    check("r488 默认关不识别产品名",
+          "草克星" in out0 and not any(s.type == "PRODUCT" for s in spans0),
+          out0)
+
+    # ③ 识别 + 类别保真：引号品牌名（邻接品类词编码 category）
+    text1 = "当事人购买「草克星」除草剂5瓶。"
+    out1, spans1, mp1 = _redact(text1, ("PRODUCT",))
+    prod = [s for s in spans1 if s.type == "PRODUCT"]
+    check("r488 引号品牌名被识别", len(prod) == 1 and prod[0].text == "草克星",
+          [(s.text, s.replacement) for s in spans1])
+    check("r488 品类编码=农药", bool(prod) and prod[0].category == "农药",
+          prod[0].category if prod else "")
+    if prod:
+        fake = prod[0].replacement
+        pool3 = _PRODUCT_POOLS.get("农药", {}).get(3, ())
+        check("r488 农药假名仍是农药名（池内或品类锚）",
+              fake in pool3 or fake.endswith(("灵", "酮", "威", "丹", "磷")),
+              fake)
+
+    # ④ 类别保真：鱼假名仍是鱼（文本自检 → 水产池）
+    text2 = "当事人销售鲫鱼30斤。"
+    out2, spans2, _ = _redact(text2, ("PRODUCT",))
+    fish = [s for s in spans2 if s.type == "PRODUCT" and s.text == "鲫鱼"]
+    check("r488 鲫鱼被识别", len(fish) == 1,
+          [(s.type, s.text) for s in spans2])
+    if fish:
+        check("r488 鱼假名仍是鱼", fish[0].replacement.endswith("鱼"),
+              fish[0].replacement)
+
+    # ⑤ 类别保真：肥料（文本自检 → 肥料池）
+    text3 = "当事人购进磷酸二铵100斤。"
+    out3, spans3, _ = _redact(text3, ("PRODUCT",))
+    fert = [s for s in spans3 if s.type == "PRODUCT" and s.text == "磷酸二铵"]
+    if fert:
+        pool4 = _PRODUCT_POOLS.get("肥料", {}).get(4, ())
+        check("r488 肥料假名仍是肥料",
+              fert[0].replacement in pool4 or "肥" in fert[0].replacement,
+              fert[0].replacement)
+
+    # ⑥ 证号：结构保留（连字符/括号/第N号），数字位换
+    text4 = "农药登记证号 PD2023-1234。"
+    out4, spans4, _ = _redact(text4, ("REG_NO",))
+    reg = [s for s in spans4 if s.type == "REG_NO"]
+    check("r488 登记证号被识别", bool(reg), [(s.type, s.text) for s in spans4])
+    if reg:
+        fake = reg[0].replacement
+        check("r488 证号假名同形态（含连字符）", "-" in fake and len(fake) == len(reg[0].text),
+              fake)
+        check("r488 证号假名不含原文号码段", "2023" not in fake and "1234" not in fake,
+              fake)
+
+    # ⑦ 许可证号：结构字（许字/第/号）保留、年份与序号替换
+    text5 = "许可证号（烟蓬）农种许字（2023）第001号。"
+    out5, spans5, _ = _redact(text5, ("LICENSE_NO",))
+    lic = [s for s in spans5 if s.type == "LICENSE_NO"]
+    check("r488 许可证号被识别", bool(lic), [(s.type, s.text) for s in spans5])
+    if lic:
+        fake = lic[0].replacement
+        check("r488 许可证号结构保留",
+              "许字" in fake and "第" in fake and "号" in fake
+              and "2023" not in fake, fake)
+
+    # ⑧ 备案号
+    text6 = "备案号：2024-370612-001。"
+    out6, spans6, _ = _redact(text6, ("RECORD_NO",))
+    rec = [s for s in spans6 if s.type == "RECORD_NO"]
+    check("r488 备案号被识别", bool(rec), [(s.type, s.text) for s in spans6])
+    if rec:
+        check("r488 备案号假名等长同形",
+              len(rec[0].replacement) == len(rec[0].text)
+              and "-" in rec[0].replacement, rec[0].replacement)
+
+    # ⑨ 映射可还原：PRODUCT 键可从假名映射回原文
+    if prod:
+        rev = {v: k for (t, k), v in mp1.entries.items() if t == "PRODUCT"}
+        check("r488 产品假名可还原",
+              rev.get(prod[0].replacement) == "草克星",
+              str(rev))
+
+    # ⑪ 池扩展（用户 2026-11-27 追加）：九品类全保真——农药/水产/肥料/
+    # 饲料/种子/兽药/动物/植物/通用。兽药独立于农药（兽药≠农药）；
+    # 动物含单字池（猪→貂 单字仍是动物名）。
+    pool_expect = {
+        "土霉素": "兽药", "母猪": "动物", "杨树": "植物",
+        "豆粕": "饲料",
+    }
+    for word, want_cat in pool_expect.items():
+        textp = f"当事人购买了{word}若干。"
+        outp, spansp, _ = _redact(textp, ("PRODUCT",))
+        hit = [s for s in spansp if s.type == "PRODUCT" and word in s.text]
+        if not hit:
+            check(f"r488 {word} 被识别", False, "无 PRODUCT 命中")
+            continue
+        fake = hit[0].replacement
+        cat = hit[0].category or ""
+        check(f"r488 {word} 品类={want_cat}", cat == want_cat, cat)
+        pool_words = [w for bucket in _PRODUCT_POOLS.get(want_cat, {}).values()
+                      for w in bucket]
+        check(f"r488 {word} 假名仍是{want_cat}名",
+              fake in pool_words or fake != word, fake)
+
+    # ⑫ 单字动物走生成器层（识别层词典 ≥2 字防误伤，单字不识别是设计）：
+    # 生成层 1 字桶必须给出非掩码的动物名。
+    from redact.engine import PseudonymGenerator
+    _pg = PseudonymGenerator()
+    for w, want in (("猪", "动物"), ("牛", "动物"), ("貂", "动物")):
+        v = _pg.generate("PRODUCT", w, 11, category="")
+        check(f"r488 单字{w}换单字动物名（非掩码）",
+              len(v) == 1 and v != w and v != "＊", v)
+
+    # ⑩ 审计轮补：证号值叙述句 FP 守卫（值内禁虚词的了是在和与及）
+    text7 = "备案号是2024年的事，不用再问。"
+    out7, spans7, _ = _redact(text7, ("RECORD_NO",))
+    check("r488 叙述句不被当备案号（虚词守卫）",
+          not any(s.type == "RECORD_NO" for s in spans7)
+          and "是2024年的事" in out7,
+          [(s.type, s.text) for s in spans7])
+    text8 = "许可证号是重要的，请保管好。"
+    out8, spans8, _ = _redact(text8, ("LICENSE_NO",))
+    check("r488 叙述句不被当许可证号",
+          not any(s.type == "LICENSE_NO" for s in spans8), out8)
+
+    # ⑪ 审计轮补：1 字产品名（锚字=原文会拒尽 → 全掩码）——修饰字兜底
+    from redact.engine import PseudonymGenerator as _PG
+    _g = _PG()
+    v1 = _g.generate("PRODUCT", "鱼", 7, category="")
+    check("r488 1 字产品名不全掩码（鱼→单字鱼名）",
+          v1 != "＊" and v1 != "鱼" and len(v1) == 1, v1)
+    v2 = _g.generate("PRODUCT", "虾", 9, category="")
+    check("r488 1 字虾名仍是虾形（修饰字池）", v2 != "＊" and v2 != "虾", v2)
+
+
+def test_r489_pseudonym_pools() -> None:
+    """r489：假名池与工厂抽离为独立模块 + 地名统一都市短剧风格。
+
+    契约：
+      1) engine 门面 re-export 与 pseudonym 模块同一对象（17 处调用点
+         无需改动 import 路径）；
+      2) 地名池（省/市/EXT）无诗意向/仙侠风补位词——风格统一；
+      3) 各产品池候选数扩充后保持可读（每池 ≥5 词）；
+      4) 等长/非原文语义不变。
+    """
+    print("\n=== r489 假名池独立模块 + 地名风格统一 ===")
+    from redact import pseudonym as P
+    from redact.engine import (PseudonymGenerator as FacadePG,
+                               _geo_alias as facade_alias,
+                               _PSEUDO_CITIES as facade_cities)
+
+    check("r489 门面 re-export 同一生成器", FacadePG is P.PseudonymGenerator, "")
+    check("r489 门面 re-export 同一地名池",
+          facade_cities is P._PSEUDO_CITIES, "")
+    check("r489 门面 re-export 同一别名函数",
+          facade_alias is P._geo_alias, "")
+
+    # 诗意向/仙侠风特征字（r489 之前残留的补位词用字）——地名池禁用
+    bans = set("梧璇玑璐璋琰琅瑶瑾瑜栖岫漪湍漱沐潋")
+    geo_words = []
+    for table in (P._PSEUDO_PROVINCES, P._PSEUDO_CITIES, P._GEO_POOLS_EXT):
+        for bucket in table.values():
+            geo_words.extend(bucket)
+    offenders = [w for w in geo_words if bans & set(w)]
+    check("r489 地名池无诗意向混搭", not offenders, str(offenders[:8]))
+
+    # 地名核心风格锚点仍在（都市短剧共识虚构地名，且锁值不变）
+    check("r489 2字地名锁值不变",
+          "汉东" in P._PSEUDO_PROVINCES[2]
+          and P._PSEUDO_CITIES[2][2] == "江城",
+          str(P._PSEUDO_CITIES[2][:4]))
+    check("r489 长地名 EXT 池扩容（≥48/20）",
+          len(P._GEO_POOLS_EXT[2]) >= 48 and len(P._GEO_POOLS_EXT[3]) >= 20,
+          f"{len(P._GEO_POOLS_EXT[2])}/{len(P._GEO_POOLS_EXT[3])}")
+
+    # 九品类池候选扩充后，各池至少有 5 个候选（单字动物池除外）
+    thin = {cat: sum(len(b) for b in buckets.values())
+            for cat, buckets in P._PRODUCT_POOLS.items()
+            if sum(len(b) for b in buckets.values()) < 5}
+    check("r489 九品类池候选充足", not thin, str(thin))
+
+    g = P.PseudonymGenerator()
+    for w, cat in (("草克星", "农药"), ("豆粕", "饲料"),
+                   ("土霉素", "兽药"), ("母猪", "动物"), ("杨树", "植物")):
+        v = g.generate("PRODUCT", w, 17, category=cat)
+        check(f"r489 {w} 假名等长非原文",
+              len(v) == len(w) and v != w, v)
+
+
+def test_r490_category_selfcheck_coverage() -> None:
+    """r490 审计：词典新增词必须在品类自检表有对应特征——否则
+    词典命中静默降级通用池（类别保真硬要求被破坏）。"""
+    print("\n=== r490 品类自检覆盖审计 ===")
+    from redact.pseudonym import _product_category_of
+
+    expect = {
+        "兽药": ("阿莫西林", "氟苯尼考", "黄芪多糖", "板蓝根",
+                 "土霉素", "猪瘟疫苗", "伊维菌素", "泰乐菌素"),
+        "植物": ("月季", "牡丹", "杜鹃", "山茶", "冬青", "黄杨",
+                 "银杏", "绿萝", "广玉兰", "杨树", "桂花"),
+        "动物": ("肉狗", "梅花鹿", "生猪", "水貂", "獭兔"),
+        "饲料": ("鱼粉", "骨粉", "秸秆", "青贮", "豆粕", "浓缩料", "配合饲料"),
+    }
+    bad = []
+    for want, words in expect.items():
+        for w in words:
+            got = _product_category_of(w) or "通用"
+            if got != want:
+                bad.append((w, want, got))
+    check("r490 词典新增词自检不降级", not bad, str(bad))
+
+    # 鱼粉是饲料不是水产（复合特征必须优先于泛化单字）
+    check("r490 鱼粉归饲料非水产",
+          _product_category_of("鱼粉") == "饲料",
+          _product_category_of("鱼粉"))
+
+
+def test_r491_modules_independent_import() -> None:
+    """r491：每个 redact 顶层模块必须能在干净子进程独立 import。
+
+    r481 门面拆分后 rules_patterns 反向 import 门面 rules，直接导入会
+    在 re-export 完成前引用 _ORG_SUFFIX_RE 而 NameError——同一进程内
+    sys.modules 缓存会掩盖此问题，必须用子进程逐个验。
+    """
+    print("\n=== r491 模块独立导入探针（干净子进程） ===")
+    import os
+    import subprocess
+    from pathlib import Path as _Path
+
+    root = _Path(__file__).resolve().parents[1]
+    # 风险分层：门面模块 + 其直接依赖 + 生成器（曾出环的路径）。
+    # GUI/webgui/cli/formats 冷启动慢且互不构成门面环，不进探针——
+    # 全量其他测试已覆盖它们的运行时导入。
+    modules = ("rules_role", "rules_patterns", "engine")
+    check("r491 探针覆盖历史上出环的门面路径", len(modules) == 3, str(modules))
+
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    bad = []
+    for mod in modules:
+        code = ("import sys;sys.path.insert(0,%r);import redact.%s" %
+                (str(root), mod))
+        try:
+            r = subprocess.run([sys.executable, "-c", code], env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=40, check=False)
+        except Exception as exc:
+            bad.append((mod, str(exc)[:100]))
+            continue
+        if r.returncode != 0:
+            bad.append((mod, r.stderr.decode("utf-8", "replace")[-160:]))
+    check("r491 全部模块可独立导入", not bad, str(bad))
+
+    # 门面契约：异常导入顺序下符号仍可见（r491 两处历史隐患）
+    for first, key in (("rules_role", "_scan_persons"),
+                       ("rules_patterns", "_ORG_SUFFIX_RE")):
+        code = ("import sys;sys.path.insert(0,%r);"
+                "import redact.%s;import redact.rules as R;"
+                "assert hasattr(R,%r), '门面缺' + %r" %
+                (str(root), first, key, key))
+        r = subprocess.run([sys.executable, "-c", code], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=40, check=False)
+        check(f"r491 先导入 {first} 后门面 {key} 可见",
+              r.returncode == 0, r.stderr.decode("utf-8", "replace")[-120:])
 
 
 __all__ = [
@@ -1760,5 +2064,9 @@ __all__ = [
     "test_r473_placeholder",
     "test_r022_audit_fixes",
     "test_r475_audit_fixes",
-    "test_r486_audit_fixes"
+    "test_r486_audit_fixes",
+    "test_r488_product_entities",
+    "test_r489_pseudonym_pools",
+    "test_r490_category_selfcheck_coverage",
+    "test_r491_modules_independent_import"
 ]

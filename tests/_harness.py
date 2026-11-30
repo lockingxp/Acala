@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+from typing import List
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -427,7 +428,9 @@ _TEST_SEQUENCE: List[str] = [
     "test_pptx", "test_gif_multipage", "test_odf", "test_html",
     "test_eml", "test_r355_msg", "test_r356_qthread_and_pdfium_lock", "test_r357_embedded_image_fail_closed",
     "test_r358_diag_and_button_timing", "test_svg", "test_xml", "test_svg_harden",
-    "test_html_harden", "test_r204_prune_stale", "test_r205_pdf_full_rewrite", "test_r205_ocr_models_pinned",
+    "test_html_harden", "test_r204_prune_stale", "test_r547_upload_node_id",
+    "test_r559_xlsx_formula_cache",
+    "test_r205_pdf_full_rewrite", "test_r205_ocr_models_pinned",
     "test_r205_nfkc_pre_detection", "test_r209_strip_link_annotations", "test_r213_strip_dangerous_annotations", "test_r218_map_stats",
     "test_r222_audit_ledger", "test_r226_evidence_bundle", "test_r239_ner_degraded_notice", "test_r244_residual_count_bars",
     "test_r259_pypdf_floor", "test_r261_tmp_cleanup", "test_r265_batch_dir_cleanup", "test_r269_state_write_concurrency",
@@ -509,6 +512,20 @@ _TEST_SEQUENCE: List[str] = [
     "test_r483_audit_p1_fixes",
     "test_r487_pseudonym_style",
     "test_r486_audit_fixes",
+    "test_r488_product_entities",
+    "test_r489_pseudonym_pools",
+    "test_r490_category_selfcheck_coverage",
+    "test_r491_modules_independent_import",
+    "test_r530_skipchar_recall",
+    "test_r534_firewall_and_style",
+    "test_r535_legacy_doc_output",
+    "test_r537_known_cov_ordered",
+    "test_r543_custom_patterns",
+    "test_r563_product_formulation",
+    "test_r585_audit_pseudo_cover",
+    "test_r585_org_lead_trim",
+    "test_r612_judicial_name_split",
+    "test_r613_regex_guard",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -538,7 +555,9 @@ _TEST_COST: dict = {
     "test_pptx": 0.13, "test_gif_multipage": 37.6, "test_odf": 0.16, "test_html": 0.18,
     "test_eml": 0.26, "test_r355_msg": 0.28, "test_r356_qthread_and_pdfium_lock": 0.09, "test_r357_embedded_image_fail_closed": 0.13,
     "test_r358_diag_and_button_timing": 0.08, "test_svg": 0.16, "test_xml": 0.18, "test_svg_harden": 0.34,
-    "test_html_harden": 0.34, "test_r204_prune_stale": 0.02, "test_r205_pdf_full_rewrite": 0.18, "test_r205_ocr_models_pinned": 0.01,
+    "test_html_harden": 0.34, "test_r204_prune_stale": 0.02,
+    "test_r547_upload_node_id": 0.02, "test_r559_xlsx_formula_cache": 0.05, "test_r205_pdf_full_rewrite": 0.18,
+    "test_r205_ocr_models_pinned": 0.01,
     "test_r205_nfkc_pre_detection": 0.00, "test_r209_strip_link_annotations": 0.18, "test_r213_strip_dangerous_annotations": 0.17, "test_r218_map_stats": 0.95,
     "test_r222_audit_ledger": 0.26, "test_r226_evidence_bundle": 0.36, "test_r239_ner_degraded_notice": 0.00, "test_r244_residual_count_bars": 0.00,
     "test_r259_pypdf_floor": 0.00, "test_r261_tmp_cleanup": 0.13, "test_r265_batch_dir_cleanup": 0.13, "test_r269_state_write_concurrency": 3.4,
@@ -618,6 +637,20 @@ _TEST_COST: dict = {
     "test_r483_audit_p1_fixes": 1.0,
     "test_r487_pseudonym_style": 3.0,
     "test_r486_audit_fixes": 2.0,
+    "test_r488_product_entities": 1.0,
+    "test_r489_pseudonym_pools": 1.0,
+    "test_r490_category_selfcheck_coverage": 1.0,
+    "test_r491_modules_independent_import": 22.0,
+    "test_r530_skipchar_recall": 1.0,
+    "test_r534_firewall_and_style": 1.0,
+    "test_r535_legacy_doc_output": 1.0,
+    "test_r537_known_cov_ordered": 1.0,
+    "test_r543_custom_patterns": 1.0,
+    "test_r563_product_formulation": 1.0,
+    "test_r585_audit_pseudo_cover": 1.0,
+    "test_r585_org_lead_trim": 1.0,
+    "test_r612_judicial_name_split": 1.0,
+    "test_r613_regex_guard": 1.0,
 }
 
 

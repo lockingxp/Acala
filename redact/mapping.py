@@ -35,7 +35,7 @@ _ORG_SUFFIX_SET = frozenset(ORG_SUFFIXES)
 # r410：人名族类型——同一原文在这些类型间共享假名（同人同卷同假名）。
 # OFFICER_NAME（执法人员）与 PERSON（当事人）是同一自然人的两种识别口径，
 # 语义上必然指向同一人，假名必须一致。
-_SAME_PSEUDO_TYPES = frozenset({"PERSON", "OFFICER_NAME"})
+_SAME_PSEUDO_TYPES = frozenset({"PERSON", "OFFICER_NAME", "JUDICIAL_NAME"})
 
 # r456：ORG 尾部简称归并的最短简称长度。简称须 ≥2 字才考虑归并——
 # 1 字串（如「店」「厂」）是通用后缀字，归并必然误伤。

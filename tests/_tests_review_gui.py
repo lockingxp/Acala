@@ -431,6 +431,122 @@ def test_r94_speed_round_fixes():
         shutil.rmtree(doc_dir, ignore_errors=True)
 
 
+def test_r535_legacy_doc_output():
+    """r535：旧式 .doc 默认转换脱敏后输出 .docx 现代格式；原路径保留可开。
+
+    用户指令（2026-11-29）：旧式文档默认先转换成现代格式再处理，输出的
+    脱敏产物也保留新格式，原处理方式的路径仍保留。r441 已默认「先转换再
+    脱敏」，但转换后仍优先转回 .doc——本测试锁死新口径：
+
+      * OUTPUT_EXT_MAP：.doc/.wps 产物名映射 .docx（.msg -> .eml 回归）；
+      * 默认：转换脱敏后直接落位 .docx，不得调用转回路径；
+      * doc_keep_legacy=True：转回 .doc 原格式（原路径保留，产物名实一致）；
+      * 转换失败回退 redact_ole：产物 OLE 内容配 .doc 名（名实一致），
+        res.output 指向实际落点（r443 outputs 登记链路依赖）；
+      * find_output 对 .doc 源的 .docx 产物可命中（映射命名回退链）。
+    """
+    print("\n=== r535 旧式文档默认输出现代格式 ===")
+    import shutil
+    import tempfile
+    from pathlib import Path as _Path
+    from unittest.mock import patch
+
+    from redact.config import OUTPUT_EXT_MAP, RedactConfig
+    from redact import pipeline
+    from redact.formats import ole_handler
+    from redact.mapping import MappingStore
+    from redact.engine import RedactionEngine
+
+    # ---- ① 扩展名映射 ----
+    check("r535 .doc 产物映射 .docx", OUTPUT_EXT_MAP.get(".doc") == ".docx",
+          str(OUTPUT_EXT_MAP))
+    check("r535 .wps 产物映射 .docx", OUTPUT_EXT_MAP.get(".wps") == ".docx")
+    check("r535 .msg 产物映射 .eml 回归", OUTPUT_EXT_MAP.get(".msg") == ".eml")
+    check("r535 产物命名 out_name_for",
+          pipeline.out_name_for("询问笔录.doc") == "询问笔录_脱敏.docx",
+          pipeline.out_name_for("询问笔录.doc"))
+
+    d = tempfile.mkdtemp(prefix="r535_doc_")
+    try:
+        src = os.path.join(d, "笔录.doc")
+        with open(src, "wb") as fh:
+            fh.write(bytes.fromhex("D0CF11E0A1B11AE1") + b"\x00" * 64)
+
+        def _fake_convert(s, dd, log=None):
+            from tests import _mkdocx as _mk
+            _mk.make_docx(dd, ["当事人张三于2024年1月1日购买假化肥。"])
+            return True
+
+        def _no_back(s, dd, log=None):
+            raise AssertionError("默认口径不得调用转回 .doc 路径")
+
+        # ---- ② 默认：转换脱敏后输出 .docx ----
+        dst = os.path.join(d, "笔录_脱敏.docx")
+        cfg = RedactConfig(use_com=True, use_ner="off")
+        engine = RedactionEngine(cfg)
+        with patch.object(ole_handler, "try_com_convert", _fake_convert), \
+             patch.object(ole_handler, "try_com_convert_back", _no_back):
+            res = pipeline._dispatch(src, dst, engine, MappingStore(), cfg, None)
+        check("r535 默认产物 .docx 落位", os.path.isfile(dst), dst)
+        check("r535 默认成功且 output 指向",
+              res.ok is True and res.output == dst, "%s %s" % (res.ok, res.output))
+        check("r535 备注含已输出 .docx",
+              any("已输出 .docx" in n for n in res.notes), str(res.notes))
+
+        # ---- ③ keep_legacy=True：转回 .doc（原路径保留） ----
+        dst2 = os.path.join(d, "笔录2_脱敏.docx")
+        cfg2 = RedactConfig(use_com=True, use_ner="off", doc_keep_legacy=True)
+
+        def _fake_back(s, dd, log=None):
+            with open(dd, "wb") as fh:
+                fh.write(bytes.fromhex("D0CF11E0A1B11AE1") + b"\x00" * 64)
+            return True
+
+        with patch.object(ole_handler, "try_com_convert", _fake_convert), \
+             patch.object(ole_handler, "try_com_convert_back", _fake_back):
+            res2 = pipeline._dispatch(src, dst2, engine, MappingStore(), cfg2, None)
+        dst2_doc = os.path.splitext(dst2)[0] + ".doc"
+        check("r535 keep_legacy 产物 .doc", os.path.isfile(dst2_doc), dst2_doc)
+        check("r535 keep_legacy output 指向 .doc",
+              res2.ok is True and res2.output == dst2_doc,
+              "%s %s" % (res2.ok, res2.output))
+        check("r535 keep_legacy 备注含保留原格式",
+              any("保留 .doc 原格式" in n for n in res2.notes), str(res2.notes))
+
+        # ---- ④ 转换失败回退 redact_ole：.doc 名实一致 ----
+        dst3 = os.path.join(d, "笔录3_脱敏.docx")
+        cfg3 = RedactConfig(use_com=True, use_ner="off")
+        seen = {}
+
+        def _fake_ole(s, dd, eng, mapping, cf, log=None):
+            seen["dst"] = dd
+            with open(dd, "wb") as fh:
+                fh.write(b"OLE-OUT")
+            return 3, ["回退路径"]
+
+        with patch.object(ole_handler, "try_com_convert",
+                          lambda s, dd, log=None: False), \
+             patch.object(ole_handler, "redact_ole", _fake_ole):
+            res3 = pipeline._dispatch(src, dst3, engine, MappingStore(), cfg3, None)
+        dst3_doc = os.path.splitext(dst3)[0] + ".doc"
+        check("r535 回退产物 .doc 名实一致",
+              seen.get("dst") == dst3_doc and os.path.isfile(dst3_doc),
+              str(seen.get("dst")))
+        check("r535 回退 output 指向实际落点",
+              res3.ok is True and res3.output == dst3_doc,
+              "%s %s" % (res3.ok, res3.output))
+
+        # ---- ⑤ find_output：.doc 源的 .docx 产物可命中 ----
+        from redact.batch_runner import find_output, reset_reported_outputs
+        reset_reported_outputs()
+        got = find_output(_Path(src))
+        check("r535 find_output 命中 .docx 产物",
+              got is not None and os.path.normcase(str(got)) == os.path.normcase(dst),
+              str(got))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_r95_ofd_and_faces() -> None:
     """第 30 节（r95）：OFD 结构断言 + YuNet 人脸检测守护。"""
     import importlib.util
@@ -2106,7 +2222,7 @@ def test_about_and_strategy() -> None:
     check("关于页文档含 README（能力一览）与更新记录",
           any("能力一览" in t for t in texts)
           and any("更新记录" in t for t in texts))
-    labels = [l.text() for l in about_w.findChildren(QLabel)]
+    labels = [w.text() for w in about_w.findChildren(QLabel)]
     check("关于页头部含作者与版权声明",
           any(about.AUTHOR in t and about.COPYRIGHT in t for t in labels))
     win.deleteLater()
@@ -2515,6 +2631,15 @@ def test_r117_amount_and_dates() -> None:
     check("跨写法归同一假名", len(got) == 2 and got[0][1].replace(",", "") == got[1][1].replace(",", ""),
           f"got={got}")
     check("千分位归一键", normalize_for_key("12,345.67元") == normalize_for_key("12345.67元"))
+    # r531：中文单位前的千分位归一——边界断言 \b 在 \w 含中文时失效
+    # （「12,345元」的「元」是词字符 → \b 不成立 → 归一失效 → 与
+    # 「12345元」分裂成两个键、召回路径同源不同假）。改 (?!\d) 后修复。
+    check("r531 千分位中文单位归一键",
+          normalize_for_key("12,345元") == normalize_for_key("12345元"))
+    check("r531 千分位中文单位带小数归一键",
+          normalize_for_key("12,345.67元") == normalize_for_key("12345.67元"))
+    check("r531 千分位防误伤保留",
+          normalize_for_key("12,3456") != normalize_for_key("123456"))
     check("各自书写形态自洽",
           "," in got[0][1] and "," not in got[1][1], f"got={got}")
     check("映射条目唯一", sum(1 for k in ms.entries if k[0] == "AMOUNT") == 1)
@@ -2601,9 +2726,10 @@ def test_r487_pseudonym_style() -> None:
 
     from redact.config import RedactConfig, load_config
 
-    # 1) config 默认全关（零产物变化口径）
+    # 1) config 默认红色加粗（r534 用户令：脱敏部分一眼可辨是默认体验）
     dc = RedactConfig()
-    check("pseudonym_style 默认空 dict", dc.pseudonym_style == {},
+    check("pseudonym_style 默认红色加粗",
+          dc.pseudonym_style == {"bold": True, "color": "#FF0000"},
           repr(dc.pseudonym_style))
 
     # 2) load_config 结构校验：非法键/值丢弃，color 只认 #RRGGBB
@@ -2629,8 +2755,14 @@ def test_r487_pseudonym_style() -> None:
     _cfgp.write_text(_json.dumps({"pseudonym_style": "bold"}),
                      encoding="utf-8")
     c4 = load_config(str(_cfgp))
-    check("非 dict 回退空", c4.pseudonym_style == {},
+    check("非 dict 回退默认红色加粗",
+          c4.pseudonym_style == {"bold": True, "color": "#FF0000"},
           repr(c4.pseudonym_style))
+    _cfgp.write_text(_json.dumps({"pseudonym_style": {}}),
+                     encoding="utf-8")
+    c5 = load_config(str(_cfgp))
+    check("显式空 dict 保留 = 用户主动全关", c5.pseudonym_style == {},
+          repr(c5.pseudonym_style))
 
     # 3) docx 样式注入：含假名 run 加 rPr，OOXML color 无 # 前缀
     from redact.formats.docx_handler import _style_pseudonym_runs
@@ -2650,12 +2782,15 @@ def test_r487_pseudonym_style() -> None:
     out2 = _style_pseudonym_runs(xml2, m, {"bold": True})
     check("无假名文档原样返回", out2 == xml2)
 
-    # 4) 端到端：默认关时产物无 rPr 注入；开启后假名 run 带样式
-    from docx import Document as _Doc
+    # 4) 端到端：默认（r534 红色加粗）产物带加粗+红色；显式全关时
+    # 产物无样式注入（历史零变化口径保留）；开启后假名 run 带全套样式。
+    # 输入用 _mkdocx 构造（零依赖）——项目既定口径「测试不引入
+    # python-docx」（见 _mkdocx.py 模块文档）；r487 初版误用
+    # python-docx 构造输入，本版根治。
+    from tests import _mkdocx as _mk  # noqa: E402
     src = _tmp / "t.docx"
-    d = _Doc()
-    d.add_paragraph("当事人张三于2024年1月1日在烟台市某某商店购买假化肥。")
-    d.save(src)
+    _mk.make_docx(
+        str(src), ["当事人张三于2024年1月1日在烟台市某某商店购买假化肥。"])
     from redact.engine import RedactionEngine
     from redact.formats.docx_handler import redact_docx
     eng = RedactionEngine(RedactConfig())
@@ -2664,7 +2799,22 @@ def test_r487_pseudonym_style() -> None:
     redact_docx(str(src), str(dst_default), eng, mp, RedactConfig())
     with zipfile.ZipFile(dst_default) as z:
         x = z.read("word/document.xml").decode("utf-8")
-    check("默认关：产物无样式注入", "<w:rPr>" not in x, x[:150])
+    # _mkdocx 的 run 自带字体 rPr（w:sz）——样式断言只认样式特征
+    # （b/i/u/color），不认 rPr 本身（否则输入自带的 sz 会误报）。
+    check("默认红色加粗：产物含加粗与红色",
+          "<w:b/>" in x and 'w:color w:val="FF0000"' in x,
+          x[:150])
+    cfg_off = RedactConfig()
+    cfg_off.pseudonym_style = {}
+    eng_off = RedactionEngine(cfg_off)
+    mp_off = MappingStore()
+    dst_off = _tmp / "t_off_脱敏.docx"
+    redact_docx(str(src), str(dst_off), eng_off, mp_off, cfg_off)
+    with zipfile.ZipFile(dst_off) as z:
+        x0 = z.read("word/document.xml").decode("utf-8")
+    check("显式全关：产物无样式注入",
+          not any(t in x0 for t in ("<w:b/>", "<w:i/>", "<w:u ", "w:color")),
+          x0[:150])
     cfg_on = RedactConfig()
     cfg_on.pseudonym_style = {"bold": True, "underline": True,
                               "italic": True, "color": "#0000FF"}
@@ -2687,14 +2837,68 @@ def test_r487_pseudonym_style() -> None:
         skip("GUI 三页按钮", "PySide6 不可用：%s" % exc)
         return
     from redact.gui import MainWindow
-    app = QApplication.instance() or QApplication([])
+    _app = QApplication.instance() or QApplication([])  # noqa: F841 必须实例化
     w = MainWindow()
     check("脱敏页有假名样式按钮", hasattr(w, "btn_pseudonym_style"))
     check("还原页有假名样式按钮",
           hasattr(w, "btn_pseudonym_style_restore"))
     check("复核页有假名样式按钮",
           hasattr(w, "btn_pseudonym_style_review"))
-    check("三页共享同一状态源", w._pseudonym_style == {})
+    check("三页共享同一状态源",
+          w._pseudonym_style == {"bold": True, "color": "#FF0000"})
+
+
+def test_r534_firewall_and_style() -> None:
+    """r534：假名样式默认红色加粗（config/docx/GUI 已由 r487 覆盖）+
+    防火墙联网管控按钮（模块单测 + GUI 静态守卫，不依赖 PySide6）。"""
+    print("\n=== r534 防火墙联网管控 + 假名默认样式 ===")
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact import firewall as fw
+    finally:
+        _sys.path.pop(0)
+
+    # ① firewall 模块契约
+    check("r534 规则名固定", fw.RULE_NAME == "不动脱敏_禁止联网",
+          fw.RULE_NAME)
+    check("r534 开发模式 exe_path 为 None（本测试进程非 frozen）",
+          fw.exe_path() is None, str(fw.exe_path()))
+    args = fw.netsh_args("add", "C:/x/不动脱敏.exe")
+    check("r534 add 规则含出站阻止与程序路径",
+          "dir=out" in args and "action=block" in args
+          and "program=C:/x/不动脱敏.exe" in args
+          and "name=%s" % fw.RULE_NAME in args, args)
+    args_d = fw.netsh_args("delete", None)
+    check("r534 delete 规则按名删除",
+          "delete" in args_d and "name=%s" % fw.RULE_NAME in args_d, args_d)
+    check("r534 rule_exists 只读查询不抛异常",
+          isinstance(fw.rule_exists(), bool))
+    ok, msg = fw.block()
+    check("r534 开发模式 block 拒绝并中文提示",
+          not ok and "开发模式" in msg, msg)
+    ok2, msg2 = fw.unblock()
+    check("r534 无规则时 unblock 幂等成功",
+          ok2 and "不存在" in msg2, msg2)
+
+    # ② GUI 静态守卫（PySide6 未装也能验证 UI 契约字符串）
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    check("r534 脱敏页顶部醒目按钮",
+          "禁止本项目联网（防火墙兜底）" in gui_src)
+    check("r534 防火墙对话框方法存在",
+          "def _open_firewall_dialog" in gui_src)
+    check("r534 按钮红色醒目样式", "#c0392b" in gui_src)
+    check("r534 tooltip 已注册",
+          '"禁止本项目联网（防火墙兜底）":' in gui_src)
+    check("r534 对话框含恢复联网动作", "恢复本项目联网" in gui_src)
+    check("r534 对话框说明不依赖网络", "不依赖网络" in gui_src)
+    check("r534 样式按钮动态摘要方法",
+          "_style_button_label" in gui_src and "_refresh_style_buttons" in gui_src)
+    check("r534 初始样式摘要含红粗",
+          '"#FF0000": "红"' in gui_src and "粗" in gui_src)
 
 
 __all__ = [
@@ -2720,5 +2924,7 @@ __all__ = [
     "test_r113_unicode_hardening",
     "test_r115_watermark_filter",
     "test_r117_amount_and_dates",
-    "test_r487_pseudonym_style"
+    "test_r487_pseudonym_style",
+    "test_r534_firewall_and_style",
+    "test_r535_legacy_doc_output"
 ]

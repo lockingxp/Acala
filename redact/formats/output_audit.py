@@ -26,7 +26,7 @@ Ctrl+F / 文本抽取去验证成品文件本身。
 from __future__ import annotations
 
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from lxml import etree
 
@@ -76,6 +76,18 @@ class AuditContext:
 
     keys: tuple[str, ...]
     pseudos: dict[str, frozenset[str]]
+    # r498：同构假名碰撞键。DATE/AMOUNT 的假名仍是合法日期/金额，
+    # 可能恰好等于文档里另一处真实日期/金额键——此时产物中出现的该键
+    # 是「别人的假名」而非「自己的原文残留」，不能升级为高置信 residual。
+    collision_keys: frozenset[str] = frozenset()
+    # r585：全量假名集（跨键去重）。短键（页面分流被切碎的机构片段等）
+    # 可能是**另一个键假名的子串**——「物科技有限公司」是
+    # 「安徽舒俊生物科技有限公司」的假名「江城半岛生物科技有限公司」
+    # 的子串，裸子串比对把假名里的字当残留报（实测一卷 13 处假残留）。
+    all_pseudos: frozenset[str] = frozenset()
+    # r585：键→包含该键的假名列表，惰性构建、跨产物共享（frozen dataclass
+    # 只锁字段绑定，dict 内容可原地更新）。
+    cover_cache: dict = field(default_factory=dict, compare=False)
 
 
 def build_audit_context(mapping) -> AuditContext:
@@ -83,15 +95,28 @@ def build_audit_context(mapping) -> AuditContext:
     entries = getattr(mapping, "entries", {})
     keys: set[str] = set()
     pseudos: dict[str, set[str]] = {}
-    for (_etype, key), value in entries.items():
+    # r498：只收「同构假名」类型产出的假名值——DATE/AMOUNT 的假名
+    # 与原文同形态（合法日期/金额），才会碰撞到别的原文键。人名/机构/
+    # 证件号假名与本类型原文不同构，不会造成此类误报。
+    isomorphic_pseudos: set[str] = set()
+    for (etype, key), value in entries.items():
         if not isinstance(key, str) or len(key) < _MIN_KEY_LEN:
             continue
         keys.add(key)
         if isinstance(value, str) and value:
-            pseudos.setdefault(key, set()).add(normalize_for_key(value))
+            pseudo = normalize_for_key(value)
+            pseudos.setdefault(key, set()).add(pseudo)
+            if etype in ("DATE", "AMOUNT"):
+                isomorphic_pseudos.add(pseudo)
+    collision_keys = frozenset(k for k in keys if k in isomorphic_pseudos)
+    all_pseudos: set[str] = set()
+    for values in pseudos.values():
+        all_pseudos.update(values)
     return AuditContext(
         tuple(sorted(keys, key=len, reverse=True)),
         {key: frozenset(values) for key, values in pseudos.items()},
+        collision_keys,
+        frozenset(all_pseudos),
     )
 
 
@@ -117,6 +142,17 @@ def _read_zip_xml(path: str) -> str:
     """抽取 OOXML / OFD 容器内所有 XML 部件的文本节点（含 docProps 元数据）。
 
     元数据也一起查：作者、标题、修订记录里残留原文同样是泄漏。
+
+    r523：块边界哨兵。此前逐部件 ``itertext`` 无分隔拼接——不同块
+    （w:p 段落/表格单元格）的两段文本在抽取流里变成连续串，短数字键
+    （3 字 AMOUNT 等）在块缝上拼出**原文里并不存在的伪残留**：替换层
+    按块处理永远看不到它（实测 process_xml 零替换、键不在任何块），
+    修复 pass 也无从补召，自检却反复报 residual。现对 WordprocessingML
+    部件按 w:p 分块、块间插 ``\\x01`` 哨兵（穿过 normalize_for_key——
+    其只剥空白/连字符/\\x00/不可见字符，实体键永不包含 \\x01）；段落外
+    零散文本节点与替换层 orphan 桶同口径拼作一块。部件间同样以 \\x01
+    连接（原 \\n 会被归一剥掉，跨部件缝隙同样拼伪键）。同块内跨 run
+    的真实出现不受影响（同一块内无哨兵，与替换层的块内拼接一致）。
     """
     parts: list[str] = []
     try:
@@ -130,12 +166,51 @@ def _read_zip_xml(path: str) -> str:
                 except etree.XMLSyntaxError as exc:
                     raise OutputAuditError(
                         f"XML 部件解析失败：{type(exc).__name__}") from exc
-                parts.append("".join(root.itertext()))
+                parts.append(_part_text(root))
     except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
         if isinstance(exc, OutputAuditError):
             raise
         raise OutputAuditError(f"容器解析失败：{type(exc).__name__}") from exc
-    return "\n".join(parts)
+    # r523：空部件不参与拼接——否则全空产物的文本会变成纯哨兵串
+    # （\x01 非空白、strip 不掉），「产物文本层为空」判定失效。
+    return "\x01".join(p for p in parts if p.strip())
+
+
+_BLOCK_SENTINEL = "\x01"
+
+
+def _part_text(root) -> str:
+    """单部件文本抽取；WordprocessingML 部件按 w:p 块边界插哨兵。
+
+    递归走树（不依赖元素身份比较——lxml 代理对象跨 iter 调用的 id()
+    不可靠）：w:p 子树整体作为一个块（itertext 全量），其余元素的
+    文本与尾巴按文档顺序归入 orphan，与替换层 orphan 桶同口径拼作
+    一块（跨 orphan 节点的键替换层可见，审计也必须同样可见）。
+    """
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    if not any(True for _ in root.iter(w + "p")):
+        # 非 WordprocessingML（theme/styles/docProps/OFD 等）维持原样
+        return "".join(root.itertext())
+    blocks: list[str] = []
+    orphan: list[str] = []
+
+    def visit(e) -> None:
+        if e.tag == w + "p":
+            blocks.append("".join(e.itertext()))
+            if e.tail:
+                orphan.append(e.tail)
+            return
+        if e.text:
+            orphan.append(e.text)
+        for ch in e:
+            visit(ch)
+            if ch.tail:
+                orphan.append(ch.tail)
+
+    visit(root)
+    if orphan:
+        blocks.append("".join(orphan))
+    return _BLOCK_SENTINEL.join(b for b in blocks if b)
 
 
 def _read_text(path: str) -> str:
@@ -173,6 +248,121 @@ def original_keys(mapping) -> tuple[str, ...]:
     :func:`build_audit_context`，避免两套口径漂移。
     """
     return build_audit_context(mapping).keys
+
+
+def _valid_positions(folded: str, key: str) -> list:
+    """key 在 folded 中以「独立片段」出现的全部起点（r498 边界守卫）。
+
+    裸子串匹配会把「500元」在「1500元」里的出现算作残留——全类型
+    开启后短金额/日期键大量进索引，此类误报占实测 218 次命中中的
+    201 次。守卫与引擎 _add_known_org_spans 的 _edge_l/_edge_r 同款：
+    键首/尾为 ASCII 字母数字时，外侧邻字符不得也是字母数字。
+    中文键无词界，不做此约束（避免漏掉真实中文残留）。
+
+    r523：数字延续守卫——键缘为数字时，外侧「.数字」（右）或
+    「数字.」（左）视为同一长数字串的延续（WPS 构建属性
+    「2052-12.1.0.1860829…」经归一剥连字符成「205212.1.0…」，与
+    金额键 205212.1 前缀碰撞；点号非字母数字、旧守卫放行）。
+    真实金额后不会紧跟「.数字」，无误伤面。
+
+    r585：由「是否命中」改为「返回全部合法位置」——覆盖判定
+    （_fully_covered）需要逐个出现位置判断是否落在假名内部。
+    """
+    found = []
+    start = 0
+    while True:
+        pos = folded.find(key, start)
+        if pos < 0:
+            return found
+        left = folded[pos - 1] if pos > 0 else ""
+        right = folded[pos + len(key)] if pos + len(key) < len(folded) else ""
+        edge_l = key[0].isascii() and key[0].isalnum()
+        edge_r = key[-1].isascii() and key[-1].isalnum()
+        if edge_l and left and left.isascii() and left.isalnum():
+            start = pos + 1
+            continue
+        if edge_r and right and right.isascii() and right.isalnum():
+            start = pos + 1
+            continue
+        if (edge_l and key[0].isdigit() and pos >= 2
+                and folded[pos - 1] == "." and folded[pos - 2].isdigit()):
+            start = pos + 1
+            continue
+        if (edge_r and key[-1].isdigit()
+                and pos + len(key) + 1 < len(folded)
+                and folded[pos + len(key)] == "."
+                and folded[pos + len(key) + 1].isdigit()):
+            start = pos + 1
+            continue
+        found.append(pos)
+        start = pos + 1
+
+
+def _covering_pseudos(ctx: AuditContext, key: str) -> tuple:
+    """包含 key 的假名列表（r585，惰性构建、跨产物缓存）。
+
+    只收**真包含**（len(pseudo) > len(key)）——键与假名全等的
+    「同构碰撞」仍由 r498 collision_keys 口径处理，不在此处。
+    """
+    cached = ctx.cover_cache.get(key)
+    if cached is None:
+        cached = tuple(p for p in ctx.all_pseudos
+                       if len(p) > len(key) and key in p)
+        ctx.cover_cache[key] = cached
+    return cached
+
+
+def _fully_covered(folded: str, ctx: AuditContext, key: str,
+                   positions: list) -> bool:
+    """key 的全部合法出现都落在某个假名出现区间内部（r585）。
+
+    成立时该键在**本产物**里没有独立存在——命中的每个位置都是
+    「别人假名」的字面（如「物科技有限公司」落在假名
+    「江城半岛生物科技有限公司」里），不是原文残留，不计命中。
+    任一出现未被覆盖即维持命中（保守：真残留宁可误报不可放过）。
+    """
+    if not positions:
+        return False
+    covers = _covering_pseudos(ctx, key)
+    if not covers:
+        return False
+    intervals = []
+    for p in covers:
+        start = 0
+        while True:
+            i = folded.find(p, start)
+            if i < 0:
+                break
+            intervals.append((i, i + len(p)))
+            start = i + 1
+    if not intervals:
+        return False
+    for pos in positions:
+        end = pos + len(key)
+        if not any(s <= pos and end <= e for s, e in intervals):
+            return False
+    return True
+
+
+def find_residual_keys(folded: str, ctx: AuditContext) -> list:
+    """归一化产物文本里的「真残留」原文键列表（r585 共用核心）。
+
+    三层判定，全部只依赖归一化文本与自检索引：
+      1. 边界守卫（r498/r523）——独立片段才计；
+      2. 假名覆盖（r585）——全部出现都落在假名内部的不计；
+      3. 其余照计（真残留宁可误报不可放过）。
+    audit_output（产物五态自检）与 audit_verify（CLI 审计报告第一重）
+    都走本函数，两条路径的命中口径永不漂移。
+    """
+    hits = []
+    for key in ctx.keys:
+        positions = _valid_positions(folded, key)
+        if not positions:
+            continue
+        if _fully_covered(folded, ctx, key, positions):
+            continue
+        hits.append(key)
+    return hits
 
 
 def audit_output(dst: str, kind: str, mapping, cfg,
@@ -219,7 +409,7 @@ def audit_output(dst: str, kind: str, mapping, cfg,
             "产物未抽取到文本层（可能已光栅化），自检无法判定")
 
     folded = normalize_for_key(text)
-    hits = [key for key in keys if key in folded]
+    hits = find_residual_keys(folded, ctx)
     if not hits:
         return AuditResult("pass", 0, "未发现已替换原文残留")
 
@@ -227,10 +417,14 @@ def audit_output(dst: str, kind: str, mapping, cfg,
     # 保留 / 归一化拼接 / 同址另一处写法；长键或假名不在则优先当真残留。
     # r98：同一 key 可能对应多个假名，只要**任一**假名出现就算「同在」，
     # 不再因单值字典覆盖而误升级为醒目告警。
+    # r498：碰撞键降级——命中的原文键若同时是 DATE/AMOUNT 类型产出的
+    # 假名，产物里的这串文本是「别人的假名」，不是「自己的原文残留」。
+    # 长键守卫同样让位（日期/金额原文键可能很长，如「2023年8月15日10时」）。
     high = [key for key in hits
-            if len(key) >= _HIGH_CONFIDENCE_KEY_LEN
-            or not any(pseudo in folded
-                       for pseudo in ctx.pseudos.get(key, ()))]
+            if key not in ctx.collision_keys
+            and (len(key) >= _HIGH_CONFIDENCE_KEY_LEN
+                 or not any(pseudo in folded
+                            for pseudo in ctx.pseudos.get(key, ())))]
     if high:
         # 只回数量与固定文案：原文片段绝不进入报告 / 日志 / 映射表。
         return AuditResult("residual", len(high),

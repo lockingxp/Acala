@@ -1,0 +1,45 @@
+单轮 1174.2s（口径 A，5 案卷子集）
+
+         1027668114 function calls (1027530185 primitive calls) in 1174.186 seconds
+
+   Ordered by: cumulative time
+   List reduced from 2705 to 35 due to restriction <35>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+    48/37    0.094    0.002 4596.012  124.217 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\.venv\Lib\site-packages\rapidocr_onnxruntime\utils.py:59(__call__)
+        3    0.000    0.000  965.723  321.908 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\formats\image_handler.py:112(_redact_image_obj)
+        3    0.000    0.000  965.016  321.672 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\formats\ocr.py:1036(word_boxes)
+        3    0.001    0.000  964.918  321.639 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\formats\ocr.py:807(_infer_with_budget)
+30318/20723    7.548    0.000  689.463    0.033 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\engine.py:1961(find)
+    30319   33.289    0.001  642.870    0.021 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\engine.py:2373(_add_known_person_spans)
+        3    0.001    0.000  626.284  208.761 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\formats\ocr.py:562(_call_engine)
+  8511963   43.382    0.000  600.732    0.000 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\rules_role.py:373(build_loose_pattern)
+    30319  195.478    0.006  492.445    0.016 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\engine.py:2419(_add_known_org_spans)
+      4/3    0.001    0.000  444.423  148.141 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\.venv\Lib\site-packages\rapidocr_onnxruntime\rapid_ocr_api.py:56(__call__)
+ 24192335  189.094    0.000  377.959    0.000 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\rules_role.py:385(is_blank)
+        5    0.002    0.000  347.362   69.472 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\.venv\Lib\site-packages\rapidocr_onnxruntime\ch_ppocr_v2_cls\text_cls.py:36(__call__)
+     14/2    0.274    0.020  170.816   85.408 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\formats\ole_handler.py:455(redact_ole)
+      4/3    0.001    0.000  134.179   44.726 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\.venv\Lib\site-packages\rapidocr_onnxruntime\ch_ppocr_v3_rec\text_recognize.py:39(__call__)
+    91037   72.104    0.001  125.212    0.001 {method 'sort' of 'list' objects}
+  166/152    0.145    0.001  115.930    0.763 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\pipeline.py:1710(_log)
+24284243/24284183   24.097    0.000   93.048    0.000 shibokensupport/signature/loader.py:60(feature_import)
+  8512080    6.151    0.000   79.216    0.000 C:\Users\yw\.workbuddy\binaries\python\versions\3.13.12\Lib\re\__init__.py:287(compile)
+  402/394    0.032    0.000   77.954    0.198 C:\Users\yw\.workbuddy\binaries\python\versions\3.13.12\Lib\zipfile\__init__.py:1939(writestr)
+1302/1295    0.087    0.000   73.351    0.057 C:\Users\yw\.workbuddy\binaries\python\versions\3.13.12\Lib\zipfile\__init__.py:1624(open)
+       12    0.000    0.000   71.982    5.998 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\formats\ocr.py:341(get_engine)
+        1    0.000    0.000   71.982   71.982 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\.venv\Lib\site-packages\rapidocr_onnxruntime\rapid_ocr_api.py:21(__init__)
+  8625822   34.586    0.000   69.063    0.000 C:\Users\yw\.workbuddy\binaries\python\versions\3.13.12\Lib\re\__init__.py:330(_compile)
+24284243/24284197   40.231    0.000   66.621    0.000 shibokensupport/feature.py:89(feature_import)
+ 24192899   21.842    0.000   62.556    0.000 C:\Users\yw\.workbuddy\binaries\python\versions\3.13.12\Lib\re\__init__.py:305(escape)
+ 56435945   55.374    0.000   55.374    0.000 {method 'finditer' of 're.Pattern' objects}
+    44231    0.133    0.000   49.406    0.001 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\engine.py:1610(candidates)
+ 24284225   21.587    0.000   48.106    0.000 shibokensupport/signature/loader.py:68(feature_imported)
+15412/247    0.231    0.000   48.093    0.195 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\pipeline.py:1478(find)
+     4169    0.221    0.000   46.487    0.011 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\engine.py:1631(_candidates_uncached)
+ 47530527   27.715    0.000   44.309    0.000 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\engine.py:2459(<lambda>)
+ 97298347   40.450    0.000   40.450    0.000 {method 'get' of 'dict' objects}
+    30319    1.620    0.000   37.956    0.001 C:\Users\yw\WorkBuddy\2026-11-04-18-17-13\desensitizer\redact\engine.py:2571(_add_org_fragment_spans)
+    28/20    0.003    0.000   37.596    1.880 C:\Users\yw\.workbuddy\binaries\python\versions\3.13.12\Lib\subprocess.py:1178(communicate)
+  168/143    0.035    0.000   36.971    0.259 {method 'close' of '_io.TextIOWrapper' objects}
+
+

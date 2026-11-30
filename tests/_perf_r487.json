@@ -1,0 +1,207 @@
+{
+ "subset_cases": [
+  "02-诉讼文书",
+  "2024002肥料杨帅",
+  "19刘恩坤",
+  "乔文",
+  "地址数据"
+ ],
+ "repeat": 7,
+ "cold_repeat": 3,
+ "warm": {
+  "A_default": [
+   {
+    "elapsed_s": 607.165,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 1
+   },
+   {
+    "elapsed_s": 518.213,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 2
+   },
+   {
+    "elapsed_s": 434.879,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 3
+   },
+   {
+    "elapsed_s": 386.534,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 4
+   },
+   {
+    "elapsed_s": 363.825,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 5
+   },
+   {
+    "elapsed_s": 365.627,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 6
+   },
+   {
+    "elapsed_s": 399.893,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 7
+   }
+  ],
+  "B_all_entities_no_ocr": [
+   {
+    "elapsed_s": 408.096,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 1
+   },
+   {
+    "elapsed_s": 405.162,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 2
+   },
+   {
+    "elapsed_s": 400.128,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 3
+   },
+   {
+    "elapsed_s": 392.686,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 4
+   },
+   {
+    "elapsed_s": 392.918,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 5
+   },
+   {
+    "elapsed_s": 386.896,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 6
+   },
+   {
+    "elapsed_s": 391.931,
+    "rc": 0,
+    "files": 75,
+    "ok": 0,
+    "peak_rss_mb": -0.0,
+    "round": 7
+   }
+  ]
+ },
+ "cold": [
+  {
+   "elapsed_s": 372.689,
+   "rc": 0,
+   "files": 75,
+   "ok": 0,
+   "peak_rss_mb": -0.0,
+   "wall_s": 375.535,
+   "round": 1
+  },
+  {
+   "elapsed_s": 380.466,
+   "rc": 0,
+   "files": 75,
+   "ok": 0,
+   "peak_rss_mb": -0.0,
+   "wall_s": 383.038,
+   "round": 2
+  },
+  {
+   "elapsed_s": 337.717,
+   "rc": 0,
+   "files": 75,
+   "ok": 0,
+   "peak_rss_mb": -0.0,
+   "wall_s": 340.275,
+   "round": 3
+  }
+ ],
+ "full_reference": {
+  "elapsed_s": 9994.584,
+  "rc": 0,
+  "files": 331,
+  "ok": 0,
+  "peak_rss_mb": -0.0,
+  "cases": 20
+ },
+ "summary": {
+  "A_default": {
+   "median_all7_s": 399.893,
+   "median_tail6_s": 393.213,
+   "min_s": 363.825,
+   "max_s": 607.165,
+   "peak_rss_max_mb": -0.0,
+   "rc_all_zero": true,
+   "files_each_round": [
+    75,
+    75,
+    75,
+    75,
+    75,
+    75,
+    75
+   ]
+  },
+  "B_all_entities_no_ocr": {
+   "median_all7_s": 392.918,
+   "median_tail6_s": 392.802,
+   "min_s": 386.896,
+   "max_s": 408.096,
+   "peak_rss_max_mb": -0.0,
+   "rc_all_zero": true,
+   "files_each_round": [
+    75,
+    75,
+    75,
+    75,
+    75,
+    75,
+    75
+   ]
+  },
+  "cold_A_default": {
+   "median_s": 372.689,
+   "median_wall_s": 375.535,
+   "rc_all_zero": true
+  }
+ }
+}
