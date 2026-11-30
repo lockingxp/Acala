@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -568,6 +569,10 @@ class MainWindow(QMainWindow):
         # 会话级状态（与 _advanced 同模式），默认全关=产物逐字节不变；
         # 三页（脱敏/还原/复核）按钮共享同一状态源。
         self._pseudonym_style: dict = dict(_dc.pseudonym_style)
+        # r543：用户自定义正则（补漏模式）。会话级状态，默认空列表=
+        # 引擎行为零变化；管理对话框编辑，compile 校验+样例计时预检
+        # （防 ReDoS）后才入库。
+        self._custom_patterns: list = []
 
         tabs = QTabWidget()
         tabs.addTab(self._build_redact_tab(), "脱敏")
@@ -578,6 +583,38 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._build_about_tab(), "关于")
         self.setCentralWidget(tabs)
         self._install_tooltips()
+        # r534：样式按钮显示当前样式摘要（默认「红·粗」），让初始状态可见
+        self._refresh_style_buttons()
+
+    # —— r534：假名样式按钮的动态标签 ——
+    _STYLE_COLOR_LABELS = {"#FF0000": "红", "#0000FF": "蓝", "#008000": "绿",
+                           "#800080": "紫", "#FFA500": "橙"}
+
+    def _style_button_label(self) -> str:
+        """按当前 _pseudonym_style 生成按钮文本（三页共用）。"""
+        s = self._pseudonym_style
+        if not s:
+            return "假名样式…（全关）"
+        parts = []
+        if s.get("bold"):
+            parts.append("粗")
+        if s.get("underline"):
+            parts.append("下划线")
+        if s.get("italic"):
+            parts.append("斜体")
+        c = self._STYLE_COLOR_LABELS.get(str(s.get("color") or "").upper())
+        if c:
+            parts.append(c)
+        return ("假名样式…（%s）" % "·".join(parts)) if parts else "假名样式…（全关）"
+
+    def _refresh_style_buttons(self) -> None:
+        """三页「假名样式…」按钮统一刷新为当前样式摘要。"""
+        label = self._style_button_label()
+        for attr in ("btn_pseudonym_style", "btn_pseudonym_style_restore",
+                     "btn_pseudonym_style_review"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setText(label)
 
     def _install_tooltips(self) -> None:
         """集中式悬浮说明（r348）：为所有功能控件补齐 tooltip。
@@ -588,6 +625,9 @@ class MainWindow(QMainWindow):
         """
         tips = {
             # —— 脱敏页：文件与按钮 ——
+            "禁止本项目联网（防火墙兜底）":
+                "向 Windows 防火墙添加出站阻止规则，从系统层面禁止本程序"
+                "联网（完全离线的兜底保障）；需管理员权限，可随时恢复。",
             "添加文件": "选择单个文件加入待处理队列；支持批量多选。",
             "添加文件夹": "选择文件夹加入队列，自动递归子目录。",
             "移除选中": "从队列移除当前选中的文件，不删除磁盘原文件。",
@@ -727,6 +767,18 @@ class MainWindow(QMainWindow):
         header.setStyleSheet(_QSS_HINT)
         header.setWordWrap(True)
         root.addWidget(header)
+
+        # r534（2026-11-29 用户令）：最显眼位置放「禁止本项目联网」——
+        # 完全离线铁律的系统级兜底（Windows 防火墙出站规则阻止本 exe）。
+        b_fw = QPushButton("禁止本项目联网（防火墙兜底）")
+        b_fw.setStyleSheet(
+            "QPushButton{background:#c0392b;color:#ffffff;font-weight:700;"
+            "font-size:14px;padding:10px 18px;border:none;border-radius:6px;}"
+            "QPushButton:hover{background:#a93226;}"
+            "QPushButton:pressed{background:#8f2a20;}")
+        b_fw.clicked.connect(self._open_firewall_dialog)
+        self.btn_firewall = b_fw   # 持实例属性，防 GC 级联销毁
+        root.addWidget(b_fw)
 
         # 中部分栏：左=文件队列（队列本身就是拖放区），右=可滚动配置
         split = QSplitter(Qt.Horizontal)
@@ -1030,7 +1082,9 @@ class MainWindow(QMainWindow):
         self.ck_com.setChecked(bool(RedactConfig().use_com))
         self.ck_com.setToolTip(
             "旧版 .doc/.wps 先经本机 WPS/Word 转成新格式再脱敏，能处理内嵌照片。"
-            "转换在独立子进程运行并带超时保护；本机无 Office 时自动回退原路径。")
+            "转换在独立子进程运行并带超时保护；本机无 Office 时自动回退原路径。"
+            "\n产物格式（r535）：默认输出 .docx 现代格式；必须交付 .doc 原格式时，"
+            "在配置文件设 doc_keep_legacy=true 转回原格式（原路径保留）。")
         # r447：用户重设格式开关口径——PDF/OFD 始终处理（不再暴露开关）；
         # 独立图片文件与 PDF 扫描页合并为一个「扫描件」开关，关 OCR 时联动
         # 取消。扫描件判定沿用 pdf_handler._has_text：文本层稀疏的页即扫描页，
@@ -1365,7 +1419,10 @@ class MainWindow(QMainWindow):
         # r107：CUSTOM（强制脱敏词）不进类型开关——它由词库驱动而非识别器，
         # 勾选/取消都不影响词库命中，放这里会误导用户。
         # r391：GUI_HIDDEN_TYPES 其余类型取消隐藏，全部类型统一入口可配置。
-        cols = 6
+        # r488：40 项（+产品名/登记证号/备案号/许可证号）6 列会到 7 行，
+        # 撑破配置区零滚动条约束（r329 实测 widget 高超视口 5px）——
+        # 改 7 列保持 6 行，行高与布局结构不变。
+        cols = 7
         for i, (type_key, label) in enumerate(ENTITY_LABELS.items()):
             if type_key == "CUSTOM":
                 continue
@@ -1423,6 +1480,10 @@ class MainWindow(QMainWindow):
         for ck in self.ck_types.values():
             ck.stateChanged.connect(self._update_types_count)
         self._update_types_count()
+        # r536 合并：John 新增按钮后展开态该组box被父布局拉伸（163→210），
+        # 配置区总高 757 > 视口 590 触发垂直滚动条。固定上限=折叠态高度，
+        # 展开的实体类型由内部 QScrollArea 承载（本就可滚），父布局零增高。
+        g.setMaximumHeight(165)
         return g
 
     def _toggle_types_body(self) -> None:
@@ -2744,6 +2805,19 @@ class MainWindow(QMainWindow):
         f.addRow("分片阈值（MB）：", sp_shard_mb)
         v.addLayout(f)
 
+        # r543：自定义正则管理入口（高级功能归高级选项，零主布局改动）
+        row_cp = QHBoxLayout()
+        b_cp = QPushButton("自定义正则（补漏）…")
+        b_cp.setToolTip(
+            "维护用户自定义正则规则：识别器与全部补召层都覆盖不到的形态\n"
+            "（领域特有编号/代号/行文惯例）由自写正则兜底补召。\n"
+            "命中按「强制脱敏词」假名替换、可还原；与主路命中重叠自动让位。\n"
+            "入库前做正则编译校验+样例计时预检（防灾难性回溯）。")
+        b_cp.clicked.connect(self._open_custom_patterns)
+        row_cp.addWidget(b_cp)
+        row_cp.addStretch(1)
+        v.addLayout(row_cp)
+
         bb, save, cancel = _dialog_button_row()
         v.addLayout(bb)
         save.clicked.connect(dlg.accept)
@@ -2767,6 +2841,201 @@ class MainWindow(QMainWindow):
             self._shard_size_mb = float(sp_shard_mb.value())
             self._log("高级选项已更新（保存后对本次及后续脱敏生效）")
 
+    def _open_custom_patterns(self) -> None:
+        """r543：用户自定义正则管理对话框（J-0248，补漏模式）。
+
+        列表管理（勾选=启用）+ 添加/编辑/删除；编辑区带 compile 校验与
+        样例计时预检（样例匹配超过 0.5s 警告灾难性回溯风险）。规则存
+        self._custom_patterns（会话级），_collect_config 时直传引擎。
+        语义与强制脱敏词库同构：只补不抢、CUSTOM 假名可还原。
+        """
+        import re
+        dlg = QDialog(self)
+        dlg.setWindowTitle("自定义正则（补漏模式）")
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "识别器与全部补召层都覆盖不到的形态，由自写正则兜底补召。\n"
+            "命中按「强制脱敏词」类型假名替换（可还原）；与主路命中重叠\n"
+            "自动让位（只补不抢）。规则仅本会话生效，默认空=零变化。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(_QSS_HINT)
+        v.addWidget(hint)
+
+        lw = QListWidget(dlg)
+        lw.setMinimumHeight(160)
+        for item in self._custom_patterns:
+            it = QListWidgetItem(("[%s] %s" %
+                                  ("√" if item.get("enabled", True) else " ",
+                                   item.get("name", ""))))
+            it.setData(Qt.UserRole, dict(item))
+            lw.addItem(it)
+        v.addWidget(lw)
+
+        row_btn = QHBoxLayout()
+        b_add = QPushButton("添加…")
+        b_edit = QPushButton("编辑…")
+        b_del = QPushButton("删除")
+        row_btn.addWidget(b_add)
+        row_btn.addWidget(b_edit)
+        row_btn.addWidget(b_del)
+        v.addLayout(row_btn)
+
+        def _reload():
+            lw.clear()
+            for item in self._custom_patterns:
+                it = QListWidgetItem(("[%s] %s" %
+                                      ("√" if item.get("enabled", True)
+                                       else " ", item.get("name", ""))))
+                it.setData(Qt.UserRole, dict(item))
+                lw.addItem(it)
+
+        def _current_index():
+            r = lw.currentRow()
+            return r if r >= 0 else None
+
+        def _edit_dialog(item=None):
+            ed = QDialog(dlg)
+            ed.setWindowTitle("编辑规则" if item else "添加规则")
+            fv = QVBoxLayout(ed)
+            form = QFormLayout()
+            ed_name = QLineEdit()
+            ed_name.setText(item.get("name", "") if item else "")
+            ed_pat = QLineEdit()
+            ed_pat.setText(item.get("pattern", "") if item else "")
+            ed_pat.setToolTip(
+                "Python 正则（在折叠文本上匹配）。只写「要找什么」，\n"
+                "替换由引擎按强制脱敏词假名生成。")
+            form.addRow("规则名：", ed_name)
+            form.addRow("正则：", ed_pat)
+            fv.addLayout(form)
+            ed_sample = QPlainTextEdit()
+            ed_sample.setPlaceholderText(
+                "（可选）粘贴一段样例文本，点「测试」看命中数与耗时")
+            ed_sample.setMaximumHeight(80)
+            fv.addWidget(QLabel("样例文本（测试预检）："))
+            fv.addWidget(ed_sample)
+            ed_out = QLabel("")
+            ed_out.setWordWrap(True)
+            fv.addWidget(ed_out)
+            row_t = QHBoxLayout()
+            b_test = QPushButton("测试")
+            row_t.addWidget(b_test)
+            row_t.addStretch(1)
+            fv.addLayout(row_t)
+
+            def _do_test():
+                pat = ed_pat.text()
+                try:
+                    rx = re.compile(pat)
+                except re.error as exc:
+                    ed_out.setText("正则非法：%s" % exc)
+                    return
+                # r613（J-0241）：嵌套量词是灾难性回溯的必要结构，
+                # config 入库时会整条丢弃——录入时即提示，避免用户
+                # 保存后才发现规则静默消失。
+                from .regex_guard import has_nested_repeat
+                if has_nested_repeat(pat):
+                    ed_out.setText(
+                        "⚠ 正则含嵌套量词（如 (a+)+），可能灾难性回溯；"
+                        "该规则禁止入库，请改写为无嵌套形式。")
+                    return
+                sample = ed_sample.toPlainText()
+                if not sample:
+                    ed_out.setText("正则合法。填入样例文本可测命中与耗时。")
+                    return
+                # r544 审计：回溯爆炸的正则会在 findall 上挂死 GUI 线程——
+                # 测试放子线程 + 2 秒超时。shutdown(wait=False) 立即返回
+                # 不等挂死线程（泄漏一个忙线程优于界面冻结；进程退出时
+                # 解释器会兜底回收）。
+                import time as _t
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _run():
+                    t0 = _t.perf_counter()
+                    hits = len(rx.findall(sample))
+                    return hits, _t.perf_counter() - t0
+
+                _pool = ThreadPoolExecutor(max_workers=1)
+                fut = _pool.submit(_run)
+                try:
+                    hits, el = fut.result(timeout=2.0)
+                except TimeoutError:
+                    _pool.shutdown(wait=False)
+                    ed_out.setText(
+                        "⚠ 样例匹配超过 2 秒未完成——灾难性回溯，"
+                        "该正则禁止入库，请简化（缩小嵌套/量化器范围）。")
+                    return
+                _pool.shutdown(wait=False)
+                msg = "命中 %d 处，耗时 %.3f 秒" % (hits, el)
+                if el > 0.5:
+                    msg += "（⚠ 超过 0.5 秒，疑灾难性回溯，请简化正则）"
+                ed_out.setText(msg)
+
+            b_test.clicked.connect(_do_test)
+            bb2, ok2, cancel2 = _dialog_button_row()
+            fv.addLayout(bb2)
+            ok2.clicked.connect(ed.accept)
+            cancel2.clicked.connect(ed.reject)
+            if ed.exec_() != QDialog.Accepted:
+                return None
+            name = ed_name.text().strip()
+            pat = ed_pat.text()
+            if not name or not pat:
+                QMessageBox.warning(ed, "不完整",
+                                    "规则名与正则均不能为空。")
+                return None
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                QMessageBox.warning(ed, "正则非法",
+                                    "正则编译失败：%s" % exc)
+                return None
+            # r544 审计：编辑时保留原 enabled（双击禁用后编辑保存不得重置）
+            return {"name": name, "pattern": pat,
+                    "enabled": bool(item.get("enabled", True)) if item else True}
+
+        def _on_add():
+            item = _edit_dialog(None)
+            if item is not None:
+                self._custom_patterns.append(item)
+                _reload()
+
+        def _on_edit():
+            r = _current_index()
+            if r is None:
+                return
+            item = _edit_dialog(dict(self._custom_patterns[r]))
+            if item is not None:
+                self._custom_patterns[r] = item
+                _reload()
+
+        def _on_del():
+            r = _current_index()
+            if r is None:
+                return
+            # 勾选切换与删除分离：双击列表项切换启用状态
+            del self._custom_patterns[r]
+            _reload()
+
+        def _on_dbl(r):
+            if 0 <= r < len(self._custom_patterns):
+                self._custom_patterns[r]["enabled"] = not \
+                    self._custom_patterns[r].get("enabled", True)
+                _reload()
+
+        b_add.clicked.connect(_on_add)
+        b_edit.clicked.connect(_on_edit)
+        b_del.clicked.connect(_on_del)
+        lw.itemDoubleClicked.connect(
+            lambda it: _on_dbl(lw.row(it)))
+        bb, save, cancel = _dialog_button_row()
+        v.addLayout(bb)
+        save.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec_() == QDialog.Accepted:
+            self._log("自定义正则已更新（%d 条，保存后对本次脱敏生效）"
+                      % len(self._custom_patterns))
+
     def _open_pseudonym_style(self) -> None:
         """P0 可读性（2026-11-27 用户令）：假名样式对话框。
 
@@ -2781,7 +3050,7 @@ class MainWindow(QMainWindow):
         hint = QLabel(
             "给脱敏产物中的假名套用视觉样式，让「哪些内容被脱敏过」一眼可辨。\n"
             "当前作用于 docx 产物（run 级）；txt 等纯文本无样式概念。\n"
-            "默认全关：不勾选任何项时产物与历史版本逐字节一致。\n"
+            "默认红色加粗；全部不勾选时产物与历史版本逐字节一致。\n"
             "同一设置在脱敏/还原/复核三页共用。")
         hint.setWordWrap(True)
         hint.setStyleSheet(_QSS_HINT)
@@ -2841,6 +3110,7 @@ class MainWindow(QMainWindow):
             if color:
                 style["color"] = color
             self._pseudonym_style = style
+            self._refresh_style_buttons()   # r534：按钮摘要同步
             if style:
                 self._log("假名样式已更新：" + "、".join(
                     (["加粗"] if style.get("bold") else [])
@@ -2850,6 +3120,88 @@ class MainWindow(QMainWindow):
                     + "（对本次及后续脱敏的 docx 产物生效）")
             else:
                 self._log("假名样式已全部关闭（产物与历史版本一致）")
+
+    # ------------------------------------------------------------ 联网管控
+    def _open_firewall_dialog(self) -> None:
+        """r534（2026-11-29 用户令）：联网管控对话框。
+
+        用 Windows 防火墙出站规则阻止本程序联网——完全离线铁律的
+        系统级兜底，比代码自律更强：用户可在防火墙控制面板核验，
+        也可随时在本对话框一键恢复。
+        需要管理员权限：无权限时经 UAC 提权执行 netsh。
+        """
+        from . import firewall as fw
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("联网管控（Windows 防火墙）")
+        v = QVBoxLayout(dlg)
+        blocked = fw.rule_exists()
+        status = QLabel(
+            "当前状态：已禁止联网（防火墙出站规则生效中）" if blocked
+            else "当前状态：未阻止（规则不存在）")
+        status.setStyleSheet(_QSS_OK if blocked else _QSS_WARN)
+        v.addWidget(status)
+
+        hint = QLabel(
+            "本程序完全离线运行，此按钮是系统级兜底：向 Windows 防火墙"
+            "添加一条出站阻止规则，禁止本程序（%s）发起任何网络连接。\n"
+            "· 需要 Windows 管理员权限，点击后会弹出 UAC 确认框；\n"
+            "· 规则名「%s」，可随时在 Windows 防火墙控制面板核验；\n"
+            "· 恢复联网：点下方「恢复本项目联网」删除规则即可。\n"
+            "注意：本程序脱敏功能不依赖网络，禁止联网不影响任何功能。"
+            % (fw.exe_path() or "（未检测到 exe）", fw.RULE_NAME))
+        hint.setWordWrap(True)
+        hint.setStyleSheet(_QSS_HINT)
+        v.addWidget(hint)
+
+        btn_block = QPushButton("禁止本项目联网")
+        btn_block.setEnabled(not blocked)
+        btn_unblock = QPushButton("恢复本项目联网")
+        btn_unblock.setEnabled(blocked)
+        row = QHBoxLayout()
+        row.addWidget(btn_block)
+        row.addWidget(btn_unblock)
+        v.addLayout(row)
+
+        result = QLabel("")
+        result.setWordWrap(True)
+        v.addWidget(result)
+
+        def _apply(fn) -> None:
+            ok, msg = fn()
+            result.setText(msg)
+            result.setStyleSheet(_QSS_OK if ok else _QSS_WARN)
+            self._log(("联网管控：" if ok else "联网管控失败：") + msg)
+            # 刷新状态与按钮可用性
+            now_blocked = fw.rule_exists()
+            status.setText(
+                "当前状态：已禁止联网（防火墙出站规则生效中）" if now_blocked
+                else "当前状态：未阻止（规则不存在）")
+            status.setStyleSheet(_QSS_OK if now_blocked else _QSS_WARN)
+            btn_block.setEnabled(not now_blocked)
+            btn_unblock.setEnabled(now_blocked)
+
+        btn_block.clicked.connect(lambda: _apply(fw.block))
+        btn_unblock.clicked.connect(lambda: _apply(fw.unblock))
+
+        def _apply_with_notice(fn) -> None:
+            # r537 审计：fw.block/unblock 同步轮询规则生效（最长 30s），
+            # 期间 GUI 主线程阻塞——先说明预期，避免「未响应」误判卡死。
+            QMessageBox(
+                QMessageBox.Information, "需要管理员权限",
+                "点击「确定」后将弹出 UAC 授权框；\n"
+                "授权后本窗口可能短暂无响应（最多 30 秒），\n"
+                "规则生效后会自动刷新状态。",
+                QMessageBox.Ok, self).exec_()
+            _apply(fn)
+
+        btn_block.clicked.connect(lambda: _apply_with_notice(fw.block))
+        btn_unblock.clicked.connect(lambda: _apply_with_notice(fw.unblock))
+
+        bb, close, _cancel = _dialog_button_row(save_text="关闭")
+        v.addLayout(bb)
+        close.clicked.connect(dlg.accept)
+        dlg.exec_()
 
     # ------------------------------------------------------------ 剪贴板脱敏
     # r158+：纯文本「剪贴板 → 脱敏 → 弹窗展示 + 自动回写剪贴板」闭环。
@@ -3110,7 +3462,7 @@ class MainWindow(QMainWindow):
         cfg.material_profile = "" if _mprofile == "__AUTO__" else _mprofile
         cfg.formula_transform = self.ck_formula_transform.isChecked()
         cfg.face_mode = self.cb_face_mode.currentData() or "off"
-        # P0 可读性：假名样式（默认空 dict=全关，产物逐字节不变）
+        # P0 可读性：假名样式（r534 默认红色加粗；显式全关=产物逐字节不变）
         cfg.pseudonym_style = dict(self._pseudonym_style)
         cfg.write_mapping = self.ck_write_mapping.isChecked()
         cfg.use_ner = self.cb_ner.currentData() or "auto"
@@ -3134,6 +3486,8 @@ class MainWindow(QMainWindow):
         cfg.batch_shard_size_mb = float(getattr(self, "_shard_size_mb", 1024.0))
         # r364：仅宽松识别可关；其余三项纯 bug 修复已固化无开关
         cfg.loose_detection = bool(self._advanced["loose_detection"])
+        # r543：用户自定义正则（补漏模式）——会话级列表直传引擎
+        cfg.custom_patterns = [dict(x) for x in self._custom_patterns]
         # 实体类型：勾选集合即 cfg.enabled（全不勾 = 不脱敏任何类型）
         cfg.enabled = [t for t, ck in self.ck_types.items() if ck.isChecked()]
         cfg.officer_names = [x.strip() for x in self.ed_officers.text().split(",") if x.strip()]

@@ -332,15 +332,45 @@ def _scan_leaks(data: bytes, engine, cfg: RedactConfig, mapping=None,
                 if cand.type == "ID_CARD_SUSPECT":
                     continue
                 snippet = folded.folded[cand.start:cand.end]
+                # r513：独立出现判据（与字面检索路径 r014 同款）——纯数字
+                # 候选若嵌在更长的字母数字串里，不是独立实体：时间戳
+                # 「24-09-24 11：56：24」折叠数字串含 2411（日+时拼接）、
+                # GUID「FC02BA1872F44002」含 1872，替换路径的仲裁/门卫
+                # 正确丢弃它们，复扫却照报 → fail-closed 误杀干净产物
+                # （2024021农药禾家调查终结报告实测）。只看 ASCII 字母
+                # 数字邻字（与字面路径 _ALNUM 同口径），CJK 邻字不算嵌入。
+                if snippet.isdigit():
+                    _rs, _re = folded.to_raw_span(cand.start, cand.end)
+                    _l = folded.raw[_rs - 1] if _rs > 0 else ""
+                    _r = folded.raw[_re] if _re < len(folded.raw) else ""
+                    if ((_l and _l.isascii() and _l.isalnum())
+                            or (_r and _r.isascii() and _r.isalnum())):
+                        continue
                 # r013：豁免比对用映射键同口径归一形态（_norm_like_key），
                 # 否则分隔符骨架重建的产物假值（"7-5号"）与映射假值
                 # （"75号"）字面不等被误判泄漏；假值边界变体（子串/超串）
                 # 由 _fake_hit 的双向包含+源独有片段守卫兜住；原 snippet
                 # 仍参与 seen 去重与展示。
                 norm = _norm_like_key(snippet, cand.type)
-                if (_fake_hit(snippet, fakes, digit_fakes, source_frags)
-                        or _fake_hit(norm, fakes, digit_fakes, source_frags)
-                        or snippet in seen):
+                # r523：长数字核优先——snippet 含 ≥15 位连续数字（证件号
+                # /USCC 量级）时，豁免只由数字子串路径（r409 口径）决定。
+                # r013 源片段判据对「与映射无关的新明文号码」必然不含
+                # 源独有片段 → 会被当噪声豁免（漏报，且是否漏报取决于
+                # 随机假名吸收了哪些共享片段——J-0391 本征 flaky 实测）。
+                # 真实假值变体仍经数字子串豁免（r409 语义不变）。
+                _digit_core = max(re.findall(r"\d+", snippet), key=len,
+                                  default="")
+                if len(_digit_core) >= 15:
+                    _exempt = (_fake_hit(_digit_core, fakes, digit_fakes,
+                                         source_frags)
+                               or _digit_core in seen)
+                else:
+                    _exempt = (_fake_hit(snippet, fakes, digit_fakes,
+                                         source_frags)
+                               or _fake_hit(norm, fakes, digit_fakes,
+                                            source_frags)
+                               or snippet in seen)
+                if _exempt:
                     continue
                 seen.add(snippet)
                 # r013：附带命中的源独有片段（诊断用，便于定位误判根源）
@@ -640,38 +670,21 @@ def try_com_convert(src: str, dst_docx: str, log=None) -> bool:
         if log:
             log(f"健壮转换路径不可用（{type(exc).__name__}: {exc}），回退进程内转换")
 
+    # r537：pywin32 可用性由 convert_one_inprocess 内部自检（未装返回 False）
+    # r537：进程内回退统一走 convert_one_inprocess（DispatchEx 独立实例）——
+    # 原 Dispatch 裸循环用 KWPS 全局单例，大文件转换期间其他文件的回退
+    # Dispatch 会互掐失败（王玉勇卷实测两个小 .doc 因此回退字节码路径）。
     try:
-        import win32com.client  # type: ignore
-    except Exception:
-        if log:
-            log("未装 pywin32，跳过 COM 转换")
-        return False
-
-    src_abs = os.path.abspath(src)
-    dst_abs = os.path.abspath(dst_docx)
-    for prog_id in ("KWPS.Application", "Word.Application"):
-        app = None
-        try:
-            app = win32com.client.Dispatch(prog_id)
-            app.Visible = False
-            app.DisplayAlerts = 0
-            doc = app.Documents.Open(src_abs, ReadOnly=True)
-            doc.SaveAs2(dst_abs, FileFormat=16)   # 16 = docx
-            doc.Close(False)
+        from . import com_convert
+        if com_convert.convert_one_inprocess(src, dst_docx, "word"):
             if log:
-                log(f"COM 转换成功：{prog_id}")
+                log("COM 转换成功（进程内 DispatchEx）")
             return True
-        except Exception as exc:
-            if log:
-                log(f"COM 转换失败（{prog_id}）：{exc}")
-            continue
-        finally:
-            try:
-                if app is not None:
-                    app.Quit()
-            except Exception:
-                pass
-    return False
+        return False
+    except Exception as exc:
+        if log:
+            log(f"进程内 COM 转换失败：{type(exc).__name__}: {str(exc)[:120]}")
+        return False
 
 
 def try_com_convert_back(src_docx: str, dst_doc: str, log=None) -> bool:

@@ -16,6 +16,8 @@ from typing import List, Optional, Tuple
 
 from .dictionary import (
     ADDR_SUFFIX_RE,
+    _PROVINCE_CODES,
+    _valid_birth_date,
     ADDR_VILLAGE_ORIENT_RE,
     ADDR_TAIL_CHARS,
     CASE_PROC_CHARS,
@@ -23,6 +25,7 @@ from .dictionary import (
     GIVEN_CHARS_1,
     GIVEN_WORDS_2,
     JUDICIAL_STOPWORDS,
+    JUDICIAL_POSITION_WORDS,
     NAME_DOT,
     is_minority_translit_name,
     OFFICER_ID_KEYWORDS,
@@ -49,16 +52,6 @@ from .rules_person import *  # noqa: F401,F403
 
 _ID_WEIGHTS = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
 _ID_CHECK = "10X98765432"
-
-# 省级行政区划码（GB/T 2260 首两位，含港澳台居民居住证 71/81/82）。
-# 身份证前两位必须是合法省级码——与校验位配合，把「随机数字串碰巧过校验」
-# 的误报再压一个数量级（借鉴 privacy-mask 各国证件规则与
-# modood/Administrative-divisions-of-China 的区划码思路）。
-_PROVINCE_CODES = {
-    "11", "12", "13", "14", "15", "21", "22", "23", "31", "32", "33", "34",
-    "35", "36", "37", "41", "42", "43", "44", "45", "46", "50", "51", "52",
-    "53", "54", "61", "62", "63", "64", "65", "71", "81", "82",
-}
 
 # 省级码 → 该省真实存在的市级码（GB/T 2260 第 3-4 位）。
 # 只收录各地「省辖市/自治州」通行的 01（省会是 01，其余市多在 01-20 区间）
@@ -107,23 +100,6 @@ def make_id_region_code(seq: int) -> str:
     # 县级码：01-99 确定性派生（避免 00 与单数字导致形态不一致）
     county = "%02d" % (1 + (seq // 97) % 99)
     return prov + city + county
-
-
-def _valid_birth_date(year: int, month: int, day: int) -> bool:
-    """出生日期是否为真实历法日期（r297 / Z-0029）。
-
-    形态正则只约束月 1-12、日 1-31，不校验当月实际天数：1990-02-30、
-    1900-02-29 这类日期此前会带着正确校验位通过。此处按 GB 11643 的
-    出生日期语义补真实历法校验，闰年规则为四年一闰、百年不闰、四百年再闰。
-    """
-    if not (1 <= month <= 12) or not (1 <= day <= 31):
-        return False
-    if month == 2:
-        leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
-        return day <= (29 if leap else 28)
-    if month in (4, 6, 9, 11):
-        return day <= 30
-    return True
 
 
 def is_valid_id_card(text: str) -> bool:
@@ -186,8 +162,10 @@ def luhn_ok(text: str) -> bool:
     return total % 10 == 0
 
 
-# r481：正则段已迁至 rules_patterns.py；此处（_PROVINCE_CODES/_valid_birth_date
-# 已定义后）re-export，单向依赖无循环。
+# r481：正则段已迁至 rules_patterns.py；r491 修误导性注释——
+# 原「_PROVINCE_CODES/_valid_birth_date 已定义后 re-export 无循环」
+# 是错的：rules_patterns 反向 import 门面时 re-export 尚未完成。
+# 两符号已下沉 dictionary，此处 re-export 恢复真单向。
 from .rules_patterns import *  # noqa: F401,F403,E402
 
 # ---------------------------------------------------------------- r452：地址私密层级
@@ -304,6 +282,12 @@ _ORG_LEAD_BLOCK = [
     # 介词 / 动词 / 公文词
     "当事人", "根据", "依据", "按照", "关于", "对于", "由于", "未发现", "经查",
     "现查明", "执法人员", "调查", "申请人", "被申请人", "被处罚人", "处罚人",
+    # r585：现场叙述动词引导——lazy RE_ORG 从「执法检查现场发现安徽舒俊
+    # 生物科技有限公司」的「执」起跳，整段前导被卷进机构键（实测兽药卷
+    # 「执法检查现场发现XX公司」整体假名化，叙述语境全毁）。只收多字
+    # 短语不收裸「发现/查获」——「发现者科技有限公司」类名字面不误伤。
+    "执法检查现场发现", "现场检查发现", "执法检查发现", "现场发现",
+    "现场查获",
     "本机关", "本局", "该局", "我局", "相对人", "结合", "鉴于", "通过",
     "对", "向", "由", "经", "因", "在", "将", "把", "为", "其", "此",
     "该", "这", "那",
@@ -1012,6 +996,18 @@ RE_OFFICER_NAME_CTX = re.compile(
     r"([一-龥]{2,4})"
 )
 
+# r612：司法监察系称谓后人名（与行政执法系同构）。默认不启用；
+# 引擎候选层在 JUDICIAL_NAME 关闭时**仍用本正则**抑制 PERSON 误脱。
+RE_JUDICIAL_NAME_CTX = re.compile(
+    r"(?:" + "|".join(sorted(JUDICIAL_POSITION_WORDS, key=len, reverse=True)) + r")"
+    r"[\x00\s:：]*"
+    # r612：懒惰 2-4 字——首版贪婪把「审判长张伟宣布」吞成「张伟宣布」，
+    # is_plausible 拒→区间空→抑制失效（实测）。职务标签本身是强信号，
+    # 与 _RESPONSIBLE_TITLE 同口径优先取短名；显式启用侧由
+    # _judicial_name_at 按 is_plausible 在 2~4 字内取最长合法值。
+    r"([一-龥]{2,4}?)"
+)
+
 # r486 审计 P1：负责人/法定代表人栏人名确定性规则——NER 对「法定代表人:
 # 某某」的短人名识别不稳定（r486 实测 4/30 处漏替：罕见姓+2 字名、表格
 # 单元格短名），同批其余同格式均已替换，形成「假信用代码+真人名」错配行。
@@ -1030,14 +1026,19 @@ RE_RESPONSIBLE_CTX = re.compile(
 
 
 class RuleHit:
-    __slots__ = ("type", "start", "end", "text", "score")
+    __slots__ = ("type", "start", "end", "text", "score", "category")
 
-    def __init__(self, type_: str, start: int, end: int, text: str, score: float):
+    def __init__(self, type_: str, start: int, end: int, text: str, score: float,
+                 category: str = ""):
         self.type = type_
         self.start = start
         self.end = end
         self.text = text
         self.score = score
+        # r488：PRODUCT 品类（农药/水产/肥料/种子/通用）——引号品牌名匹配时
+        # 按邻接品类词编码，驱动假名池选品（类别保真：农药假名仍是农药名）。
+        # 其余类型恒为 ""。
+        self.category = category
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<{self.type} {self.text!r} {self.score}>"
@@ -1062,6 +1063,37 @@ def _clean(text: str) -> str:
 _GATE_ORG_SUF = re.compile(_ORG_SUFFIX_RE + r"|[一-龥]{2}中心")
 _GATE_ADDR_WORD = re.compile(ADDR_SUFFIX_RE)
 _GATE_POSITION = re.compile("|".join(re.escape(w) for w in POSITION_WORDS))
+# r612：司法监察系门控——长词优先（书记员先于书记，避免司法词被行政词抢）。
+_GATE_JUDICIAL = re.compile("|".join(
+    re.escape(w) for w in sorted(JUDICIAL_POSITION_WORDS, key=len, reverse=True)))
+
+
+def judicial_name_ranges(folded: str) -> List[Tuple[int, int]]:
+    """司法监察称谓后的人名区间（r612，供引擎候选层抑制 PERSON 用）。
+
+    只返回**人名本体**的 (start, end)，不含职务词；名字须过人名合理性
+    守卫，与规则层 OFFICER_NAME 同口径，避免把「审判长宣布」这类叙述
+    误当姓名。默认关时本函数照常调用——正是「不脱敏」得以成立的关键。
+    """
+    from .rules_person import is_plausible_person_name
+    if not _GATE_JUDICIAL.search(folded):
+        return []
+    out: List[Tuple[int, int]] = []
+    for m in RE_JUDICIAL_NAME_CTX.finditer(folded):
+        seg = _clean(m.group(1))
+        if not is_plausible_person_name(seg):
+            continue
+        # 懒惰首次命中的 2 字必合法时只取一个区间；否则按最长合法前缀
+        # 扩展（如「欧阳明月」4 字名），用 (start, start+len) 覆盖所有形态。
+        best = seg
+        for extra in range(len(seg), 4):
+            nxt = folded[m.start(1): m.start(1) + extra + 1]
+            if is_plausible_person_name(_clean(nxt)):
+                best = _clean(nxt)
+            else:
+                break
+        out.append((m.start(1), m.start(1) + len(best)))
+    return out
 
 
 def match_rules(folded: str, cfg) -> List[RuleHit]:
@@ -1640,6 +1672,13 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             for m in pat.finditer(folded):
                 add("OFFICER_NAME", m, 0.99)
 
+    # --- 司法监察人员姓名（默认关：不启用时不产出 span，由引擎层抑制 PERSON）
+    if "JUDICIAL_NAME" in enabled and _GATE_JUDICIAL.search(folded):
+        for m in RE_JUDICIAL_NAME_CTX.finditer(folded):
+            name = _clean(m.group(1))
+            if is_plausible_person_name(name):
+                add("JUDICIAL_NAME", m, 0.95, group=1)
+
     # --- 日期 / 金额 / 账号（默认关闭）
     if has_digit and "DATE" in enabled:
         # r006：时间段与紧凑日期是更长的 DATE 形态，必须先于 RE_DATE
@@ -1778,6 +1817,56 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 lon = float(m.group(4)) if m.group(1) == "纬度" else float(m.group(2))
                 if lat <= 90 and lon <= 180:
                     add("COORD", m, 0.85)
+
+    # --- r488 产品名（默认关；假名类别保真） ---
+    if "PRODUCT" in enabled:
+        # A) 引号品牌名 + 邻接品类词：「草克星」除草剂——品类词编码进
+        # category 驱动假名池（农药假名仍是农药名）。
+        for m in _RE_PRODUCT_QUOTED.finditer(folded):
+            brand = m.group(1)
+            if not brand:
+                continue
+            category = PRODUCT_CATEGORY_WORDS.get(m.group(2), "通用")
+            s, e = m.span(1)
+            hits.append(RuleHit("PRODUCT", s, e, brand, 0.9, category=category))
+        # B) 涉案高频物品词典直接命中（category 留空——生成器按文本自检，
+        # 「鲫鱼」含鱼字自动归水产池）。
+        for m in _RE_PRODUCT_DICT.finditer(folded):
+            hits.append(RuleHit("PRODUCT", m.start(), m.end(), m.group(1), 0.88))
+        # C) r563：剂型词右锚定——「0.5%氯吡脲可溶液剂」型（浓度%+成分名
+        # +剂型尾），成分名无法穷举靠剂型词右锚定。category 按剂型映射
+        # （水溶肥料/肥类→肥料，其余剂型→农药），假名品类保真。over-mask
+        # 方向安全（剂型词是专业术语，日常文本罕见）。
+        for m in _RE_PRODUCT_FORMULATION.finditer(folded):
+            brand = m.group(1)
+            if not brand or len(brand) < 3:
+                continue
+            cat = "肥料" if "肥料" in brand else "农药"
+            hits.append(RuleHit("PRODUCT", m.start(1), m.end(1), brand,
+                                0.85, category=cat))
+        # C2) r563：化学浓度路——浓度%+成分名+化学尾字（无剂型尾的
+        # 「18%d-柠檬烯」「链霉素」型），浓度必选防「酸/酮」日常高频误伤。
+        for m in _RE_PRODUCT_CHEM.finditer(folded):
+            brand = m.group(1)
+            if not brand or len(brand) < 4:
+                continue
+            hits.append(RuleHit("PRODUCT", m.start(1), m.end(1), brand,
+                                0.85, category="农药"))
+
+    # --- r488 登记证号/备案号/许可证号（默认关；同形态假名） ---
+    if has_digit and "REG_NO" in enabled:
+        for m in _RE_REG_NO.finditer(folded):
+            add("REG_NO", m, 0.9, group=1)
+    if has_digit and "RECORD_NO" in enabled:
+        for m in _RE_RECORD_NO.finditer(folded):
+            add("RECORD_NO", m, 0.9, group=1)
+    if has_digit and "LICENSE_NO" in enabled:
+        for m in _RE_LICENSE_NO.finditer(folded):
+            add("LICENSE_NO", m, 0.9, group=1)
+        # r559：药品批准文号（国药准字H/Z/S+8位）——固定前缀形态，
+        # 值部分（H37021948）收治，前缀「国药准字」保留（无个人信息）。
+        for m in _RE_DRUG_APPROVAL_NO.finditer(folded):
+            add("LICENSE_NO", m, 0.95, group=2)
 
     # r006：PERSON 机构词素边界守卫——「白沙银」「齐鲁银」「商银行」
     # 「司目前」「简称海」类低置信人名命中实际是机构名/普通词被从中
@@ -1945,3 +2034,15 @@ def _tail_gate(name: str) -> bool:
 
 # r480：尾段已迁至 rules_role.py（门面末尾 re-export 避循环导入）
 from .rules_role import *  # noqa: E402,F401,F403
+
+# r491：门面延迟解析兜底（PEP 562）。
+# 历史门面风险：rules_role 反向 import rules 的 20 个符号；若调用方先
+# import redact.rules_role，则本模块执行到末尾 `from .rules_role import *`
+# 时对方尚未初始化完——门面里 _scan_persons 等符号静默缺失（实测）。
+# 正常路径不受影响（属性已存在，不触发 __getattr__）；异常路径下按名
+# 动态取，保证门面契约在任何导入顺序下都成立，零调用点改动。
+def __getattr__(name: str):
+    from . import rules_role as _role
+    if hasattr(_role, name):
+        return getattr(_role, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -177,8 +177,14 @@ def _process_sheet(data: bytes, engine, mapping) -> tuple:
             text = el.text
             if not text or not text.strip():
                 continue
-            if tag.endswith("}v") and el.get("t") != "str":
-                continue
+            if tag.endswith("}v"):
+                # r559：t="str" 属性在**父 <c>（单元格）**上，不在 <v> 自身——
+                # 原代码 el.get("t") 恒 None，公式缓存值全部被跳过（佳果缘
+                # 金额计算.xlsx 22 处高置信残留实证：B2&C2 拼接公式的缓存值
+                # 含公司名+证号+批号整串明文）。改查父 <c> 的 t 属性。
+                parent = el.getparent()
+                if parent is None or parent.get("t") != "str":
+                    continue
             new_text, n = redact_plain_text(text, engine, mapping)
             if n:
                 el.text = new_text

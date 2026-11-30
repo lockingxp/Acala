@@ -115,10 +115,16 @@ def _run_worker(src: str, dst: str, kind: str, timeout: float) -> str:
     """返回 ok / timeout / fail 三态（r446：超时必须与失败区分）。"""
     cmd = cli_base_cmd() + ["convert-one", "--src", src, "--dst", dst,
                             "--kind", kind]
+    # r537：源码态 worker 用 -m redact.cli 定位模块，依赖 cwd 在包父目录——
+    # 工程工具链脚本（real_case_e2e 等）从项目根启动时 cwd 不对，worker
+    # 必然 ModuleNotFoundError，健壮路径恒 fail 全部落到进程内 Dispatch
+    # 兜底（王玉勇卷实测两个小 .doc 因此回退字节码路径）。cwd 固定包父目录。
+    cwd = str(Path(__file__).resolve().parents[2]) if not getattr(
+        sys, "frozen", False) else None
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=timeout,
+            errors="replace", timeout=timeout, cwd=cwd,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
             if os.name == "nt" else 0,
         )
