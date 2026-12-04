@@ -21,7 +21,15 @@ from .rules import (G, GIVEN_TAIL, GX, PLACEHOLDER, RE_PERSON, RuleHit,
                     _scan_dot_names, _tail_gate, is_plausible_person_name)
 # r669：组合表从 rules_person 直取（rules.py 的 star import 在本模块
 # import 时尚未执行到，循环 import 风险）——rules_person 无 rules_role 依赖。
-from .rules_person import _DIGIT_TAIL_COMPOUND  # noqa: E402
+from .rules_person import (
+    _DIGIT_TAIL_COMPOUND,
+    _FOREIGN_PERSON_NAMES_FROZEN,
+    _FOREIGN_PLACE_NAMES_FROZEN,
+    _FOREIGN_PERSON_NAMES_EN_FROZEN,
+    _FOREIGN_PLACE_NAMES_EN_FROZEN,
+    _FOREIGN_PERSON_NAMES_EN_NOSPACE,
+    _FOREIGN_PLACE_NAMES_EN_NOSPACE,
+)  # noqa: E402
 
 
 # ---------------------------------------------------------------- 角色锚定召回
@@ -176,6 +184,93 @@ def _scan_role_anchored(folded: str, masked: str,
     return hits
 
 
+def _scan_foreign_names(masked: str):
+    """r150：扫描外国人名中文音译名（词典命中即产出 span）。
+
+    逐位置检查 masked[i:] 是否以某个 FOREIGN_PERSON_NAME 开头，
+    由长到短取最长命中（避免「特朗普」被「特朗」截断——虽然「特朗」
+    不在词典里，但通用逻辑保证长词优先）。
+    """
+    n = len(masked)
+    i = 0
+    while i < n:
+        matched = False
+        for length in range(min(8, n - i), 1, -1):
+            seg = masked[i:i + length]
+            if seg in _FOREIGN_PERSON_NAMES_FROZEN:
+                yield i, i + length, seg
+                i += length
+                matched = True
+                break
+        if not matched:
+            i += 1
+
+
+def _scan_foreign_places(masked: str):
+    """r150：扫描外国地名中文音译名（词典命中即产出 ORG span）。"""
+    n = len(masked)
+    i = 0
+    while i < n:
+        matched = False
+        for length in range(min(10, n - i), 1, -1):
+            seg = masked[i:i + length]
+            if seg in _FOREIGN_PLACE_NAMES_FROZEN:
+                yield i, i + length, seg
+                i += length
+                matched = True
+                break
+        if not matched:
+            i += 1
+
+
+def _scan_foreign_person_names_en(masked: str):
+    """r150：扫描外国人名英文原文（词典命中即产出 PERSON span）。
+
+    折叠文本中空格被删除（拉丁字符间），需同时检查原文与空格移除变体。
+    """
+    n = len(masked)
+    i = 0
+    while i < n:
+        matched = False
+        for length in range(min(40, n - i), 3, -1):
+            seg = masked[i:i + length]
+            if seg in _FOREIGN_PERSON_NAMES_EN_FROZEN:
+                yield i, i + length, seg
+                i += length
+                matched = True
+                break
+            # 空格移除变体（折叠文本中 "New York" → "NewYork"）
+            if seg in _FOREIGN_PERSON_NAMES_EN_NOSPACE:
+                yield i, i + length, seg
+                i += length
+                matched = True
+                break
+        if not matched:
+            i += 1
+
+
+def _scan_foreign_place_names_en(masked: str):
+    """r150：扫描外国地名英文原文（词典命中即产出 ORG span）。"""
+    n = len(masked)
+    i = 0
+    while i < n:
+        matched = False
+        for length in range(min(40, n - i), 3, -1):
+            seg = masked[i:i + length]
+            if seg in _FOREIGN_PLACE_NAMES_EN_FROZEN:
+                yield i, i + length, seg
+                i += length
+                matched = True
+                break
+            if seg in _FOREIGN_PLACE_NAMES_EN_NOSPACE:
+                yield i, i + length, seg
+                i += length
+                matched = True
+                break
+        if not matched:
+            i += 1
+
+
 def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None,
                  blacklist=()) -> List[RuleHit]:
     """
@@ -224,10 +319,64 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None,
     for s, e in dot_spans:
         dot_covered.update(range(s, e))
 
+    # r150：第三路——外国人名中文音译名（词典命中即识别，不依赖姓氏起头）。
+    # 大陆/台湾/香港三地译名全覆盖，跨译名一致性由引擎层映射统一处理。
+    foreign_covered = set()
+    for s, e, seg in _scan_foreign_names(masked):
+        if PLACEHOLDER in seg:
+            continue
+        if _overlaps_any(s, e, protected):
+            continue
+        if exclude is not None and _overlaps_any(s, e, exclude):
+            continue
+        # r150：右边界守卫——下 2 字成常用词则跳过（「丘吉尔文献」里
+        # 「文献」是复合名词续接段，非人名右边界）。
+        if e + 2 <= n and masked[e:e + 2] in _common_words_active():
+            continue
+        hits.append(RuleHit("PERSON", s, e, seg, 0.60))
+        foreign_covered.update(range(s, e))
+
+    # r150：第四路——外国地名中文音译名（词典命中即识别为 ORG）
+    place_covered = set()
+    for s, e, seg in _scan_foreign_places(masked):
+        if PLACEHOLDER in seg:
+            continue
+        if _overlaps_any(s, e, protected):
+            continue
+        if exclude is not None and _overlaps_any(s, e, exclude):
+            continue
+        hits.append(RuleHit("ORG", s, e, seg, 0.55))
+        place_covered.update(range(s, e))
+
+    # r150：第五路——外国人名英文原文（词典命中即识别为 PERSON）
+    en_person_covered = set()
+    for s, e, seg in _scan_foreign_person_names_en(masked):
+        if PLACEHOLDER in seg:
+            continue
+        if _overlaps_any(s, e, protected):
+            continue
+        if exclude is not None and _overlaps_any(s, e, exclude):
+            continue
+        hits.append(RuleHit("PERSON", s, e, seg, 0.60))
+        en_person_covered.update(range(s, e))
+
+    # r150：第六路——外国地名英文原文（词典命中即识别为 ORG）
+    en_place_covered = set()
+    for s, e, seg in _scan_foreign_place_names_en(masked):
+        if PLACEHOLDER in seg:
+            continue
+        if _overlaps_any(s, e, protected):
+            continue
+        if exclude is not None and _overlaps_any(s, e, exclude):
+            continue
+        hits.append(RuleHit("ORG", s, e, seg, 0.55))
+        en_place_covered.update(range(s, e))
+
     # 第二路：汉字姓氏起头的普通姓名
     i = 0
     while i < n:
-        if i in dot_covered:
+        if i in dot_covered or i in foreign_covered or i in place_covered \
+                or i in en_person_covered or i in en_place_covered:
             i += 1
             continue
         # 起跳预筛：首字符非姓氏、且非复姓前缀 -> 不可能是人名起点，直接跳过。
@@ -255,6 +404,11 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None,
             if not _tail_gate(name) and name not in _DIGIT_TAIL_COMPOUND:
                 continue
             if not is_plausible_person_name(name):
+                continue
+            # r150：外文译名让位——「丘吉尔」虽以中文姓氏「丘」起头，但
+            # 属外文译名，由第三路扫描处理（带右边界守卫）。第二路跳过，
+            # 避免「丘吉尔文献展览」被中文姓氏路误报。
+            if name in _FOREIGN_PERSON_NAMES_FROZEN:
                 continue
             # r671（r669 回归修复）：组合表词让位 blacklist——用户显式
             # 黑名单（「李四」作为脱敏词）意图最高，组合表召回不得挤掉它

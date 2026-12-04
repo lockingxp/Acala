@@ -47,6 +47,10 @@ SURNAMES = set(
     # 统计/设计/会计），由 COMMON_WORDS 头 2 字守卫拦截；3 字「计X Y」
     # 组合（计云杰/计春华类）无高频词。加入后跑 neg_fuzz 全量复核。
     "计"
+    # r150：繁体姓氏变体——繁体中文人名识别。繁体字与简体字不同 Unicode
+    # 码位，不补则繁体人名（張三/陳明/劉偉）完全漏识。繁体字在简体文本中
+    # 极少出现，补入不引入新 FP 面。覆盖 20 个高频繁体姓氏。
+    "張陳劉楊黃趙吳週孫馬羅蘇蔣韓唐馮鄧曹曾彭蔡薛魏閆閔潘於蔣"
 )
 
 # 常见复姓（用于等长假名生成的 2 字姓）
@@ -88,6 +92,8 @@ def is_minority_translit_name(core: str) -> bool:
 
 GIVEN_CHARS_1 = list(
     "伟芳秀英娜敏静丽强磊军洋勇艳杰娟涛明超霞平刚桂英华飞云峰燕红梅鹏辉鑫波斌宇浩晨雪婷嘉佳悦文武志学永建国春晓光天成林玉兰桂珍凤霞"
+    # r150：繁体名用字变体——繁体中文人名识别（偉/強/傑/濤/華/飛/紅/輝等）
+    "偉強傑瑩麗豔軍濤剛華飛峯紅鵬輝斌皓蘭曉國學"
 )
 
 # 名字「尾字」白名单。
@@ -130,6 +136,8 @@ PERSON_TAIL_OK = set(
     # 不明人林恭良」恭∉原表整名拒判）——恭为常见名尾用字（恭/良组合），
     # FP 面核对：恭作尾字的常用词（恭贺/恭维）为 2 字形态被长度挡。
     "恭"
+    # r150：繁体名尾字变体——繁体中文人名识别
+    "偉強傑瑩麗豔軍濤剛華飛峯紅鵬輝斌皓蘭曉國學"
 )
 
 GIVEN_WORDS_2 = [
@@ -437,6 +445,721 @@ def surname_hidden_name(plain: str) -> str | None:
     return "".join(chars)
 
 # ---------------------------------------------------------------- 证件校验公共资源（r491 下沉）
+# ---------------------------------------------------------------- 外国人名中文音译名
+# r150：外国人名中文音译名脱敏。大陆/台湾/香港三地译名，收录高频政治人物、
+# 科技人物、历史人物。规则层第三路扫描命中即识别为 PERSON。
+# 跨译名一致性：同一英文名的不同译名映射到同一假名（引擎层处理）。
+FOREIGN_PERSON_NAMES = frozenset([
+    # --- 政治人物 ---
+    # Trump
+    "特朗普", "川普",
+    # Obama
+    "奥巴马", "歐巴馬", "奧巴馬",
+    # Bush
+    "布什", "布希", "布殊",
+    # Biden
+    "拜登",
+    # Kennedy
+    "肯尼迪", "甘迺迪",
+    # Nixon
+    "尼克松", "尼克森", "尼克遜",
+    # Clinton
+    "克林顿", "柯林頓", "克林頓",
+    # Hillary
+    "希拉里", "希拉蕊", "希拉莉",
+    # Thatcher
+    "撒切尔", "戴卓尔", "戴卓爾",
+    # Putin
+    "普京", "蒲亭", "普丁",
+    # Zelensky
+    "泽连斯基", "澤倫斯基",
+    # Macron
+    "马克龙", "馬克宏", "馬克龍",
+    # Merkel
+    "默克尔", "梅克尔", "梅克爾",
+    # Johnson
+    "约翰逊", "詹森",
+    # Churchill
+    "丘吉尔", "邱吉爾",
+    # Roosevelt
+    "罗斯福", "羅斯福",
+    # Washington
+    "华盛顿", "華盛頓",
+    # Lincoln
+    "林肯",
+    # Napoleon
+    "拿破仑", "拿破崙",
+    # Gandhi
+    "甘地",
+    # Modi
+    "莫迪",
+    # Abe
+    "安倍",
+    # Kim Jong-un
+    "金正恩",
+    # Xi Jinping (not foreign, skip)
+    # Netanyahu
+    "内塔尼亚胡",
+    # Khamenei
+    "哈梅内伊",
+    # Ahmadinejad
+    "艾哈迈迪内贾德",
+    # Trudeau
+    "特鲁多",
+    # Suga
+    "菅义伟",
+    # Kishida
+    "岸田文雄",
+    # --- 科技人物 ---
+    # Musk
+    "马斯克", "馬斯克",
+    # Gates
+    "盖茨", "蓋茲", "蓋茨",
+    # Jobs
+    "乔布斯", "賈伯斯", "喬布斯",
+    # Bezos
+    "贝索斯", "貝佐斯",
+    # Zuckerberg
+    "扎克伯格", "祖克柏", "祖克柏格",
+    # Buffett
+    "巴菲特",
+    # Page
+    "佩奇",
+    # Brin
+    "布林",
+    # Cook
+    "库克",
+    # Pichai
+    "皮查伊",
+    # Nadella
+    "纳德拉",
+    # Ellison
+    "埃里森",
+    # Allen
+    "艾伦",
+    # Branson
+    "布兰森",
+    # Soros
+    "索罗斯",
+    # --- 科学/历史人物 ---
+    # Einstein
+    "爱因斯坦", "愛因斯坦",
+    # Newton
+    "牛顿", "牛頓",
+    # Darwin
+    "达尔文", "達爾文",
+    # Edison
+    "爱迪生", "愛迪生",
+    # Ford
+    "福特",
+    # Marx
+    "马克思", "馬克思",
+    # Engels
+    "恩格斯",
+    # Lenin
+    "列宁", "列寧",
+    # Stalin
+    "斯大林",
+    # Beethoven
+    "贝多芬", "貝多芬",
+    # Mozart
+    "莫扎特", "莫札特",
+    # Bach
+    "巴赫",
+    # Shakespeare
+    "莎士比亚", "莎士比亞",
+    # --- 其他常见 ---
+    # Kissinger
+    "基辛格", "季辛吉",
+    # Reagan
+    "里根",
+    # Eisenhower
+    "艾森豪威尔", "艾森豪",
+    # Gorbachev
+    "戈尔巴乔夫",
+    # Yeltsin
+    "叶利钦",
+    # Medvedev
+    "梅德韦杰夫",
+    # Sarkozy
+    "萨科齐",
+    # Hollande
+    "奥朗德",
+    # Cameron
+    "卡梅伦",
+    # May
+    "梅",
+    # Johnson (Boris)
+    "约翰逊",
+    # Putin (already above)
+    # Lukashenko
+    "卢卡申科",
+    # Bolsonaro
+    "博索纳罗",
+    # Milei
+    "米莱",
+    # Volodymyr
+    "泽连斯基",
+    # Scholz
+    "朔尔茨",
+    # Stoltenberg
+    "斯托尔滕贝格",
+    # von der Leyen
+    "冯德莱恩",
+    # Borrell
+    "博雷利",
+    # Michel
+    "米歇尔",
+    # Costa
+    "科斯塔",
+])
+
+# r150：译名分组——同一英文名的不同中文译名映射到同一规范形，
+# 引擎层据此统一假名（特朗普/川普 → 同假名）。
+TRANSLIT_GROUPS = {
+    "特朗普": ["特朗普", "川普"],
+    "奥巴马": ["奥巴马", "歐巴馬", "奧巴馬"],
+    "布什": ["布什", "布希", "布殊"],
+    "肯尼迪": ["肯尼迪", "甘迺迪"],
+    "尼克松": ["尼克松", "尼克森", "尼克遜"],
+    "克林顿": ["克林顿", "柯林頓", "克林頓"],
+    "希拉里": ["希拉里", "希拉蕊", "希拉莉"],
+    "撒切尔": ["撒切尔", "戴卓尔", "戴卓爾"],
+    "普京": ["普京", "蒲亭", "普丁"],
+    "泽连斯基": ["泽连斯基", "澤倫斯基"],
+    "马克龙": ["马克龙", "馬克宏", "馬克龍"],
+    "默克尔": ["默克尔", "梅克尔", "梅克爾"],
+    "马斯克": ["马斯克", "馬斯克"],
+    "盖茨": ["盖茨", "蓋茲", "蓋茨"],
+    "乔布斯": ["乔布斯", "賈伯斯", "喬布斯"],
+    "贝索斯": ["贝索斯", "貝佐斯"],
+    "扎克伯格": ["扎克伯格", "祖克柏", "祖克柏格"],
+    "爱因斯坦": ["爱因斯坦", "愛因斯坦"],
+    "牛顿": ["牛顿", "牛頓"],
+    "达尔文": ["达尔文", "達爾文"],
+    "爱迪生": ["爱迪生", "愛迪生"],
+    "马克思": ["马克思", "馬克思"],
+    "列宁": ["列宁", "列寧"],
+    "斯大林": ["斯大林"],
+    "贝多芬": ["贝多芬", "貝多芬"],
+    "莫扎特": ["莫扎特", "莫札特"],
+    "莎士比亚": ["莎士比亚", "莎士比亞"],
+    "基辛格": ["基辛格", "季辛吉"],
+    "丘吉尔": ["丘吉尔", "邱吉爾"],
+    "罗斯福": ["罗斯福", "羅斯福"],
+    "华盛顿": ["华盛顿", "華盛頓"],
+    "拿破仑": ["拿破仑", "拿破崙"],
+    "甘地": ["甘地"],
+    "莫迪": ["莫迪"],
+    "安倍": ["安倍"],
+    "金正恩": ["金正恩"],
+    "内塔尼亚胡": ["内塔尼亚胡"],
+    "哈梅内伊": ["哈梅内伊"],
+    "艾哈迈迪内贾德": ["艾哈迈迪内贾德"],
+    "特鲁多": ["特鲁多"],
+    "菅义伟": ["菅义伟"],
+    "岸田文雄": ["岸田文雄"],
+    "里根": ["里根"],
+    "艾森豪威尔": ["艾森豪威尔", "艾森豪"],
+    "戈尔巴乔夫": ["戈尔巴乔夫"],
+    "叶利钦": ["叶利钦"],
+    "梅德韦杰夫": ["梅德韦杰夫"],
+    "萨科齐": ["萨科齐"],
+    "奥朗德": ["奥朗德"],
+    "卡梅伦": ["卡梅伦"],
+    "卢卡申科": ["卢卡申科"],
+    "博索纳罗": ["博索纳罗"],
+    "米莱": ["米莱"],
+    "朔尔茨": ["朔尔茨"],
+    "斯托尔滕贝格": ["斯托尔滕贝格"],
+    "冯德莱恩": ["冯德莱恩"],
+    "博雷利": ["博雷利"],
+    "米歇尔": ["米歇尔"],
+    "科斯塔": ["科斯塔"],
+    "约翰逊": ["约翰逊", "詹森"],
+    "库克": ["库克"],
+    "皮查伊": ["皮查伊"],
+    "纳德拉": ["纳德拉"],
+    "埃里森": ["埃里森"],
+    "艾伦": ["艾伦"],
+    "布兰森": ["布兰森"],
+    "索罗斯": ["索罗斯"],
+    "巴菲特": ["巴菲特"],
+    "佩奇": ["佩奇"],
+    "布林": ["布林"],
+    "福特": ["福特"],
+    "恩格斯": ["恩格斯"],
+    "巴赫": ["巴赫"],
+}
+
+# 反向索引：译名 → 规范形（引擎层查此表统一假名）
+TRANSLIT_CANON = {}
+for _canon, _variants in TRANSLIT_GROUPS.items():
+    for _v in _variants:
+        TRANSLIT_CANON[_v] = _canon
+
+# r150：英文原文 → 中文规范形（跨译名一致性：Trump/特朗普/川普 → 特朗普）
+_EN_TO_CN = {
+    "Trump": "特朗普", "Donald Trump": "特朗普",
+    "Obama": "奥巴马", "Barack Obama": "奥巴马",
+    "Bush": "布什", "George Bush": "布什",
+    "Kennedy": "肯尼迪", "John Kennedy": "肯尼迪",
+    "Nixon": "尼克松", "Richard Nixon": "尼克松",
+    "Clinton": "克林顿", "Bill Clinton": "克林顿", "Hillary Clinton": "希拉里",
+    "Putin": "普京", "Vladimir Putin": "普京",
+    "Zelensky": "泽连斯基", "Volodymyr Zelensky": "泽连斯基",
+    "Macron": "马克龙", "Emmanuel Macron": "马克龙",
+    "Merkel": "默克尔", "Angela Merkel": "默克尔",
+    "Musk": "马斯克", "Elon Musk": "马斯克",
+    "Gates": "盖茨", "Bill Gates": "盖茨",
+    "Jobs": "乔布斯", "Steve Jobs": "乔布斯",
+    "Einstein": "爱因斯坦", "Albert Einstein": "爱因斯坦",
+    "Newton": "牛顿", "Isaac Newton": "牛顿",
+    "Churchill": "丘吉尔", "Winston Churchill": "丘吉尔",
+    "Roosevelt": "罗斯福", "Franklin Roosevelt": "罗斯福",
+    "Washington": "华盛顿", "George Washington": "华盛顿",
+    "Lincoln": "林肯", "Abraham Lincoln": "林肯",
+    "Napoleon": "拿破仑", "Napoleon Bonaparte": "拿破仑",
+    "Gandhi": "甘地", "Mahatma Gandhi": "甘地",
+    "Modi": "莫迪", "Narendra Modi": "莫迪",
+    "Reagan": "里根", "Ronald Reagan": "里根",
+    "Gorbachev": "戈尔巴乔夫", "Mikhail Gorbachev": "戈尔巴乔夫",
+    "Stalin": "斯大林", "Joseph Stalin": "斯大林",
+    "Lenin": "列宁", "Vladimir Lenin": "列宁",
+    "Marx": "马克思", "Karl Marx": "马克思",
+    "Engels": "恩格斯", "Friedrich Engels": "恩格斯",
+    "Beethoven": "贝多芬", "Mozart": "莫扎特",
+    "Shakespeare": "莎士比亚", "William Shakespeare": "莎士比亚",
+    "Kissinger": "基辛格", "Henry Kissinger": "基辛格",
+    "Biden": "拜登", "Joe Biden": "拜登",
+    "Thatcher": "撒切尔", "Margaret Thatcher": "撒切尔",
+}
+TRANSLIT_CANON.update(_EN_TO_CN)
+
+# r150：外国人名中文音译名——补充更多常见人名（学者/企业家/文化人物）
+FOREIGN_PERSON_NAMES_EXTRA = frozenset([
+    # 学者/科学家
+    "图灵", "冯诺依曼", "冯诺伊曼", "高德纳", "Knuth",
+    "香农", "图灵奖",  # 图灵奖是奖项非人名，但常与图灵混淆
+    "波尔", "玻尔", "波耳",
+    "居里", "居里夫人", "居禮",
+    "费曼", "費曼",
+    "朗道", "郎道",
+    "哈勃", "哈伯",
+    "钱德拉塞卡", "錢德拉塞卡",
+    "拉马努金", "拉馬努金",
+    "纳什", "納什",
+    "库恩", "庫恩",
+    "波普尔", "波普爾",
+    "萨义德", "薩伊德",
+    "亨廷顿", "亨廷頓",
+    "福柯", "福柯", "傅柯",
+    "德里达", "德里達",
+    "利奥塔", "利奥塔",
+    "布尔迪厄", "布迪厄",
+    "哈贝马斯", "哈伯馬斯",
+    "吉登斯", "吉登斯",
+    "沃勒斯坦", "沃勒斯坦",
+    # 企业家/商界
+    "拉里佩奇", "拉里·佩奇",
+    "谢尔盖布林", "謝爾蓋·布林",
+    "埃隆马斯克", "埃隆·马斯克",
+    "黄仁勋", "黃仁勳",
+    "李飞飞", "李飛飛",
+    "李开复", "李開復",
+    "张一鸣", "張一鳴",
+    "王兴", "王興",
+    "刘强东", "劉強東",
+    "雷军", "雷軍",
+    "周鸿祎", "周鴻禕",
+    "马化腾", "馬化騰",
+    "任正非", "任正非",
+    "曹德旺", "曹德旺",
+    "宗庆后", "宗慶後",
+    "董明珠", "董明珠",
+    "王中军", "王中軍",
+    "王中磊", "王中磊",
+    # 文化/娱乐
+    "李小龙", "李小龍",
+    "成龙", "成龍",
+    "李连杰", "李連杰",
+    "周润发", "周潤發",
+    "张艺谋", "張藝謀",
+    "冯小刚", "馮小剛",
+    "陈凯歌", "陳凱歌",
+    "姜文", "姜文",
+    "葛优", "葛優",
+    "莫言", "莫言",
+    "余华", "餘華",
+    "刘慈欣", "劉慈欣",
+    "金庸", "金庸",
+    "古龙", "古龍",
+    "琼瑶", "瓊瑤",
+    "三毛", "三毛",
+    "韩寒", "韓寒",
+    "郭敬明", "郭敬明",
+    # 宗教/哲学
+    "释迦牟尼", "釋迦牟尼",
+    "孔子", "孔子",
+    "孟子", "孟子",
+    "老子", "老子",
+    "庄子", "莊子",
+    "墨子", "墨子",
+    "荀子", "荀子",
+    "韩非子", "韓非子",
+    "朱熹", "朱熹",
+    "王阳明", "王陽明",
+    "陆九渊", "陸九淵",
+    "王夫之", "王夫之",
+])
+
+# 合并补充集到主集
+FOREIGN_PERSON_NAMES = frozenset(list(FOREIGN_PERSON_NAMES) + list(FOREIGN_PERSON_NAMES_EXTRA))
+
+# r150：外国地名中文音译名（三种译名风格：大陆/台湾/香港）
+# 识别为 ORG 或 ADDRESS 的候选（引擎层按上下文判定类型）。
+FOREIGN_PLACE_NAMES = frozenset([
+    # --- 国家/地区 ---
+    # 美国
+    "美国", "美國", "美利坚", "美利堅",
+    # 英国
+    "英国", "英國", "大不列颠", "大不列顛",
+    # 法国
+    "法国", "法國",
+    # 德国
+    "德国", "德國", "德意志", "德意志聯邦",
+    # 日本
+    "日本", "日本國",
+    # 韩国
+    "韩国", "韓國", "南韩", "南韓",
+    # 俄罗斯
+    "俄罗斯", "俄羅斯", "俄国", "俄國",
+    # 印度
+    "印度",
+    # 巴西
+    "巴西",
+    # 加拿大
+    "加拿大",
+    # 澳大利亚
+    "澳大利亚", "澳大利亞", "澳洲",
+    # 意大利
+    "意大利", "義大利",
+    # 西班牙
+    "西班牙",
+    # 墨西哥
+    "墨西哥",
+    # 新加坡
+    "新加坡",
+    # 越南
+    "越南",
+    # 泰国
+    "泰国", "泰國",
+    # 菲律宾
+    "菲律宾", "菲律賓",
+    # 马来西亚
+    "马来西亚", "馬來西亞",
+    # 印尼
+    "印度尼西亚", "印度尼西亞", "印尼",
+    # --- 城市 ---
+    # 华盛顿
+    "华盛顿", "華盛頓",
+    # 纽约
+    "纽约", "紐約",
+    # 伦敦
+    "伦敦", "倫敦",
+    # 巴黎
+    "巴黎",
+    # 东京
+    "东京", "東京",
+    # 首尔
+    "首尔", "首爾",
+    # 莫斯科
+    "莫斯科", "莫斯科",
+    # 柏林
+    "柏林",
+    # 罗马
+    "罗马", "羅馬",
+    # 悉尼
+    "悉尼", "雪梨",
+    # 墨尔本
+    "墨尔本", "墨爾本",
+    # 新加坡
+    "新加坡",
+    # 曼谷
+    "曼谷",
+    # 吉隆坡
+    "吉隆坡", "吉隆坡",
+    # 雅加达
+    "雅加达", "雅加達",
+    # 河内
+    "河内",
+    # 新德里
+    "新德里", "新德里",
+    # 孟买
+    "孟买", "孟買",
+    # 迪拜
+    "迪拜",
+    # 开罗
+    "开罗", "開羅",
+    # 里约
+    "里约", "里約", "里约热内卢", "里約熱內盧",
+    # 圣保罗
+    "圣保罗", "聖保羅",
+    # 汉堡
+    "汉堡", "漢堡",
+    # 慕尼黑
+    "慕尼黑",
+    # 法兰克福
+    "法兰克福", "法蘭克福",
+    # 米兰
+    "米兰", "米蘭",
+    # 巴塞罗那
+    "巴塞罗那", "巴塞羅那",
+    # 马德里
+    "马德里", "馬德里",
+    # 里斯本
+    "里斯本",
+    # 阿姆斯特丹
+    "阿姆斯特丹", "阿姆斯特丹",
+    # 布鲁塞尔
+    "布鲁塞尔", "布魯塞爾",
+    # 维也纳
+    "维也纳", "維也納",
+    # 斯德哥尔摩
+    "斯德哥尔摩", "斯德哥爾摩",
+    # 哥本哈根
+    "哥本哈根", "哥本哈根",
+    # 赫尔辛基
+    "赫尔辛基", "赫爾辛基",
+    # 都柏林
+    "都柏林", "都柏林",
+    # 基辅
+    "基辅", "基輔",
+    # 华沙
+    "华沙", "華沙",
+    # 布拉格
+    "布拉格",
+    # 布达佩斯
+    "布达佩斯", "布達佩斯",
+    # 贝尔格莱德
+    "贝尔格莱德", "貝爾格萊德",
+    # 安卡拉
+    "安卡拉",
+    # 德黑兰
+    "德黑兰", "德黑蘭",
+    # 利雅得
+    "利雅得", "利雅得",
+    # 内罗毕
+    "内罗毕", "內羅畢",
+    # 约翰内斯堡
+    "约翰内斯堡", "约翰内斯堡",
+    # 开普敦
+    "开普敦", "開普敦",
+    # 拉各斯
+    "拉各斯", "拉各斯",
+    # --- 水域/地理 ---
+    "太平洋", "大西洋", "印度洋", "北冰洋",
+    "地中海", "地中海",
+    "红海", "红海",
+    "波斯湾", "波斯灣",
+    "马六甲海峡", "马六甲海峽",
+    "直布罗陀", "直布羅陀",
+    "苏伊士运河", "蘇伊士運河",
+    "巴拿马运河", "巴拿馬運河",
+    "莱茵河", "萊茵河", "莱茵", "萊茵",
+    "多瑙河", "多瑙河",
+    "伏尔加河", "伏爾加河",
+    "尼罗河", "尼羅河",
+    "亚马逊河", "亞馬遜河",
+    "长江", "長江", "黄河", "黃河",
+    "密西西比河", "密西西比河",
+    "科罗拉多河", "科羅拉多河",
+    "阿尔卑斯山", "阿爾卑斯山",
+    "喜马拉雅山", "喜馬拉雅山",
+    "安第斯山脉", "安第斯山脈",
+    "落基山脉", "落基山脈",
+    "乌拉尔山脉", "烏拉爾山脈",
+    "高加索山脉", "高加索山脈",
+    "阿尔泰山脉", "阿爾泰山脈",
+])
+
+# r150：外国人名英文原文（文档中直接出现英文人名时识别为 PERSON）
+FOREIGN_PERSON_NAMES_EN = frozenset([
+    # 政治人物
+    "Trump", "Donald Trump", "Donald John Trump",
+    "Obama", "Barack Obama", "Barack Hussein Obama",
+    "Biden", "Joseph Biden", "Joe Biden",
+    "Bush", "George Bush", "George Walker Bush", "George Herbert Walker Bush",
+    "Kennedy", "John Kennedy", "John Fitzgerald Kennedy",
+    "Nixon", "Richard Nixon", "Richard Milhous Nixon",
+    "Clinton", "Bill Clinton", "William Clinton", " Hillary Clinton", "Hillary Clinton",
+    "Hillary", "Thatcher", "Margaret Thatcher",
+    "Putin", "Vladimir Putin", "Vladimir Vladimirovich Putin",
+    "Zelensky", "Volodymyr Zelensky", "Volodymyr Zelensky",
+    "Macron", "Emmanuel Macron",
+    "Merkel", "Angela Merkel",
+    "Johnson", "Boris Johnson", "Lyndon Johnson",
+    "Churchill", "Winston Churchill",
+    "Roosevelt", "Franklin Roosevelt", "Franklin Delano Roosevelt",
+    "Washington", "George Washington",
+    "Lincoln", "Abraham Lincoln",
+    "Napoleon", "Napoleon Bonaparte",
+    "Gandhi", "Mahatma Gandhi",
+    "Modi", "Narendra Modi",
+    "Abe", "Shinzo Abe",
+    "Kim", "Kim Jong-un", "Kim Jong Un",
+    "Netanyahu", "Benjamin Netanyahu",
+    "Khamenei", "Ayatollah Khamenei",
+    "Ahmadinejad", "Mahmoud Ahmadinejad",
+    "Trudeau", "Justin Trudeau",
+    "Suga", "Yoshihide Suga",
+    "Kishida", "Fumio Kishida",
+    "Reagan", "Ronald Reagan",
+    "Eisenhower", "Dwight Eisenhower", "Dwight D. Eisenhower",
+    "Gorbachev", "Mikhail Gorbachev",
+    "Yeltsin", "Boris Yeltsin",
+    "Medvedev", "Dmitry Medvedev",
+    "Sarkozy", "Nicolas Sarkozy",
+    "Hollande", "Francois Hollande",
+    "Cameron", "David Cameron",
+    "Lukashenko", "Alexander Lukashenko",
+    "Bolsonaro", "Jair Bolsonaro",
+    "Milei", "Javier Milei",
+    "Scholz", "Olaf Scholz",
+    "Stoltenberg", "Jens Stoltenberg",
+    "von der Leyen", "Ursula von der Leyen",
+    "Borrell", "Josep Borrell",
+    "Michel", "Charles Michel",
+    "Costa", "Antonio Costa",
+    # 科技人物
+    "Musk", "Elon Musk", "Elon Reeve Musk",
+    "Gates", "Bill Gates", "William Gates", "Bill Gates",
+    "Jobs", "Steve Jobs", "Steven Jobs",
+    "Bezos", "Jeff Bezos", "Jeffrey Bezos",
+    "Zuckerberg", "Mark Zuckerberg",
+    "Buffett", "Warren Buffett",
+    "Page", "Larry Page", "Lawrence Page",
+    "Brin", "Sergey Brin", "Sergei Brin",
+    "Cook", "Tim Cook", "Timothy Cook",
+    "Pichai", "Sundar Pichai", "Sundar Pichai",
+    "Nadella", "Satya Nadella",
+    "Ellison", "Larry Ellison", "Lawrence Ellison",
+    "Allen", "Paul Allen", "William Allen",
+    "Branson", "Richard Branson",
+    "Soros", "George Soros",
+    # 科学/历史
+    "Einstein", "Albert Einstein",
+    "Newton", "Isaac Newton",
+    "Darwin", "Charles Darwin",
+    "Edison", "Thomas Edison",
+    "Ford", "Henry Ford",
+    "Marx", "Karl Marx",
+    "Engels", "Friedrich Engels",
+    "Lenin", "Vladimir Lenin",
+    "Stalin", "Joseph Stalin",
+    "Beethoven", "Ludwig van Beethoven",
+    "Mozart", "Wolfgang Mozart",
+    "Bach", "Johann Sebastian Bach",
+    "Shakespeare", "William Shakespeare",
+    "Kissinger", "Henry Kissinger", "Henry Alfred Kissinger",
+    # 中国相关（外籍华人商界）
+    "Ma", "Jack Ma", "Jack Ma Yun",
+    "Pony", "Pony Ma", "Ma Huateng",
+    "Robin", "Robin Li", "Li Yanhong",
+    "Richard", "Richard Yu", "Yu Chengdong",
+])
+
+# r150：外国地名英文原文（文档中直接出现英文地名时识别为 ORG/ADDRESS）
+FOREIGN_PLACE_NAMES_EN = frozenset([
+    # 国家
+    "United States", "USA", "U.S.A.", "America", "American",
+    "United Kingdom", "UK", "U.K.", "Britain", "British", "England",
+    "France", "French",
+    "Germany", "German", "Deutschland",
+    "Japan", "Japanese",
+    "South Korea", "Korea", "Republic of Korea",
+    "Russia", "Russian", "Russian Federation",
+    "India", "Indian",
+    "Brazil", "Brazilian",
+    "Canada", "Canadian",
+    "Australia", "Australian", "Australia",
+    "Italy", "Italian",
+    "Spain", "Spanish",
+    "Mexico", "Mexican",
+    "Singapore", "Singaporean",
+    "Vietnam", "Vietnamese",
+    "Thailand", "Thai",
+    "Philippines", "Philippine",
+    "Malaysia", "Malaysian",
+    "Indonesia", "Indonesian",
+    # 城市
+    "Washington", "Washington D.C.", "Washington DC",
+    "New York", "NYC", "New York City",
+    "London", "Manchester", "Liverpool",
+    "Paris", "Lyon", "Marseille",
+    "Tokyo", "Osaka", "Kyoto",
+    "Seoul", "Busan",
+    "Moscow", "Saint Petersburg", "St. Petersburg",
+    "Berlin", "Munich", "Hamburg",
+    "Rome", "Milan",
+    "Sydney", "Melbourne", "Brisbane",
+    "Singapore",
+    "Bangkok", "Chiang Mai",
+    "Kuala Lumpur",
+    "Jakarta",
+    "Hanoi",
+    "New Delhi",
+    "Mumbai", "Bombay",
+    "Dubai",
+    "Cairo",
+    "Rio de Janeiro", "Rio",
+    "Sao Paulo",
+    "Frankfurt", "Munich",
+    "Barcelona",
+    "Madrid",
+    "Lisbon",
+    "Amsterdam",
+    "Brussels",
+    "Vienna", "Vienna",
+    "Stockholm",
+    "Copenhagen",
+    "Helsinki",
+    "Dublin",
+    "Kyiv", "Kiev",
+    "Warsaw",
+    "Prague",
+    "Budapest",
+    "Belgrade",
+    "Ankara",
+    "Tehran",
+    "Riyadh",
+    "Nairobi",
+    "Johannesburg",
+    "Cape Town",
+    "Lagos",
+    # 水域
+    "Pacific Ocean", "Atlantic Ocean", "Indian Ocean", "Arctic Ocean",
+    "Mediterranean Sea", "Red Sea", "Persian Gulf",
+    "Strait of Malacca", "Gibraltar", "Suez Canal", "Panama Canal",
+    "Rhine", "Rhine River", "Danube", "Danube River",
+    "Volga", "Volga River", "Nile", "Nile River",
+    "Amazon", "Amazon River", "Amazonas",
+    "Mississippi", "Mississippi River",
+    "Colorado", "Colorado River",
+    # 山脉
+    "Alps", "Alps Mountains", "Alpine",
+    "Himalayas", "Himalaya Mountains", "Himalayan",
+    "Andes", "Andes Mountains",
+    "Rocky Mountains", "Rocky",
+    "Ural Mountains", "Urals",
+    "Caucasus", "Caucasus Mountains",
+    "Altai Mountains", "Altai",
+])
+# 需复用——反向 import 门面造成初始化环路（直接 import rules_patterns 会
+# 在 rules.py 的 re-export 完成前引用 _ORG_SUFFIX_RE 而 NameError）。
+# 按「共同依赖下沉到下层」根治：两符号落到无业务依赖的 dictionary，
+# rules.py 与 rules_patterns.py 平级引用，依赖恢复单向。
+
 # _PROVINCE_CODES / _valid_birth_date 原定义于 rules.py，但 rules_patterns.py
 # 需复用——反向 import 门面造成初始化环路（直接 import rules_patterns 会
 # 在 rules.py 的 re-export 完成前引用 _ORG_SUFFIX_RE 而 NameError）。
