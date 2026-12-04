@@ -345,6 +345,15 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None,
             continue
         if exclude is not None and _overlaps_any(s, e, exclude):
             continue
+        # r150：右边界守卫——下 2 字成常用词则跳过（「沙特进口」里
+        # 「进口」是动词续接段，非地名右边界）。
+        if e + 2 <= n and masked[e:e + 2] in _common_words_active():
+            continue
+        # r150：短地名（≤3字）后跟汉字且不成常用词——可能是更长
+        # 机构名的一部分（如「青岛富硕」），让 ORG 扫描器处理。
+        if len(seg) <= 3 and e < n and _is_cjk_char(masked[e]) \
+                and (e + 2 > n or masked[e:e + 2] not in _common_words_active()):
+            continue
         hits.append(RuleHit("ORG", s, e, seg, 0.55))
         place_covered.update(range(s, e))
 
