@@ -1102,11 +1102,18 @@ def _prescan_folded(src: str):
             yield from _prescan_zip(src, low, FoldedText)
     elif low.endswith(".doc"):
         yield from _prescan_doc_runs(src, FoldedText)
-    elif low.endswith((".txt", ".md", ".csv")):
+    elif low.endswith((".txt", ".md")):
         with open(src, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
         if text.strip():
             yield FoldedText(text)
+    elif low.endswith(".csv"):
+        with open(src, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        if text.strip():
+            yield FoldedText(text)
+    elif low.endswith((".db", ".sqlite", ".sqlite3")):
+        pass  # SQLite 由列级脱敏处理，无纯文本预扫描
     elif low.endswith((".html", ".htm")):
         with open(src, "rb") as fh:
             data = fh.read()
@@ -1347,10 +1354,10 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             不计为失败。
     """
     from .formats import docx_handler, image_handler, ole_handler
-    from .formats import (eml_handler, html_handler, msg_handler,
+    from .formats import (csv_handler, eml_handler, html_handler, msg_handler,
                           odf_handler, ofd_handler,
-                          pdf_handler, pptx_handler, rtf_handler, txt_handler,
-                          xlsx_handler, xml_handler)
+                          pdf_handler, pptx_handler, rtf_handler, sqlite_handler,
+                          txt_handler, xlsx_handler, xml_handler)
     from .formats import CancelledByUser, FileResult, classify
 
     kind = classify(src)
@@ -1476,6 +1483,16 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             res.replaced = n
             res.notes.extend(notes)
             res.ok = True
+        elif kind == "csv":
+            n, notes = csv_handler.redact_csv(src, dst, engine, mapping, cfg, log)
+            res.replaced = n
+            res.notes.extend(notes)
+            res.ok = True
+        elif kind == "sqlite":
+            n, notes = sqlite_handler.redact_sqlite(src, dst, engine, mapping, cfg, log)
+            res.replaced = n
+            res.notes.extend(notes)
+            res.ok = True
         elif kind == "rtf":
             # r175 #359：RTF 富文本（复用 rich_text.redact_rich_rtf 成熟脱敏器，
             # 控制字/分组结构保留，仅脱文本跑）。
@@ -1527,6 +1544,20 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             res.replaced = xml_handler.redact_xml(
                 src, dst, engine, mapping, cfg, log)
             res.ok = True
+
+        # r146：脱敏产物溯源水印（默认关——零产物变化，显式开启才注入）
+        if res.ok and getattr(cfg, "watermark", False) and dst and os.path.isfile(dst):
+            try:
+                from .watermark import generate_watermark_id, inject_watermark
+                wm_id = generate_watermark_id(mapping)
+                with open(dst, "rb") as fh:
+                    data = fh.read()
+                data = inject_watermark(data, wm_id, kind)
+                with open(dst, "wb") as fh:
+                    fh.write(data)
+                res.notes.append(f"已注入溯源水印 {wm_id}")
+            except Exception:
+                pass  # 水印注入失败不影响脱敏产物
     except CancelledByUser:
         # r111：运行中文件被用户取消——处理器已在页边界抛出，dst 未写盘。
         # 记为 skipped（未产出），不计失败，不掩盖错误。

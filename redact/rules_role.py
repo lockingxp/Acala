@@ -19,6 +19,9 @@ from .rules import (G, GIVEN_TAIL, GX, PLACEHOLDER, RE_PERSON, RuleHit,
                     _PERSON_DENY_RE, _RARE_SURNAMES, _STOP_ALL_RE,
                     _SURNAME_FROZEN, _clean, _common_words_active,
                     _scan_dot_names, _tail_gate, is_plausible_person_name)
+# r669：组合表从 rules_person 直取（rules.py 的 star import 在本模块
+# import 时尚未执行到，循环 import 风险）——rules_person 无 rules_role 依赖。
+from .rules_person import _DIGIT_TAIL_COMPOUND  # noqa: E402
 
 
 # ---------------------------------------------------------------- 角色锚定召回
@@ -122,7 +125,14 @@ def _scan_role_anchored(folded: str, masked: str,
                       (_ID_ANCHOR_RE, True)):
         for m in rx.finditer(folded):
             a = m.start(1)
-            for length in (3, 2):
+            # r669（r668 攻坚续）：锚定路组合表优先——首两字构成组合表内
+            # 2 字词（张三/李四类）时直接取 2 字，不再试 3 字「张三认」
+            # （relax 轻口径放行 3 字尾字「认」类结构字的缺陷）。
+            if a + 2 <= len(folded)                     and folded[a:a + 2] in _DIGIT_TAIL_COMPOUND:
+                lengths = (2,)
+            else:
+                lengths = (3, 2)
+            for length in lengths:
                 b = a + length
                 if b > len(folded):
                     continue
@@ -166,7 +176,8 @@ def _scan_role_anchored(folded: str, masked: str,
     return hits
 
 
-def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> List[RuleHit]:
+def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None,
+                 blacklist=()) -> List[RuleHit]:
     """
     逐位置扫描人名。
     为什么不用 finditer 一把梭：re.finditer 命中后会把游标直接推到匹配末尾，
@@ -241,9 +252,14 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None) -> L
             if not m or m.end() != i + length:
                 continue
             name = _clean(m.group(0))
-            if not _tail_gate(name):
+            if not _tail_gate(name) and name not in _DIGIT_TAIL_COMPOUND:
                 continue
             if not is_plausible_person_name(name):
+                continue
+            # r671（r669 回归修复）：组合表词让位 blacklist——用户显式
+            # 黑名单（「李四」作为脱敏词）意图最高，组合表召回不得挤掉它
+            # （r107 e2e 实测：黑名单李四被 PERSON 组合召回挤掉致 CUSTOM 少计）。
+            if name in blacklist:
                 continue
             if _overlaps_any(i, i + length, protected):
                 continue

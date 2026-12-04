@@ -248,6 +248,20 @@ class _JiebaCutAdapter:
                 jieba.load_userdict(_assets)
         except Exception:
             pass
+        # r668（standing 旧账②）：常见姓+数字尾名组合（张三/李四类测试名
+        # 惯例）注入 jieba 用户词典——「三/四」不在名词典，RE_NAME 拼不出、
+        # jieba 内置也无此词，案卷「张三到庭」零召回。FP 面：「周三」「顾四」
+        # 不在组合表（周/顾+尾组合未收），星期词安全。
+        try:
+            for _w in ("张三", "李四", "王五", "赵六", "钱七", "孙八",
+                      "周九", "吴十", "冯五", "陈六", "褚七", "卫八",
+                      "蒋五", "沈六", "韩七", "杨五", "朱六", "秦七",
+                      "尤五", "许六", "何七", "吕五", "施六", "张七",
+                      "孔五", "曹六", "严五", "金六", "魏五", "陶五",
+                      "姜五", "戚五", "谢五", "邹五", "喻五"):
+                jieba.add_word(_w, freq=1000, tag="nr")
+        except Exception:
+            pass
         self._jieba = jieba
         if logger:
             logger("中文 NER：jieba 分词后端已加载（MIT，纯本地词典 + 繁体词表）")

@@ -90,6 +90,69 @@ class AuditContext:
     cover_cache: dict = field(default_factory=dict, compare=False)
 
 
+def k_anonymity_audit(mapping, k: int = 5) -> dict:
+    """r144：批次级 k-匿名审计。
+
+    批次内某实体类型的独立实体数少于 k 时，该类型的假名映射可被重识别
+    （k-匿名风险）。返回 {"counts": {类型: 数}, "risky": {类型: 数}}。
+    k<=0 时仅返回计数（关闭风险判定）。
+    """
+    counts: dict[str, set] = {}
+    for (etype, key) in getattr(mapping, "entries", {}):
+        if not isinstance(key, str):
+            continue
+        counts.setdefault(etype, set()).add(key)
+    result = {t: len(s) for t, s in counts.items()}
+    risky = {t: n for t, n in result.items() if k > 0 and n < k}
+    return {"counts": result, "risky": risky}
+
+
+def reidentification_risk(mapping, k: int = 5) -> dict:
+    """r145：批次级重识别风险综合评估。
+
+    在 k-匿名基础上扩展为多维度风险评估：
+    - k-匿名风险（各类型独立实体数 < k）
+    - 假名唯一性（假名与原文字符串重叠率——高重叠=低风险）
+    - 批次规模风险（总实体数 < k×类型数 = 整体风险）
+    - 映射表还原概率（假名→原文映射的可逆性——有映射表即 100% 可逆）
+
+    返回 {"k_anonymity": {...}, "pseudo_uniqueness": {...},
+          "batch_scale_risk": bool, "total_entities": int, "risk_level": str}
+    """
+    # k-匿名
+    ka = k_anonymity_audit(mapping, k)
+    # 假名唯一性——假名与原文字符串的字符重叠率
+    pseudo_uniqueness: dict[str, float] = {}
+    entries = getattr(mapping, "entries", {})
+    for (etype, key), value in entries.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        # 假名与原文字符串的字符重叠率（0=完全不同=高安全，1=完全相同=低安全）
+        common = len(set(key) & set(value))
+        total = max(len(set(key) | set(value)), 1)
+        pseudo_uniqueness[etype] = round(common / total, 3)
+    # 批次规模风险
+    total_entities = sum(ka["counts"].values())
+    type_count = len(ka["counts"])
+    batch_scale_risk = total_entities < k * type_count if type_count > 0 else False
+    # 综合风险等级
+    risky_types = len(ka["risky"])
+    high_overlap = sum(1 for v in pseudo_uniqueness.values() if v > 0.5)
+    if risky_types > 0 or batch_scale_risk:
+        risk_level = "高"
+    elif high_overlap > 0:
+        risk_level = "中"
+    else:
+        risk_level = "低"
+    return {
+        "k_anonymity": ka,
+        "pseudo_uniqueness": pseudo_uniqueness,
+        "batch_scale_risk": batch_scale_risk,
+        "total_entities": total_entities,
+        "risk_level": risk_level,
+    }
+
+
 def build_audit_context(mapping) -> AuditContext:
     """从 MappingStore 一次性构建自检索引；entries 结构为 (类型, 键)→假名。"""
     entries = getattr(mapping, "entries", {})
@@ -269,6 +332,8 @@ def _valid_positions(folded: str, key: str) -> list:
     （_fully_covered）需要逐个出现位置判断是否落在假名内部。
     """
     found = []
+    if not key:
+        return found  # r646：空键防御——归一化异常/映射表损坏时不得让审计崩溃
     start = 0
     while True:
         pos = folded.find(key, start)
@@ -292,6 +357,21 @@ def _valid_positions(folded: str, key: str) -> list:
                 and pos + len(key) + 1 < len(folded)
                 and folded[pos + len(key)] == "."
                 and folded[pos + len(key) + 1].isdigit()):
+            start = pos + 1
+            continue
+        # r645（用户指正审计噪音）：CJK 收尾键的数字延续守卫——键尾为
+        # CJK（日期键「2021年6月」）而右邻是数字时，键是更长数字令牌的
+        # 片段（「2021年6月23」畸形日期原文，引擎按完整日期口径不识别
+        # 属正确），非独立残留——实测此类子串误报占共享映射噪音主体。
+        # ASCII 键的数字延续已由 r523 点号守卫覆盖，此处补 CJK 收尾面。
+        if not key[-1].isascii() and right and right.isdigit():
+            start = pos + 1
+            continue
+        # r667（standing 家族收口）：人名键嵌地名令牌——「王某」嵌
+        # 「王某镇」（镇名，引擎正确保留的地名）被判残留。右邻为地名
+        # 后缀字（镇/村/屯/巷/塘/号/弄/路/街道）→ 键是地名的一部分，
+        # 不计命中；「送王某到庭」类右邻非地名后缀照计。
+        if right and right in "镇村屯巷塘号弄路街道":
             start = pos + 1
             continue
         found.append(pos)

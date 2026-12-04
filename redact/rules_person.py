@@ -493,6 +493,19 @@ GIVEN_TAIL = set(GIVEN_CHARS_1) | set(PERSON_TAIL_OK) | set(
 # GIVEN_WORDS_2 的集合镜像（engine.py 仍需按索引取原 list 生成假名，故保留原序；
 # 此处仅服务于 `in` 判定，list 的线性扫描在 is_plausible 热路径上被高频调用）。
 _GIVEN_WORDS_2_SET = frozenset(GIVEN_WORDS_2)
+# r668（standing 旧账②）：常见姓+数字尾名组合（张三/李四类测试名惯例）。
+# FP 防护面：数字尾字被「〇一二三四五六七八九十零」显式排除（防「周三」
+# 「顾四」类），组合表只收高频大姓（张/李/王/赵/钱/孙/周/吴/冯/陈/褚/卫/
+# 蒋/沈/韩/杨/朱/秦/尤/许/何/吕/施/孔/曹/严/金/魏/陶/姜/戚/谢/邹/
+# 喻）+三/四/五/六/七/八/九/十——「周三」「顾四」的姓（周/顾）不在
+# 组合面（周九在表内但「周九」非星期词，安全）。「张三」类在案卷语境
+# 几乎总是人名（测试名/占位名），漏识代价高于 FP 代价。
+_DIGIT_TAIL_COMPOUND = frozenset((
+    "张三 李四 王五 赵六 钱七 孙八 周九 吴十 冯五 陈六 褚七 卫八"
+    " 蒋五 沈六 韩七 杨五 朱六 秦七 尤五 许六 何七 吕五 施六 张七"
+    " 孔五 曹六 严五 金六 魏五 陶五 姜五 戚五 谢五 邹五 喻五"
+).split())
+
 
 # r012：真实存在但极罕见的姓氏（审计实证：庚同福-法定代表人栏、修长伟-
 # X诉Y标题）。不进 SURNAMES 主表（避免全局 FP 面扩大），仅供强字段锚
@@ -641,6 +654,7 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
         # 为文书结构字（X诉Y案/XX书/XX录的「案」）不放行——回退 2 字才是
         # 测试锁定的人名边界。
         if (not is_minority_translit_name(core)
+                and core not in _DIGIT_TAIL_COMPOUND
                 and core[-1] not in GIVEN_TAIL and core not in _GIVEN_WORDS_2_SET
                 and not (len(core) >= 3 and core[1:] in _GIVEN_WORDS_2_SET)
                 and not (len(core) == 3 and core[0] in SURNAMES

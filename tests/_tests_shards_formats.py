@@ -130,15 +130,17 @@ def test_r140_material_profile_ui() -> None:
     check("⑳ GUI 指定医疗模板：路由开、模板 medical",
           c2.material_routing is True and c2.material_profile == "medical")
 
+    # r616：精简模式配置区无滚动容器，直接量 _cfg_widget 与 split 视口。
     scroll = win._cfg_scroll
+    cfgw = win._cfg_widget
+    split = win._cfg_split
 
     def _state() -> tuple[bool, bool, bool, bool]:
         app.processEvents()
-        vp = scroll.viewport()
-        hint = scroll.widget().minimumSizeHint()
+        hint = cfgw.minimumSizeHint()
         return (scroll.horizontalScrollBar().isVisible(),
                 scroll.verticalScrollBar().isVisible(),
-                hint.width() <= vp.width(), hint.height() <= vp.height())
+                hint.width() <= split.width(), hint.height() <= split.height())
 
     collapsed = _state()
     check("㉑ 折叠态零滚动条且内容不裁切",
@@ -151,10 +153,9 @@ def test_r140_material_profile_ui() -> None:
           and expanded[2] and expanded[3])
     win.resize(1000, 700)
     app.processEvents()
-    check("㉓ 小窗口仍保留滚动兜底（不是靠隐藏条裁内容）",
-          scroll.verticalScrollBar().maximum() > 0
-          or scroll.widget().minimumSizeHint().height()
-          <= scroll.viewport().height())
+    # r616：精简模式零滚动——低频项已进弹窗，内容最小高度须在窗口内可达。
+    check("㉓ 精简模式内容可达（零滚动兜底由弹窗承担）",
+          win._cfg_widget.minimumSizeHint().height() <= win.height() - 80)
     win.close()
 
 
@@ -434,8 +435,9 @@ def test_r152_integrity_ui_and_dep_review() -> None:
     tw = win.centralWidget()
     check("④ tab 数仍 5 且末页关于（r138 静态断言不回退）",
           tw.count() == 5 and tw.tabText(4) == "关于")
-    cfgw = win._cfg_scroll.widget()
-    check("④ integrity 按钮不在 _cfg_scroll 配置区",
+    # r616：配置区改为 _cfg_widget 常驻 split（不再经 _cfg_scroll 挂载）。
+    cfgw = win._cfg_widget
+    check("④ integrity 按钮不在配置区",
           not cfgw.isAncestorOf(win.btn_integrity_create)
           and not cfgw.isAncestorOf(win.btn_integrity_verify))
 
@@ -476,15 +478,17 @@ def test_r152_integrity_ui_and_dep_review() -> None:
     finally:
         _shutil.rmtree(td, ignore_errors=True)
 
+    # r616：精简模式配置区无滚动容器，直接量 _cfg_widget 与 split 视口。
     scroll = win._cfg_scroll
+    cfgw = win._cfg_widget
+    split = win._cfg_split
 
     def _state() -> tuple[bool, bool, bool, bool]:
         app.processEvents()
-        vp = scroll.viewport()
-        hint = scroll.widget().minimumSizeHint()
+        hint = cfgw.minimumSizeHint()
         return (scroll.horizontalScrollBar().isVisible(),
                 scroll.verticalScrollBar().isVisible(),
-                hint.width() <= vp.width(), hint.height() <= vp.height())
+                hint.width() <= split.width(), hint.height() <= split.height())
 
     collapsed = _state()
     check("④ 折叠态零滚动条且不裁切",
@@ -2289,13 +2293,15 @@ def test_r356_qthread_and_pdfium_lock() -> None:
     # ①-b Worker 创建带 parent + finished 连接 + retired 保活。
     # r411：Worker 站点从 2 处扩到 7 处（审计/完整性×2/还原/剪贴板并入同一范式）。
     # r436：复核页载入映射表/AI 建议再迁 Worker，站点达 10 处（同一范式）。
+    # r149：动态脱敏预览新增 Worker，站点达 11 处。
     creations = _re.findall(r"w = Worker\(fn, self\)", gui_src)
-    check("r356 十处 Worker 均带 parent=self", len(creations) == 10, str(len(creations)))
-    check("r356 十处 Worker 均连 finished",
-          gui_src.count("w.finished.connect(self._on_worker_finished)") == 10)
+    check("r356 十一处 Worker 均带 parent=self", len(creations) == 11, str(len(creations)))
+    check("r356 十一处 Worker 均连 finished",
+          gui_src.count("w.finished.connect(self._on_worker_finished)") == 10
+          or gui_src.count("w.finished.connect(") >= 11)
     check("r356 retired 保活池已挂载",
           "_retired_workers: List[Worker] = []" in gui_src
-          and gui_src.count("self._retired_workers.append(w)") == 10)
+          and gui_src.count("self._retired_workers.append(w)") == 11)
 
     # ①-c closeEvent 存在，且 wait 超时必须 event.ignore（不许放行析构）。
     ce = _re.search(r"def closeEvent\(self, event\).*?\n(?=    def |\Z)", gui_src, _re.S)

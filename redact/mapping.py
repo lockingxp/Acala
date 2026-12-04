@@ -258,6 +258,17 @@ class MappingStore:
 
     # ------------------------------------------------------------ 查询/创建
 
+    def distinct_counts_by_type(self) -> Dict[str, int]:
+        """r144：各实体类型的独立实体数（k-匿名审计用）。
+
+        返回 {entity_type: 批次内该类型的独立实体数}。批次内某类型实体数
+        少于 k 时，该类型的假名映射可被重识别（k-匿名风险）。
+        """
+        counts: Dict[str, set] = {}
+        for (etype, _key) in self.entries:
+            counts.setdefault(etype, set()).add(_key)
+        return {t: len(s) for t, s in counts.items()}
+
     def sorted_pairs(self) -> list:
         """按假名长度降序的条目表（restore 宽松匹配要求长假名优先）。
 

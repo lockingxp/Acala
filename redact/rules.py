@@ -689,6 +689,13 @@ def _post_org(name: str) -> Optional[str]:
     t = _split_org_address(_trim_leading_org(t))
     if t in _ORG_BARE_GENERIC:
         return None
+    # r636（网络语料大样本）：计数短语误召——「上述18家公司」「前述16家
+    # 公司」类（数字+量词+公司，无字号）不是机构名；RE_ORG lazy 左端还会
+    # 吞「销售业务应收金额及回款」等长叙述前缀成脏键，产物原文保留、
+    # 审计按键报残留。判定：整名以「数字+量词?+公司?」收尾（字号不可能
+    # 是纯数字——「3M公司」中间有字母、「12345部队」尾非公司，均不误伤）。
+    if re.search(r"\d+[家户名]?公司?$", t):
+        return None
     if _ORG_GENERIC_PREFIX_RE.fullmatch(t):
         return None
     # r006：≤2 字垃圾前缀 + 裸法院/政府（「者向人民法院」——「或者向」
@@ -1368,6 +1375,33 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # 且能成对跨过括号，使「（肥料）」这类夹在类型里的括号留在脱敏区内。
             ls = _extend_case_prefix(folded, s)
             hits.append(RuleHit("CASE_NO", ls, e, folded[ls:e], 0.80))
+        # r623（网络语料换行案号补召）：FoldedText 把换行当硬边界（防跨行
+        # 人名误连，r016 决策），但 md 文书里「〔\n2013\n〕\n16\n号」
+        # 这类排版换行案号因此漏识别，审计按 normalize_for_key 去空白后
+        # 又拼回成键报真残留。这里仅在 folded 含换行时构造去换行视图，
+        # 用同一 RE_CASE_NO 补召，只登记「原文区间含换行」的新候选；
+        # 无换行文本零行为变化、零性能开销。
+        if "\n" in folded:
+            _case_chars, _case_pos = [], []
+            for _i, _ch in enumerate(folded):
+                if _ch in "\r\n":
+                    continue
+                _case_chars.append(_ch)
+                _case_pos.append(_i)
+            _case_norm = "".join(_case_chars)
+            for _m in RE_CASE_NO.finditer(_case_norm):
+                if not (_m.group(1) and _m.group(1).strip()):
+                    continue
+                _s0, _e0 = _m.span(1)
+                _s, _e = _case_pos[_s0], _case_pos[_e0 - 1] + 1
+                _raw = folded[_s:_e]
+                if "\n" not in _raw:
+                    continue  # 普通形态已由上面的主路径覆盖
+                if any(h.start < _e and h.end > _s for h in hits):
+                    continue  # 与既有候选重叠，不重复登记
+                # r626：与主路径同口径收纳机关名前缀（跨行形态也一样）
+                _ls = _extend_case_prefix(folded, _s)
+                hits.append(RuleHit("CASE_NO", _ls, _e, folded[_ls:_e], 0.80))
 
     # --- 文书/证据编号（抽样单、检验报告等附随文书流水号，须带 编号/No. 引导词）
     if has_digit and "DOC_NO" in enabled:
@@ -1468,6 +1502,42 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         for m in RE_ORG.finditer(folded):
             _org_raw_spans.append(m.span())
             _emit_org(m)
+        # r632（网络语料跨行机构名补召）：md 文书排版换行把机构名
+        # 打断（「中国证券监督管\n理委员会」），RE_ORG 字符类不含换行
+        # 整串不命中，产物原文保留、审计折叠后拼回成键报真残留。
+        # 与 r623 案号同范式：仅在 folded 含换行时构造去换行视图补召，
+        # 只登记「原文区间含换行」的新候选；替身 match 的 group(0) 用
+        # folded 原文区间（_apply_post 的 _SEP_CHARS 含 \n，坐标一致）。
+        if "\n" in folded:
+            _org_chars, _org_pos = [], []
+            for _i, _ch in enumerate(folded):
+                if _ch in "\r\n":
+                    continue
+                _org_chars.append(_ch)
+                _org_pos.append(_i)
+            _org_norm = "".join(_org_chars)
+
+            class _NormSpan:
+                def __init__(self, text, s, e):
+                    self._t, self._s, self._e = text, s, e
+
+                def group(self, _n=0):
+                    return self._t
+
+                def start(self, _n=0):
+                    return self._s
+
+                def end(self, _n=0):
+                    return self._e
+
+            for _m in RE_ORG.finditer(_org_norm):
+                _s0, _e0 = _m.span()
+                _s, _e = _org_pos[_s0], _org_pos[_e0 - 1] + 1
+                if "\n" not in folded[_s:_e]:
+                    continue  # 普通形态已由主路径覆盖
+                if any(h.start < _e and h.end > _s for h in hits):
+                    continue  # 与既有候选重叠，不重复登记
+                _emit_org(_NormSpan(folded[_s:_e], _s, _e))
         # r470：中心类通用分支第二循环——只填主循环（枚举后缀）没有
         # 覆盖的缝隙。与主循环**原始匹配**或既有 ORG/ADDRESS 命中重叠的
         # 中心短命中一律让位（「购物艺术中心L6层…公司」类地标场景
@@ -1640,7 +1710,8 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         # 「北京市朝阳区建国路五号」的 ADDRESS 覆盖整串，其内部
         # 「阳区建」「路五」会被误切成 PERSON。ORG 已如此处理，地址同理。
         addr_ranges = [(h.start, h.end) for h in hits if h.type == "ADDRESS"]
-        hits.extend(_scan_persons(folded, exclude=org_ranges + addr_ranges))
+        hits.extend(_scan_persons(folded, exclude=org_ranges + addr_ranges,
+                                 blacklist=getattr(cfg, "blacklist", ())))
         # r486 审计 P1：负责人/法定代表人栏人名确定性规则（高置信，
         # 与 NER 候选同区间时仲裁按高分胜出；与 ORG/ADDRESS 区间重叠时
         # 同样让位——表格键值行人名通常不在机构区间内，此守卫防误伤）。
@@ -1727,6 +1798,16 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         if _s and len(_s) <= 14 and RE_DATE.fullmatch(_s):
             for m in RE_DATE.finditer(folded):
                 add("DATE", m, 0.95)
+    def _doc_id_span_end(text, start):
+        """编号串终点：从 start 吞数字/斜杠/连字符/点号，遇汉字或空白止。"""
+        i = start
+        while i < len(text) and text[i] in "0123456789/-.":
+            i += 1
+        return max(i, start + 1)
+
+    # r627：编号类引导词（无货币标记的短数字不是金额）
+    _RE_DOC_ID_LEAD = re.compile(r"(?:索引号|文号|编号|代码|序号|No\.?)[：:\s]*")
+
     if has_digit and "AMOUNT" in enabled:
         # r136：公式变形模式下，两位数字的短金额（如「40 元」「0.5 元」）
         # 也需要参与同一公式，否则同案卷只剩长金额、比例无从核对。
@@ -1740,15 +1821,39 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         # r006：公共服务热线区间（无货币标记时跳过）
         hot_ranges = prepare_ranges(
             [(m.start(), m.end()) for m in _HOTLINE_RE.finditer(folded)])
+        # r627：编号串区间——引导词起，吞数字/斜杠/连字符/点号，止于汉字
+        # 或空白；与 AMOUNT 候选重叠即跳过（覆盖 325/2017-02253 全串）。
+        doc_id_ranges = prepare_ranges([
+            (m.start(), _doc_id_span_end(folded, m.end()))
+            for m in _RE_DOC_ID_LEAD.finditer(folded)])
         for m in RE_AMOUNT.finditer(folded):
             txt = m.group(0).strip()
             digits = re.sub(r"\D", "", txt)
             _has_currency = any(k in txt for k in ("元", "万", "圆", "块", "¥", "￥"))
+            # r636（网络语料大样本）：百分比值不是金额——「日均值16.98%」
+            # 「上涨9.54%」的裸小数被收键，产物原文保留、审计按键报残留；
+            # 紧跟 % 的无货币标记候选一律跳过（带元/万等照常）。
+            if not _has_currency and folded[m.end():m.end() + 1] == "%":
+                continue
             if qty_ranges and _overlaps_any(m.start(), m.end(), qty_ranges):
+                continue
+            # r627：编号类引导词后的短数字（索引号：325/2017-02253）不是
+            # 金额——无货币标记且左邻命中引导词即跳过；带元/万等照常。
+            if not _has_currency and doc_id_ranges and _overlaps_any(
+                    m.start(), m.end(), doc_id_ranges):
                 continue
             # r006：热线号（12345/12315/110 等）非金额——无货币标记即跳过
             if not _has_currency and hot_ranges and _overlaps_any(
                     m.start(), m.end(), hot_ranges):
+                continue
+            # r670（standing 旧账③）：品名表数量单元格的零值不是金额——
+            # 「数量：0.00」「含量：0.00%」的 0.00 是数值单元格（r117 取舍落地），
+            # 左邻数量语境词（数量/含量/总数量/净含量/毛重/件数/箱数）且值为
+            # 零形态（0.00/0.0/0.000）→ 跳过；金额语境（罚款0.00元）带元照常。
+            if (not _has_currency and re.fullmatch(r"0(?:\.0+)?", txt)
+                    and any(_q in folded[max(0, m.start() - 6):m.start()]
+                           for _q in ("数量", "含量", "净含量", "毛重",
+                                     "件数", "箱数"))):
                 continue
             # r006：无货币标记的 4 位年份（2025）与 8 位合法紧凑日期
             # （20250630）不是金额——排除（带元/万/¥ 标记者照常）。
