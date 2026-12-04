@@ -1238,6 +1238,11 @@ class RedactionEngine:
                 entity_type, plain,
                 lambda t, p, s, _cat=category: self.pseudo.generate(
                     t, p, s, category=_cat))
+        # r150：外国人名中文音译名跨译名一致性——同一英文名的不同译名
+        # 规范化到同一规范形再生成假名（特朗普/川普 → 同假名）。
+        if entity_type in ("PERSON", "OFFICER_NAME", "JUDICIAL_NAME"):
+            from .dictionary import TRANSLIT_CANON
+            plain = TRANSLIT_CANON.get(plain, plain)
         return mapping.get_or_create(entity_type, plain, self.pseudo.generate)
 
     def _rebuild(self, raw_text: str, value: str, entity_type: str = "") -> str:

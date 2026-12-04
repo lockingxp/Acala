@@ -14,6 +14,10 @@ from typing import Iterable, Optional
 from .dictionary import (
     ADDR_TAIL_CHARS,
     COMPOUND_SURNAMES,
+    FOREIGN_PERSON_NAMES,
+    FOREIGN_PERSON_NAMES_EN,
+    FOREIGN_PLACE_NAMES,
+    FOREIGN_PLACE_NAMES_EN,
     GIVEN_CHARS_1,
     GIVEN_WORDS_2,
     JUDICIAL_STOPWORDS,
@@ -131,6 +135,9 @@ COMMON_WORDS = {
     "车辆", "健康", "提供", "官网", "相关", "行为", "超限", "公路",
     "桥梁", "检测", "养成", "总结", "改进",
     "师傅",  # 「傅」入 SURNAMES 后的配套守卫：「师傅傅…」不从「傅」起跳误切
+    # r150：外文译名右边界守卫用——「丘吉尔文献展览」里「文献」是复合名词
+    # 续接段，非人名后缀。2 字整词入挡，右边界查 2 字前瞻时拦截。
+    "文献", "展览",
     # 既有 FP 修复（600 轮否定 fuzz 暴露）：「丛」「费」本就在姓表，
     # 「灌木丛生/茅草丛生」的「丛生」、「花费金额」的「费金」被误报为人名。
     # 「丛生」走 is_plausible 的 core[:2] 整词挡；「花费」走左跨界守卫
@@ -534,6 +541,9 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
     """
     if not text:
         return False
+    # r150：外国人名中文音译名直接放行（词典命中即识别为 PERSON）
+    if text in _FOREIGN_PERSON_NAMES_FROZEN:
+        return True
     core = text.replace(NAME_DOT, "")  # 允许少数民族姓名「库尔班·买买提」
     if not core:
         return False
@@ -748,6 +758,27 @@ _RE_NON_DIGIT = re.compile(r"\D")
 
 # 姓氏快速判定集合（人名必以姓氏起头，用于 _scan_persons 的起跳预筛）
 _SURNAME_FROZEN = frozenset(SURNAMES)
+
+# r150：外国人名中文音译名冻结集（第三路扫描用）
+_FOREIGN_PERSON_NAMES_FROZEN = frozenset(FOREIGN_PERSON_NAMES)
+
+# r150：外国地名中文音译名冻结集（第四路扫描用）
+_FOREIGN_PLACE_NAMES_FROZEN = frozenset(FOREIGN_PLACE_NAMES)
+
+# r150：外国人名英文原文冻结集（第五路扫描用）
+_FOREIGN_PERSON_NAMES_EN_FROZEN = frozenset(FOREIGN_PERSON_NAMES_EN)
+
+# r150：外国地名英文原文冻结集（第六路扫描用）
+_FOREIGN_PLACE_NAMES_EN_FROZEN = frozenset(FOREIGN_PLACE_NAMES_EN)
+
+# r150：折叠文本中空格被删除（拉丁字符间），构建空格移除变体集
+# 用于在 folded 文本上匹配含空格的英文名（如 "New York" → "NewYork"）
+_FOREIGN_PERSON_NAMES_EN_NOSPACE = frozenset(
+    n.replace(" ", "") for n in FOREIGN_PERSON_NAMES_EN if " " in n
+)
+_FOREIGN_PLACE_NAMES_EN_NOSPACE = frozenset(
+    n.replace(" ", "") for n in FOREIGN_PLACE_NAMES_EN if " " in n
+)
 
 # r307 / Z-0040：地址门牌尾字守卫用集合。在简体地址尾字基础上补繁体
 # 「號/段/區/東」及常见门牌字，用于阻止「路五号」「路五段100號」里的
