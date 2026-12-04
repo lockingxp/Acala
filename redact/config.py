@@ -258,7 +258,11 @@ OOXML_SHEET_EXT = {".xlsx", ".xlsm"}
 OOXML_PRES_EXT = {".pptx"}
 OLE_EXT = {".doc", ".wps"}
 PDF_EXT = {".pdf"}
-TEXT_EXT = {".txt", ".md", ".csv"}
+TEXT_EXT = {".txt", ".md"}
+# r148：CSV 独立格式（列级脱敏，非纯文本整段脱敏）
+CSV_EXT = {".csv"}
+# r148：SQLite 数据库
+SQLITE_EXT = {".db", ".sqlite", ".sqlite3"}
 # r175 #359：RTF 富文本（独立格式，非纯文本，需经 rich_text 专用脱敏器）。
 RTF_EXT = {".rtf"}
 # r89：OFD 版式文档（ZIP 容器 + XML）
@@ -363,6 +367,14 @@ class RedactConfig:
     # r89/r90/r363：OFD 版式文档（党政机关电子公文/档案标准格式，GB/T 33190）。
     # r363 起与前两者一致：默认跳过（skip=True），显式开启才处理。
     skip_ofd: bool = True
+    # r146：脱敏产物溯源水印（默认关——零产物变化，显式开启才注入）。
+    # text/csv: 零宽字符水印；docx/xlsx/pptx: docProps/core.xml 元数据；pdf: /Info 元数据。
+    watermark: bool = False
+    # r144：批次级 k-匿名审计（默认 0=关）。批次内某实体类型独立实体数
+    # 少于 k 时该类型假名映射可被重识别——审计报告标注风险。
+    k_anonymity_k: int = 0
+    # r147：合规报告生成（默认关）。批量完成后生成 PIPL/等保/GDPR 合规矩阵。
+    compliance_report: bool = False
     context_enhance: bool = True          # 上下文置信度增强（r58：仅按类型匹配标签词提分）
     clean_metadata: bool = True
     # r176：SVG / HTML 安全硬化（默认关，需显式开启）。

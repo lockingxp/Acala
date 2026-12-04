@@ -14,7 +14,7 @@ from .dictionary import (ADDR_SUFFIX_RE, ADDR_VILLAGE_ORIENT_RE,
                          _PROVINCE_CODES, _valid_birth_date)
 from .rules_person import (GS, GX, PLACEHOLDER, _D0, _D1, _D2, _DCN,
                            _alt_pattern)
-from .textnorm import cn_digits_to_arabic
+from .textnorm import cn_digits_to_arabic, strip_separators
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -487,6 +487,13 @@ _RE_DRUG_APPROVAL_NO = re.compile(
 _PAREN_CLOSE = "）)"
 _PAREN_OPEN = "（("
 
+# r625：前一完整案号尾部判据——左延展遇「号」且左侧窗口已是完整案号时停，
+# 防止「〔2013〕16号〔2013〕16号」两个案号被合并成一个 span。
+_RE_PREV_CASE_TAIL = re.compile(
+    r"(?:[（(\[〔]\s*20\d{2}\s*[）)\]〕]|第\s*20\d{2}\s*年)"
+    r"\s*[\u4e00-\u9fa5A-Za-z0-9]{0,10}号$"
+)
+
 
 def _match_open_paren(folded: str, close_idx: int) -> int:
     """close_idx 指向右括号，返回其配对左括号下标；无配对返回 -1。"""
@@ -519,6 +526,13 @@ def _extend_case_prefix(folded: str, s: int, limit: int = 16) -> int:
     while ls > 0 and run < limit:
         ch = folded[ls - 1]
         if ch == PLACEHOLDER:
+            break
+        # r625：遇「号」且左侧已是完整案号 → 这是前一个案号的尾字，停止
+        # 延展。不挡机关名中的「号」（左侧无年份锚点，判据不命中）。
+        # r626：跨行案号 folded 里含 \n（FoldedText 硬边界），判据窗口
+        # 先归一化再去匹配，与主路径同口径。
+        if ch == "号" and _RE_PREV_CASE_TAIL.search(
+                strip_separators(folded[max(0, ls - 20):ls])):
             break
         # r020 审计 P1（F017/F019/F020/F041 同型）：「本院(2025)X民初X号」
         # 的「院」被左延展吞入案号脱敏区，键=「院(2025)…」与标题处裸案号

@@ -20,7 +20,7 @@ import time
 import traceback
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer, QObject, QPoint, QRect
+from PySide6.QtCore import Qt, QThread, QMimeData, Signal, QTimer, QObject, QPoint, QRect, QSettings
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -527,10 +527,16 @@ class MainWindow(QMainWindow):
         if _ico:
             self.setWindowIcon(QIcon(_ico))
         self.setWindowTitle(f"不动脱敏  v{_PKG_VERSION}")
-        # r90：1040x720 在 1080p 屏上纵向只剩约 1/3 给配置区，
-        # 改为 1180x800（1366x768 笔记本仍可用，滚动兜底）。
-        self.resize(1180, 800)
-        self.setMinimumSize(1000, 700)
+        # r616（双视图模式）：首次运行进精简 1024×560；完整模式 1180×800。
+        # 偏好存 QSettings（用户配置目录，仅一条 view_mode，非明文业务数据）。
+        self._settings = QSettings("Acala", "RedactView")
+        # r617：首次运行协议——同意后才能继续使用。
+        if not str(self._settings.value("agreement_accepted", "")):
+            if not self._show_first_run_agreement():
+                QApplication.quit()
+                return
+        saved_mode = str(self._settings.value("view_mode", "compact"))
+        self._view_mode = saved_mode if saved_mode in ("compact", "full") else "compact"
         self._worker: Optional[Worker] = None
         # r436：复核页专用 Worker 槽——与主执行页 _worker 互不干扰
         # （批量运行中仍可载入映射表/生成 AI 建议，与原同步行为一致）。
@@ -582,9 +588,299 @@ class MainWindow(QMainWindow):
         # r107：关于页（作者 / 版权 / README / 更新记录），放最后。
         tabs.addTab(self._build_about_tab(), "关于")
         self.setCentralWidget(tabs)
+        # r616：tab 栏右上角视图模式切换按钮（任何页都可一键切换）。
+        self._tabs = tabs
+        self._btn_view_mode = QPushButton("")
+        self._btn_view_mode.setFlat(True)
+        self._btn_view_mode.setCursor(Qt.PointingHandCursor)
+        self._btn_view_mode.clicked.connect(self.toggle_view_mode)
+        tabs.setCornerWidget(self._btn_view_mode, Qt.TopRightCorner)
+        self._apply_view_mode(self._view_mode)
         self._install_tooltips()
+        self._refresh_config_summary()
         # r534：样式按钮显示当前样式摘要（默认「红·粗」），让初始状态可见
         self._refresh_style_buttons()
+
+    # —— r617：首次运行用户协议 ——
+
+    _AGREEMENT_TEXT = (
+        "不动脱敏（本程序）使用协议\n\n"
+        "一、工具用途\n"
+        "本程序为离线文档脱敏工具，用于在完全离线的环境下，"
+        "对包含个人信息的执法案卷等文档进行自动化脱敏处理，"
+        "以降低敏感信息在流转与公示环节的暴露风险。\n\n"
+        "二、离线保证\n"
+        "本程序完全离线运行，不发起任何网络请求，"
+        "不联网、不上传、不下载。脱敏处理全部在本机完成，"
+        "原文不离开本机。脱敏功能不依赖网络，"
+        "「禁止联网」按钮为系统级兜底（Windows 防火墙出站规则）。\n\n"
+        "三、产物限制\n"
+        "脱敏产物不等于《个人信息保护法》意义上的匿名化。"
+        "假名替换、等长遮罩等策略均可能被还原或推断，"
+        "对外公示前须人工复核。AI 辅助建议为本地规则生成，"
+        "不保证准确采纳，采纳与否由使用者判断。\n\n"
+        "四、数据处理\n"
+        "默认不生成映射表（产物不可还原）。生成映射表时，"
+        "映射表为加密文件，凭密码可还原原文；映射表与脱敏稿"
+        "须分开保管，不得随脱敏稿一同外发。原文不落盘为脱敏产物，"
+        "但原始输入文件仍保留在磁盘，使用者须自行妥善保管。\n\n"
+        "五、使用者责任\n"
+        "使用者须确保脱敏后的产物在对外流转前经过人工复核。"
+        "本程序不替代法律判断，不保证脱敏产物的合规性。"
+        "使用者对脱敏产物的用途与流转承担全部责任。\n\n"
+        "六、同意\n"
+        "点击「同意并继续」即表示您已阅读并理解上述条款，"
+        "同意按上述约定使用本程序。点击「不同意并退出」则不启动程序。"
+    )
+
+    def _show_first_run_agreement(self) -> bool:
+        """首次运行用户协议弹窗。同意返回 True，不同意返回 False。"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("首次运行 · 用户协议")
+        dlg.setFixedWidth(560)
+        dlg.setFixedHeight(520)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(8)
+
+        title = QLabel("不动脱敏 使用协议")
+        title.setStyleSheet(
+            "QLabel{font-size:15px;font-weight:700;color:#1f2329;}"
+        )
+        lay.addWidget(title)
+
+        body = QLabel(self._AGREEMENT_TEXT)
+        body.setWordWrap(True)
+        body.setStyleSheet(
+            "QLabel{font-size:12px;color:#1f2329;"
+            "background:#f7f8fa;border:1px solid #e0e3e8;"
+            "border-radius:6px;padding:10px 12px;}"
+        )
+        body.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        body.setMinimumHeight(360)
+        lay.addWidget(body, 1)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        btn_disagree = QPushButton("不同意并退出")
+        btn_disagree.setStyleSheet(
+            "QPushButton{background:#e0e3e8;color:#1f2329;"
+            "padding:8px 16px;border:1px solid #c5c8ce;border-radius:6px;}"
+            "QPushButton:hover{background:#d0d3d8;}")
+        btn_agree = QPushButton("同意并继续")
+        btn_agree.setStyleSheet(
+            "QPushButton{background:#3370ff;color:#ffffff;"
+            "font-weight:700;padding:8px 16px;border:none;border-radius:6px;}"
+            "QPushButton:hover{background:#2860e0;}")
+        btn_agree.setDefault(True)
+        row.addWidget(btn_disagree)
+        row.addStretch(1)
+        row.addWidget(btn_agree)
+        lay.addLayout(row)
+
+        btn_disagree.clicked.connect(dlg.reject)
+        btn_agree.clicked.connect(dlg.accept)
+        if dlg.exec() == QDialog.Accepted:
+            self._settings.setValue("agreement_accepted", True)
+            return True
+        return False
+
+    # —— r616：双视图模式（精简 1024×560 / 完整 1180×800）——
+
+    def _refresh_config_summary(self) -> None:
+        """精简模式：右侧「当前配置摘要」面板——展示策略/NER/实体类型/关键选项。
+
+        完整模式此面板隐藏（三 box 直接平铺，不需要摘要）。
+        """
+        lb = getattr(self, "_lb_config_summary", None)
+        if lb is None:
+            return
+        if self._view_mode != "compact":
+            lb.hide()
+            return
+        from .config import DEFAULT_ENABLED
+        try:
+            ner_combo = getattr(self, "cb_ner", None)
+            ner_label = ""
+            if ner_combo is not None:
+                txt = ner_combo.currentText()
+                ner_label = txt.split("（")[0] if "（" in txt else txt
+        except Exception:
+            ner_label = "未知"
+        n_types = sum(1 for ck in self.ck_types.values() if ck.isChecked())
+        n_default = len(DEFAULT_ENABLED)
+        ocr = "开" if self.ck_ocr.isChecked() else "关"
+        mask_char = self.ed_mask_char.text() or "＊"
+        strategy = "假名" if self._strategy_data.get(
+            self._strategy_buttons.checkedButton(), "pseudonym") == "pseudonym" else "遮罩"
+        lines = [
+            "策略：%s    遮罩字符：%s" % (strategy, mask_char),
+            "NER：%s    OCR：%s" % (ner_label, ocr),
+            "实体类型：%d/%d 类已启用（默认 %d 类）" % (n_types, len(self.ck_types), n_default),
+            "映射表：%s" % ("生成" if self.ck_write_mapping.isChecked() else "不生成"),
+        ]
+        lb.setText("\n".join(lines))
+        lb.show()
+
+    def _apply_view_mode(self, mode: str) -> None:
+        """切换视图模式：只改容器与窗口尺寸，控件实例/勾选状态/业务读取全部不变。
+
+        精简模式：cfg_widget 直接驻留 split 左栏（零滚动），详细配置三个 box
+        reparent 进弹窗；完整模式：cfg_widget 回到 _cfg_scroll，三个 box 回主布局。
+        """
+        self._view_mode = mode
+        compact = (mode == "compact")
+        root = getattr(self, "_redact_root", None)
+        if root is not None:
+            root.setSpacing(4 if compact else 10)
+            if compact:
+                root.setContentsMargins(8, 4, 8, 4)
+            else:
+                root.setContentsMargins(8, 12, 8, 12)
+        btn = getattr(self, "_btn_view_mode", None)
+        if btn is not None:
+            btn.setText("完整模式 ▸" if compact else "精简模式 ◂")
+            btn.setToolTip(
+                "当前：精简模式（1024×560，零滚动）。点此切换到完整模式（1180×800）。"
+                if compact else
+                "当前：完整模式（1180×800，设置区可滚动）。点此切换到精简模式（1024×560）。")
+
+        # 必须先完成 reparent 再设尺寸：否则 Qt 仍按旧布局的 minimumSizeHint
+        # 顶住新尺寸（实测完整→精简切回时被顶到 612 而非 560）。
+        split = getattr(self, "_cfg_split", None)
+        cfg_widget = getattr(self, "_cfg_widget", None)
+        if split is None or cfg_widget is None:
+            return
+
+        # cfg_widget 两模式都常驻 split：完整模式 1180×800 本就能容纳全部
+        # 设置，无需滚动容器（原 _cfg_scroll 是历史兜底，保留实例但不挂载）。
+        # 若首次调用时它还在 scroll 里，先摘下再挂进 split。
+        cfg_scroll = getattr(self, "_cfg_host_scroll", None)
+        if cfg_scroll is not None and cfg_scroll.widget() is cfg_widget:
+            cfg_scroll.takeWidget()
+        if cfg_widget.parent() is not split:
+            cfg_widget.setParent(None)
+            split.addWidget(cfg_widget)
+            split.setStretchFactor(0, 0)
+            split.setStretchFactor(1, 1)
+        cfg_widget.show()
+        self._reparent_detail_boxes(compact)
+        if hasattr(self, "_reparent_review_boxes"):
+            self._reparent_review_boxes(compact)
+        self._refresh_config_summary()
+
+        # 激活布局，让 minimumSizeHint 按新内容重算，再设尺寸约束。
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        if compact:
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(1024, 560)
+            self.resize(1024, 560)
+        else:
+            self.setMinimumSize(1000, 700)
+            self.setMaximumSize(16777215, 16777215)
+            self.resize(1180, 800)
+        self._settings.setValue("view_mode", mode)
+
+    def toggle_view_mode(self) -> None:
+        """一键切换：精简 ↔ 完整。"""
+        nxt = "compact" if self._view_mode == "full" else "full"
+        self._apply_view_mode(nxt)
+
+    def _open_detail_config(self) -> None:
+        """精简模式：弹出 NER / 处理选项 / 实体类型设置（弹窗内可滚动）。"""
+        dlg = getattr(self, "_detail_dlg", None)
+        if dlg is None:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("详细配置（NER / 处理选项 / 实体类型）")
+            dlg.resize(900, 640)
+            outer = QVBoxLayout(dlg)
+            outer.setContentsMargins(10, 10, 10, 10)
+            sa = QScrollArea()
+            sa.setWidgetResizable(True)
+            sa.setFrameShape(QFrame.NoFrame)
+            host = QWidget()
+            lay = QVBoxLayout(host)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(8)
+            sa.setWidget(host)
+            outer.addWidget(sa)
+            row = QHBoxLayout()
+            btn_close = QPushButton("完成")
+            btn_close.clicked.connect(dlg.accept)
+            row.addStretch(1)
+            row.addWidget(btn_close)
+            outer.addLayout(row)
+            self._detail_dlg = dlg
+            self._detail_scroll = sa
+            self._detail_layout = lay
+        dlg.exec()
+
+    def _reparent_detail_boxes(self, compact: bool) -> None:
+        """把三个 box 在「详细配置弹窗」与「主界面 cfg 网格」间搬运。"""
+        lay = getattr(self, "_cfg_layout", None)
+        if lay is None:
+            return
+        boxes = (self._box_ner, self._box_options, self._box_types)
+        if compact:
+            if getattr(self, "_detail_layout", None) is None:
+                # 预建弹窗（不 exec），仅为拿到承载布局。
+                self._open_detail_config_host_only()
+            host_lay = self._detail_layout
+            for b in boxes:
+                if b.parent() is self._cfg_widget:
+                    b.setParent(None)
+                if b.parent() is not host_lay.parentWidget():
+                    host_lay.addWidget(b)
+            btn = getattr(self, "_btn_detail", None)
+            if btn is not None:
+                if btn.parent() is not self._cfg_widget:
+                    lay.addWidget(btn, 1, 0, 1, 2)
+                btn.show()
+        else:
+            for b in boxes:
+                if b.parent() is getattr(self, "_detail_host", None):
+                    b.setParent(None)
+                if b.parent() is self._cfg_widget:
+                    lay.removeWidget(b)
+            # 完整模式：ner 占 (0,1)，先摘掉精简模式的「详细配置」按钮。
+            btn = getattr(self, "_btn_detail", None)
+            if btn is not None:
+                if btn.parent() is self._cfg_widget:
+                    lay.removeWidget(btn)
+                btn.setParent(None)
+                btn.hide()
+            lay.addWidget(self._box_ner, 0, 1)
+            lay.addWidget(self._box_options, 1, 0, 1, 2)
+            lay.addWidget(self._box_types, 2, 0, 1, 2)
+
+    def _open_detail_config_host_only(self) -> None:
+        """只构建弹窗宿主（不 exec）——供 _reparent_detail_boxes 取布局。"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("详细配置（NER / 处理选项 / 实体类型）")
+        dlg.resize(900, 640)
+        outer = QVBoxLayout(dlg)
+        outer.setContentsMargins(10, 10, 10, 10)
+        sa = QScrollArea()
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.NoFrame)
+        host = QWidget()
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        sa.setWidget(host)
+        outer.addWidget(sa)
+        row = QHBoxLayout()
+        btn_close = QPushButton("完成")
+        btn_close.clicked.connect(dlg.accept)
+        row.addStretch(1)
+        row.addWidget(btn_close)
+        outer.addLayout(row)
+        self._detail_dlg = dlg
+        self._detail_scroll = sa
+        self._detail_host = host
+        self._detail_layout = lay
 
     # —— r534：假名样式按钮的动态标签 ——
     _STYLE_COLOR_LABELS = {"#FF0000": "红", "#0000FF": "蓝", "#008000": "绿",
@@ -625,7 +921,7 @@ class MainWindow(QMainWindow):
         """
         tips = {
             # —— 脱敏页：文件与按钮 ——
-            "禁止本项目联网（防火墙兜底）":
+            "禁止联网":
                 "向 Windows 防火墙添加出站阻止规则，从系统层面禁止本程序"
                 "联网（完全离线的兜底保障）；需管理员权限，可随时恢复。",
             "添加文件": "选择单个文件加入待处理队列；支持批量多选。",
@@ -758,27 +1054,34 @@ class MainWindow(QMainWindow):
     def _build_redact_tab(self) -> QWidget:
         w = QWidget()
         root = QVBoxLayout(w)
-        root.setSpacing(10)
-        # r138：左右留白 12→8，给配置区多 8px 视口宽度；上下保持 12。
-        root.setContentsMargins(8, 12, 8, 12)
+        # r616：精简模式压缩间距（10→6、上下 12→6）省回约 36px，
+        # 让 1024×560 窗口不被 minimumSizeHint 顶高；完整模式维持原值。
+        root.setSpacing(4)
+        root.setContentsMargins(8, 4, 8, 4)
+        self._redact_root = root
 
-        # 一句话提示
+        # r616：一句话提示与「禁止联网」按钮同行——按钮收窄为固定宽度，
+        # 不再横贯整行（原实测 1162×34），给 560px 高窗口省回一行。
         header = QLabel("拖入文件/文件夹即可批量脱敏；完成后可在「还原」页凭映射表还原出原文。")
         header.setStyleSheet(_QSS_HINT)
         header.setWordWrap(True)
-        root.addWidget(header)
-
-        # r534（2026-11-29 用户令）：最显眼位置放「禁止本项目联网」——
+        # r534（2026-11-29 用户令）：醒目位置放「禁止本项目联网」——
         # 完全离线铁律的系统级兜底（Windows 防火墙出站规则阻止本 exe）。
-        b_fw = QPushButton("禁止本项目联网（防火墙兜底）")
+        b_fw = QPushButton("禁止联网")
         b_fw.setStyleSheet(
             "QPushButton{background:#c0392b;color:#ffffff;font-weight:700;"
-            "font-size:14px;padding:10px 18px;border:none;border-radius:6px;}"
+            "font-size:13px;padding:8px 10px;border:none;border-radius:6px;}"
             "QPushButton:hover{background:#a93226;}"
             "QPushButton:pressed{background:#8f2a20;}")
+        b_fw.setFixedWidth(96)
         b_fw.clicked.connect(self._open_firewall_dialog)
         self.btn_firewall = b_fw   # 持实例属性，防 GC 级联销毁
-        root.addWidget(b_fw)
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+        top_row.addWidget(header, 1)
+        top_row.addWidget(b_fw, 0)
+        root.addLayout(top_row)
 
         # 中部分栏：左=文件队列（队列本身就是拖放区），右=可滚动配置
         split = QSplitter(Qt.Horizontal)
@@ -835,17 +1138,14 @@ class MainWindow(QMainWindow):
 
         split.addWidget(left)
 
-        # —— 右栏：配置（两栏平铺，可滚动） ——
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        # r166：给配置区一个稳妥最小宽（> 内容最小宽，留约 40px 余量）。
-        # 否则分栏器按左栏文件列表的 sizeHint 分配，本机 offscreen 下左栏吃掉
-        # 464px、配置区只剩 692px，而内容最小宽 868 → 水平滚动条必现。
-        # 该下限与字体/DPI 无关（内容最小宽在多机实测均 ~865/692），保证零水平条。
-        scroll.setMinimumWidth(730)
-        self._cfg_scroll = scroll
+        # —— 右栏：配置（r616 精简模式零滚动；完整模式用 QScrollArea 兜底） ——
+        # 两个容器共用同一个 cfg_widget：切换模式时 reparent，控件实例不变。
+        self._cfg_scroll = QScrollArea()
+        self._cfg_scroll.setWidgetResizable(True)
+        self._cfg_scroll.setFrameShape(QFrame.NoFrame)
+        self._cfg_scroll.setMinimumWidth(460)
         cfg_widget = QWidget()
+        self._cfg_widget = cfg_widget
         cfg_layout = QGridLayout(cfg_widget)
         # r138：这两处间距是水平滚动条的唯一来源。真实 Windows 平台实测：
         # 内容最小宽 874px、视口 869px，仅超 5px；而水平条一旦出现会吃掉
@@ -861,16 +1161,28 @@ class MainWindow(QMainWindow):
         # 原布局的问题：处理选项 7 个复选框各占整行（右侧大片留白）、
         # 脱敏策略仅 2 行却与 6 行的 NER 框并排（下半留白）、
         # 实体类型横跨两列把左栏拉宽。现按语义分栈 + 内部网格化。
-        cfg_layout.addWidget(self._build_strategy_box(), 0, 0)
-        cfg_layout.addWidget(self._build_ner_box(), 0, 1)
-        # r166：选项框横跨两列（原只占左列，与右列 NER 并排时两列宽度相加
-        # 直接撑爆水平视口 —— 本机 offscreen 实测内容最小宽 868 > 视口 692，
-        # 触发水平滚动条）。改为整行铺满后，并排行只剩「策略|NER」(582)，
-        # 选项/类型各自占满整行，内容最小宽降到约 692（展开态），彻底无水平条。
-        cfg_layout.addWidget(self._build_options_box(), 1, 0, 1, 2)
-        # 实体类型（22 项）横跨两列放最后一行：半栏宽度下 3 列需 8 行
-        # 会被裁掉底部（截图证实），整行 6 列只需 4 行且标签不换行。
-        cfg_layout.addWidget(self._build_types_box(), 2, 0, 1, 2)
+        # r616：三个 box 提升为实例属性，可在「精简/完整」两模式间 reparent，
+        # 控件实例与勾选状态全程不变（业务层 _collect_config 零改动）。
+        self._box_strategy = self._build_strategy_box()
+        self._box_ner = self._build_ner_box()
+        self._box_options = self._build_options_box()
+        self._box_types = self._build_types_box()
+        self._cfg_layout = cfg_layout
+        # 精简模式：主界面只留策略框 + 详细配置入口；完整模式：入口隐藏、三 box 归位。
+        self._btn_detail = QPushButton("详细配置…")
+        self._btn_detail.setToolTip(
+            "打开 NER / 处理选项 / 实体类型的完整设置（完整模式下这些设置直接显示在主界面）。")
+        self._btn_detail.clicked.connect(self._open_detail_config)
+        cfg_layout.addWidget(self._box_strategy, 0, 0, 1, 2)
+        cfg_layout.addWidget(self._btn_detail, 1, 0, 1, 2)
+        # r616：精简模式右侧空白填充——「当前配置摘要」面板展示关键状态。
+        self._lb_config_summary = QLabel("")
+        self._lb_config_summary.setWordWrap(True)
+        self._lb_config_summary.setStyleSheet(
+            "QLabel{background:#f0f2f5;border:1px solid #e0e3e8;"
+            "border-radius:6px;padding:10px 12px;color:#1f2329;font-size:12px;}")
+        self._lb_config_summary.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        cfg_layout.addWidget(self._lb_config_summary, 2, 0, 1, 2)
         cfg_layout.setColumnStretch(0, 1)
         cfg_layout.setColumnStretch(1, 1)
         # 行权重：不给任何行拉伸 → 各行按内容高度紧凑排列，
@@ -878,13 +1190,14 @@ class MainWindow(QMainWindow):
         cfg_layout.setRowStretch(0, 0)
         cfg_layout.setRowStretch(1, 0)
         cfg_layout.setRowStretch(2, 0)
-        scroll.setWidget(cfg_widget)
-        # r90：QScrollArea 会自动把滚动位置对齐到焦点控件（密码框在 NER
-        # 框靠下位置），导致设置区顶部（脱敏策略框）被裁掉看不见。
-        # 布局完成后延迟归零，并清除初始焦点。
+        # r616：默认「精简模式」——cfg_widget 直接放进 split（零滚动）；
+        # 完整模式由 _apply_view_mode reparent 回 _cfg_scroll。
+        self._cfg_scroll.setWidget(cfg_widget)
+        self._cfg_host_scroll = self._cfg_scroll
         QTimer.singleShot(0, self._reset_settings_scroll)
 
-        split.addWidget(scroll)
+        split.addWidget(cfg_widget)
+        self._cfg_split = split
 
         split.setStretchFactor(0, 0)   # 左栏固定宽度
         split.setStretchFactor(1, 1)   # 右栏弹性
@@ -893,6 +1206,11 @@ class MainWindow(QMainWindow):
         # 执行栏
         self.btn_run = QPushButton("开始脱敏")
         self.btn_run.setMinimumWidth(120)
+        # r149：动态脱敏预览——选中单个文件时内存脱敏预览（不落盘），确认后导出
+        self.btn_preview = QPushButton("预览")
+        self.btn_preview.setMinimumWidth(90)
+        self.btn_preview.setToolTip(
+            "选中单个文件时，内存脱敏预览（不落盘），确认后导出。")
         # r352：暂停/恢复——大批量分片运行中临时挂起子进程，让出电脑。
         self.btn_pause = QPushButton("暂停")
         self.btn_pause.setMinimumWidth(90)
@@ -907,10 +1225,12 @@ class MainWindow(QMainWindow):
             "勾选后，当前批处理跑完（成功或失败均算完毕）并关闭完成提示窗，"
             "程序自动退出。适合批量跑完即走；不勾选则保持界面。")
         self.btn_run.clicked.connect(self._run)
+        self.btn_preview.clicked.connect(self._preview)
         self.btn_pause.clicked.connect(self._toggle_pause)
         self.btn_cancel.clicked.connect(self._cancel)
         hb = QHBoxLayout()
         hb.addWidget(self.btn_run)
+        hb.addWidget(self.btn_preview)
         hb.addWidget(self.btn_pause)
         hb.addWidget(self.btn_cancel)
         hb.addWidget(self.ck_quit_on_done)
@@ -929,10 +1249,9 @@ class MainWindow(QMainWindow):
         self.page_progress.setTextVisible(True)
         self.page_progress.setFormat("PDF 逐页进度（空闲）")
         self.page_progress.setValue(0)
-        # r359：隐藏时保留占位高度，避免队列增删 PDF 切换显隐时窗口上下跳。
-        _pp_policy = self.page_progress.sizePolicy()
-        _pp_policy.setRetainSizeWhenHidden(True)
-        self.page_progress.setSizePolicy(_pp_policy)
+        # r616：隐藏时不再保留占位高度——真实字体下该 18px 会把
+        # 1024×560 精简窗口顶到 585（实测），PDF 页进出时的行跳由
+        # 固定窗口尺寸吸收（精简模式窗口本来就是固定的）。
         self.page_progress.setVisible(False)
         root.addWidget(self.page_progress)
 
@@ -1493,11 +1812,12 @@ class MainWindow(QMainWindow):
         self._btn_types_fold.setText("收起 ▾" if show else "展开调整 ▸")
 
     def _update_types_count(self) -> None:
-        """更新「已启用 N/22」摘要（r90）。"""
+        """更新「已启用 N/22」摘要（r90）+ 刷新配置摘要面板。"""
         from .config import DEFAULT_ENABLED
         n = sum(1 for ck in self.ck_types.values() if ck.isChecked())
         self.lb_types_count.setText("已启用 %d / %d 类（默认 %d 类）"
                                     % (n, len(self.ck_types), len(DEFAULT_ENABLED)))
+        self._refresh_config_summary()
 
     def _set_all_types(self, checked: bool) -> None:
         """批量勾选/取消全部实体类型（r90）。"""
@@ -1850,21 +2170,17 @@ class MainWindow(QMainWindow):
         # r177：用 QScrollArea 包裹整个内容。复核页控件较多（设置 / 表格 /
         # 批量 / 进度 / 补录 / 日志 / 进度条），窗口较矮时底部会被截断且无滚动；
         # 包裹后内容超高可滚动，与「脱敏」页（r90 已用 QScrollArea）保持一致。
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
+        # r616：去掉整页 QScrollArea（精简模式零滚动条）；低频区块收进弹窗。
         w = QWidget()
         v = QVBoxLayout(w)
-        v.setContentsMargins(12, 12, 12, 12)
-        v.setSpacing(8)
+        v.setContentsMargins(10, 6, 10, 6)
+        v.setSpacing(6)
 
         tip = QLabel(
             "复核台依赖落盘映射表：仅当「脱敏」页勾选「生成映射表」并跑出 .map 后，"
-            "这里才能载入条目复核。\n"
-            "默认不生成映射表时此处无数据可载（与「默认不可还原」口径一致）。\n"
-            "复核稿从【源文件】重跑生成，仅被改动的条目使用新值，其余与正常脱敏一致；"
-            "含敏感信息的复核记录/产物须本机保管、不得随脱敏稿外发。\n"
-            "r131：可多选行批量设同一代号、撤销/重做决策；复核进度默认关，"
-            "勾选后保存的文件只记决策（不含任何原文或默认假名），补录项需重新录入。")
+            "这里才能载入条目复核。默认不生成映射表时无数据可载。\n"
+            "复核稿从【源文件】重跑生成，仅改动条目用新值；复核记录/产物须本机保管、"
+            "不得随脱敏稿外发。批量/撤销/进度/补录见「复核工具…」。")
         tip.setWordWrap(True)
         tip.setStyleSheet(_QSS_HINT)
         v.addWidget(tip)
@@ -1925,7 +2241,8 @@ class MainWindow(QMainWindow):
         v.addLayout(hb)
 
         # r149 路线 C：AI 辅助复核（本地模型，离线）。默认关、绝不自动套用决策。
-        ga = QGroupBox("AI 辅助复核（路线 C，本地模型，离线）")
+        self._review_box_ai = QGroupBox("AI 辅助复核（路线 C，本地模型，离线）")
+        ga = self._review_box_ai
         fa = QFormLayout(ga)
         row_ai = QHBoxLayout()
         self.cb_review_ai = QCheckBox("启用 AI 辅助建议")
@@ -1948,7 +2265,6 @@ class MainWindow(QMainWindow):
         row_ai.addWidget(self.btn_review_ai_apply)
         row_ai.addStretch(1)
         fa.addRow(row_ai)
-        v.addWidget(ga)
 
         # r149 路线 C：第 6 列「AI 建议」（默认关，绝不自动套用决策）。
         self.review_table = QTableWidget(0, 6)
@@ -1966,7 +2282,8 @@ class MainWindow(QMainWindow):
         v.addWidget(self.review_table, 1)
 
         # r131：批量同代号 + 撤销栈（纯内存，不落盘）。
-        gb = QGroupBox("批量与撤销（r131）")
+        self._review_box_batch = QGroupBox("批量与撤销（r131）")
+        gb = self._review_box_batch
         fb = QFormLayout(gb)
         row_batch = QHBoxLayout()
         self.ed_batch_alias = QLineEdit()
@@ -1985,10 +2302,10 @@ class MainWindow(QMainWindow):
         row_undo.addWidget(self.btn_review_redo)
         row_undo.addStretch(1)
         fb.addRow("决策历史：", row_undo)
-        v.addWidget(gb)
 
         # r131：复核进度显式开关。默认关时按钮禁用、不写盘、不读盘。
-        gp = QGroupBox("复核进度（r131）")
+        self._review_box_progress = QGroupBox("复核进度（r131）")
+        gp = self._review_box_progress
         fp = QFormLayout(gp)
         self.cb_review_progress = QCheckBox(
             "允许保存 / 恢复复核进度（只记录决策，绝不含原文）")
@@ -2006,11 +2323,11 @@ class MainWindow(QMainWindow):
         row_prog.addWidget(self.btn_review_progress_restore)
         row_prog.addStretch(1)
         fp.addRow(row_prog)
-        v.addWidget(gp)
 
         # r104：人工补录漏项——复核人指出识别器漏掉的实体，
         # 重跑时引擎对漏检的出现位置主动补缺（填补缝隙，不碰已脱敏区间）。
-        gm = QGroupBox("人工补录漏项（r104）")
+        self._review_box_manual = QGroupBox("人工补录漏项（r104）")
+        gm = self._review_box_manual
         fm = QFormLayout(gm)
         self.cb_manual_type = QComboBox()
         for t, lab in ENTITY_LABELS.items():
@@ -2034,12 +2351,11 @@ class MainWindow(QMainWindow):
         self.manual_list = QListWidget()
         self.manual_list.setMaximumHeight(96)
         fm.addRow(self.manual_list)
-        v.addWidget(gm)
 
         self.review_log = QTextEdit()
         self.review_log.setReadOnly(True)
         self.review_log.setFont(QFont("Consolas", 9))
-        self.review_log.setMaximumHeight(140)
+        self.review_log.setMaximumHeight(88)
         v.addWidget(self.review_log)
 
         self.review_progress = QProgressBar()
@@ -2052,8 +2368,66 @@ class MainWindow(QMainWindow):
         self.review_manuals: list = []    # r104：人工补录条目 ManualEntry 列表
         self.review_history = None        # r131：撤销栈，载入映射表时初始化
         self._review_guard = False        # r131：程序化改控件时抑制信号重复入栈
-        scroll.setWidget(w)
-        return scroll
+        self._review_root = w
+        self._review_layout = v
+        # r616：低频区块默认进「复核工具」弹窗；完整模式由 _apply_review_mode 归位。
+        self._review_tool_dlg = QDialog(self)
+        self._review_tool_dlg.setWindowTitle("复核工具（AI 建议 / 批量撤销 / 进度 / 补录）")
+        self._review_tool_dlg.resize(760, 620)
+        tool_outer = QVBoxLayout(self._review_tool_dlg)
+        tool_outer.setContentsMargins(10, 10, 10, 10)
+        tool_sa = QScrollArea()
+        tool_sa.setWidgetResizable(True)
+        tool_sa.setFrameShape(QFrame.NoFrame)
+        tool_host = QWidget()
+        tool_lay = QVBoxLayout(tool_host)
+        tool_lay.setContentsMargins(0, 0, 0, 0)
+        tool_lay.setSpacing(8)
+        tool_sa.setWidget(tool_host)
+        tool_outer.addWidget(tool_sa)
+        tool_row = QHBoxLayout()
+        tool_close = QPushButton("完成")
+        tool_close.clicked.connect(self._review_tool_dlg.accept)
+        tool_row.addStretch(1)
+        tool_row.addWidget(tool_close)
+        tool_outer.addLayout(tool_row)
+        self._review_tool_host = tool_host
+        self._review_tool_layout = tool_lay
+        # 「复核工具…」入口按钮放在按钮行（hb）末尾，任何模式都可打开。
+        self._btn_review_tool = QPushButton("复核工具…")
+        self._btn_review_tool.clicked.connect(self._open_review_tools)
+        hb.addWidget(self._btn_review_tool)
+        self._reparent_review_boxes(True)
+        return w
+
+    def _open_review_tools(self) -> None:
+        """打开复核工具弹窗（AI 建议 / 批量撤销 / 进度 / 补录）。"""
+        self._review_tool_dlg.exec()
+
+    def _reparent_review_boxes(self, compact: bool) -> None:
+        """在精简/完整模式间搬运四个低频区块，控件实例与状态全程不变。"""
+        lay = getattr(self, "_review_layout", None)
+        if lay is None:
+            return
+        boxes = (self._review_box_ai, self._review_box_batch,
+                 self._review_box_progress, self._review_box_manual)
+        if compact:
+            host_lay = self._review_tool_layout
+            for b in boxes:
+                if b.parent() is self._review_root:
+                    b.setParent(None)
+                if b.parent() is not self._review_tool_host:
+                    host_lay.addWidget(b)
+        else:
+            for b in boxes:
+                if b.parent() is self._review_tool_host:
+                    b.setParent(None)
+                if b.parent() is self._review_root:
+                    lay.removeWidget(b)
+            lay.addWidget(self._review_box_ai)
+            lay.addWidget(self._review_box_batch)
+            lay.addWidget(self._review_box_progress)
+            lay.addWidget(self._review_box_manual)
 
     def _pick_review_map(self) -> None:
         p, _ = QFileDialog.getOpenFileName(
@@ -2071,7 +2445,7 @@ class MainWindow(QMainWindow):
             self, "选择源文件",
             filter=("文档 (*.doc *.docx *.wps *.pdf *.xlsx *.xlsm *.txt *.md *.csv "
                     "*.ofd *.rtf *.pptx *.odt *.ods *.odp *.html *.htm *.eml "
-                    "*.svg *.xml *.gif);;所有文件 (*.*)"))
+                    "*.svg *.xml *.gif *.db *.sqlite *.sqlite3);;所有文件 (*.*)"))
         if p:
             self.ed_review_source.setText(p)
 
@@ -3510,6 +3884,93 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ 执行
 
+    def _preview(self) -> None:
+        """r149：动态脱敏预览——选中单个文件时内存脱敏预览（不落盘）。"""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QTextEdit, \
+            QPushButton, QHBoxLayout, QLabel
+
+        items = [self.list_widget.item(i).text()
+                 for i in range(self.list_widget.count())]
+        if len(items) != 1:
+            QMessageBox.information(self, "提示",
+                "预览仅支持单个文件，请先只选一个文件。")
+            return
+        src = items[0]
+        import os
+        if not os.path.isfile(src):
+            QMessageBox.information(self, "提示",
+                "预览仅支持文件，不支持文件夹。")
+            return
+
+        cfg = self._config_from_ui()
+        try:
+            from . import wordlist
+            cfg.blacklist = wordlist.load(wordlist.default_path())
+        except OSError:
+            cfg.blacklist = []
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("脱敏预览")
+        dlg.setMinimumWidth(600)
+        dlg.setMinimumHeight(400)
+        lay = QVBoxLayout(dlg)
+
+        info = QLabel(f"文件：{os.path.basename(src)}")
+        lay.addWidget(info)
+
+        te = QTextEdit()
+        te.setReadOnly(True)
+        lay.addWidget(te, 1)
+
+        status = QLabel("正在脱敏预览…")
+        status.setStyleSheet(_QSS_HINT)
+        lay.addWidget(status)
+
+        hb = QHBoxLayout()
+        btn_close = QPushButton("关闭")
+        btn_export = QPushButton("导出脱敏文件")
+        btn_close.clicked.connect(dlg.accept)
+        btn_export.clicked.connect(lambda: (dlg.done(1), self._export_preview(src, cfg)))
+        hb.addWidget(btn_close)
+        hb.addWidget(btn_export)
+        lay.addLayout(hb)
+
+        def fn(log, progress, cancel, page_progress=None):
+            from .formats.txt_handler import redact_text_in_memory
+            from .mapping import MappingStore
+            from .engine import RedactionEngine
+            from . import ner as _ner
+
+            ner_inst = _ner.get_ner(cfg.use_ner, logger=log)
+            engine = RedactionEngine(cfg, ner=ner_inst,
+                                     logger=log, formula_seed="")
+            mapping = MappingStore(cfg.password, cfg.session_salt)
+
+            # 读取文件文本（复用 txt_handler 编码探测）
+            from .formats.txt_handler import _read
+            raw = _read(src)
+            if not raw.strip():
+                return "", 0
+            return redact_text_in_memory(raw, engine, mapping)
+
+        w = Worker(fn, self)
+        w.finished.connect(lambda r: te.setPlainText(r[0]) or
+                           status.setText(f"脱敏完成：{r[1]} 处替换"))
+        w.failed.connect(lambda e: status.setText(f"预览失败：{e}") or
+                         status.setStyleSheet(_QSS_WARN))
+        self._retired_workers.append(w)
+        w.start()
+        dlg.exec()
+
+    def _export_preview(self, src: str, cfg) -> None:
+        """r149：预览后导出——调用主脱敏流程处理该文件。"""
+        import os
+        from .pipeline import run as pipeline_run
+
+        dst = os.path.splitext(src)[0] + "_脱敏" + os.path.splitext(src)[1]
+        self._log(f"预览导出：{os.path.basename(src)} → {os.path.basename(dst)}")
+        pipeline_run([src], cfg, log=self._log, progress=None)
+
     def _run(self) -> None:
         if self._worker is not None:
             return
@@ -3590,7 +4051,10 @@ class MainWindow(QMainWindow):
                     cleanup_batch_dir(cfg_json_dir)
                 # r436（r408 红线 P1）：报告装配下沉 batch_runner.from_summary，
                 # View 只消费现成 ShardedReport。
-                return ShardedReport.from_summary(summary, cfg.write_mapping)
+                return ShardedReport.from_summary(
+                    summary, cfg.write_mapping,
+                    mapping_password=getattr(cfg, "password", ""),
+                    cfg=cfg)
             return pipeline.run(inputs, cfg, log=log, progress=progress,
                                cancel=cancel, page_progress_callback=page_progress)
 

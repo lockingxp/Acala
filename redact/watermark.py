@@ -242,6 +242,112 @@ def strip(text: str) -> str:
     return "".join(ch for ch in text if ch not in (_ZW_ONE, _ZW_ZERO))
 
 
+# ---------------------------------------------------------------- r146 扩展
+# OOXML / PDF 元数据水印（docx/xlsx/pptx/pdf）
+
+
+def _inject_ooxml_meta(zf_bytes: bytes, wm_id: str) -> bytes:
+    """向 OOXML ZIP 的 docProps/core.xml 注入水印元数据。
+
+    在 </cp:coreProperties> 前插入 <dc:description>WM-xxxx</dc:description>。
+    若 docProps/core.xml 不存在则跳过（不影响产物）。
+    """
+    import io
+    import zipfile
+
+    try:
+        zin = zipfile.ZipFile(io.BytesIO(zf_bytes), "r")
+        names = zin.namelist()
+        if "docProps/core.xml" not in names:
+            zin.close()
+            return zf_bytes
+        core_data = zin.read("docProps/core.xml")
+        zin.close()
+
+        text = core_data.decode("utf-8", errors="replace")
+        if "dc:description" not in text:
+            text = text.replace(
+                "</cp:coreProperties>",
+                '<dc:description>%s</dc:description></cp:coreProperties>' % wm_id,
+            )
+            core_data = text.encode("utf-8")
+
+        # 重写 ZIP（替换 core.xml，其余不变）
+        buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(zf_bytes), "r") as zin2:
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+                for name in zin2.namelist():
+                    if name == "docProps/core.xml":
+                        zout.writestr(name, core_data)
+                    else:
+                        zout.writestr(name, zin2.read(name))
+        return buf.getvalue()
+    except Exception:
+        return zf_bytes
+
+
+def _inject_pdf_meta(pdf_bytes: bytes, wm_id: str) -> bytes:
+    """向 PDF 元数据注入水印（/Info /Description）。"""
+    import io
+
+    try:
+        from pypdf import PdfReader, PdfWriter
+
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        writer = PdfWriter()
+        for page in reader.pages:
+            writer.add_page(page)
+        meta = dict(reader.metadata or {})
+        meta["/Description"] = wm_id
+        writer.add_metadata(meta)
+        buf = io.BytesIO()
+        writer.write(buf)
+        return buf.getvalue()
+    except Exception:
+            return pdf_bytes
+
+
+def inject_watermark(
+    data: bytes,
+    wm_id: str,
+    fmt: str,
+) -> bytes:
+    """根据格式注入水印（r146 pipeline 集成入口）。
+
+    Args:
+        data: 产物二进制内容
+        wm_id: 水印 ID（WM-xxxx 格式）
+        fmt: 格式标识（text/csv/word_zip/sheet/presentation/pdf）
+
+    Returns:
+        带水印的产物字节
+    """
+    if fmt in ("text", "csv"):
+        zw = _bits_to_zw(
+            _SYNC + _str_to_bits("WM2:" + wm_id + "|metadata") + format(_crc8("WM2:" + wm_id + "|metadata"), "08b")
+        )
+        return data + zw.encode("utf-8")
+    if fmt in ("word_zip", "sheet", "presentation", "opendocument"):
+        return _inject_ooxml_meta(data, wm_id)
+    if fmt == "pdf":
+        return _inject_pdf_meta(data, wm_id)
+    return data
+
+
+def generate_watermark_id(mapping) -> str:
+    """生成水印 ID：映射表哈希 + 批次时间戳。"""
+    import hashlib
+    import time
+
+    try:
+        content = str(mapping).encode("utf-8", errors="replace")
+        h = hashlib.sha256(content).hexdigest()[:8]
+    except Exception:
+        h = "00000000"
+    ts = time.strftime("%Y%m%d%H%M", time.localtime())
+    return f"WM-{h}-{ts}"
+
+
 # ---------------------------------------------------------------- CLI
 
 def _read(path: str) -> str:

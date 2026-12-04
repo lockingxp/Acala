@@ -1554,7 +1554,8 @@ class ShardedReport:
     def __init__(self, done: int, hold: int, skipped: int,
                  replaced_total: int, ok_count: int,
                  mapping_files: Sequence[str], elapsed: float,
-                 write_mapping: bool = True) -> None:
+                 write_mapping: bool = True,
+                 mapping_password: str = "") -> None:
         self._processed = int(done) + int(hold) + int(skipped)
         # len(report.results) 显示「处理文件数」；与 ok_count 区分成功数。
         self.results = list(range(self._processed))
@@ -1566,13 +1567,20 @@ class ShardedReport:
         self.mapping_files = list(mapping_files or [])
         # r450：未脱敏扫描页数（来自子进程 root_stats 聚合）
         self.scan_unredacted: int = 0
+        # r144：批次级 k-匿名审计结果（counts 与 risky）；空=未审计
+        self.k_anonymity: dict = {}
+        # r145：重识别风险综合评估结果；空=未评估
+        self.risk_assessment: dict = {}
+        # r147：合规报告文本；空=未生成
+        self.compliance_text: str = ""
 
     @classmethod
-    def from_summary(cls, summary, write_mapping: bool = True) -> "ShardedReport":
+    def from_summary(cls, summary, write_mapping: bool = True,
+                     mapping_password: str = "",
+                     cfg=None) -> "ShardedReport":
         """r436（r408 红线 P1）：从 run_sharded 的标量 summary 装配报告。
 
-        装配逻辑（字段映射与归一）收拢在 batch_runner 层，GUI View 只消费
-        现成报告对象——原装配内联在 gui._run 的 fn 闭包里（View 层业务逻辑）。
+        r144：mapping_password 非空时读映射表做 k-匿名审计（风险类型标注）。
         """
         rep = cls(
             done=summary["done"], hold=summary["hold"],
@@ -1582,7 +1590,40 @@ class ShardedReport:
             mapping_files=summary["mapping_files"],
             elapsed=summary.get("elapsed", 0.0),
             write_mapping=write_mapping,
+            mapping_password=mapping_password,
         )
+        # r144：k-匿名审计——读映射表统计各类型独立实体数
+        if mapping_password and rep.mapping_files:
+            try:
+                from .mapping import MappingStore
+                all_entries: dict = {}
+                for mf in rep.mapping_files:
+                    try:
+                        ms = MappingStore.load(mf, password=mapping_password)
+                    except Exception:
+                        continue
+                    for (etype, key) in ms.entries:
+                        all_entries.setdefault(
+                            etype, set()).add(key)
+                counts = {t: len(s) for t, s in all_entries.items()}
+                k = 5  # 默认 k=5
+                risky = {t: n for t, n in counts.items() if n < k}
+                rep.k_anonymity = {"counts": counts, "risky": risky, "k": k}
+                # r145：重识别风险综合评估
+                from .formats.output_audit import reidentification_risk
+                # 构造临时 mapping 用于风险评估
+                class _TmpMapping:
+                    pass
+                tmp = _TmpMapping()
+                tmp.entries = all_entries
+                rep.risk_assessment = reidentification_risk(tmp, k)
+                # r147：合规报告
+                if getattr(cfg, "compliance_report", False):
+                    from .compliance_report import generate_compliance_report
+                    rep.compliance_text = generate_compliance_report(
+                        tmp, cfg)
+            except Exception:
+                pass  # 审计失败不影响报告
         # r450：未脱敏扫描页数（只整数，零原文）——分片子进程里的告警原先
         # 只落在 notes，父侧看不到；经 root_stats 回传后在此汇总并呈现，
         # 确保用户批量跑完能知道产物含未脱敏扫描页、禁止外发。
@@ -1611,4 +1652,32 @@ class ShardedReport:
             lines.append(
                 f"⚠ 警告：{self.scan_unredacted} 页扫描页未脱敏"
                 f"（原页含未脱敏信息已保留，产物禁止外发，需人工处理）")
+        # r144：k-匿名风险审计
+        if self.k_anonymity and self.k_anonymity.get("risky"):
+            k = self.k_anonymity.get("k", 5)
+            risky = self.k_anonymity["risky"]
+            risky_txt = "、".join(f"{t}({n}个小于{k})" for t, n in risky.items())
+            lines.append(
+                f"⚠ k-匿名风险：以下类型独立实体数少于 {k}，"
+                f"假名映射可被重识别：{risky_txt}")
+        # r145：重识别风险综合评估
+        if self.risk_assessment:
+            level = self.risk_assessment.get("risk_level", "未知")
+            total = self.risk_assessment.get("total_entities", 0)
+            if level == "高":
+                lines.append(
+                    f"⚠ 重识别风险等级：高（{total} 个实体，"
+                    f"存在 k-匿名风险或批次规模不足）")
+            elif level == "中":
+                lines.append(
+                    f"⚠ 重识别风险等级：中（{total} 个实体，"
+                    f"部分假名与原文字符串重叠较高）")
+            else:
+                lines.append(
+                    f"重识别风险等级：低（{total} 个实体，"
+                    f"k-匿名满足且假名唯一性良好）")
+        # r147：合规报告
+        if self.compliance_text:
+            lines.append("")
+            lines.append(self.compliance_text)
         return "\n".join(lines)

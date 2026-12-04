@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import List
 
 from ..config import (
+    CSV_EXT,
     EML_EXT,
     HTML_EXT,
     IMAGE_EXT,
@@ -19,6 +20,7 @@ from ..config import (
     OPENDOCUMENT_EXT,
     PDF_EXT,
     RTF_EXT,
+    SQLITE_EXT,
     SVG_EXT,
     TEXT_EXT,
     XML_EXT,
@@ -74,6 +76,10 @@ def classify(path: str) -> str:
         return "rtf"
     if ext in TEXT_EXT:
         return "text"
+    if ext in CSV_EXT:
+        return "csv"
+    if ext in SQLITE_EXT:
+        return "sqlite"
     # r176 格式扩展：以下纯扩展名即可唯一确定（ZIP 容器或纯文本/纯 XML），
     # 无需嗅探，直接归类避免落入 unknown 被整份跳过。
     if ext in OPENDOCUMENT_EXT:
@@ -120,6 +126,7 @@ def _sniff_ole_or_zip(path: str) -> str:
 # 各 handler 仅依赖 _common / config / image_handler / ooxml_text，不反向 import
 # 本 __init__ 顶层名，故此处导入无循环依赖。
 from . import (
+    csv_handler,
     docx_handler,
     eml_handler,
     html_handler,
@@ -130,6 +137,7 @@ from . import (
     pdf_handler,
     pptx_handler,
     rtf_handler,
+    sqlite_handler,
     txt_handler,
     xlsx_handler,
     xml_handler,

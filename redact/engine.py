@@ -1139,7 +1139,45 @@ class RedactionEngine:
                 bucket = self.suspect.setdefault(s.type, [])
                 if len(bucket) < 200:
                     bucket.append((plain, s.score))
-        return spans
+        # r666（standing 旧账②）：人名 span 首字「于」的介词修剪——
+        # 「于张伟到庭」「送达于张伟」里 span 吞掉介词于（于∈姓，匹配器
+        # 把「于+名」拼成整体），替换后介词丢失、句子语义损坏（under-mask
+        # 风险的镜像：不是漏脱而是多脱）。守卫：左邻为介词动词（送达/通知/
+        # 告知/转交/移交/呈/批/发/给/送/转/递交/提交）或句读/换行 → 剥掉
+        # 首字于；句首无左邻保守保留（「于娜，女」类真姓氏名不误伤）。
+        _YU_PREP_LEFT = set("达知告交呈批发送转递交")
+        _out = []
+        for sp in spans:
+            txt = folded.folded[sp.f_start: sp.f_end]
+            if (sp.type in ("PERSON", "OFFICER_NAME", "JUDICIAL_NAME")
+                    and len(txt) >= 3 and txt[0] == "于"):
+                if sp.f_start > 0:
+                    _left = folded.folded[sp.f_start - 1]
+                    _prep = (_left in _YU_PREP_LEFT
+                             or _left in "。，；：、！？《》\n")
+                else:
+                    # 句首保守保留——文件名括号段「(于瑞莲)」是真姓氏名
+                    # （r016 测试实锤误剥），句首「于张伟到庭」形态留 standing
+                    _prep = False
+                if _prep:
+                    _rs, _re_ = folded.to_raw_span(sp.f_start + 1, sp.f_end)
+                    _rtext = folded.raw[_rs:_re_]
+                    _value = self._resolve_value(sp.type, txt[1:], mapping,
+                                               category=sp.category)
+                    if self.cfg.strategy_for(sp.type) == "placeholder":
+                        _repl = _value
+                    else:
+                        _repl = self._rebuild(_rtext, _value)
+                    _trimmed = Span(sp.f_start + 1, sp.f_end, sp.type,
+                                   txt[1:], _repl, sp.source,
+                                   sp.score, sp.category)
+                    if not any(not (_trimmed.f_end <= o.f_start
+                                   or _trimmed.f_start >= o.f_end)
+                               for o in spans if o is not sp):
+                        _out.append(_trimmed)
+                        continue
+            _out.append(sp)
+        return _out
 
     @staticmethod
     def _effective_category(c, text: str) -> str:

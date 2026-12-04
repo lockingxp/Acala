@@ -1,0 +1,156 @@
+# -*- coding: utf-8 -*-
+"""CSV 列级脱敏（r148 结构化数据扩展）。
+
+按列头语义识别实体类型，逐单元格脱敏——比整段纯文本脱敏更精准：
+列头「身份证号」的列只跑 ID_CARD 类型，不会把正文里的金额误脱。
+
+支持分隔符：逗号 / 分号 / 制表符。编码探测复用 txt_handler._read。
+"""
+from __future__ import annotations
+
+import csv
+import io
+from typing import Callable
+
+from ..config import RedactConfig
+from ..engine import RedactionEngine, apply_spans_to_chars
+from ..mapping import MappingStore
+from ..textnorm import FoldedText
+from ._common import ensure_dest_dir
+from .txt_handler import _read
+
+# 列头 → 实体类型映射（按列头语义精准脱敏）
+_HEADER_ENTITY_MAP: dict[str, str] = {
+    "姓名": "PERSON", "名字": "PERSON", "人员姓名": "PERSON",
+    "当事人姓名": "PERSON", "嫌疑人姓名": "PERSON", "被询问人": "PERSON",
+    "身份证号": "ID_CARD", "身份证": "ID_CARD", "证件号码": "ID_CARD",
+    "护照号": "PASSPORT", "护照": "PASSPORT",
+    "手机号": "PHONE", "电话": "PHONE", "联系电话": "PHONE",
+    "住址": "ADDRESS", "地址": "ADDRESS", "户籍地址": "ADDRESS",
+    "银行卡号": "BANK_CARD", "卡号": "BANK_CARD",
+    "统一社会信用代码": "USCC", "信用代码": "USCC",
+    "案号": "CASE_NO", "案件编号": "CASE_NO",
+    "车牌号": "PLATE", "车牌": "PLATE",
+    "邮箱": "EMAIL", "电子邮件": "EMAIL",
+    "账号": "ACCOUNT", "银行账号": "ACCOUNT",
+    "社保号": "SOCIAL", "社会保障号": "SOCIAL",
+    "车牌号码": "PLATE",
+    "军官证号": "OFFICER_ID", "警官证号": "OFFICER_ID",
+    "驾驶证号": "DRIVER_LICENSE", "驾驶证": "DRIVER_LICENSE",
+    "房产证号": "PROPERTY_CERT", "不动产权证号": "PROPERTY_CERT",
+    "病历号": "MEDICAL_ID", "医疗号": "MEDICAL_ID",
+    "纳税人识别号": "TAX_ID", "税号": "TAX_ID",
+    "MAC地址": "MAC", "MAC": "MAC",
+    "车架号": "VIN", "车辆识别号": "VIN",
+    "IMEI": "IMEI", "imei": "IMEI",
+}
+
+
+def _detect_column_entity(header: str) -> str | None:
+    """从列头推断实体类型。列头精确匹配或包含匹配。"""
+    h = header.strip().strip('"').strip()
+    if not h:
+        return None
+    # 精确匹配
+    if h in _HEADER_ENTITY_MAP:
+        return _HEADER_ENTITY_MAP[h]
+    # 包含匹配（列头可能带前缀如「当事人-姓名」）
+    for key, entity in _HEADER_ENTITY_MAP.items():
+        if key in h:
+            return entity
+    return None
+
+
+def _detect_delimiter(raw: str) -> str:
+    """探测 CSV 分隔符：逗号 / 分号 / 制表符。"""
+    first_line = raw.splitlines()[0] if raw.splitlines() else ""
+    for sep in (",", ";", "\t"):
+        if sep in first_line:
+            return sep
+    return ","
+
+
+def _redact_cell(
+    cell_text: str,
+    engine: RedactionEngine,
+    mapping: MappingStore,
+    entity_type: str,
+    cfg: RedactConfig,
+) -> tuple[str, int]:
+    """脱敏单个单元格——只跑指定实体类型，精准脱敏。"""
+    if not cell_text or not cell_text.strip():
+        return cell_text, 0
+    if not cfg.is_enabled(entity_type):
+        return cell_text, 0
+    folded = FoldedText(cell_text)
+    spans = engine.find(folded, mapping)
+    # 只保留指定实体类型的 span
+    spans = [s for s in spans if s.type == entity_type]
+    if not spans:
+        return cell_text, 0
+    chars = list(cell_text)
+    count = apply_spans_to_chars(
+        folded, spans, chars,
+        pad_equal_length=(cfg.strategy != "placeholder"),
+    )
+    return "".join(chars), count
+
+
+def redact_csv(
+    src: str,
+    dst: str,
+    engine: RedactionEngine,
+    mapping: MappingStore,
+    cfg: RedactConfig,
+    log: Callable[[str], None] | None = None,
+) -> tuple[int, list[str]]:
+    """CSV 列级脱敏。返回 (替换处数, 备注列表)。"""
+    notes: list[str] = []
+    ensure_dest_dir(dst)
+
+    raw = _read(src)
+    if not raw.strip():
+        return 0, notes
+
+    delimiter = _detect_delimiter(raw)
+    reader = csv.reader(io.StringIO(raw), delimiter=delimiter)
+    rows = list(reader)
+    if len(rows) < 2:
+        # 单行 CSV 无列头语义，退回纯文本脱敏
+        from .txt_handler import redact_text_in_memory
+        result, count = redact_text_in_memory(raw, engine, mapping)
+        with open(dst, "w", encoding="utf-8", newline="") as fh:
+            fh.write(result)
+        return count, notes
+
+    header = rows[0]
+    # 列头 → 实体类型
+    col_entities: list[str | None] = []
+    for h in header:
+        col_entities.append(_detect_column_entity(h))
+
+    total = 0
+    for row in rows[1:]:
+        for i, cell in enumerate(row):
+            if i >= len(col_entities):
+                break
+            entity = col_entities[i]
+            if entity is None:
+                continue
+            new_cell, count = _redact_cell(cell, engine, mapping, entity, cfg)
+            if count:
+                row[i] = new_cell
+                total += count
+
+    # 写回（保留分隔符与编码）
+    output = io.StringIO()
+    writer = csv.writer(output, delimiter=delimiter, lineterminator="\n")
+    writer.writerows(rows)
+    with open(dst, "w", encoding="utf-8", newline="") as fh:
+        fh.write(output.getvalue())
+
+    if log:
+        detected = [h for h, e in zip(header, col_entities) if e]
+        log("CSV 列级脱敏：%d 列识别实体类型 %s" % (
+            len(detected), ", ".join(detected) if detected else "无"))
+    return total, notes
