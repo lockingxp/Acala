@@ -37,6 +37,11 @@ _HEADER_ENTITY_MAP: dict[str, str] = {
     "车牌号码": "PLATE",
     "军官证号": "OFFICER_ID", "警官证号": "OFFICER_ID",
     "驾驶证号": "DRIVER_LICENSE", "驾驶证": "DRIVER_LICENSE",
+    # r792 审计 F01/F02：行政处罚公示表列头——语义明确但原映射表缺失，
+    # 致「行政相对人名称」（公司名 ORG）与「法定代表人姓名」（PERSON）整列漏脱。
+    "行政相对人名称": "ORG", "当事人名称": "ORG", "相对人名称": "ORG",
+    "法定代表人姓名": "PERSON", "法定代表人": "PERSON",
+    "行政相对人代码": "USCC", "相对人代码": "USCC",
     "房产证号": "PROPERTY_CERT", "不动产权证号": "PROPERTY_CERT",
     "病历号": "MEDICAL_ID", "医疗号": "MEDICAL_ID",
     "纳税人识别号": "TAX_ID", "税号": "TAX_ID",
