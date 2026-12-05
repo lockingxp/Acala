@@ -46,7 +46,7 @@ def make_docx(path: str, lines: list, with_textbox: bool = False) -> None:
             "<w:p><w:r><w:pict>"
             '<v:shape xmlns:v="urn:schemas-microsoft-com:vml">'
             "<v:textbox><w:txbxContent>"
-            + "".join(_paragraph(line) for line in ["文本框内：" + l for l in lines[:2]])
+            + "".join(_paragraph(line) for line in ["文本框内：" + ln for ln in lines[:2]])
             + "</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>"
         )
     document = (

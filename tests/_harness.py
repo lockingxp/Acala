@@ -517,6 +517,8 @@ _TEST_SEQUENCE: List[str] = [
     "test_r490_category_selfcheck_coverage",
     "test_r491_modules_independent_import",
     "test_r779_audit_gap_fixes",
+    "test_r672_case_no_crossline",
+    "test_r673_alias_crossline",
     "test_r530_skipchar_recall",
     "test_r534_firewall_and_style",
     "test_r535_legacy_doc_output",
@@ -674,6 +676,8 @@ _TEST_COST: dict = {
     "test_r670_zero_qty_cell": 1.0,
     "test_r625_adjacent_case_no": 1.0,
     "test_r626_crossline_case_guard": 1.0,
+    "test_r672_case_no_crossline": 1.0,
+    "test_r673_alias_crossline": 1.0,
     "test_r627_amount_id_context": 1.0,
 }
 

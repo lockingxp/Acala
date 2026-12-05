@@ -132,14 +132,16 @@ def main() -> int:
 
     # 变异 8（r395）：假地名改选偏移失效（撞车降级成全掩码）
     # r390 的 J-0390 只测单条无撞车 -> SURVIVED；r395 新测试覆盖撞车 -> KILLED。
-    from redact import engine as EN
-    _orig_geo = EN._geo_alias
+    # r502 审计：r489 假名引擎独立后，生成器实际调用的是 pseudonym 模块内的
+    # _geo_alias（engine 只剩门面 re-export，patch 它是死引用 → 必然存活）。
+    from redact import pseudonym as PS
+    _orig_geo = PS._geo_alias
 
     def _geo_no_variant(content, table, variant=0):
         return _orig_geo(content, table, 0)
 
     results.append(probe(
-        "假地名撞车改选失效", EN, "_geo_alias",
+        "假地名撞车改选失效", PS, "_geo_alias",
         _geo_no_variant, "test_r395_geo_collision_retry"))
 
     # 变异 9（r396）：loads 把空盐 "" 折叠成 None（回退 r396 前的 or None 旧版）。
@@ -188,13 +190,17 @@ def main() -> int:
     # 变异 11：混合架构的 CPU 密集集被清空 → r424 守护应拦截。
     # 旧探针 monkeypatch subprocess.run 却指向 AST 源码扫描测试（运行时
     # monkeypatch 不影响静态扫描），必然存活——r427 改为变异 _CPU_BOUND。
+    # r502 审计：_tests_ole_shard 用 `from _harness import *` 把名字拷进
+    # 自己的命名空间，patch tests.run 的属性够不着 → 必须patch测试模块自身。
+    import _tests_ole_shard as _SH
     results.append(probe(
-        "CPU 密集集合被清空", T, "_CPU_BOUND",
+        "CPU 密集集合被清空", _SH, "_CPU_BOUND",
         frozenset(), "test_r424_cost_model_localized"))
 
     # 变异 12：分片函数变成全部塞进第 0 片（空片出现）→ r419 空片断言拦截
+    # r502 审计：同变异 11，patch 测试模块命名空间的拷贝绑定。
     results.append(probe(
-        "分片塌缩成单", T, "_balance_shards",
+        "分片塌缩成单", _SH, "_balance_shards",
         lambda seq, jobs: [list(seq)] + [[] for _ in range(jobs - 1)],
         "test_r419_shards_never_empty"))
 

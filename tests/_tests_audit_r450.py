@@ -2139,6 +2139,64 @@ def test_r779_audit_gap_fixes() -> None:
     check("r779 语境提分生效", cands[0].score > 0.70)
 
 
+def test_r672_case_no_crossline() -> None:
+    """r672：跨行案号（年份括号内换行）识别（抽扫噪音修复）。
+
+    源文「平郏环审（\n2022）4号」——案号被换行切开，折叠后空白变 SEP
+    (\\x00)，正则年份段 \\s* 不匹配 \\x00 → 整段漏识别、产物保留原文、
+    审计归一化后报残留。修：年份括号段 \\s* → [\\s\\x00]*（含第X年分支）。
+    """
+    print("\n=== r672 跨行案号识别 ===")
+    from redact.config import RedactConfig, ENTITY_LABELS
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def find(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = list(ENTITY_LABELS.keys())
+        return [s.text for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())]
+
+    import re as _re
+    folded_cases = [
+        ("平郏环审（2022）4号", ["（2022）4号"]),
+        ("案号：（2026）15号", ["（2026）15号"]),
+        ("（肥料）罚〔2024〕2号", ["（肥料）罚〔2024〕2号"]),
+        ("2025年5月1号（对照：日期不误召）", []),
+    ]
+    for text, want in folded_cases:
+        got = [t for t in find(text) if t.startswith("（") or t.startswith("〔")]
+        check("r672 %s" % text[:14], got == want, str(got))
+
+
+
+
+def test_r673_alias_crossline() -> None:
+    """r673：简称定义跨行容忍（r672 同族修复）。
+
+    源文「（以下简称换行益盛药业）」——折叠后换行变 SEP，原
+    \\s* 不匹配 SEP → 别名未注册、叙事处残留。修：[\\s\\x00]*。
+    """
+    print("\n=== r673 简称跨行识别 ===")
+    from redact.config import RedactConfig, ENTITY_LABELS
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def find(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = list(ENTITY_LABELS.keys())
+        return [s.text for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())]
+
+    t = "吉林省集安益盛药业股份有限公司（以下简称益盛药业）益盛药业方面"
+    orgs = [x for x in find(t)]
+    check("r673 跨行简称三处识别", len(orgs) == 3, str(orgs))
+
+
+
+
 __all__ = [
     "test_r450_scan_unredacted_alert",
     "test_r645_cjk_key_digit_continuation",
@@ -2167,5 +2225,7 @@ __all__ = [
     "test_r489_pseudonym_pools",
     "test_r490_category_selfcheck_coverage",
     "test_r491_modules_independent_import",
-    "test_r779_audit_gap_fixes"
+    "test_r779_audit_gap_fixes",
+    "test_r672_case_no_crossline",
+    "test_r673_alias_crossline"
 ]
