@@ -221,9 +221,20 @@ def redact_csv(
             fh.write(result)
         return count, notes
 
+    # r793 审计 F01：行政处罚公示 CSV 首行是标题行（「株洲市税务局第二稽查局
+    # 税务行政处罚公示信息表,,,」），真实列头在第 2 行——rows[0] 当列头会全 None，
+    # 致 ORG/PERSON 语义列整列跳过（仅强结构兜底跑，USCC 脱而公司名/法人漏）。
+    # 自动选列头行：前 3 行里映射命中数最多者（标题行命中 0，列头行命中多）。
     header = rows[0]
-    # 列头 → 实体类型
     col_entities: list[str | None] = []
+    best_hits = sum(1 for h in header if _detect_column_entity(h))
+    best_idx = 0
+    for ridx in range(1, min(3, len(rows))):
+        hits = sum(1 for h in rows[ridx] if _detect_column_entity(h))
+        if hits > best_hits:
+            best_hits, best_idx = hits, ridx
+    if best_idx > 0:
+        header = rows[best_idx]
     for h in header:
         col_entities.append(_detect_column_entity(h))
 
