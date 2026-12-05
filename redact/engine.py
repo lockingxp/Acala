@@ -1185,6 +1185,10 @@ class RedactionEngine:
         # 告知/转交/移交/呈/批/发/给/送/转/递交/提交）或句读/换行 → 剥掉
         # 首字于；句首无左邻保守保留（「于娜，女」类真姓氏名不误伤）。
         _YU_PREP_LEFT = set("达知告交呈批发送转递交")
+        # r675：句首于按右邻动词守卫——「于张伟到庭」「于张伟签收」介词读法
+        # 剥于；「于张伟，男」真姓氏名、「于张伟诉李四」X诉Y 锚定名、
+        # 「于娜，女」2 字保守保留（右邻不在动词集）。
+        _YU_VERB_RIGHT = set("到签受交带归往")
         _out = []
         for sp in spans:
             txt = folded.folded[sp.f_start: sp.f_end]
@@ -1195,9 +1199,12 @@ class RedactionEngine:
                     _prep = (_left in _YU_PREP_LEFT
                              or _left in "。，；：、！？《》\n")
                 else:
-                    # 句首保守保留——文件名括号段「(于瑞莲)」是真姓氏名
-                    # （r016 测试实锤误剥），句首「于张伟到庭」形态留 standing
-                    _prep = False
+                    # r675：句首按右邻动词守卫——「于张伟到庭」「于张伟签收」
+                    # 介词读法剥于；「于张伟，男」真姓氏名、「于张伟诉李四」X诉Y
+                    # 锚定名、「于娜，女」2 字保守保留（右邻不在动词集）。
+                    _prep = (len(txt) >= 3
+                             and sp.f_end < len(folded.folded)
+                             and folded.folded[sp.f_end] in _YU_VERB_RIGHT)
                 if _prep:
                     _rs, _re_ = folded.to_raw_span(sp.f_start + 1, sp.f_end)
                     _rtext = folded.raw[_rs:_re_]
@@ -1949,7 +1956,7 @@ class RedactionEngine:
         """
         if not hasattr(self, "_alias_re"):
             self._alias_re = re.compile(
-                r"以下简称\s*[「『\"']?([一-鿿]{2,12})[」』\"']?")
+                r"以下简称[\s\x00]*[「『\"']?([一-鿿]{2,12})[」』\"']?")
         covered = [(s.f_start, s.f_end) for s in spans]
         for m in self._alias_re.finditer(folded.folded):
             s, e = m.start(1), m.end(1)
