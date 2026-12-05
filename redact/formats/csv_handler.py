@@ -179,11 +179,23 @@ def _reclassify_strong_cell(
             return cell_text, 0
         if not is_valid_id_card(s):
             return cell_text, 0
+    elif entity_type == "CASE_NO":
+        # r798 审计 F01：案号列单元格「_8220601」——案号规则不匹配带前缀
+        # 格式，AMOUNT 规则抢走 8220601 致案号列整格跳过。列头已声明案号
+        # 语义，整格按案号脱（不依赖引擎再识别——纯数字单元格在案号列
+        # 语境下就是案号）。
+        import re as _re
+        if not _re.fullmatch(r"\d{7,25}", cell_text.strip().lstrip("_")):
+            return cell_text, 0
+        from ..engine import RedactionEngine  # noqa: F401
+        _core = cell_text.strip().lstrip("_")
+        _new = engine.pseudo.generate("CASE_NO", _core, seq=1)
+        return _new, 1
     else:
         return cell_text, 0
     folded = FoldedText(cell_text)
     spans = [s for s in engine.find(folded, mapping)
-             if s.type in ("USCC", "ID_CARD", "ACCOUNT")]
+             if s.type in ("USCC", "ID_CARD", "ACCOUNT", "CASE_NO")]
     if not spans:
         return cell_text, 0
     chars = list(cell_text)
@@ -256,7 +268,7 @@ def redact_csv(
                     total += count
                 continue
             new_cell, count = _redact_cell(cell, engine, mapping, entity, cfg)
-            if not count and entity in ("USCC", "ID_CARD"):
+            if not count and entity in ("USCC", "ID_CARD", "CASE_NO"):
                 # r789 审计 F02/F03：强类型列被 ACCOUNT 误抢——校验位通过
                 # 是强证据，按目标强类型重分类重脱。
                 new_cell, count = _reclassify_strong_cell(
