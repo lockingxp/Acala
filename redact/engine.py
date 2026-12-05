@@ -424,6 +424,26 @@ def _reclassify_structured(text: str) -> Optional[str]:
     return None
 
 
+# r786 审计 P0：英文人名兜底正则——中文 NER（jieba/tagger）不识别英文人名
+# （「Kevin Pead」标题残留）。FoldedText 折叠时剥离空格（「Kevin Pead」→
+# 「KevinPead」），故正则按无空格连续 Title Case 词序列匹配（2-3 段），
+# 停用词表排除常见普通词，与 NER 候选同口径过滤。
+_RE_EN_PERSON = re.compile(r"(?<![a-zA-Z])[A-Z][a-z]+(?:[A-Z][a-z]+){1,2}(?![a-zA-Z])")
+_EN_PERSON_STOP = frozenset({
+    "The", "A", "An", "And", "Of", "For", "In", "On", "At", "To", "With",
+    "From", "By", "As", "Or", "Not", "But", "If", "It", "This", "That",
+    "These", "Those", "Report", "Reports", "Chinese", "English", "China",
+    "Beijing", "Shanghai", "News", "Daily", "Weekly", "Times", "Post",
+    "Government", "Ministry", "Court", "Police", "University", "School",
+    "Company", "Group", "Association", "Committee", "Council", "Office",
+    "Service", "Services", "Department", "Ministry", "Administration",
+    "Analysis", "Analysis", "Opinion", "Editorial", "Interview", "Article",
+    "Press", "Media", "State", "National", "International", "Global",
+    "Annual", "Quarterly", "Monthly", "New", "Year", "First", "Second",
+    "Third", "Last", "Next", "Major", "Key", "Top", "High", "Low", "New",
+})
+
+
 # 强结构类型：格式固定、内容确定，里面不可能藏人名。
 # NER 分层扫描时这些区间可整段跳过（省掉昂贵的分词算力）。
 _STRONG_STRUCTURED_TYPES = frozenset({
@@ -721,6 +741,26 @@ class RedactionEngine:
                 global _NER_DEGRADED_SEGMENTS
                 _NER_DEGRADED_SEGMENTS += 1
                 self._log(f"NER 推理异常，已降级为规则与词典识别：{exc}")
+
+        # r786 审计 P0：英文人名兜底——中文 NER（jieba/tagger）不识别英文
+        # 人名（「Kevin Pead」标题残留）。对英文语源段加 Title Case 词序列
+        # 正则兜底：2-3 个连续首字母大写英文词（排除常见英文停用词），
+        # 与 NER 候选同口径过白名单/合理性过滤后入候选。
+        if cfg.is_enabled("PERSON"):
+            _ascii_ratio = sum(1 for c in folded.folded
+                             if c.isascii() and c.isalpha()) / max(1, len(folded.folded))
+            if _ascii_ratio > 0.4:
+                for _m in _RE_EN_PERSON.finditer(folded.folded):
+                    _s, _e = _m.start(), _m.end()
+                    if any(not (_e <= rs or _s >= re_)
+                           for rs, re_ in exclude):
+                        continue
+                    _w = folded.folded[_s:_e]
+                    if not all(w[0].isupper() and w.isalpha() and
+                             w.lower() not in _EN_PERSON_STOP
+                             for w in _w.split()):
+                        continue
+                    out.append(Candidate("PERSON", _s, _e, 0.9, "rule"))
 
         # r612：司法监察系默认不脱敏——JUDICIAL_NAME 关闭时，从候选中剔除
         # 落在「司法职务词+人名」区间内的 PERSON/OFFICER_NAME（规则与 NER
