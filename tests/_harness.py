@@ -516,6 +516,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r489_pseudonym_pools",
     "test_r490_category_selfcheck_coverage",
     "test_r491_modules_independent_import",
+    "test_r779_audit_gap_fixes",
     "test_r530_skipchar_recall",
     "test_r534_firewall_and_style",
     "test_r535_legacy_doc_output",
@@ -527,6 +528,16 @@ _TEST_SEQUENCE: List[str] = [
     "test_r612_judicial_name_split",
     "test_r613_regex_guard",
     "test_r614_surname_anon",
+    "test_r623_crossline_case_no",
+    "test_r632_crossline_org",
+    "test_r636_count_pct_guards",
+    "test_r645_cjk_key_digit_continuation",
+    "test_r666_yu_prep_trim",
+    "test_r669_digit_tail_compound",
+    "test_r670_zero_qty_cell",
+    "test_r625_adjacent_case_no",
+    "test_r626_crossline_case_guard",
+    "test_r627_amount_id_context",
 ]
 # 各测试耗时表（秒，来自 r408 cProfile；新测试缺省 1.0，用于并行均衡分割）
 _TEST_COST: dict = {
@@ -642,6 +653,7 @@ _TEST_COST: dict = {
     "test_r489_pseudonym_pools": 1.0,
     "test_r490_category_selfcheck_coverage": 1.0,
     "test_r491_modules_independent_import": 22.0,
+    "test_r779_audit_gap_fixes": 0.05,
     "test_r530_skipchar_recall": 1.0,
     "test_r534_firewall_and_style": 1.0,
     "test_r535_legacy_doc_output": 1.0,
@@ -653,6 +665,16 @@ _TEST_COST: dict = {
     "test_r612_judicial_name_split": 1.0,
     "test_r613_regex_guard": 1.0,
     "test_r614_surname_anon": 1.0,
+    "test_r623_crossline_case_no": 1.0,
+    "test_r632_crossline_org": 1.0,
+    "test_r636_count_pct_guards": 1.0,
+    "test_r645_cjk_key_digit_continuation": 1.0,
+    "test_r666_yu_prep_trim": 1.0,
+    "test_r669_digit_tail_compound": 1.0,
+    "test_r670_zero_qty_cell": 1.0,
+    "test_r625_adjacent_case_no": 1.0,
+    "test_r626_crossline_case_guard": 1.0,
+    "test_r627_amount_id_context": 1.0,
 }
 
 

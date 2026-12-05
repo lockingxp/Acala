@@ -16,6 +16,62 @@ if _here not in _sys.path:
 from _harness import *  # noqa: F401,F403
 
 
+def test_r670_zero_qty_cell() -> None:
+    """r670：品名表数量单元格零值不是金额（standing 旧账③落地）。
+
+    「数量：0.00」「含量：0.00%」的 0.00 是数值单元格（r117 取舍落地）——
+    左邻数量语境词（数量/含量/总数量/净含量/毛重/件数/箱数）且值为零形态
+    （0.00/0.0/0.000）→ 跳过；独立 0.00 无语境维持召回、带元照常。
+    """
+    print("\n=== r670 数量单元格零值守卫 ===")
+    from redact.config import RedactConfig, ENTITY_LABELS
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def spans(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = list(ENTITY_LABELS.keys())
+        return [s.text for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())
+                if s.type == "AMOUNT"]
+
+    check("r670 数量：0.00 不召",
+          spans("品名：农药复配剂 数量：0.00") == [])
+    check("r670 数量0.00公斤不召", spans("数量0.00公斤") == [])
+    check("r670 含量：0.00%不召", spans("含量：0.00%") == [])
+    check("r670 独立0.00照召", spans("0.00") == ["0.00"])
+    check("r670 罚款0.00元照召", spans("罚款0.00元") == ["0.00元"])
+    check("r670 数量：12.50照召", spans("数量：12.50") == ["12.50"])
+
+
+def test_r645_cjk_key_digit_continuation() -> None:
+    """r645：审计 CJK 收尾键的数字延续守卫（用户指正审计噪音）。
+
+    共享映射噪音主体：日期键「2021年6月」嵌在畸形日期原文「2021年6月23」
+    里被裸子串匹配成残留——引擎按完整日期口径不识别畸形形态属正确，
+    审计却误报。守卫：键尾为 CJK 而右邻是数字 → 判为更长令牌片段，
+    不计命中；独立出现照计。
+    """
+    print("\n=== r645 CJK 收尾键数字延续守卫 ===")
+    from redact.formats.output_audit import _valid_positions
+
+    check("r645 片段误报消除",
+          _valid_positions("于2021年6月23瑞川", "2021年6月") == [])
+    check("r645 独立出现照计",
+          _valid_positions("于2021年6月，鹅城", "2021年6月") == [1])
+    check("r645 句尾独立照计",
+          _valid_positions("日期2021年6月", "2021年6月") == [2])
+    check("r645 金额键片段消除",
+          _valid_positions("500元35笔", "500元") == [])
+    check("r645 金额键独立照计",
+          _valid_positions("罚款500元，", "500元") == [2])
+    # r646：空键防御（归一化异常/映射表损坏不得让审计崩溃）
+    check("r646 空键不崩",
+          _valid_positions("罚款500元", "") == []
+          and _valid_positions("", "500元") == [])
+
+
 def test_r450_scan_unredacted_alert() -> None:
     """r450：分片批处理下「扫描页未脱敏」告警必须对用户可见。
 
@@ -2043,8 +2099,50 @@ def test_r491_modules_independent_import() -> None:
               r.returncode == 0, r.stderr.decode("utf-8", "replace")[-120:])
 
 
+def test_r779_audit_gap_fixes() -> None:
+    """r779：国际差距 4 项落地（LLM 式仲裁/地址 POI/间隔号变体/执法证号校验）。"""
+    print("\n=== r779 国际差距 4 项落地 ===")
+    from redact.rules import plausible_officer_id
+    from redact.textnorm import FoldedText
+
+    # 落地3：间隔号变体归一（1:1 不破坏下标）
+    for variant in ("．", "·", "•", "・"):
+        ft = FoldedText("阿卜杜拉" + variant + "热合曼")
+        check(f"r779 间隔号 {variant!r} 归一为 ·",
+              ft.folded == "阿卜杜拉·热合曼", repr(ft.folded))
+    # 小数点/英文句点不受影响
+    check("r779 小数点不误归一",
+          FoldedText("3.14 元").folded == "3.14元")
+    check("r779 英文句点不误归一",
+          FoldedText("hello.world").folded == "hello.world")
+
+    # 落地4：执法证号格式校验
+    check("r779 执法证号-正常号通过", plausible_officer_id("370684198001011234"))
+    check("r779 执法证号-全同数字拒绝", not plausible_officer_id("11111111111"))
+    check("r779 执法证号-等差序列拒绝", not plausible_officer_id("12345678901"))
+    check("r779 执法证号-过短拒绝", not plausible_officer_id("12345"))
+
+    # 落地1/2：模块可独立导入 + 只调分不删候选
+    from redact.llm_arbitrator import arbitrate_score
+    from redact.address_postprocess import postprocess_address
+
+    class _C:
+        def __init__(self, t, s, e, sc, src):
+            self.type, self.start, self.end, self.score, self.source = t, s, e, sc, src
+
+    cands = [_C("PERSON", 3, 6, 0.70, "ner"), _C("PHONE", 11, 22, 0.95, "rule")]
+    text = "当事人张三丰，联系电话13800138000"
+    n_before = len(cands)
+    arbitrate_score(text, cands)
+    postprocess_address(text, cands)
+    check("r779 后处理不删候选", len(cands) == n_before)
+    check("r779 语境提分生效", cands[0].score > 0.70)
+
+
 __all__ = [
     "test_r450_scan_unredacted_alert",
+    "test_r645_cjk_key_digit_continuation",
+    "test_r670_zero_qty_cell",
     "test_r451_prescan_full_coverage",
     "test_r016_audit_fixes",
     "test_r452_address_privacy",
@@ -2068,5 +2166,6 @@ __all__ = [
     "test_r488_product_entities",
     "test_r489_pseudonym_pools",
     "test_r490_category_selfcheck_coverage",
-    "test_r491_modules_independent_import"
+    "test_r491_modules_independent_import",
+    "test_r779_audit_gap_fixes"
 ]

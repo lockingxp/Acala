@@ -728,6 +728,11 @@ class RedactionEngine:
             _ce = ContextEnhancer()
             _cs_validator = self._make_checksum_validator()
             out = _ce.enhance(folded.folded, out, _cs_validator)
+            # r779 落地1/2：LLM 式混合仲裁 + 地址 POI 后处理（均只调分不删候选）
+            from .llm_arbitrator import arbitrate_score
+            from .address_postprocess import postprocess_address
+            out = arbitrate_score(folded.folded, out)
+            out = postprocess_address(folded.folded, out)
         return out
 
     def _suppress_judicial_names(self, folded: "FoldedText",
