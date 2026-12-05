@@ -765,6 +765,16 @@ _FOREIGN_PERSON_NAMES_FROZEN = frozenset(FOREIGN_PERSON_NAMES)
 # r150：外国地名中文音译名冻结集（第四路扫描用）
 _FOREIGN_PLACE_NAMES_FROZEN = frozenset(FOREIGN_PLACE_NAMES)
 
+# r150：中国城市名前缀集——城市名后跟汉字且不成常用词时可能是更长
+# 机构名的一部分（如「青岛富硕」），仅限中国城市名，国名不受此限制。
+_CITY_NAME_PREFIXES = frozenset([
+    "北京", "上海", "广州", "深圳", "成都", "重庆", "杭州", "南京",
+    "武汉", "西安", "天津", "苏州", "长沙", "青岛", "大连", "厦门",
+    "哈尔滨", "沈阳", "昆明", "郑州", "福州", "合肥", "南昌", "济南",
+    "太原", "石家庄", "长春", "南宁", "贵阳", "兰州", "海口", "呼和浩特",
+    "乌鲁木齐", "拉萨", "银川", "西宁", "台北", "高雄", "台中",
+])
+
 # r150：外国人名英文原文冻结集（第五路扫描用）
 _FOREIGN_PERSON_NAMES_EN_FROZEN = frozenset(FOREIGN_PERSON_NAMES_EN)
 
