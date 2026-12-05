@@ -126,19 +126,24 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         if staged.exists():
             # r013：不 rmtree——本机 SAFE_DELETE 钩子按轮次累计删除文件数，
             # >50 拦截并等待确认（悠果园 95 文件实测卡死整轮）。改为改名
-            # 留痕（_stale_ 前缀 + 时间戳），新建干净 staged；旧目录不删除、
-            # 由人工清理，与桌面 _DELETED_ 前缀同一口径。
-            stale = staged.with_name(
+            # 留痕。r788：隔离区**移出 staged 树**（rdir/_quarantine_stale/）
+            # ——_stale_ 留在 staged 树下时，审计 glob staged/*_脱敏* 会把
+            # 旧轮产物当本轮交付（r786 F02/F04 根因），隔离出树即根治。
+            qdir = rdir / "_quarantine_stale"
+            qdir.mkdir(parents=True, exist_ok=True)
+            stale = qdir / (
                 f"_stale_{case['name']}_{time.strftime('%H%M%S')}")
             try:
                 staged.rename(stale)
             except OSError:
                 pass        # 改名失败也继续——copy2 会覆盖同名源副本
         staged.mkdir(parents=True, exist_ok=True)
-        # r786 审计 F04：改名失败（OSError 被吞）时旧产物滞留——镜像前显式
-        # 清理 staged 内旧产物（_脱敏 后缀），防旧轮产物被当本轮交付审计。
+        # r786 审计 F04 + r789 审计 F03：镜像前显式清理 staged 内旧产物
+        # （_脱敏 后缀），防旧轮产物被当本轮交付审计。r789：递归清理
+        # （rglob）——合同等语料是嵌套子目录结构，顶层 glob 漏掉子目录
+        # 里的旧产物（前轮部分产物在子目录幸存，审计误当本轮残留）。
         import glob as _glob
-        for _old in _glob.glob(str(staged / "*_脱敏*")):
+        for _old in staged.rglob("*_脱敏*"):
             try:
                 _old_path = Path(_old)
                 if _old_path.is_file():

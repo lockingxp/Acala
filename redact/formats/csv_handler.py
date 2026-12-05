@@ -96,6 +96,85 @@ def _redact_cell(
     return "".join(chars), count
 
 
+# r789 审计 F01：未映射列的兜底扫描类型——强结构类型（格式驱动、
+# 内容确定，零误伤风险），与 engine._STRONG_STRUCTURED_TYPES 同口径。
+_STRONG_STRUCTURED = frozenset({
+    "ID_CARD", "PHONE", "EMAIL", "USCC", "BANK_CARD", "ACCOUNT",
+    "PLATE", "CASE_NO", "PASSPORT", "OFFICER_ID", "DRIVER_LICENSE",
+    "SOCIAL", "TAX_ID", "PROPERTY_CERT", "MEDICAL_ID", "MAC", "VIN",
+    "IMEI",
+})
+
+
+def _redact_cell_strong(
+    cell_text: str,
+    engine: RedactionEngine,
+    mapping: MappingStore,
+    cfg: RedactConfig,
+) -> tuple[str, int]:
+    """r789：未映射列的兜底脱敏——只跑强结构类型（格式驱动零误伤）。
+
+    手机号嵌在「生态环境局联系人(13739368801)」这类非映射列（角色/备注）
+    里时，整列跳过会泄漏。强结构类型凭格式识别（11 位手机号/18 位
+    身份证…），不依赖列语义，不会误伤普通文本。
+    """
+    if not cell_text or not cell_text.strip():
+        return cell_text, 0
+    folded = FoldedText(cell_text)
+    spans = [s for s in engine.find(folded, mapping)
+            if s.type in _STRONG_STRUCTURED]
+    if not spans:
+        return cell_text, 0
+    chars = list(cell_text)
+    count = apply_spans_to_chars(
+        folded, spans, chars,
+        pad_equal_length=(cfg.strategy != "placeholder"),
+    )
+    return "".join(chars), count
+
+
+def _reclassify_strong_cell(
+    cell_text: str,
+    engine: RedactionEngine,
+    mapping: MappingStore,
+    cfg: RedactConfig,
+    entity_type: str,
+) -> tuple[str, int]:
+    """r789 审计 F02/F03：强类型列被 ACCOUNT 规则误抢时的重分类兜底。
+
+    账号规则 13-23 位宽匹配会抢走 18 位纯数字 USCC（「91410100
+    7407005718」）与 18 位身份证——USCC/身份证校验位通过是强证据，
+    按目标强类型重脱。USCC=18 位字母数字+校验；ID_CARD=15/18 位数字+校验。
+    """
+    from ..rules import is_valid_uscc, is_valid_id_card
+    import re as _re
+    s = cell_text.strip()
+    if entity_type == "USCC":
+        if not _re.fullmatch(r"\d{18}", s) and not _re.fullmatch(
+                r"[0-9A-HJ-NPQRTUWXY]{18}", s):
+            return cell_text, 0
+        if not is_valid_uscc(s):
+            return cell_text, 0
+    elif entity_type == "ID_CARD":
+        if not _re.fullmatch(r"\d{15}|\d{17}[\dXx]", s):
+            return cell_text, 0
+        if not is_valid_id_card(s):
+            return cell_text, 0
+    else:
+        return cell_text, 0
+    folded = FoldedText(cell_text)
+    spans = [s for s in engine.find(folded, mapping)
+             if s.type in ("USCC", "ID_CARD", "ACCOUNT")]
+    if not spans:
+        return cell_text, 0
+    chars = list(cell_text)
+    count = apply_spans_to_chars(
+        folded, spans, chars,
+        pad_equal_length=(cfg.strategy != "placeholder"),
+    )
+    return "".join(chars), count
+
+
 def redact_csv(
     src: str,
     dst: str,
@@ -136,8 +215,20 @@ def redact_csv(
                 break
             entity = col_entities[i]
             if entity is None:
+                # r789 审计 F01：未映射列（角色/备注等）也可能藏强 PII——
+                # 手机号嵌在「生态环境局联系人(13739368801)」整列被跳过。
+                # 强结构类型兜底扫描（格式驱动、零误伤），不跑全类型。
+                new_cell, count = _redact_cell_strong(cell, engine, mapping, cfg)
+                if count:
+                    row[i] = new_cell
+                    total += count
                 continue
             new_cell, count = _redact_cell(cell, engine, mapping, entity, cfg)
+            if not count and entity in ("USCC", "ID_CARD"):
+                # r789 审计 F02/F03：强类型列被 ACCOUNT 误抢——校验位通过
+                # 是强证据，按目标强类型重分类重脱。
+                new_cell, count = _reclassify_strong_cell(
+                    cell, engine, mapping, cfg, entity)
             if count:
                 row[i] = new_cell
                 total += count
