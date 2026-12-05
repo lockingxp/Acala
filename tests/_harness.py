@@ -519,6 +519,8 @@ _TEST_SEQUENCE: List[str] = [
     "test_r779_audit_gap_fixes",
     "test_r672_case_no_crossline",
     "test_r673_alias_crossline",
+    "test_r674_fragment_of_longer_key",
+    "test_r675_yu_sentence_initial_verb",
     "test_r530_skipchar_recall",
     "test_r534_firewall_and_style",
     "test_r535_legacy_doc_output",
@@ -678,6 +680,8 @@ _TEST_COST: dict = {
     "test_r626_crossline_case_guard": 1.0,
     "test_r672_case_no_crossline": 1.0,
     "test_r673_alias_crossline": 1.0,
+    "test_r674_fragment_of_longer_key": 1.0,
+    "test_r675_yu_sentence_initial_verb": 1.0,
     "test_r627_amount_id_context": 1.0,
 }
 

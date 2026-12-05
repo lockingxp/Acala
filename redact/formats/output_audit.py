@@ -435,10 +435,27 @@ def find_residual_keys(folded: str, ctx: AuditContext) -> list:
     都走本函数，两条路径的命中口径永不漂移。
     """
     hits = []
+    # r674（standing「蔡某」嵌「蔡某庆」收口）：needle 是更长注册键的
+    # 严格前缀时，右邻续接该长键的下一字 → 键是长键片段（长键未脱的
+    # 残留误报到短键上），不计；真独立引用（右邻不在续接集）照计。
+    # 例：needle「蔡某」右邻「庆」（「蔡某庆」∈键）→ 片段跳过；
+    # 「蔡某到庭」右邻「到」∉续接集 → 照计（真残留）。
+    _ext: dict[str, set] = {}
+    for _k2 in ctx.keys:
+        for _k1 in ctx.keys:
+            if len(_k2) > len(_k1) and _k2.startswith(_k1):
+                _ext.setdefault(_k1, set()).add(_k2[len(_k1)])
     for key in ctx.keys:
         positions = _valid_positions(folded, key)
         if not positions:
             continue
+        if key in _ext:
+            _ek = _ext[key]
+            positions = [pos for pos in positions
+                        if not (pos + len(key) < len(folded)
+                                and folded[pos + len(key)] in _ek)]
+            if not positions:
+                continue
         if _fully_covered(folded, ctx, key, positions):
             continue
         hits.append(key)

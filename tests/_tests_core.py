@@ -2582,6 +2582,34 @@ def test_gui_layout_structure():
           "Qt.TextWordWrap" in gui_src)
 
 
+def test_r675_yu_sentence_initial_verb() -> None:
+    """r675：句首「于」按右邻动词守卫（standing 句首于张伟收口）。
+
+    「于张伟到庭」「于张伟签收」介词读法剥于；「于张伟，男」真姓氏名、
+    「于张伟诉李四」X诉Y 锚定名、「于娜，女」2 字保守保留（右邻不在
+    动词集）。r016 文件名括号段「(于瑞莲)」右邻是括号、不误剥。
+    """
+    print("\n=== r675 句首于右邻动词守卫 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def find(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = ["PERSON"]
+        return [s.text for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())]
+
+    check("r675 于张伟到庭剥于", find("于张伟到庭接受询问") == ["张伟"])
+    check("r675 于张伟签收剥于", find("于张伟签收文件") == ["张伟"])
+    check("r675 于张伟逗号保留", find("于张伟，男，1975年生") == ["于张伟"])
+    check("r675 于张伟诉保留", find("于张伟诉李四") == ["于张伟", "李四"])
+    check("r675 于娜保留", find("于娜，女，1975年生") == ["于娜"])
+
+
+
+
 __all__ = [
     "test_core_engine",
     "test_docx_e2e",
@@ -2626,4 +2654,5 @@ __all__ = [
     "test_gui_layout_structure",
     "test_r666_yu_prep_trim",
     "test_r669_digit_tail_compound",
+    "test_r675_yu_sentence_initial_verb",
 ]

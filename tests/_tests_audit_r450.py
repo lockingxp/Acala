@@ -2197,6 +2197,31 @@ def test_r673_alias_crossline() -> None:
 
 
 
+def test_r674_fragment_of_longer_key() -> None:
+    """r674：needle 是更长注册键片段的收口（standing「蔡某」嵌「蔡某庆」）。
+
+    needle「蔡某」右邻续接注册长键「蔡某庆」的下一字「庆」→ 键是长键
+    片段（长键未脱的残留误报到短键），不计；真独立引用（右邻不在
+    续接集）照计。
+    """
+    print("\n=== r674 长键片段判定 ===")
+    from redact.formats.output_audit import find_residual_keys, AuditContext
+
+    def run(text, keys):
+        return find_residual_keys(text, AuditContext(keys=tuple(keys), pseudos={}))
+
+    check("r674 蔡某嵌蔡某庆片段跳过",
+          run("蔡某庆到庭", ["蔡某", "蔡某庆"]) == ["蔡某庆"])
+    check("r674 蔡某独立照计",
+          run("蔡某到庭", ["蔡某", "蔡某庆"]) == ["蔡某"])
+    check("r674 王某独立照计",
+          run("送王某到庭", ["王某", "王某镇"]) == ["王某"])
+    check("r674 王某胜照计",
+          run("王某胜等人", ["王某", "王某胜"]) == ["王某胜"])
+
+
+
+
 __all__ = [
     "test_r450_scan_unredacted_alert",
     "test_r645_cjk_key_digit_continuation",
@@ -2227,5 +2252,6 @@ __all__ = [
     "test_r491_modules_independent_import",
     "test_r779_audit_gap_fixes",
     "test_r672_case_no_crossline",
-    "test_r673_alias_crossline"
+    "test_r673_alias_crossline",
+    "test_r674_fragment_of_longer_key"
 ]
