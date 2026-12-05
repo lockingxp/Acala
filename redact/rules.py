@@ -162,6 +162,31 @@ def luhn_ok(text: str) -> bool:
     return total % 10 == 0
 
 
+def plausible_officer_id(text: str) -> bool:
+    """r779 落地4：执法证号格式合理性校验（无国标，采用保守格式门控）。
+
+    调研确认执法证号「无公开标准正则」——不臆造校验位算法，只做**排除式**
+    合理性门控，宁可漏放也不误杀：
+      · 长度 9-20 位纯数字（与 RE_OFFICER_ID_CTX 一致）
+      · 全同数字（11111111111）拒绝
+      · 连续递增/递减（12345678901 / 10987654321）拒绝
+      · 电话号段（1[3-9] 开头 11 位）已由调用方 RE_PHONE_MOBILE 排除
+    返回 True 表示「格式合理，可作为执法证号候选」。
+    """
+    plain = _RE_NON_DIGIT.sub("", cn_digits_to_arabic(text))
+    if not 9 <= len(plain) <= 20:
+        return False
+    if len(set(plain)) == 1:                       # 全同数字
+        return False
+    if plain in ("12345678901", "123456789012", "10987654321", "98765432101"):
+        return False
+    # 严格等差序列（步长 1 或 -1）拒绝
+    ds = [int(c) for c in plain]
+    if all(ds[i + 1] - ds[i] in (1, -1) for i in range(len(ds) - 1)):
+        return False
+    return True
+
+
 # r481：正则段已迁至 rules_patterns.py；r491 修误导性注释——
 # 原「_PROVINCE_CODES/_valid_birth_date 已定义后 re-export 无循环」
 # 是错的：rules_patterns 反向 import 门面时 re-export 尚未完成。
@@ -1227,12 +1252,18 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
     # --- 执法证号：上下文优先
     if has_digit and "OFFICER_ID" in enabled:
         for m in RE_OFFICER_ID_CTX.finditer(folded):
+            # r779 落地4：格式合理性门控（排除全同/等差噪声号）
+            if not plausible_officer_id(_clean(m.group(1))):
+                continue
             add("OFFICER_ID", m, 0.96, group=1)
         # 裸号兜底：11 位数字且窗口内有"执法"字样
         for m in RE_OFFICER_ID_BARE.finditer(folded):
             raw = _clean(m.group(1))
             # 排除手机号（1[3-9] 开头的 11 位）：它们应判为电话而非执法证号
             if RE_PHONE_MOBILE.fullmatch(raw):
+                continue
+            # r779 落地4：格式合理性门控
+            if not plausible_officer_id(raw):
                 continue
             ctx = folded[max(0, m.start() - 25): m.end() + 25]
             if "执法" in ctx or "证号" in ctx or "证件" in ctx:

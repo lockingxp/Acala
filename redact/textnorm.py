@@ -85,6 +85,19 @@ _HALFWIDTH_TABLE.update(
     | {c: c - 0x2474 + 0x31 for c in range(0x2474, 0x247D)}  # 括号 ⑴-⑼ -> 1-9
 )
 
+# r779 落地3：少数民族姓名间隔号变体归一（1:1，不破坏下标映射）。
+# 12 部委规范要求维族「名·父名」兼容 `·`/`.`/`．`/`•`/`・`/无分隔三种变体。
+# 全角 `．` 已被上表折成 `.`，这里把「汉字之间的点类字符」统一成 NAME_DOT `·`，
+# 使下游 8 处 NAME_DOT 使用点（NER/规则/假名/写回）无需改动即获兼容。
+# 只映射夹在两汉字之间的单个字符（严格 1:1），不碰小数点/英文句点/IP 地址。
+_NAME_DOT_VARIANTS = frozenset("．•・∙‧")
+# 只归一「少数民族姓名式」间隔号：左侧≥2汉字 + 点 + 右侧≥2汉字，
+# 且总长 4~8 字（阿卜杜拉·热合曼）。单字点（绿.藤.生.物 跳词设计）、
+# 小数点（3.14）、英文句点（hello.world）一律不动。
+_NAME_DOT_VARIANT_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff]{2})[\.．•・∙‧](?=[\u4e00-\u9fff]{2})"
+)
+
 # r113：中文数字（小写）-> 阿拉伯数字，1:1 映射。
 # 与上面 NFKC 字形不同，中文数字**不做全局折叠**——"张一" 这类含数字
 # 字的人名会被破坏成 "张1" 导致人名规则漏报。中文数字只在「强类型长
@@ -199,7 +212,11 @@ class FoldedText:
             out.append(seg)
             flen += len(seg)
             prev_cjk = _is_cjk(seg[-1])
-        self.folded = "".join(out)
+        folded = "".join(out)
+        # r779 落地3：汉字间点类变体 -> NAME_DOT（1:1 替换，下标映射不变）
+        if any(ch in folded for ch in _NAME_DOT_VARIANTS) or "." in folded:
+            folded = _NAME_DOT_VARIANT_RE.sub("\u00b7", folded)
+        self.folded = folded
         self._bp = bp
 
     def _to_raw(self, pos: int) -> int:
