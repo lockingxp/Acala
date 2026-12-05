@@ -86,6 +86,18 @@ def _redact_cell(
     spans = engine.find(folded, mapping)
     # 只保留指定实体类型的 span
     spans = [s for s in spans if s.type == entity_type]
+    if not spans and entity_type == "ADDRESS":
+        # r790 审计 F01：地址列里「江西省信丰县市政大道56号行政中心」被引擎
+        # 判为 ORG（省前缀+「行政中心」后缀像机构名）——地址列只收 ADDRESS
+        # 致整格跳过。地址语义已由列头声明，ORG span 含地址标记（省市区县镇
+        # 街路号村）时按地址兜底脱敏。
+        import re as _re
+        _addr_marker = _re.compile(
+            r"[省市县区镇街道路号村坊]")
+        spans = [s for s in engine.find(folded, mapping)
+                 if s.type == "ORG"
+                 and _addr_marker.search(s.text)
+                 and len(s.text) >= 8]
     if not spans:
         return cell_text, 0
     chars = list(cell_text)
