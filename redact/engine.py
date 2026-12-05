@@ -724,7 +724,10 @@ class RedactionEngine:
         if not cfg.is_enabled("JUDICIAL_NAME"):
             out = self._suppress_judicial_names(folded, out)
         if cfg.context_enhance:
-            self._boost_by_context(folded, out, cfg)
+            from .context_enhancer import ContextEnhancer
+            _ce = ContextEnhancer()
+            _cs_validator = self._make_checksum_validator()
+            out = _ce.enhance(folded.folded, out, _cs_validator)
         return out
 
     def _suppress_judicial_names(self, folded: "FoldedText",
@@ -745,6 +748,37 @@ class RedactionEngine:
                 continue
             kept.append(c)
         return kept
+
+    def _make_checksum_validator(self):
+        """r150 P1：校验和三态验证器（True 提分/False 丢弃/None 保留）。
+
+        对 ID_CARD/USCC/BANK_CARD 三类做校验位验证：
+          True  → 校验通过，ContextEnhancer 提分至 1.0
+          False → 校验失败，ContextEnhancer 丢弃候选
+          None  → 非校验和类型，保留原分
+        """
+        from . import rules as _rules
+
+        def _validate(text: str, entity_type: str):
+            plain = strip_separators(text)
+            if not plain:
+                return None
+            plain = cn_digits_to_arabic(plain)
+            if entity_type == "ID_CARD":
+                if len(plain) == 18 and re.fullmatch(r"[\dXx]{18}", plain):
+                    return _rules.is_valid_id_card(plain)
+                return None
+            if entity_type == "USCC":
+                if len(plain) == 18:
+                    return _rules.is_valid_uscc(plain)
+                return None
+            if entity_type == "BANK_CARD":
+                if re.fullmatch(r"\d{13,23}", plain):
+                    return _rules.luhn_ok(plain)
+                return None
+            return None
+
+        return _validate
 
     def _boost_by_context(self, folded: FoldedText, cands: List[Candidate],
                           cfg: Optional[RedactConfig] = None) -> None:
