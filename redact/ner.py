@@ -378,7 +378,7 @@ class CompositeNER:
         for backend in self.backends:
             try:
                 name = getattr(backend, "name", None)
-                if name == "jieba" and exclude_strong is not None:
+                if name in ("jieba", "onnx", "zh_pii_tagger") and exclude_strong is not None:
                     # 中文分词后端：只排除「强结构类型」区间——身份证/电话/邮箱
                     # 里不可能藏人名，跳过可省算力；地址/机构/日期跨度长、可能
                     # 把人名裹进去，排除它们会漏识，故不排除。必须走这一分支，
@@ -413,6 +413,21 @@ def _build_single(mode: str, logger, model_dir: Optional[str]):
             if logger:
                 logger(f"中文 NER：jieba 不可用（{exc}）")
             raise
+    if mode == "onnx":
+        try:
+            from .ner_onnx import OnnxNER
+            return OnnxNER(model_dir=model_dir)
+        except Exception as exc:
+            if logger:
+                logger(f"中文 NER：ONNX 不可用（{exc}）")
+            raise
+    if mode == "zh_pii_tagger":
+        try:
+            return ZhPiiTagger(model_dir=model_dir, logger=logger)
+        except Exception as exc:
+            if logger:
+                logger(f"中文 NER：zh-pii-tagger 不可用（{exc}）")
+            raise
     if mode == "off":
         return None
     raise ValueError(f"未知的 NER 模式：{mode}")
@@ -429,16 +444,17 @@ def last_auto_info() -> dict:
 
 
 def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
-    """按模式返回 NER 实例（r332 重构后仅两级后端）。
+    """按模式返回 NER 实例（r332 重构后两级后端 + r150 新增 ONNX）。
 
     模式：
       auto   —— 默认，按机器能力在「仅词典 ↔ 词典+jieba」间选择
       dict   —— 仅词典（零依赖、常驻最小）
       jieba  —— 词典 + jieba 分词增强（MIT，纯本地）
+      max_recall —— 最高召回：jieba 先跑人名 + zh-pii-tagger-35m 补其他类型
       off    —— 关闭 NER，只跑规则层
 
-    旧配置兼容：fast / full / onnx / thulac 以及组合写法（如 dict+jieba）
-    一律映射到 jieba 档并记录降级日志——ONNX 与 THULAC 已于 r332 移除。
+    旧配置兼容：fast / full / thulac 以及组合写法（如 dict+jieba）
+    一律映射到 jieba 档并记录降级日志——THULAC 已于 r332 移除。
     """
     global _ner_cache
     with _ner_lock:
@@ -447,16 +463,17 @@ def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
             return _ner_cache[key]
 
         # 旧模式名兼容映射（不报错、不让老 config.json 失效）
-        _LEGACY = {"fast": "jieba", "full": "jieba", "onnx": "jieba",
-                   "thulac": "jieba", "auto": "auto", "dict": "dict",
-                   "jieba": "jieba", "off": "off"}
+        _LEGACY = {"fast": "jieba", "full": "jieba", "thulac": "jieba",
+                   "auto": "auto", "dict": "dict",
+                   "jieba": "jieba", "off": "off", "max_recall": "max_recall"}
         raw = str(mode or "auto").strip().lower()
         normalized = _LEGACY.get(raw)
         if normalized is None:
-            # 组合写法（dict+jieba 等）拆开后过滤掉已移除的后端
+            # 组合写法（dict+onnx 等）拆分后过滤
             parts_legacy = [x.strip() for x in re.split(r"[+,|/]", raw) if x.strip()]
-            parts_legacy = [x for x in parts_legacy if x in ("dict", "jieba")]
-            normalized = "jieba" if "jieba" in parts_legacy else "dict"
+            parts_legacy = [x for x in parts_legacy if x in ("dict", "jieba", "onnx")]
+            normalized = "jieba" if "jieba" in parts_legacy else (
+                "onnx" if "onnx" in parts_legacy else "dict")
         if normalized != raw and logger:
             logger(f"中文 NER：旧模式 {raw!r} 已映射到 {normalized!r}"
                    "（ONNX/THULAC 已移除）")
@@ -482,6 +499,10 @@ def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
             parts = ["dict"]
         elif normalized == "jieba":
             parts = ["jieba", "dict"]
+        elif normalized == "max_recall":
+            parts = ["jieba", "zh_pii_tagger", "dict"]
+        elif normalized == "onnx":
+            parts = ["onnx", "dict"]
         else:  # off
             parts = ["off"]
 
@@ -511,3 +532,141 @@ def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
 
         _ner_cache[key] = ner
         return ner
+
+
+# ---------------------------------------------------------------- ZhPiiTagger
+
+
+class ZhPiiTagger:
+    """zh-pii-tagger-35m INT8 ONNX 推理（r781 新增）。
+
+    18 类 PII 标签 / 73 BIOES，覆盖 PERSON/ADDRESS/DATE/ID_CARD 等
+    jieba 不支持的类型。模型 35.6MB int8 onnx，Apache 2.0 许可。
+
+    接口与 JiebaNER 对齐：predict(folded, exclude) -> List[(type, start, end, score)]。
+    坐标对齐 folded（SEP 映射回原坐标）。
+    """
+
+    name = "zh_pii_tagger"
+
+    def __init__(self, model_dir: Optional[str] = None, logger=None):
+        self._logger = logger
+        import json
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        if model_dir is None:
+            model_dir = os.path.join(
+                os.path.dirname(__file__), "..", "assets", "ner_zh_pii_hf",
+                "models--ickma2311--zh-pii-tagger-35m", "snapshots",
+            )
+        # 找 snapshot 目录
+        snap = None
+        for d in os.listdir(os.path.join(model_dir)):
+            full = os.path.join(model_dir, d)
+            if os.path.isdir(full) and os.path.isfile(
+                os.path.join(full, "model.int8.onnx")
+            ):
+                snap = full
+                break
+        if snap is None:
+            raise FileNotFoundError("zh-pii-tagger-35m 模型未找到")
+
+        with open(os.path.join(snap, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        self._id2label = {int(k): v for k, v in cfg["id2label"].items()}
+
+        self._type_map: Dict[str, str] = {}
+        for lab, typ in [
+            ("person", "PERSON"), ("email", "EMAIL"), ("phone", "PHONE"),
+            ("address", "ADDRESS"), ("date", "DATE"), ("url", "URL"),
+            ("account_number", "BANK_CARD"), ("secret", "SECRET"),
+            ("national_id", "ID_CARD"), ("passport", "PASSPORT"),
+            ("license_plate", "LICENSE_PLATE"), ("username", "USERNAME"),
+            ("nhi_card", "NHI_CARD"), ("company_id", "USCC"),
+            ("driver_license", "DRIVER_LICENSE"),
+            ("medical_license", "MEDICAL_LICENSE"),
+            ("military_id", "MILITARY_ID"),
+            ("household_no", "HOUSEHOLD_NO"),
+        ]:
+            for pre in ("B", "I", "E", "S"):
+                self._type_map[f"{pre}-{lab}"] = typ
+
+        self._session = ort.InferenceSession(
+            os.path.join(snap, "model.int8.onnx"),
+            providers=["CPUExecutionProvider"],
+        )
+        self._tok = Tokenizer.from_file(os.path.join(snap, "tokenizer.json"))
+        self._in_name = self._session.get_inputs()[0].name
+        self._mask_name = self._session.get_inputs()[1].name
+
+        if logger:
+            logger("zh-pii-tagger-35m 已加载（int8 onnx, 35.6MB）")
+
+    def predict(self, folded: str,
+                exclude: Optional[Sequence[Tuple[int, int]]] = None
+                ) -> List[Tuple[str, int, int, float]]:
+        # SEP 处理：模型需连续文本
+        if SEP in folded:
+            chars: List[str] = []
+            idx_map: List[int] = []
+            for i, ch in enumerate(folded):
+                if ch != SEP:
+                    chars.append(ch)
+                    idx_map.append(i)
+            text = "".join(chars)
+        else:
+            text = folded
+            idx_map = None
+
+        if not text:
+            return []
+
+        enc = self._tok.encode(text)
+        ids = enc.ids[:512]
+        offsets = enc.offsets[:512]
+        mask = [[1] * len(ids)]
+        feeds = {self._in_name: [ids], self._mask_name: mask}
+        out = self._session.run(None, feeds)[0][0]
+        preds = out.argmax(-1).tolist()
+
+        # BIOES 解码
+        spans: List[Tuple[str, int, int]] = []
+        cur_type: Optional[str] = None
+        cur_start = 0
+        for i, (s, e), pid in zip(range(len(preds)), offsets, preds):
+            if s == e:
+                continue
+            lab = self._id2label.get(pid, "O")
+            if lab == "O":
+                    if cur_type is not None:
+                        spans.append((cur_type, cur_start, i))
+                        cur_type = None
+                    continue
+            pre, typ = lab.split("-", 1)
+            et = self._type_map.get(lab)
+            if pre in ("B", "S") or cur_type != et:
+                if cur_type is not None:
+                    spans.append((cur_type, cur_start, i))
+                cur_type, cur_start = et, i
+        if cur_type is not None:
+            spans.append((cur_type, cur_start, len(preds)))
+
+        # 坐标映射回 folded
+        if idx_map is not None:
+            spans = [
+                (t, idx_map[s], idx_map[e - 1] + 1)
+                for t, s, e in spans
+                if s < len(idx_map) and e <= len(idx_map)
+            ]
+        else:
+            spans = [(t, s, e) for t, s, e in spans]
+
+        # 排除已有区间
+        if exclude:
+            spans = [
+                (t, s, e) for t, s, e in spans
+                if not any(s < ee and e > ss for ss, ee in exclude)
+            ]
+
+        return [(t, s, e, 1.0) for t, s, e in spans]

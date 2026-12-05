@@ -352,7 +352,7 @@ class RedactConfig:
     mask_keep_tail: int = None            # type: ignore[assignment]
 
     recursive: bool = True
-    use_ner: str = "auto"                 # auto | dict | onnx | off
+    use_ner: str = "auto"                 # auto | dict | jieba | max_recall | off
     use_ocr: bool = True
     # 跳过开关（r80 / r363）：默认跳过图片、PDF、OFD——案卷库主体是文书类
     # （docx/xlsx/txt），扫描件/照片 OCR 与光栅化成本高、噪声多；需要纳入时
