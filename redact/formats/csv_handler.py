@@ -91,6 +91,26 @@ def _redact_cell(
     spans = engine.find(folded, mapping)
     # 只保留指定实体类型的 span
     spans = [s for s in spans if s.type == entity_type]
+    if entity_type == "ORG":
+        # r798 审计 F01：ORG 列里「武汉市硚口区畅享乐迪娱乐店」被引擎判为
+        # ADDRESS（省市区前缀像地址）——ORG 列只收 ORG span 致整格跳过。
+        # ORG 语义已由列头声明，含地址标记（省市县区镇街道路号）的 ORG span
+        # 一并兜底（r790 地址列 ORG 兜底的逆向）。
+        import re as _re
+        _addr_marker = _re.compile(r"[省市县区镇街道路号村坊]")
+        spans += [s for s in engine.find(folded, mapping)
+                  if s.type == "ADDRESS"
+                  and _addr_marker.search(s.text)
+                  and len(s.text) >= 8]
+        # r798：引擎只提取地址前缀（「武汉市硚口区」）而整格是机构名——
+        # ADDRESS span 不覆盖全格时，整格按 ORG 脱（列头已声明 ORG 语义）。
+        if not any(s.f_end - s.f_start >= len(folded.folded) - 2
+                   for s in spans):
+            from ..pseudonym import PseudonymGenerator
+            _gen = PseudonymGenerator()
+            _new = _gen.generate("ORG", cell_text.strip(), seq=1)
+            if _new != cell_text:
+                return _new, 1
     if entity_type == "ADDRESS":
         # r790/r791 审计：地址语义列（列头已声明）——引擎判 ORG 的
         # 地址（省前缀+机构后缀像机构名）与单元格内嵌固话都不在 ADDRESS
@@ -268,7 +288,16 @@ def redact_csv(
                     total += count
                 continue
             new_cell, count = _redact_cell(cell, engine, mapping, entity, cfg)
-            if not count and entity in ("USCC", "ID_CARD", "CASE_NO"):
+            if not count and entity == "USCC":
+                # r798 审计 F01：USCC 列单元格校验位失败（如 92420104MA49L07T92）
+                # 被 _redact_cell 跳过——但列头已声明 USCC 语义，即使校验位
+                # 失败也按 USCC 假名脱（可能是真实代码但校验位算法不覆盖该格式）。
+                from ..pseudonym import PseudonymGenerator
+                _gen = PseudonymGenerator()
+                _new = _gen.generate("USCC", cell.strip(), seq=1)
+                if _new != cell:
+                    new_cell, count = _new, 1
+            if not count and entity in ("ID_CARD", "CASE_NO"):
                 # r789 审计 F02/F03：强类型列被 ACCOUNT 误抢——校验位通过
                 # 是强证据，按目标强类型重分类重脱。
                 new_cell, count = _reclassify_strong_cell(
