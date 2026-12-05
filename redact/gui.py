@@ -1611,6 +1611,7 @@ class MainWindow(QMainWindow):
         self.cb_ner.addItem("自适应（按本机性能自动选，推荐）", "auto")
         self.cb_ner.addItem("仅内置词典（零依赖，常驻最小）", "dict")
         self.cb_ner.addItem("词典+jieba 分词（MIT，纯本地，识别更稳）", "jieba")
+        self.cb_ner.addItem("最高召回（jieba+tagger-35m，最全但较慢）", "max_recall")
         self.cb_ner.addItem("关闭 NER（只跑规则层）", "off")
         f.addRow("模式：", self.cb_ner)
         self.ed_officers = QLineEdit()
