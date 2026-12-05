@@ -29,6 +29,7 @@ from .rules_person import (
     _FOREIGN_PLACE_NAMES_EN_FROZEN,
     _FOREIGN_PERSON_NAMES_EN_NOSPACE,
     _FOREIGN_PLACE_NAMES_EN_NOSPACE,
+    _CITY_NAME_PREFIXES,
 )  # noqa: E402
 
 
@@ -349,9 +350,10 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None,
         # 「进口」是动词续接段，非地名右边界）。
         if e + 2 <= n and masked[e:e + 2] in _common_words_active():
             continue
-        # r150：短地名（≤3字）后跟汉字且不成常用词——可能是更长
-        # 机构名的一部分（如「青岛富硕」），让 ORG 扫描器处理。
-        if len(seg) <= 3 and e < n and _is_cjk_char(masked[e]) \
+        # r150：城市名后跟汉字且不成常用词——可能是更长机构名的一部分
+        # （如「青岛富硕」）。仅限中国城市名（青岛/北京/上海等），
+        # 国名（美國/英國/日本）不受此守卫限制。
+        if seg in _CITY_NAME_PREFIXES and e < n and _is_cjk_char(masked[e]) \
                 and (e + 2 > n or masked[e:e + 2] not in _common_words_active()):
             continue
         hits.append(RuleHit("ORG", s, e, seg, 0.55))
