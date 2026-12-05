@@ -1250,6 +1250,9 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             add("PHONE", m, 0.85)
         for m in RE_PHONE_400.finditer(folded):
             add("PHONE", m, 0.85)
+        # r150：国际电话格式——+1-202-555-0123 / +44-20-7946-0958
+        for m in RE_PHONE_INTL_GENERIC.finditer(folded):
+            add("PHONE", m, 0.70)
         for m in RE_PHONE_LAND.finditer(folded):
             add("PHONE", m, 0.70)
 
@@ -1362,6 +1365,13 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
     if has_alnum and "PLATE" in enabled:
         for m in RE_PLATE.finditer(folded):
             add("PLATE", m, 0.80)
+        # r150：国际车牌格式——英式 AB12 CDE / 美式 ABC-1234 / 欧盟 AB 1234 CD
+        # 需上下文词守卫（车牌/Plate/号牌），防裸字母数字串误报
+        _PLATE_CTX = ("车牌", "車牌", "plate", "Plate", "号牌", "車牌號", "license plate")
+        for m in RE_PLATE_INTL.finditer(folded):
+            ctx = folded[max(0, m.start() - 20): m.end() + 20]
+            if any(k in ctx for k in _PLATE_CTX):
+                add("PLATE", m, 0.60)
 
     # --- 案号（年份锚定，必含数字）
     if has_digit and "CASE_NO" in enabled:
@@ -1761,6 +1771,9 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 add("DATE", m, 0.56, group=1)
         for m in RE_DATE.finditer(folded):
             add("DATE", m, 0.55)
+        # r150：英文日期格式——December 5, 2026 / 2026-12-05
+        for m in RE_DATE_EN.finditer(folded):
+            add("DATE", m, 0.55)
         # r008（r007 审计 P2）：年月变体（无日）——「自2025年4月至2026年
         # 2月02日」的起始年月原只认全格式，行为期间被拆成一半真一半假。
         # RE_DATE_YM 自带「后跟日」负前瞻（全格式由 RE_DATE 整段覆盖），
@@ -1837,6 +1850,7 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 continue
             if qty_ranges and _overlaps_any(m.start(), m.end(), qty_ranges):
                 continue
+            # r150：国际货币格式——$100 / €100 / 100 USD / 100 RMB
             # r627：编号类引导词后的短数字（索引号：325/2017-02253）不是
             # 金额——无货币标记且左邻命中引导词即跳过；带元/万等照常。
             if not _has_currency and doc_id_ranges and _overlaps_any(
@@ -1877,6 +1891,15 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 # 在折叠层与「40元」不可区分），架构限制，维持 formula
                 # 专属；待 raw 层改造后再收编。
                 add("AMOUNT", m, 0.50)
+    # r150：国际货币格式——$100 / €100 / 100 USD / 100 RMB
+    # 需有货币符号或货币代码（防裸数字误报）
+    if "AMOUNT" in enabled:
+        for m in RE_AMOUNT_INTL.finditer(folded):
+            txt = m.group(0).strip()
+            if any(k in txt for k in ("$", "€", "£", "₹",
+                    "USD", "EUR", "GBP", "JPY", "CNY", "RMB",
+                    "HKD", "AUD", "CAD", "CHF", "SGD", "KRW", "INR")):
+                add("AMOUNT", m, 0.55)
     # r435（r009 审计 P1）：中文大写金额通道（无 ASCII 位，独立扫描；
     # 须含大写数字防「万元」单位词误伤）。
     if "AMOUNT" in enabled and _CN_NUMERAL_RE.search(folded):

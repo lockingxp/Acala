@@ -70,6 +70,15 @@ RE_PHONE_LAND = re.compile(
 )
 RE_PHONE_400 = re.compile(r"(?<!\d)400" + GS + r"\d{3}" + GS + r"\d{4}(?!\d)")
 
+# r150：国际电话格式——+国家码-区号-号码（不硬编码 +86）
+RE_PHONE_INTL_GENERIC = re.compile(
+    r"(?<![\d+])\+\d{1,3}"
+    + r"[\s\-]?"
+    + r"(?:\d{1,4}[\s\-]){1,3}"
+    + r"\d{4,10}"
+    + r"(?!\d)"
+)
+
 # r362：loose_detection 开启时的宽松手机号——允许多个分隔符（含空格/连字符
 # 混排），覆盖 OCR 把号码拆成「138-0013 8000」这类形态。默认不使用。
 _GS_LOOSE = r"[\s\-‐-―－]*"
@@ -217,6 +226,13 @@ RE_PLATE = re.compile(
     + r"[A-HJ-NP-Z0-9]{4,6}"
     # 特型车牌尾缀：警（警车）/挂（挂车）/学（教练）/港/澳（跨境）——是号牌的一部分
     r"(?:警|挂|学|港|澳)?"
+)
+# r150：国际车牌格式——英式 AB12 CDE / 美式 ABC-1234 / 欧盟 AB 1234 CD
+# 需上下文词守卫（车牌/Plate/号牌），防裸字母数字串误报
+RE_PLATE_INTL = re.compile(
+    r"(?:[A-Z]{2}\s*\d{2}\s*[A-Z]{3}"       # 英式：AB12 CDE
+    r"|[A-Z]{3}" + GS + r"\d{3,4}"          # 美式：ABC-1234
+    r"|[A-Z]{2}\s*\d{3,4}\s*[A-Z]{2})"     # 欧盟：AB 1234 CD
 )
 
 # ---------------------------------------------------------------- r60 可选类型
@@ -573,6 +589,18 @@ def _extend_case_prefix(folded: str, s: int, limit: int = 16) -> int:
 RE_DATE = re.compile(
     r"(?:19|20)\d{2}\s*[年\-/\.]\s*\d{1,2}\s*[月\-/\.]\s*\d{1,2}\s*日?"
 )
+# r150：英文日期格式——Month DD, YYYY / DD Month YYYY / YYYY-MM-DD
+_RE_MONTH_NAMES = (
+    r"(?:January|February|March|April|May|June|July|August|September|"
+    r"October|November|December)"
+)
+RE_DATE_EN = re.compile(
+    # Month DD, YYYY  /  DD Month YYYY
+    r"(?:" + _RE_MONTH_NAMES + r"\s+\d{1,2},?\s*(?:19|20)\d{2}"
+    r"|\d{1,2}\s+" + _RE_MONTH_NAMES + r"\s+(?:19|20)\d{2})"
+    # YYYY-MM-DD
+    r"|(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}"
+)
 
 # r006：时间段「A至B」——笔录时间段『1990年5月23日10时20分至8月19日11时30分』
 # 后半（至8月19日…）无年份，RE_DATE 不认、整段只脱前半（r005 审计 P2）。
@@ -634,6 +662,13 @@ RE_AMOUNT = re.compile(
     # （万元计价保精度）整段漏检；前导/后随数字边界不变，版本号/损坏
     # 日期（1.2.3 / 9758.89.89）仍被 ?![\d.] 排除。
     r"(?:\.\d{1,6})?(?![\d.])\s*(?:元|万元|亿元|圆|块)?"
+)
+# r150：国际货币符号 + 货币代码——不硬编码中文单位
+# 有货币符号($€£₹)或有货币代码(USD等)才匹配，防裸数字误报
+RE_AMOUNT_INTL = re.compile(
+    r"(?:[\$€£₹]\s*)?(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d{4,}|\d{1,3})"
+    r"(?:\.\d{1,6})?(?![\d.])\s*"
+    r"(?:USD|EUR|GBP|JPY|CNY|RMB|HKD|AUD|CAD|CHF|SGD|KRW|INR)?"
 )
 
 # r435（r009 审计 P1）：中文大写金额——「叁佰壹拾捌元整」完全漏检，与同句
@@ -860,6 +895,7 @@ __all__ = [
     "RE_PHONE_INTL",
     "RE_PHONE_LAND",
     "RE_PHONE_400",
+    "RE_PHONE_INTL_GENERIC",
     "_GS_LOOSE",
     "RE_PHONE_MOBILE_LOOSE",
     "RE_USCC",
@@ -920,6 +956,7 @@ __all__ = [
     "_MED_INST_CTX_RE",
     "is_valid_ipv4",
     "RE_PLATE",
+    "RE_PLATE_INTL",
     "RE_PROPERTY_CERT",
     "_PROPERTY_KEYWORDS",
     "RE_COORD_CN",
@@ -936,6 +973,7 @@ __all__ = [
     "_match_open_paren",
     "_extend_case_prefix",
     "RE_DATE",
+    "RE_DATE_EN",
     "RE_DATE_RANGE",
     "RE_DATE_COMPACT",
     "_is_valid_compact_date",
@@ -943,6 +981,7 @@ __all__ = [
     "_HOTLINE_RE",
     "RE_DATE_YM",
     "RE_AMOUNT",
+    "RE_AMOUNT_INTL",
     "RE_AMOUNT_CN",
     "_CN_NUMERAL_RE",
     "RE_SECURITY_CODE_SUFFIXED",
