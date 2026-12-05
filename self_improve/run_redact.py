@@ -135,6 +135,18 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
             except OSError:
                 pass        # 改名失败也继续——copy2 会覆盖同名源副本
         staged.mkdir(parents=True, exist_ok=True)
+        # r786 审计 F04：改名失败（OSError 被吞）时旧产物滞留——镜像前显式
+        # 清理 staged 内旧产物（_脱敏 后缀），防旧轮产物被当本轮交付审计。
+        import glob as _glob
+        for _old in _glob.glob(str(staged / "*_脱敏*")):
+            try:
+                _old_path = Path(_old)
+                if _old_path.is_file():
+                    _old_path.unlink()
+                elif _old_path.is_dir():
+                    shutil.rmtree(_old_path, ignore_errors=True)
+            except OSError:
+                pass
         staged_files = []
         for tf in text_files:
             rel = tf.relative_to(src)
@@ -150,7 +162,10 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         cmd += [
                "--strategy", "pseudonym", "--write-mapping", "-p", password,
                "--json-report", str(jreport), "--no-ocr",
-               "--skip-images", "--skip-pdf", "--skip-ofd"]
+               "--skip-images", "--skip-pdf", "--skip-ofd",
+               # 2026-12-05 用户令：噪声迭代固定最高召回模式（jieba 先跑人名
+               # + tagger 补 18 类 PII），暴露全类型识别噪声；产品默认 auto 不受影响。
+               "--ner", "max_recall"]
         # 2026-11-22 用户约定：迭代全开实体类型开关（含默认关的日期/金额/
         # 账号/边缘证件），让审计暴露全类型噪声；产品默认行为不受影响。
         if all_entities:
@@ -230,7 +245,9 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
               f"耗时={_elapsed:.1f}s")
 
     manifest = {"round": round_no, "password_hint": "内部固定",
-                "all_entities": all_entities, "results": results}
+                "all_entities": all_entities,
+                # 2026-12-05 用户令：噪声迭代固定 max_recall（最高召回 NER）
+                "ner_mode": "max_recall", "results": results}
     (rdir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest

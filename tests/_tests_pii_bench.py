@@ -67,7 +67,31 @@ def test_pii_bench_noise() -> None:
           len(spans) > 0, f"spans={spans}")
 
 
-__all__ = ["test_pii_bench_noise", "test_latin_pseudonym"]
+__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names"]
+
+
+def test_en_person_names() -> None:
+    """r786 审计 P0：英文人名兜底（tagger 不识别英文名）。"""
+    print("\n=== 英文人名回归（r786）===")
+    from redact.config import RedactConfig, ENTITY_LABELS
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig(use_ner="max_recall", session_salt="")
+    cfg.enabled = list(ENTITY_LABELS.keys())
+    eng = RedactionEngine(cfg, ner=None)
+    # 英文人名（Title Case 词序列）→ PERSON
+    for t in ["Kevin Pead – sentence", "Jonathan Swift proposal", "Daniel Watkins case"]:
+        spans = [s for s in eng.find(FoldedText(t), MappingStore()) if s.type == "PERSON"]
+        check(f"r786 {t!r} → 英文人名脱敏", len(spans) >= 1, f"spans={spans}")
+    # 机构/普通 Title Case 不误判
+    for t in ["The Report of the Chinese Government", "Greater London Authority"]:
+        spans = [s for s in eng.find(FoldedText(t), MappingStore()) if s.type == "PERSON"]
+        check(f"r786 {t!r} → 不误判", not spans, f"spans={spans}")
+    # 中文署名行仍生效
+    spans = [s for s in eng.find(FoldedText("本报记者 陶軍飛"), MappingStore()) if s.type == "PERSON"]
+    check("r786 中文署名行生效", len(spans) == 1, f"spans={spans}")
 
 
 def test_latin_pseudonym() -> None:
