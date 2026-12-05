@@ -38,6 +38,27 @@ from _tests_hardening import *  # noqa: F401,F403
 from _tests_ole_shard import *  # noqa: F401,F403
 from _tests_audit_r005 import *  # noqa: F401,F403
 from _tests_audit_r450 import *  # noqa: F401,F403
+from _tests_pii_bench import *  # noqa: F401,F403
+from _tests_public_figures import *  # noqa: F401,F403
+
+# r633 教训守卫：WorkBuddy 应用更新会重置 python 环境（site-packages 是
+# 指向应用 vendor 的 junction，应用侧事件会干净替换、已装依赖全部失效）。
+# 信息性预检——只报告不安装：套件设计为零依赖直跑，PySide6 刻意不装
+# （GUI 测试靠静态守卫硬跳过），自动安装会破坏该设计。
+try:
+    import importlib as _il
+    _MISSING = []
+    for _m in ("PIL", "lxml", "cryptography", "cv2", "pypdfium2",
+               "reportlab", "jieba", "numpy", "win32com"):
+        try:
+            _il.import_module(_m)
+        except ImportError:
+            _MISSING.append(_m)
+    if _MISSING:
+        print("[dep_guard] 环境缺失依赖（相关用例将失败）：%s"
+              % ", ".join(_MISSING))
+except Exception:  # noqa: BLE001
+    pass
 
 
 def _shard_entry(names: List[str], q: Any) -> None:

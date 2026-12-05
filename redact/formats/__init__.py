@@ -137,8 +137,18 @@ from . import (
     pdf_handler,
     pptx_handler,
     rtf_handler,
-    sqlite_handler,
     txt_handler,
     xlsx_handler,
     xml_handler,
 )
+# r682：handler 自身的依赖在打包环境缺失时（如 stdlib sqlite3 扩展未随 exe
+# 分发）优雅降级——跳过该 handler 绑定而非让整包 import 崩溃；pipeline 侧
+# 按属性查找缺失时走「格式不支持」降级路径，缺依赖的格式单文件失败可见。
+for _mod_name in ("sqlite_handler",):
+    try:
+        from . import _mod_name as _mod
+        globals()[_mod_name] = _mod
+    except ImportError as _exc:
+        import sys
+        print("zh [formats] %s 不可用（%s）：sqlite 格式本次跳过" % (_mod_name, _exc),
+              file=sys.stderr)
