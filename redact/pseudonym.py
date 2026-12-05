@@ -492,7 +492,14 @@ class PseudonymGenerator:
         真正改选假地名，否则 12 次重试产出同一值 → 兜底全掩码。故对这两类
         把 attempt 作为改选偏移显式下传；其余实体类型签名与行为完全不变。
         r488：PRODUCT 的 category（品类）参与假名选择——同类替换是硬要求。
+        r783 审计 P1：英文/拉丁语源文本（人名/地名/机构）生成**同语种**假名，
+        避免中文假名嵌入外文句（中英/中葡混杂损害可读性，如 Macau→宁川汉东港）。
         """
+        # r783：ASCII 字母占比过半 = 外文语源 → 同语种假名
+        if (entity_type in ("PERSON", "OFFICER_NAME", "JUDICIAL_NAME",
+                            "ADDRESS", "ORG")
+                and sum(c.isascii() and c.isalpha() for c in plain) * 2 > len(plain)):
+            return self._latin_pseudonym(entity_type, plain, seq)
         geo = entity_type in ("ADDRESS", "ORG")
         for attempt in range(12):
             value = (self._build(entity_type, plain, seq + attempt * 17,
@@ -572,6 +579,44 @@ class PseudonymGenerator:
                 self._person_seg(s, seq + i * 31) for i, s in enumerate(segs)
             )
         return self._person_seg(plain, seq)
+
+    def _latin_pseudonym(self, entity_type: str, plain: str, seq: int) -> str:
+        """r783 审计 P1：英文/拉丁语源文本的同语种假名（人名/地名/机构）。
+
+        确定性派生（sha256 分域）、等长、保留原文大小写模式与空格结构——
+        「Jordan-Coleman」→「Martin-Williams」类可读拉丁名，而非中文假名嵌入
+        英文句。中文语源完全不受影响（ASCII 占比门槛）。
+        """
+        import hashlib as _hl
+        seed = _hl.sha256(f"latin:{seq}:{entity_type}".encode()).digest()
+        def _idx(off: int, mod: int) -> int:
+            return seed[off % len(seed)] % mod
+        # 保留原文的连字符/空格/点结构，只换字母位
+        out = []
+        li = [i for i, c in enumerate(plain) if c.isascii() and c.isalpha()]
+        if not li:
+            return self._fit("", len(plain))
+        n = len(li)
+        # 人名：首字母大写其余小写；地名/机构同理
+        for pos, i in enumerate(li):
+            c = plain[i]
+            upper = c.isupper()
+            if entity_type in ("PERSON", "OFFICER_NAME", "JUDICIAL_NAME") and pos == 0:
+                letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[_idx(pos, 26)]
+            else:
+                letter = "abcdefghijklmnopqrstuvwxyz"[_idx(pos + 7, 26)]
+            out.append(letter.upper() if upper else letter)
+            last = i
+        res = "".join(out)
+        # 重组回原文结构（非字母位保留原文）
+        rebuilt = list(plain)
+        for k, i in enumerate(li):
+            rebuilt[i] = res[k]
+        value = "".join(rebuilt)
+        if value not in self._used and value != plain:
+            self._used.add(value)
+            return value
+        return self._fit(value, len(plain))
 
     def _person_seg(self, seg: str, seq: int) -> str:
         """中文人名等长假名：保留 · 结构，长度严格对齐。

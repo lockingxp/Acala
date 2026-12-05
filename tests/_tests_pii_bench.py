@@ -67,5 +67,23 @@ def test_pii_bench_noise() -> None:
           len(spans) > 0, f"spans={spans}")
 
 
-# 让本模块可被 run.py 导入
-__all__ = ["test_pii_bench_noise"]
+__all__ = ["test_pii_bench_noise", "test_latin_pseudonym"]
+
+
+def test_latin_pseudonym() -> None:
+    """r783 审计 P1：英文/拉丁语源文本生成同语种假名（不嵌入中文假名）。"""
+    print("\n=== 拉丁假名回归（r783）===")
+    from redact.pseudonym import PseudonymGenerator
+
+    gen = PseudonymGenerator(seed=783)
+    # 英文人名/地名/机构 → 拉丁假名（等长、保留结构、无中文字符）
+    for plain, typ in [("Jordan-Coleman", "PERSON"), ("Macau", "ADDRESS"),
+                       ("Ireland", "ADDRESS"), ("Jonathan Swift", "PERSON"),
+                       ("Greater London Authority", "ORG")]:
+        v = gen.generate(typ, plain, seq=100)
+        check(f"r783 {plain!r} → 拉丁假名",
+              all(c.isascii() and (c.isalpha() or c in "- ") for c in v)
+              and len(v) == len(plain), f"{plain!r} -> {v!r}")
+    # 中文语源不受影响
+    v = gen.generate("PERSON", "张三丰", seq=100)
+    check("r783 中文人名仍中文假名", not v.isascii(), f"张三丰 -> {v!r}")

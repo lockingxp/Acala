@@ -24,14 +24,14 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "self_improve" / "runs"
 CASE_ROOT = Path("./Desktop/案卷副本")
-WEB_ROOT = Path("./Desktop/网络资料")
+WEB_ROOT = Path("./Desktop/网络资料2")
 HISTORY = RUNS / "_sampled_history.json"
 SAMPLE_N = 20  # 2026-11-23 用户明令：每批固定 20 个目录
 CASE_QUOTA = 5  # 2026-11-27 用户明令：20 目录固定配比 案卷5+网络资料15
 EXCLUDE_PARTS = ("照片", "_DELETED", "_脱敏", "新建文件夹", "脱敏报告")
 # 网络资料取样的一级分类：真实公开语料目录（排除索引/元数据）
-WEB_CATEGORIES = ("人名数据", "机构名录", "地址数据", "执法案卷", "合同",
-                  "常见脱敏对象分类")
+WEB_CATEGORIES = ("01-英文公文", "02-繁体中文公文", "03-简中小说",
+                  "04-英文文学", "05-简中报纸杂志")  # 06-脱敏训练语料 排除
 
 
 def _sha256(path: Path, chunk: int = 1 << 20) -> str:
@@ -68,9 +68,9 @@ def _is_web_dir(p: Path) -> bool:
     rel = p.relative_to(WEB_ROOT)
     if rel.parts and rel.parts[0] not in WEB_CATEGORIES:
         return False
-    # 二级子目录（如 网络资料/执法案卷/01-市场监管）或分类根本身
-    return len(rel.parts) == 2 or (len(rel.parts) == 1 and rel.parts[0] in
-                                   ("地址数据", "机构名录"))
+    # 网络资料2（12-05 用户令）：一级目录即取样单元（01-英文公文 等），
+    # 排除 06-脱敏训练语料（用户令）。
+    return len(rel.parts) == 1 and not p.name.startswith("06")
 
 
 def _collect_dirs(source: str) -> tuple[list[Path], Path]:
@@ -88,10 +88,10 @@ def _collect_dirs(source: str) -> tuple[list[Path], Path]:
             if source == "web":
                 raise FileNotFoundError(f"网络资料根目录不存在：{WEB_ROOT}")
         else:
-            web_dirs = sorted(p for p in WEB_ROOT.glob("*/*") if _is_web_dir(p))
+            # 网络资料2（12-05 用户令）：一级目录即取样单元（单层）
+            web_dirs = sorted(p for p in WEB_ROOT.glob("*") if _is_web_dir(p))
             # 平铺文件的分类根（地址数据/机构名录）也纳入
-            web_dirs += sorted(cat for cat in WEB_ROOT.iterdir()
-                               if cat.is_dir() and cat.name in ("地址数据", "机构名录"))
+            web_dirs = [c for c in web_dirs if not c.name.startswith("06")]
             cases += sorted(set(web_dirs))
     if not cases:
         raise FileNotFoundError(f"语料源 {source} 未找到任何候选目录")
