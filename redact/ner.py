@@ -556,19 +556,30 @@ class ZhPiiTagger:
         from tokenizers import Tokenizer
 
         if model_dir is None:
-            model_dir = os.path.join(
-                os.path.dirname(__file__), "..", "assets", "ner_zh_pii_hf",
-                "models--ickma2311--zh-pii-tagger-35m", "snapshots",
+            # 优先查桌面版布局（assets/ner_zh_pii/ 直接放模型文件）
+            _local = os.path.join(
+                os.path.dirname(__file__), "..", "assets", "ner_zh_pii",
             )
-        # 找 snapshot 目录
+            if os.path.isfile(os.path.join(_local, "model.int8.onnx")):
+                model_dir = _local
+            else:
+                # 源码开发版布局（ner_zh_pii_hf/.../snapshots/）
+                model_dir = os.path.join(
+                    os.path.dirname(__file__), "..", "assets", "ner_zh_pii_hf",
+                    "models--ickma2311--zh-pii-tagger-35m", "snapshots",
+                )
+        # 找 snapshot 目录（开发版）或直接用 model_dir（桌面版）
         snap = None
-        for d in os.listdir(os.path.join(model_dir)):
-            full = os.path.join(model_dir, d)
-            if os.path.isdir(full) and os.path.isfile(
-                os.path.join(full, "model.int8.onnx")
-            ):
-                snap = full
-                break
+        if os.path.isfile(os.path.join(model_dir, "model.int8.onnx")):
+            snap = model_dir  # 桌面版：model_dir 直接是模型目录
+        else:
+            for d in os.listdir(os.path.join(model_dir)):
+                full = os.path.join(model_dir, d)
+                if os.path.isdir(full) and os.path.isfile(
+                    os.path.join(full, "model.int8.onnx")
+                ):
+                    snap = full
+                    break
         if snap is None:
             raise FileNotFoundError("zh-pii-tagger-35m 模型未找到")
 
@@ -630,27 +641,35 @@ class ZhPiiTagger:
         out = self._session.run(None, feeds)[0][0]
         preds = out.argmax(-1).tolist()
 
-        # BIOES 解码
+        # BIOES 解码（r683：坐标统一用字符偏移 s/e，与 offsets 同口径——
+        # 原实现误用 token 索引 i 当坐标，映射回 folded 后 span 整体错位
+        # （「王建军」被切成「建军最」）。S 立即闭合；I/E 延续 cur_end。
         spans: List[Tuple[str, int, int]] = []
         cur_type: Optional[str] = None
         cur_start = 0
+        cur_end = 0
         for i, (s, e), pid in zip(range(len(preds)), offsets, preds):
             if s == e:
                 continue
             lab = self._id2label.get(pid, "O")
             if lab == "O":
-                    if cur_type is not None:
-                        spans.append((cur_type, cur_start, i))
-                        cur_type = None
-                    continue
+                if cur_type is not None:
+                    spans.append((cur_type, cur_start, cur_end))
+                    cur_type = None
+                continue
             pre, typ = lab.split("-", 1)
             et = self._type_map.get(lab)
             if pre in ("B", "S") or cur_type != et:
                 if cur_type is not None:
-                    spans.append((cur_type, cur_start, i))
-                cur_type, cur_start = et, i
+                    spans.append((cur_type, cur_start, cur_end))
+                cur_type, cur_start, cur_end = et, s, e
+                if pre == "S":
+                    spans.append((cur_type, cur_start, cur_end))
+                    cur_type = None
+            else:  # I / E：延续当前 span 至本 token 末偏移
+                cur_end = e
         if cur_type is not None:
-            spans.append((cur_type, cur_start, len(preds)))
+            spans.append((cur_type, cur_start, cur_end))
 
         # 坐标映射回 folded
         if idx_map is not None:

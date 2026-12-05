@@ -1356,8 +1356,12 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
     from .formats import docx_handler, image_handler, ole_handler
     from .formats import (csv_handler, eml_handler, html_handler, msg_handler,
                           odf_handler, ofd_handler,
-                          pdf_handler, pptx_handler, rtf_handler, sqlite_handler,
+                          pdf_handler, pptx_handler, rtf_handler,
                           txt_handler, xlsx_handler, xml_handler)
+    # r682：sqlite_handler 依赖 stdlib sqlite3，打包环境可能缺失——formats 侧
+    # 已容错跳过绑定，此处 getattr 安全取值。
+    from . import formats as _formats_mod
+    sqlite_handler = getattr(_formats_mod, "sqlite_handler", None)
     from .formats import CancelledByUser, FileResult, classify
 
     kind = classify(src)
@@ -1489,10 +1493,15 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             res.notes.extend(notes)
             res.ok = True
         elif kind == "sqlite":
-            n, notes = sqlite_handler.redact_sqlite(src, dst, engine, mapping, cfg, log)
-            res.replaced = n
-            res.notes.extend(notes)
-            res.ok = True
+            # r682：依赖缺失时单文件降级（可见失败，不整批零产出）
+            if sqlite_handler is None:
+                res.ok = False
+                res.notes.append("sqlite 格式不可用：sqlite3 依赖缺失（打包环境常见），跳过")
+            else:
+                n, notes = sqlite_handler.redact_sqlite(src, dst, engine, mapping, cfg, log)
+                res.replaced = n
+                res.notes.extend(notes)
+                res.ok = True
         elif kind == "rtf":
             # r175 #359：RTF 富文本（复用 rich_text.redact_rich_rtf 成熟脱敏器，
             # 控制字/分组结构保留，仅脱文本跑）。

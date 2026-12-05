@@ -39,6 +39,7 @@ from .textnorm import (
 from .rules import (is_plausible_person_name, RE_SECURITY_CODE_BARE, RE_SECURITY_CODE_BOND,
                     RE_SECURITY_CODE_SUFFIXED, _BOND_CONTEXT_WORDS,
                     _ENTITY_PREFIX_NOISE_RE, _ORG_ROOM_NOISE_RE)
+from .public_figures import is_public_figure
 from . import material, wordlist
 from .pseudonym import (  # noqa: F401
     _USCC_CHARSET,
@@ -687,6 +688,10 @@ class RedactionEngine:
                     # NER 易把普通词/职务误判成人名，统一过一道合理性过滤
                     if etype in ("PERSON", "OFFICER_NAME", "JUDICIAL_NAME") \
                             and not is_plausible_person_name(strip_separators(text)):
+                        continue
+                    # r782：公开人物白名单——seatbelt 标注共识排除公众人物，
+                    # 防过度脱敏（名人/机构名被误脱）。
+                    if etype == "PERSON" and is_public_figure(strip_separators(text)):
                         continue
                     # r435（r009 审计 P2）：NER 机构命中含门牌/楼层片段
                     # （「术中心L6层L602-L604号的XX公司」）整段拒绝——
