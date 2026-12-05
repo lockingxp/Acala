@@ -239,7 +239,9 @@ def redact_csv(
         col_entities.append(_detect_column_entity(h))
 
     total = 0
-    for row in rows[1:]:
+    for row in rows[best_idx + 1:]:  # r794：数据行从列头行之后开始——
+    # 固定 rows[1:] 会在列头行=rows[1] 时把列头当数据脱敏（「法定代表人姓名」→
+    # 「法定代表人陶晓」）
         for i, cell in enumerate(row):
             if i >= len(col_entities):
                 break
