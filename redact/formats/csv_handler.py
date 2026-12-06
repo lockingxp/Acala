@@ -147,6 +147,11 @@ def _redact_cell(
                  and len(s.text) >= 8]
         spans += [s for s in engine.find(folded, mapping)
                  if s.type == "PHONE"]
+        # r814 审计 F02：地址列单元格藏案号（「（津津南）文综罚字
+        # 〔2025〕010号」）——案号 span 在地址列被过滤掉。地址列兜底
+        # 扩展 CASE_NO（同 ORG/PHONE 兜底模式——列语义已由列头声明）。
+        spans += [s for s in engine.find(folded, mapping)
+                  if s.type == "CASE_NO"]
     if not spans:
         return cell_text, 0
     chars = list(cell_text)

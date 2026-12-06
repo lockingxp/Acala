@@ -114,12 +114,26 @@ class DictionaryNER:
     # ---- 机构
     def _orgs(self, folded: str) -> List[Tuple[str, int, int, float]]:
         from .rules import _apply_post, _post_org
+        import re as _re
         res = []
         for m in self._org_re.finditer(folded):
             r = _apply_post(m.group(0), m, _post_org, 4)
             if r is None:
                 continue
             s, e, name = r
+            # r696（大功能·CASE_NO 全形态残留根治）：案号尾字「号」不卷入机构名——
+            # 「（南环马罚告字〔2025〕2号江城半岛合作社」形态中分词正则左端吞案号
+            # 尾字「号」成「号江城半岛合作社」，与案号 span 重叠仲裁致案号整体漏脱
+            # （rj696-rj717 CASE_NO 全形态残留主因）。命中以「号」起且前文是案号尾
+            # （年份括号+代字+序号）→ 收窄起点跳过「号」，案号 span 得以存活。
+            if name.startswith("号") and s > 0 and folded[s - 1].isdigit():
+                _tail = folded[max(0, s - 25):s]
+                if _re.search(
+                        r"(?:[（(\[〔]\s*20\d{2}\s*[）)\]〕]|第\s*20\d{2}\s*年)"
+                        r"[\u4e00-\u9fa5A-Za-z0-9\x00\-‐-―_]{0,20}?_?\d{1,6}$",
+                        _tail):
+                    s += 1
+                    name = name[1:]
             if name in JUDICIAL_STOPWORDS:
                 continue
             res.append(("ORG", s, e, 0.70))

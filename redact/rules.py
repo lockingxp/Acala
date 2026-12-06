@@ -1475,6 +1475,19 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if res is None:
                 return
             s, e, name = res
+            # r696（大功能·CASE_NO 全形态残留根治）：案号尾字「号」不卷入机构名——
+            # 「（南环马罚告字〔2025〕2号江城半岛合作社」形态中 ORG 正则左端吞案号
+            # 尾字「号」成「号江城半岛合作社」，与案号 span 重叠仲裁致案号整体漏脱
+            # （rj696-rj717 CASE_NO 全形态残留主因）。命中以「号」起且前文是案号尾
+            # （年份括号+代字+序号+号）→ 收窄起点跳过「号」，案号 span 得以存活。
+            if name.startswith("号") and s > 0 and folded[s - 1].isdigit():
+                _tail = folded[max(0, s - 25):s]
+                if re.search(
+                        r"(?:[（(\[〔]\s*20\d{2}\s*[）)\]〕]|第\s*20\d{2}\s*年)"
+                        r"[\u4e00-\u9fa5A-Za-z0-9\x00\-‐-―_]{0,20}?_?\d{1,6}$",
+                        _tail):
+                    s += 1
+                    name = name[1:]
             # r435（r009 审计 P2）：门牌/楼层噪声——lazy 左端匹配会把噪声段
             # 连同公司后缀整段卷进；切到最后噪声片之后 salvage，失败才拒绝。
             # 注意局部变量不可叫 _clean（与模块级 _clean() 清洗函数撞名，
