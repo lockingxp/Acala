@@ -2036,6 +2036,23 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
     if hits:
         hits = _filter_person_morpheme_cuts(folded, hits)
 
+    # r695：CASE_NO 延展与 ORG span 重叠时钳制在 ORG 尾边界——
+    # 「汉东港市生态环境局某县分局平郏环审（2022）1号」：左延展向左吞入
+    # ORG「某县分局」，仲裁按重叠整段否决 CASE_NO、回退基 span「（2022）1
+    # 号」，致「平郏环审」成孤儿残留（rj690-rj693 CASE_NO 残留主因）。
+    # ORG 段在案号段之后收集，故后置钳制：span 起点钳到重叠 ORG 的尾边界
+    # ——代字入脱敏区、ORG 完整保留、两者零重叠。
+    if hits:
+        for h in hits:
+            if h.type == "CASE_NO":
+                _org_ends = [o.end for o in hits
+                             if o.type == "ORG" and h.start < o.end <= h.end]
+                if _org_ends:
+                    _ns = max(_org_ends)
+                    if _ns > h.start:
+                        h.start = _ns
+                        h.text = folded[_ns:h.end]
+
     return hits
 
 
