@@ -111,6 +111,16 @@ def _redact_cell(
             _new = _gen.generate("ORG", cell_text.strip(), seq=1)
             if _new != cell_text:
                 return _new, 1
+    if entity_type == "PERSON":
+        # r799 审计 F03：PERSON 列单元格「张铧镔」被引擎人名合理性过滤
+        # 误杀（is_plausible_person_name=False）——列头已声明 PERSON 语义，
+        # 引擎不识别时整格按 PERSON 假名脱（同 CASE_NO/ORG 兜底模式）。
+        if not spans:
+            from ..pseudonym import PseudonymGenerator
+            _gen = PseudonymGenerator()
+            _new = _gen.generate("PERSON", cell_text.strip(), seq=1)
+            if _new != cell_text:
+                return _new, 1
     if entity_type == "ADDRESS":
         # r790/r791 审计：地址语义列（列头已声明）——引擎判 ORG 的
         # 地址（省前缀+机构后缀像机构名）与单元格内嵌固话都不在 ADDRESS
