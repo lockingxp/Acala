@@ -69,6 +69,13 @@ _HEADER_ENTITY_MAP: dict[str, str] = {
     "IMEI": "IMEI", "imei": "IMEI",
 }
 
+# r818 自由文本列：这类列是叙述句而非单一实体格——列头映射只决定
+# 「兜底类型」，但 span 收集必须收全部实体（ORG/PERSON/ADDRESS/CASE_NO…），
+# 否则叙述句中的机构名/地址/案号会残留（PERSON 列只收 PERSON span 致
+# 「武汉市文化和旅游局」等机构名整段漏脱）。
+_FREE_TEXT_HEADERS = frozenset({
+    "案件名称", "处罚名称", "违法事实", "违法行为", "案件事实", "案情",
+})
 
 def _detect_column_entity(header: str) -> str | None:
     """从列头推断实体类型。列头精确匹配或包含匹配。"""
@@ -100,17 +107,20 @@ def _redact_cell(
     mapping: MappingStore,
     entity_type: str,
     cfg: RedactConfig,
+    free_text: bool = False,
 ) -> tuple[str, int]:
-    """脱敏单个单元格——只跑指定实体类型，精准脱敏。"""
+    """脱敏单个单元格——默认只跑指定实体类型；自由文本列收全部实体 span。"""
     if not cell_text or not cell_text.strip():
         return cell_text, 0
     if not cfg.is_enabled(entity_type):
         return cell_text, 0
     folded = FoldedText(cell_text)
     spans = engine.find(folded, mapping)
-    # 只保留指定实体类型的 span
-    spans = [s for s in spans if s.type == entity_type]
-    if entity_type == "ORG":
+    # 只保留指定实体类型的 span；自由文本列收全部实体 span
+    #（叙述句中机构/人名/地址/案号并存，单类型过滤会致残留）
+    if not free_text:
+        spans = [s for s in spans if s.type == entity_type]
+    if entity_type == "ORG" and not free_text:
         # r798 审计 F01：ORG 列里「武汉市硚口区畅享乐迪娱乐店」被引擎判为
         # ADDRESS（省市区前缀像地址）——ORG 列只收 ORG span 致整格跳过。
         # ORG 语义已由列头声明，含地址标记（省市县区镇街道路号）的 ORG span
@@ -130,7 +140,7 @@ def _redact_cell(
             _new = _gen.generate("ORG", cell_text.strip(), seq=1)
             if _new != cell_text:
                 return _new, 1
-    if entity_type == "PERSON":
+    if entity_type == "PERSON" and not free_text:
         # r799 审计 F03：PERSON 列单元格「张铧镔」被引擎人名合理性过滤
         # 误杀（is_plausible_person_name=False）——列头已声明 PERSON 语义，
         # 引擎不识别时整格按 PERSON 假名脱（同 CASE_NO/ORG 兜底模式）。
@@ -327,7 +337,9 @@ def redact_csv(
                     row[i] = new_cell
                     total += count
                 continue
-            new_cell, count = _redact_cell(cell, engine, mapping, entity, cfg)
+            _is_free = header[i].strip() in _FREE_TEXT_HEADERS
+            new_cell, count = _redact_cell(cell, engine, mapping, entity, cfg,
+                                           free_text=_is_free)
             if not count and entity == "USCC":
                 # r798 审计 F01：USCC 列单元格校验位失败（如 92420104MA49L07T92）
                 # 被 _redact_cell 跳过——但列头已声明 USCC 语义，即使校验位
