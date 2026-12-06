@@ -134,12 +134,20 @@ def _redact_cell(
         # r799 审计 F03：PERSON 列单元格「张铧镔」被引擎人名合理性过滤
         # 误杀（is_plausible_person_name=False）——列头已声明 PERSON 语义，
         # 引擎不识别时整格按 PERSON 假名脱（同 CASE_NO/ORG 兜底模式）。
+        # r818 修复：兜底仅限「短人名格」——长文本自由叙述列（违法事实/
+        # 案情，r817 映射 PERSON）无 PERSON span 时整格替换会把 140 字
+        # 叙述句压成无语义假名串（正文可读性损毁）。判据：整格去空白后
+        # ≤ 20 字、无句读标点、无空白分词 → 视为人名格；否则不兜底。
         if not spans:
-            from ..pseudonym import PseudonymGenerator
-            _gen = PseudonymGenerator()
-            _new = _gen.generate("PERSON", cell_text.strip(), seq=1)
-            if _new != cell_text:
-                return _new, 1
+            import re as _re
+            _v = cell_text.strip()
+            _PUNCT = _re.compile(r"[，。、；：？！（）《》「」\s\d]")
+            if 2 <= len(_v) <= 20 and not _PUNCT.search(_v):
+                from ..pseudonym import PseudonymGenerator
+                _gen = PseudonymGenerator()
+                _new = _gen.generate("PERSON", _v, seq=1)
+                if _new != cell_text:
+                    return _new, 1
     if entity_type == "ADDRESS":
         # r790/r791 审计：地址语义列（列头已声明）——引擎判 ORG 的
         # 地址（省前缀+机构后缀像机构名）与单元格内嵌固话都不在 ADDRESS
