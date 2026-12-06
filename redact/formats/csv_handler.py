@@ -210,17 +210,15 @@ def _reclassify_strong_cell(
         if not is_valid_id_card(s):
             return cell_text, 0
     elif entity_type == "CASE_NO":
-        # r798 审计 F01：案号列单元格「_8220601」——案号规则不匹配带前缀
-        # 格式，AMOUNT 规则抢走 8220601 致案号列整格跳过。列头已声明案号
-        # 语义，整格按案号脱（不依赖引擎再识别——纯数字单元格在案号列
-        # 语境下就是案号）。
-        import re as _re
-        if not _re.fullmatch(r"\d{7,25}", cell_text.strip().lstrip("_")):
-            return cell_text, 0
-        from ..engine import RedactionEngine  # noqa: F401
-        _core = cell_text.strip().lstrip("_")
-        _new = engine.pseudo.generate("CASE_NO", _core, seq=1)
-        return _new, 1
+        # r798/r801 审计：案号列单元格——引擎可能不识别长格式案号
+        # （「(2026)场监督管理局行政处罚决定书_8220601」被判 ORG+AMOUNT），
+        # 列头已声明案号语义，整格按 CASE_NO 假名脱（不依赖引擎再识别）。
+        from ..pseudonym import PseudonymGenerator
+        _gen = PseudonymGenerator()
+        _new = _gen.generate("CASE_NO", cell_text.strip(), seq=1)
+        if _new != cell_text:
+            return _new, 1
+        return cell_text, 0
     else:
         return cell_text, 0
     folded = FoldedText(cell_text)
