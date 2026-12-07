@@ -2160,13 +2160,14 @@ def test_r672_case_no_crossline() -> None:
 
     import re as _re
     folded_cases = [
-        ("平郏环审（2022）4号", ["（2022）4号"]),
+        # r695 补审后 span 恢复完整案号（此前退化为「（2022）4号」）
+        ("平郏环审（2022）4号", ["平郏环审（2022）4号"]),
         ("案号：（2026）15号", ["（2026）15号"]),
         ("（肥料）罚〔2024〕2号", ["（肥料）罚〔2024〕2号"]),
         ("2025年5月1号（对照：日期不误召）", []),
     ]
     for text, want in folded_cases:
-        got = [t for t in find(text) if t.startswith("（") or t.startswith("〔")]
+        got = [t for t in find(text) if t.startswith("（") or t.startswith("〔") or "审" in t]
         check("r672 %s" % text[:14], got == want, str(got))
 
 
@@ -2220,6 +2221,59 @@ def test_r674_fragment_of_longer_key() -> None:
           run("王某胜等人", ["王某", "王某胜"]) == ["王某胜"])
 
 
+def test_r822_csv_header_org_mapping() -> None:
+    """r822 审计 F01/F02：企业名录/处罚公示 CSV 列头不在映射表
+    致「企业（集团）名称」「处罚机关」整列漏脱敏（未映射列只走
+    强结构兜底，ORG 无强格式即零替换）。补映射后机构名整列伪化；
+    叙述句列（处罚结果/违法情形）走自由文本收全部 span。
+    """
+    print("\n=== r822 CSV 列头 ORG 映射 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.formats.csv_handler import redact_csv
+
+    tcfg = RedactConfig(use_ner="max_recall")
+    teng = RedactionEngine(tcfg, logger=lambda m: None)
+    tstore = MappingStore()
+    td = tempfile.mkdtemp()
+    # F01 央企名录形态：序号/企业（集团）名称/备注
+    src = os.path.join(td, "央企名录.csv")
+    with open(src, "w", encoding="utf-8-sig") as fh:
+        fh.write("序号,企业（集团）名称,备注\n"
+                 "1,中国核工业集团有限公司,\n"
+                 "2,中国航天科技集团有限公司,\n")
+    dst = os.path.join(td, "央企名录_脱敏.csv")
+    n, _ = redact_csv(src, dst, teng, tstore, tcfg)
+    with open(dst, encoding="utf-8") as fh:
+        out = fh.read()
+    check("r822 央企名录机构名整列伪化", "中国核工业集团有限公司" not in out
+          and "中国航天科技集团有限公司" not in out, out[:120])
+    check("r822 央企名录列头保留", out.startswith("序号,企业（集团）名称,备注"), out[:40])
+    check("r822 央企名录有替换", n >= 2, str(n))
+
+    # F02 处罚公示形态：企业名称/违法情形/处罚结果/处罚机关/时间
+    src2 = os.path.join(td, "文旅案例.csv")
+    with open(src2, "w", encoding="utf-8-sig") as fh:
+        fh.write("企业名称,违法情形,处罚结果,处罚机关,时间\n"
+                 "贵州盛世优途旅行社有限公司,误导游客,罚没200000元、吊销许可证,贵阳市文化和旅游局,2025-08\n")
+    dst2 = os.path.join(td, "文旅案例_脱敏.csv")
+    n2, _ = redact_csv(src2, dst2, teng, tstore, tcfg)
+    with open(dst2, encoding="utf-8") as fh:
+        out2 = fh.read()
+    check("r822 文旅案例企业名伪化", "贵州盛世优途旅行社有限公司" not in out2, out2[:120])
+    check("r822 文旅案例处罚机关伪化", "贵阳市文化和旅游局" not in out2, out2[:120])
+    check("r822 文旅案例叙述保留", "误导游客" in out2 and "吊销许可证" in out2, out2[:120])
+    check("r822 文旅案例有替换", n2 >= 2, str(n2))
+
+    # 列头映射不回归：既有列头仍命中
+    from redact.formats.csv_handler import _detect_column_entity
+    for h, want in [("企业名称", "ORG"), ("企业(集团)名称", "ORG"),
+                    ("处罚机关", "ORG"), ("时间", "DATE"),
+                    ("姓名", "PERSON"), ("统一社会信用代码", "USCC")]:
+        check(f"r822 列头映射 {h}→{want}", _detect_column_entity(h) == want,
+              str(_detect_column_entity(h)))
+
+
 
 
 __all__ = [
@@ -2253,5 +2307,6 @@ __all__ = [
     "test_r779_audit_gap_fixes",
     "test_r672_case_no_crossline",
     "test_r673_alias_crossline",
-    "test_r674_fragment_of_longer_key"
+    "test_r674_fragment_of_longer_key",
+    "test_r822_csv_header_org_mapping"
 ]
