@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
@@ -42,6 +43,54 @@ DEFAULT_RETRY = 1
 # 目标格式：Word → docx（FileFormat=16）；docx → doc（0，转换回写）；
 # Excel → xlsx（51）；PPT → pptx（24）。
 _FILE_FORMAT = {"word": 16, "word-back": 0, "sheet": 51, "presentation": 24}
+
+# r819（e2e 实测失败根因）：COM 转换产物 docProps/core.xml 的
+# dcterms:created/modified 由 Word/WPS 在保存时写入**当前时间**——同一
+# 输入每次转换字节不同，击穿「默认链路产物逐字节不变」可复现门禁
+# （dist/_r109_e2e_check 实测两次摘要不同，唯一差异文件即转换件）。
+# 归一为固定值；zip 其余部件（含 ZipInfo 时间）原样复制，失败不抛
+# （转换产物可用性优先于元数据归一）。
+_CORE_TS_RE = re.compile(
+    rb"(<dcterms:(?:created|modified)[^>]*>)[^<]*(</dcterms:(?:created|modified)>)")
+_FIXED_TS = b"2000-01-01T00:00:00Z"
+
+
+def _normalize_core_timestamps(dst: str) -> None:
+    """r819：COM 转换产物存在多处**每次保存都不同**的随机元数据——
+    Word/WPS 写入：
+      · docProps/core.xml 的 dcterms:created/modified（当前时间）；
+      · word/settings.xml 与 *.xml 的 w:rsid w:val="XXXXXXXX"（编辑会话
+        随机 rsid，Word 每次保存重摇）；
+      · word/document.xml 的 w14:paraId="XXXXXXXX"（段落随机 ID）；
+      · docProps/custom.xml 的 vt:lpwstr 32 位十六进制 GUID
+        （KSOProductBuildVer 类构建指纹）。
+    不归一则同一输入每次转换字节不同，击穿产物逐字节可复现门禁
+    （e2e 实测两次摘要不同、唯一差异文件即转换件）。rsid/paraId/GUID 均为
+    编辑会话派生的非语义元数据，剥离不影响文档内容与版式；zip 其余部件
+    （含 ZipInfo 时间）原样复制，失败不抛（可用性优先）。
+    """
+    _RSID_RE = re.compile(rb'\s+w:rsid w:val="[0-9A-Fa-f]+"')
+    _PARAID_RE = re.compile(rb'\s+w14:paraId="[0-9A-Fa-f]+"')
+    _GUID_RE = re.compile(rb'([0-9A-Fa-f]{32})_?\d*')
+    try:
+        with zipfile.ZipFile(dst, "r") as zin:
+            items = [(i, zin.read(i.filename)) for i in zin.infolist()]
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for info, data in items:
+                low = info.filename.lower()
+                if low.endswith("docprops/core.xml"):
+                    data = _CORE_TS_RE.sub(
+                        lambda m: m.group(1) + _FIXED_TS + m.group(2), data)
+                elif low.endswith("docprops/custom.xml"):
+                    data = _GUID_RE.sub(b"0000000000000000000000000000", data)
+                elif low.endswith(".xml"):
+                    data = _RSID_RE.sub(b"", data)
+                    data = _PARAID_RE.sub(b"", data)
+                    # settings.xml 的 rsid 是独立自闭合元素 <w:rsid w:val=".."/>
+                    data = re.sub(rb'<w:rsid w:val="[0-9A-Fa-f]+"/>', b"", data)
+                zout.writestr(info, data)
+    except Exception:
+        pass
 
 
 def _dispatch_app(kind: str):
@@ -85,6 +134,9 @@ def convert_one_inprocess(src: str, dst: str, kind: str = "word") -> bool:
             doc.SaveAs2(os.path.abspath(dst), FileFormat=_FILE_FORMAT[kind])
         finally:
             doc.Close(False)
+        if os.path.isfile(dst):
+            # r819：转换产物时间戳归一（Word 写入当前时间会破坏字节可复现）
+            _normalize_core_timestamps(dst)
         return os.path.isfile(dst)
     finally:
         if app is not None:
