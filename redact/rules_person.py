@@ -495,6 +495,12 @@ GIVEN_TAIL = set(GIVEN_CHARS_1) | set(PERSON_TAIL_OK) | set(
     # ——非人名词入 COMMON_WORDS 挡词（刘邦/肖邦为历史名人，按 r51
     # 「under-mask 更危险」先例放行不挡）。
     "朋亭邦"
+    # r820（r819 审计 F06）：报纸正文「康农种业董事、总经理彭绪冰」整名
+    # 残留——jieba max_recall 已给出 PERSON 彭绪冰(1.0)，但合理性过滤因
+    # 中字「绪」与尾字「冰」均不在白名单而误杀（同段「于景亮」尾字在表
+    # 故幸存，形成同文档半脱敏）。二字均为常见现代名用字，预检常见姓
+    # +绪/冰与 jieba 常用词零碰撞。
+    "绪冰"
 )
 
 # GIVEN_WORDS_2 的集合镜像（engine.py 仍需按索引取原 list 生成假名，故保留原序；

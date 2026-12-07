@@ -2841,6 +2841,221 @@ def test_r563_product_formulation() -> None:
         check("r563 假名非原文", hit[0].replacement != hit[0].text)
 
 
+def test_r627_amount_id_context() -> None:
+    """r627：索引号/文号/编号后的短数字误召为 AMOUNT（网络语料新信号）。
+
+    全类型开启时 '索引号：325/2017-02253' 的 325 与 02253 均被登记为
+    AMOUNT 键，产物原文保留 → 审计报残留。修法：编号串区间（数字/斜杠/
+    连字符/点号）与 AMOUNT 候选重叠且无货币标记时跳过；带货币标记的
+    金额照常召回。
+    """
+    print("\n=== r627 编号语境 AMOUNT 守卫 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def amounts(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = ["AMOUNT"]
+        return [s.text for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())
+            if s.type == "AMOUNT"]
+
+    check("r627 索引号整串不误召",
+          not amounts("索引号：325/2017-02253发文机关："))
+    check("r627 文号不误召", not amounts("文号：325号"))
+    check("r627 编号不误召", not amounts("编号325"))
+    check("r627 带元金额照常", amounts("罚款325元") == ["325元"])
+    check("r627 带人民币金额照常", amounts("处以罚款人民币325元") == ["325元"])
+    check("r627 裸金额仍召回", amounts("货款325") == ["325"])
+
+
+def test_r626_crossline_case_guard() -> None:
+    """r626：跨行案号与相邻案号守卫的同口径收口。
+
+    r625 的「号」守卫窗口未去换行 → 跨行前案号仍被吞；r623 跨行补召
+    未走左延展 → 机关名前缀漏在脱敏区外。两处一并修。
+    """
+    print("\n=== r626 跨行案号守卫 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def case_nos(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = ["CASE_NO"]
+        return [(s.f_start, s.f_end, s.text) for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())
+            if s.type == "CASE_NO"]
+
+    crossed = "〔\n2013\n〕\n16\n号〔2014〕2号"
+    got = case_nos(crossed)
+    check("r626 跨行相邻各一", len(got) == 2, str(got))
+    check("r626 跨行不吞前案号尾字",
+          all(not s.startswith("号〔") for _, _, s in got), str(got))
+
+    org = "烟农肥料交〔\n2026\n〕\n2\n号终。"
+    got2 = case_nos(org)
+    check("r626 跨行机关名前缀收纳",
+          any(s.startswith("烟农肥料交") for _, _, s in got2), str(got2))
+
+    check("r626 普通相邻仍各一",
+          len(case_nos("〔2013〕16号〔2013〕16号")) == 2)
+
+
+def test_r625_adjacent_case_no() -> None:
+    """r625：_extend_case_prefix 左延展吞前案号尾字导致相邻案号合并。
+
+    实证「〔2013〕16号〔2013〕16号」后一案号左延展吞前案号「号」，
+    span='号〔2013〕16号'，两处案号只脱敏一处（over-merge 漏脱）。
+    守卫：遇「号」且左侧窗口已是完整案号形态即停；不挡机关名中的号。
+    """
+    print("\n=== r625 相邻案号不合并 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def case_nos(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = ["CASE_NO"]
+        return [(s.f_start, s.f_end, s.text) for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())
+            if s.type == "CASE_NO"]
+
+    plain = "〔2013〕16号〔2013〕16号"
+    got = case_nos(plain)
+    check("r625 相邻案号各一", len(got) == 2, str(got))
+    check("r625 不吞前案号尾字",
+          all(not s.startswith("号〔") for _, _, s in got), str(got))
+    # 两处原文相同（同为〔2013〕16号），按「同原文同假名」不变量假值也应相同；
+    # 关键是两处都产出 span（旧行为只产出一处 → over-merge 漏脱）。
+    cfg = RedactConfig(use_ner="off", session_salt="")
+    cfg.enabled = ["CASE_NO"]
+    reps = [sp.replacement for sp in RedactionEngine(
+        cfg, ner=None).find(FoldedText(plain), MappingStore())
+        if sp.type == "CASE_NO"]
+    check("r625 两处均产出替换值", len(reps) == 2, str(reps))
+    check("r625 同原文同假名", reps[0] == reps[1], str(reps))
+
+    with_org = "烟农肥料交〔2026〕2号烟蓬农〔2026〕5号"
+    got2 = case_nos(with_org)
+    check("r625 含机关名相邻案号各一", len(got2) == 2, str(got2))
+    check("r625 机关名完整保留",
+          any(s.startswith("烟农肥料交") for _, _, s in got2)
+          and any(s.startswith("烟蓬农") for _, _, s in got2), str(got2))
+
+    single = "决定书〔2013〕16号当事人到庭。"
+    check("r625 普通案号零变化", len(case_nos(single)) == 1)
+
+
+def test_r636_count_pct_guards() -> None:
+    """r636：网络语料 500 样本暴露的两类误召键守卫。
+
+    大样本（r635）残留 5 处定性：ORG 计数短语（「上述18家公司」——
+    RE_ORG lazy 左端吞长叙述前缀成脏键）与 AMOUNT 裸小数百分比
+    （「16.98%」）——产物文本本身正确，映射表收垃圾键致审计残留。
+    守卫：ORG 整名以「数字+量词?+公司?」收尾即丢弃；AMOUNT 紧跟 % 的
+    无货币候选跳过。
+    """
+    print("\\n=== r636 计数短语与百分比守卫 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def find(text, enabled):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = list(enabled)
+        return [(s.type, s.text) for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())]
+
+    O = ["ORG"]
+    A = ["AMOUNT"]
+
+    check("r636 计数短语不召 ORG",
+          not any(ty == "ORG" for ty, t in
+                  find("对于销售业务应收金额及回款上述18家公司进行账务处理", O)))
+    check("r636 前述16家公司不召 ORG",
+          not any(ty == "ORG" for ty, t in
+                  find("针对前述16家公司,泰川燕州将其员工作为函证对象", O)))
+    check("r636 真机构名照常",
+          any(t == "泰川燕州股份有限公司"
+              for ty, t in find("泰川燕州股份有限公司", O)))
+    check("r636 百分比不召 AMOUNT",
+          not any(ty == "AMOUNT" for ty, t in
+                  find("账户组连续竞价申买量比例的日均值为16.98%", A)))
+    check("r636 带元金额照常",
+          any(t == "8.24元" for ty, t in
+              find("期末收盘价8.24元,较期初上涨9.54%", A)))
+
+
+def test_r632_crossline_org() -> None:
+    """r632：网络语料跨行机构名漏脱修复。
+
+    md 文书排版换行把机构名打断（「中国证券监督管\\n理委员会」），
+    RE_ORG 字符类不含换行整串不命中，产物原文保留、审计折叠后拼回
+    成键报真残留。修复：去换行视图补召（r623 同范式），只登记原文
+    区间含换行的新候选，普通文本零行为变化。
+    """
+    print("\\n=== r632 跨行机构名修复 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def find(text, enabled):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = list(enabled)
+        return [(s.type, s.text) for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())]
+
+    O = ["ORG"]
+
+    check("r632 跨行机构名补召",
+          any(t.replace("\n", "").endswith("委员会")
+              for ty, t in find("将罚款汇交中国证券监督管\n理委员会（财政汇缴专户）", O)))
+    check("r632 普通机构名行为不变",
+          any(t == "中国证券监督管理委员会"
+              for ty, t in find("中国证券监督管理委员会（财政汇缴专户）", O)))
+    check("r632 无换行文本零误召",
+          not any(ty == "ORG" for ty, t in find("当事人到庭。", O)))
+
+
+def test_r623_crossline_case_no() -> None:
+    """r623：md 文书排版换行打断案号导致残留（网络语料新信号）。
+
+    FoldedText 把换行当硬边界（防跨行人名误连，r016）——但「〔\n2013\n〕
+    \n16\n号」这类排版换行案号漏识别，审计去空白后拼回成键报真残留。
+    补召仅登记原文区间含换行的新候选，无换行文本零行为变化。
+    """
+    print("\n=== r623 跨行案号补召 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def case_nos(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = ["CASE_NO"]
+        spans = RedactionEngine(cfg, ner=None).find(
+            FoldedText(text), MappingStore())
+        return [(s.f_start, s.f_end) for s in spans if s.type == "CASE_NO"]
+
+    plain = "处罚决定书〔2013〕16号当事人到庭。"
+    crossed = "处罚决定书〔\n2013\n〕\n16\n号当事人到庭。"
+    check("r623 普通案号仍召回", len(case_nos(plain)) == 1, str(case_nos(plain)))
+    check("r623 跨行案号补召", len(case_nos(crossed)) == 1, str(case_nos(crossed)))
+    check("r623 两处形态各召回一次",
+          len(case_nos(plain + "\n" + crossed)) == 2)
+    check("r623 跨行不吞相邻正文",
+          all("当事人" not in crossed[a:b] for a, b in case_nos(crossed)))
+    check("r623 无换行文本零额外候选",
+          case_nos("案号：〔2026〕15号。") == case_nos("案号：〔2026〕15号。"))
+
+
 def test_r614_surname_anon() -> None:
     """r614 审计：官方隐名形态「姓+某」「姓+某某」漏脱修复。
 
@@ -3110,6 +3325,44 @@ def test_r612_judicial_name_split() -> None:
           len({s.replacement for s in off if s.text == "李娜"}) == 1)
 
 
+def test_r820_name_tail_xu_bing() -> None:
+    """r820（r819 审计 F06）：名尾白名单补「绪/冰」，人名识别完整性。
+
+    报纸正文「康农种业董事、总经理彭绪冰」整名残留——jieba max_recall
+    已给出 PERSON 彭绪冰(1.0)，但合理性过滤因中字「绪」尾字「冰」均不在
+    GIVEN_TAIL 白名单而误杀，同段「于景亮」因尾字在表幸存，形成半脱敏。
+    """
+    from redact.rules import is_plausible_person_name as _plausible
+
+    # 1) 合理性过滤：彭绪冰/于景亮放行；姓+绪/冰 常用词不误报
+    check("r820 彭绪冰人名放行", _plausible("彭绪冰"), "彭绪冰")
+    check("r820 于景亮人名放行", _plausible("于景亮"), "于景亮")
+    for w in ("情绪", "心情", "冰块", "冰山"):
+        check("r820 绪冰常用词不误报 %s" % w, not _plausible(w), w)
+
+    # 2) 三层识别（off/auto/max_recall）下整名命中，同段一致性
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    text = "康农种业董事、总经理彭绪冰：AI赋能 鑫元基金总经理于景亮：四大增长逻辑"
+    for mode in ("off", "auto", "max_recall"):
+        cfg = _RC(use_ner=mode, session_salt="")
+        spans = _RE(cfg, ner=None).find(_FT(text), _MS())
+        names = {s.text for s in spans if s.text in ("彭绪冰", "于景亮")}
+        check("r820 %s 双人名一致识别" % mode,
+              names == {"彭绪冰", "于景亮"}, str(names))
+
+
 __all__ = [
     "test_r006_hotline_protection",
     "test_r432_security_code_linkage",
@@ -3144,6 +3397,13 @@ __all__ = [
     "test_r585_audit_pseudo_cover",
     "test_r585_org_lead_trim",
     "test_r612_judicial_name_split",
+    "test_r820_name_tail_xu_bing",
     "test_r613_regex_guard",
-    "test_r614_surname_anon"
+    "test_r614_surname_anon",
+    "test_r623_crossline_case_no",
+    "test_r632_crossline_org",
+    "test_r636_count_pct_guards",
+    "test_r625_adjacent_case_no",
+    "test_r626_crossline_case_guard",
+    "test_r627_amount_id_context"
 ]

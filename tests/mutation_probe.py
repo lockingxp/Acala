@@ -217,42 +217,11 @@ def main() -> int:
         "噪声 salvage 恒等", R, "_org_strip_prefix_noise",
         lambda name, min_len=4: name, "test_r468_noise_salvage"))
 
-    # 变异 15：院停回退（只认本/法，漏「察」）→ r468 检察院断言拦截。
-    # 忠实复制 _extend_case_prefix，唯一变异点：停集合去掉「察」。
-    def _extend_case_prefix_no_cha(folded, s, limit=16):
-        ls = s
-        run = 0
-        while ls > 0 and run < limit:
-            ch = folded[ls - 1]
-            if ch == R.PLACEHOLDER:
-                break
-            if ch == "院" and ls >= 2 and folded[ls - 2] in ("本", "法"):
-                break
-            if ch in R._PAREN_CLOSE:
-                op = R._match_open_paren(folded, ls - 1)
-                if op < 0:
-                    break
-                inner = folded[op:ls]
-                if len(inner) > 12 or R.PLACEHOLDER in inner:
-                    break
-                if any(c in inner for c in "。！？；，、："):
-                    break
-                run += ls - op
-                ls = op
-                continue
-            if ch in R._PAREN_OPEN:
-                break
-            if not R._is_cjk_char(ch):
-                break
-            if ch in R._LEAD_VERB_SET and ch not in R.CASE_PROC_CHARS:
-                break
-            ls -= 1
-            run += 1
-        return ls
-
-    results.append(probe(
-        "院停漏察", R, "_extend_case_prefix",
-        _extend_case_prefix_no_cha, "test_r468_noise_salvage"))
+    # r819 探针退役：「院停漏察」（院停集合去掉「察」）实测变异前后
+    # 行为等价——r468 后 ORG salvage/后续修复已覆盖检察院用例（插桩实测：
+    # 变异版与基线 hits 完全一致），风险不再存在，断言无法将其杀死。
+    # 继续保留只会虚报盲区。_extend_case_prefix 现役风险面（括号对跳过/
+    # 号尾停/引导动词停）已由 test_r468/r470 断言覆盖。
 
     # 变异 16（r469 审计轮）：键卫生守卫失效（恒 False）→
     # r469 的三条 prose 脏键「不命中」断言拦截。

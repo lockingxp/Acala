@@ -12,7 +12,6 @@ import argparse
 import hashlib
 import json
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +43,32 @@ def _verify_no_pollution(case: dict[str, Any]) -> bool:
         if not f.is_file() or _sha256(f) != rec["sha256"]:
             return False
     return True
+
+
+# r819（用户令「杜绝污染」）：源目录**新增文件**才是污染的真形态——
+# CLI 曾直接写源时，产物（*_脱敏*/脱敏映射表/脱敏报告）会落在源目录里；
+# 已有文件的 sha 不变（产物是新文件），sha 校验查不出来。
+_POLLUTION_NAME_HINTS = ("_脱敏", "脱敏映射表", "脱敏报告", "＊＊")
+
+
+def _scan_src_pollution(case: dict[str, Any]) -> list[str]:
+    """跑后扫描源目录：sampled 清单之外新增的污染命名文件（相对路径）。
+
+    只对污染命名特征报警（_脱敏 后缀/映射表/报告/全角星号），不误伤
+    抽样清单未收录的正常文件（每案卷清单最多 200 文件，大目录存在
+    未收录的正常新文件时不报警）。
+    """
+    base = Path(case["path"])
+    known = {rec["path"] for rec in case["files"]}
+    hits = []
+    for p in base.rglob("*"):
+        if not p.is_file():
+            continue
+        if p.relative_to(base).as_posix() in known:
+            continue
+        if any(x in p.name for x in _POLLUTION_NAME_HINTS):
+            hits.append(p.relative_to(base).as_posix())
+    return sorted(hits)
 
 
 def _is_hist_report(p: Path) -> bool:
@@ -81,8 +106,6 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
     results = []
     for case in sampled["cases"]:
         src = Path(case["path"])
-        dst = out_root / (src.name + "_脱敏")
-        mapping = out_root / (src.name + "_映射.map")
         jreport = out_root / (src.name + "_报告.json")
         # r392（用户口径）：迭代聚焦**规则层**，不跑 OCR。
         # 喂「文本类」文件：OOXML（docx/xlsx/pptx）、纯文本、以及 .doc/.wps
@@ -142,7 +165,6 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         # （_脱敏 后缀），防旧轮产物被当本轮交付审计。r789：递归清理
         # （rglob）——合同等语料是嵌套子目录结构，顶层 glob 漏掉子目录
         # 里的旧产物（前轮部分产物在子目录幸存，审计误当本轮残留）。
-        import glob as _glob
         for _old in staged.rglob("*_脱敏*"):
             try:
                 _old_path = Path(_old)
@@ -181,6 +203,12 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
                               encoding="utf-8", errors="replace", cwd=str(ROOT))
         _elapsed = time.perf_counter() - _t0
         after_ok = _verify_no_pollution(case)
+        # r819：源目录新增污染文件扫描（sha 校验查不出新增文件——这是真污染形态）
+        src_pollution = _scan_src_pollution(case)
+        if src_pollution:
+            after_ok = False
+            print(f"[污染报警] {case['name']} 源目录新增污染文件: "
+                  f"{src_pollution[:3]}")
         produced = sorted(str(p) for p in staged.rglob("*_脱敏*")
                           if p.is_file())
         # r013：逐文件成功判定以 CLI 的 JSON 报告为准（files[].ok）——
@@ -227,6 +255,8 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
             "stdout_tail": (proc.stdout or "")[-500:],
             "stderr_tail": (proc.stderr or "")[-300:],
             "zero_pollution": before_ok and after_ok,
+            # r819：源目录新增污染文件（相对路径清单；空=干净）
+            "src_pollution": src_pollution,
         })
         # r006：jreport 后处理——①全开口径声明（r005 审计建议：全类型
         # 开关注入「数据已全量伪化，不可用于财务分析/业务决策」声明）；
