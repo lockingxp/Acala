@@ -1782,6 +1782,13 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 continue
             if not _CJK_CHAR_SET.issuperset(name):
                 continue
+            # r821：本路用轻口径（不跑 is_plausible 字级守卫）以保住
+            # 「王醒/綦晓亮」等真实短名（r486 实测），但原实现缺业务词
+            # 守卫——「农业行政处罚机关负责人意见」把「意见」当人名
+            # (0.92)，再经 known 路跨文传播污染标题「案件处理意见书」。
+            # 与角色锚定路同款业务词守卫：真实短名不在词表，不受影响。
+            if name in _common_words_active() or name[:2] in _common_words_active():
+                continue
             hits.append(RuleHit("PERSON", s, e, name, 0.92))
 
     # --- 执法人员姓名（上下文；职务词缺失的块跳过 CTX 正则）

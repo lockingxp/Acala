@@ -3363,6 +3363,45 @@ def test_r820_name_tail_xu_bing() -> None:
               names == {"彭绪冰", "于景亮"}, str(names))
 
 
+def test_r821_responsible_business_word() -> None:
+    """r821（r821 审计 P2）：负责人/经营者字段锚不得把业务词当人名。
+
+    「农业行政处罚机关负责人意见」的 RE_RESPONSIBLE_CTX 原缺业务词守卫，
+    把「意见」当人名(0.92) 且经 known 路跨文传播，污染标题
+    「案件处理意见书」→「案件处理XX书」。真实短名「王醒/綦晓亮」不在
+    业务词表，仍须照常放行（r486 轻口径本意）。
+    """
+    import sys as _sys
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    _sys.path.insert(0, str(root))
+    try:
+        from redact.config import RedactConfig as _RC
+        from redact.engine import RedactionEngine as _RE
+        from redact.mapping import MappingStore as _MS
+        from redact.rules import match_rules as _match_rules
+        from redact.textnorm import FoldedText as _FT
+    finally:
+        _sys.path.pop(0)
+
+    # 1) 规则层：负责人锚后业务词不产 PERSON
+    cfg = _RC(use_ner="off", session_salt="")
+    hits = _match_rules("农业行政处罚机关负责人意见", cfg)
+    opinion_hits = [h for h in hits
+                    if h.type == "PERSON" and h.text == "意见"]
+    check("r821 负责人意见不误判人名", not opinion_hits, str(opinion_hits))
+
+    # 2) 引擎三层：文书标题「案件处理意见书」的「意见」保留；真实短名仍识别
+    text = "案件处理意见书。负责人陈建国意见。负责人王醒。"
+    for mode in ("off", "auto", "max_recall"):
+        cfg = _RC(use_ner=mode, session_salt="")
+        spans = _RE(cfg, ner=None).find(_FT(text), _MS())
+        texts = {s.text for s in spans if s.type == "PERSON"}
+        check("r821 %s 意见业务词不替" % mode, "意见" not in texts, str(texts))
+        check("r821 %s 王醒真实短名仍识别" % mode, "王醒" in texts, str(texts))
+
+
 __all__ = [
     "test_r006_hotline_protection",
     "test_r432_security_code_linkage",
@@ -3398,6 +3437,7 @@ __all__ = [
     "test_r585_org_lead_trim",
     "test_r612_judicial_name_split",
     "test_r820_name_tail_xu_bing",
+    "test_r821_responsible_business_word",
     "test_r613_regex_guard",
     "test_r614_surname_anon",
     "test_r623_crossline_case_no",
