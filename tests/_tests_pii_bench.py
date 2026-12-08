@@ -67,7 +67,7 @@ def test_pii_bench_noise() -> None:
           len(spans) > 0, f"spans={spans}")
 
 
-__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825"]
+__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825", "test_adjacent_pii_glue_r826"]
 
 
 def test_en_person_names() -> None:
@@ -176,3 +176,33 @@ def test_email_glue_r825() -> None:
     hits = [s for s in eng.find(FoldedText(
         "电子信箱 ir@dencare.com.cn ir@dencare.com.cn"), MappingStore()) if s.type == "EMAIL"]
     check("r825 两个邮箱各自识别", len(hits) == 2, f"hits={len(hits)}")
+
+
+def test_adjacent_pii_glue_r826() -> None:
+    """r826 审计 P1：相邻同类 PII 折叠粘连致漏检 + 假名不稳。
+
+    字母/数字间空格一律删除时，「021-69136448 021-69136448」被折成
+    「021-69136448021-69136448」，两条固话规则同时失配；手机号同理。
+    修复：两侧 token 都像完整 PII 时保留 SEP 哨兵。
+    """
+    print("\n=== 相邻 PII 粘连回归（r826）===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg, ner=None)
+
+    f = FoldedText("电话 021-69136448 021-69136448")
+    check("r826 相邻固话保留 SEP", "\x00" in f.folded, f"folded={f.folded!r}")
+    f2 = FoldedText("身份证 5101 0419 8801 0112 34")
+    check("r826 身份证分组仍折叠", "\x00" not in f2.folded,
+          f"folded={f2.folded!r}")
+
+    for t in ["电话 021-69136448 021-69136448",
+              "手机 13800138000 13800138000"]:
+        hits = [s for s in eng.find(FoldedText(t), MappingStore())
+                if s.type == "PHONE"]
+        check(f"r826 相邻 PII 各自识别 {t[:8]!r}", len(hits) == 2,
+              f"hits={len(hits)}")

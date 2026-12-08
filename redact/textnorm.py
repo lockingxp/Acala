@@ -53,6 +53,22 @@ def _is_cjk(ch: str) -> bool:
     )
 
 
+# r826 相邻 PII 粘连守卫：判断 token 自身是否已是「完整 PII 形态」。
+# 两侧都满足时其间的空白保留 SEP，避免「021-69136448 021-69136448」
+# 被折成「021-69136448021-69136448」致两条规则同时失配（漏脱 + 假名不稳）。
+# 刻意只认「含连字符的数字串」或「>=11 位纯数字」：身份证分组书写各段
+# （5101/0419/8801）位数短不满足，分组折叠行为完全不变。
+_ADJACENT_PII_RE = re.compile(r"[\d\-]{7,}")
+_PII_DIGITS_RE = re.compile(r"\d")
+
+
+def _is_pii_like_token(seg: str) -> bool:
+    """token 是否像独立完整 PII（固话/手机/日期/卡号形态）。"""
+    if not _ADJACENT_PII_RE.fullmatch(seg):
+        return False
+    return "-" in seg or len(_PII_DIGITS_RE.findall(seg)) >= 11
+
+
 def _halfwidth(ch: str) -> str:
     """全角数字/字母归一为半角（1:1 映射，不破坏下标对应关系）。"""
     code = ord(ch)
@@ -182,6 +198,7 @@ class FoldedText:
         flen = 0
         prev_cjk = False                 # 上一个非空白段末字符是否汉字
         prev_has_at = False              # r825：上一个非空白段是否含 @（邮箱粘连守卫）
+        prev_pii_like = False            # r826：上一个非空白段是否像完整 PII（相邻实体粘连守卫）
         pending_blank_start = -1         # 待决策空白段的 raw 起点（-1 无）
         token_re = self._TOKEN_RE
         for m in token_re.finditer(raw):
@@ -194,6 +211,7 @@ class FoldedText:
                 flen += len(s)
                 prev_cjk = False
                 prev_has_at = False
+                prev_pii_like = False
                 continue
             if s[0] in _BLANK_SET:
                 # 空白段（不含换行）：是否折叠成 SEP 取决于**两侧字符**，
@@ -211,7 +229,8 @@ class FoldedText:
                 # 条件极窄（两侧同时含 @），不影响身份证分组/英文单词等场景。
                 seg_next = s.translate(_HALFWIDTH_TABLE)
                 if (prev_cjk and _is_cjk(seg_next[0])) or \
-                        (prev_has_at and "@" in seg_next):
+                        (prev_has_at and "@" in seg_next) or \
+                        (prev_pii_like and _is_pii_like_token(seg_next)):
                     bp.append((flen, pending_blank_start))
                     out.append(SEP)
                     flen += 1
@@ -224,6 +243,7 @@ class FoldedText:
             flen += len(seg)
             prev_cjk = _is_cjk(seg[-1])
             prev_has_at = "@" in seg
+            prev_pii_like = _is_pii_like_token(seg)
         folded = "".join(out)
         # r779 落地3：汉字间点类变体 -> NAME_DOT（1:1 替换，下标映射不变）
         if any(ch in folded for ch in _NAME_DOT_VARIANTS) or "." in folded:
