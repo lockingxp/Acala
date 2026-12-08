@@ -67,7 +67,7 @@ def test_pii_bench_noise() -> None:
           len(spans) > 0, f"spans={spans}")
 
 
-__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825", "test_adjacent_pii_glue_r826", "test_rare_tail_names_r828", "test_r829_person_recall_fixes"]
+__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825", "test_adjacent_pii_glue_r826", "test_rare_tail_names_r828", "test_r829_person_recall_fixes", "test_r830_rare_tail_names"]
 
 
 def test_en_person_names() -> None:
@@ -273,3 +273,24 @@ def test_rare_tail_names_r828() -> None:
     for word in ["社会", "沙漠", "沙场", "社团"]:
         check(f"r828 业务词不误判 {word}",
               not is_plausible_person_name(word), f"{word} 误判为人名")
+
+
+def test_r830_rare_tail_names() -> None:
+    """r830 审计：尾字白名单再补 4 字（澍革铮伊）。
+
+    「汪澍」「韩革」「孙铮」（2字）、「乔伊威」（3字，中字「伊」缺失）
+    ——产品默认 auto 亦漏。预检姓+澍/革/铮/伊与常用词零碰撞。
+    「赵中华」「刘万超」被 PERSON_FORBIDDEN_CHARS 的「中」「万」拦截
+    （真名与常用词冲突，需 NER 语境，放开风险高）——记档不改码。
+    """
+    print("\n=== r830 尾字白名单回归 ===")
+    from redact import rules_person as rp
+
+    for n in ["汪澍", "韩革", "孙铮", "乔伊威"]:
+        check(f"r830 补字 {n!r} 放行", rp.is_plausible_person_name(n),
+              f"plausible={rp.is_plausible_person_name(n)}")
+    # 禁字冲突：赵中华/刘万超保持拦截（已知张力，不强行放开）
+    for n in ["赵中华", "刘万超"]:
+        check(f"r830 禁字冲突 {n!r} 保持拦截",
+              not rp.is_plausible_person_name(n),
+              f"plausible={rp.is_plausible_person_name(n)}")
