@@ -67,7 +67,7 @@ def test_pii_bench_noise() -> None:
           len(spans) > 0, f"spans={spans}")
 
 
-__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732"]
+__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825"]
 
 
 def test_en_person_names() -> None:
@@ -145,3 +145,34 @@ def test_latin_pseudonym() -> None:
     # 中文语源不受影响
     v = gen.generate("PERSON", "张三丰", seq=100)
     check("r783 中文人名仍中文假名", not v.isascii(), f"张三丰 -> {v!r}")
+
+
+def test_email_glue_r825() -> None:
+    """r825 审计 P1：相邻邮箱折叠粘连致第二个域名明文残留。
+
+    FoldedText 对字母间空格一律删除，「a@x.com b@x.com」被折成
+    「a@x.comb@x.com」，RE_EMAIL 吞成一个 span，第二个邮箱只替用户名、
+    域名明文残留。修复：两侧 token 均含 @ 时保留 SEP 哨兵。
+    """
+    print("\n=== 邮箱粘连回归（r825）===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.textnorm import FoldedText
+    from redact.mapping import MappingStore
+
+    cfg = RedactConfig()
+    eng = RedactionEngine(cfg, ner=None)
+
+    # 折叠层：两侧含 @ 的空白保留 SEP，其他空白删除（行为不变）
+    ft = FoldedText("电子信箱 ir@dencare.com.cn ir@dencare.com.cn")
+    check("r825 邮箱间空白保留 SEP", "\x00" in ft.folded,
+          f"folded={ft.folded!r}")
+    for s in ["5101 0419 8801 0112 34", "张  伟", "John Smith 说"]:
+        f2 = FoldedText(s)
+        check(f"r825 非邮箱场景折叠不变 {s!r}", "\x00" not in f2.folded or s == "张  伟",
+              f"folded={f2.folded!r}")
+
+    # 识别层：两个邮箱各自独立 span，域名不残留
+    hits = [s for s in eng.find(FoldedText(
+        "电子信箱 ir@dencare.com.cn ir@dencare.com.cn"), MappingStore()) if s.type == "EMAIL"]
+    check("r825 两个邮箱各自识别", len(hits) == 2, f"hits={len(hits)}")

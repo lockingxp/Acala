@@ -181,6 +181,7 @@ class FoldedText:
         bp: List[Tuple[int, int]] = []
         flen = 0
         prev_cjk = False                 # 上一个非空白段末字符是否汉字
+        prev_has_at = False              # r825：上一个非空白段是否含 @（邮箱粘连守卫）
         pending_blank_start = -1         # 待决策空白段的 raw 起点（-1 无）
         token_re = self._TOKEN_RE
         for m in token_re.finditer(raw):
@@ -192,6 +193,7 @@ class FoldedText:
                 out.append(s)
                 flen += len(s)
                 prev_cjk = False
+                prev_has_at = False
                 continue
             if s[0] in _BLANK_SET:
                 # 空白段（不含换行）：是否折叠成 SEP 取决于**两侧字符**，
@@ -202,16 +204,26 @@ class FoldedText:
             if pending_blank_start >= 0:
                 # 只有「两个汉字之间」的空白才折叠成 SEP（"张  伟"）
                 # 数字/字母之间的空白一律删除（"5101 0419 8801 0112 34"）
-                if prev_cjk and _is_cjk(s[0]):
+                # r825 邮箱粘连守卫：两侧 token 都含 @ 时**保留 SEP**——
+                # 否则「ir@dencare.com.cn ir@dencare.com.cn」折叠成
+                # 「...@...cnir@...」被 RE_EMAIL 吞成一个长串，第二个邮箱
+                # 只剩用户名被替、域名明文残留（审计 P1 实证）。
+                # 条件极窄（两侧同时含 @），不影响身份证分组/英文单词等场景。
+                seg_next = s.translate(_HALFWIDTH_TABLE)
+                if (prev_cjk and _is_cjk(seg_next[0])) or \
+                        (prev_has_at and "@" in seg_next):
                     bp.append((flen, pending_blank_start))
                     out.append(SEP)
                     flen += 1
                 pending_blank_start = -1
-            seg = s.translate(_HALFWIDTH_TABLE)
+            else:
+                seg_next = s.translate(_HALFWIDTH_TABLE)
+            seg = seg_next
             bp.append((flen, m.start()))
             out.append(seg)
             flen += len(seg)
             prev_cjk = _is_cjk(seg[-1])
+            prev_has_at = "@" in seg
         folded = "".join(out)
         # r779 落地3：汉字间点类变体 -> NAME_DOT（1:1 替换，下标映射不变）
         if any(ch in folded for ch in _NAME_DOT_VARIANTS) or "." in folded:
