@@ -506,7 +506,10 @@ GIVEN_TAIL = set(GIVEN_CHARS_1) | set(PERSON_TAIL_OK) | set(
     # r828 顿号并列中间项）、「溦」——产品默认 auto 模式亦漏，同段其他
     # 人名已伪化形成半脱敏。预检：姓+沙/社/溦与 jieba 常用词零碰撞
     # （「社会」等常用词由 core[:2] in _common_words_active() 守卫拦截）。
-    "沙社溦"
+    # r829 审计实证：「李欢」（执行裁定公告当事人，2字）、「廖世剖」
+    # （家装文书「姓名为廖世剖」，3字）——产品默认 auto 亦漏。预检：
+    # 姓+欢/剖与 jieba 常用词零碰撞（「欢迎」等由 core[:2] 守卫拦截）。
+    "沙社溦欢剖"
 )
 
 # GIVEN_WORDS_2 的集合镜像（engine.py 仍需按索引取原 list 生成假名，故保留原序；
@@ -685,7 +688,8 @@ def _is_plausible_person_name_uncached(text: str) -> bool:
                          and core[1:] not in _common_words_active()
                          and core[:2] not in _common_words_active()
                          and core[-1] not in _DOC_STRUCT_TAILS
-                         and core[-1] not in _DIV_TAILS)
+                         and core[-1] not in _DIV_TAILS
+                         and core[-1] not in _VERB_FUNC_TAILS)
                 # r614 审计实锤：官方隐名形态「姓+某」「姓+某某」（法释
                 # 〔2016〕19号第九条「保留姓氏，名字以『某』替代」）此前被
                 # 尾字白名单整类拒绝——900 份真实案卷 4 处「白某」明文穿透。
@@ -712,6 +716,11 @@ _PLACE_DIR_CHARS = set("上下左右前后里外中东南西北")
 # 被切成「王立」+「章同志」双碎片，比误脱更糟）；「记录/出庭/审讯」
 # 类常用词由 3 字放行条款的常用词检查（core[1:]/core[:2]）拦截。
 _DOC_STRUCT_TAILS = set("案书状笔表函令决稿条款项页节")
+# r829 审计 P1：「被告黄涛买卖合同」→「黄涛买」、「黄涛于本判决」→「黄涛于」
+# ——3 字分支尾字未排除动词/功能字，人名边界吞功能字，产物断字成
+# 「被告华嘉超卖合同纠纷」「赵剛鑫本判决生效之日」。这些字作人名尾字
+# 概率极低（历史人名库无此尾字），而「姓+名+买/于/向」是公文高频句式。
+_VERB_FUNC_TAILS = set("买于向给被将跟和与及或并把让叫认为会要能可对")
 # r017 审计 F003：行政区划尾字——「曲靖市」被人名路放行（靖∈名尾表+
 # 市∅文书表）后，同句真区划「麒麟区」反而漏检。真名不以区划字收尾。
 _DIV_TAILS = set("省市区县镇乡村州盟旗")

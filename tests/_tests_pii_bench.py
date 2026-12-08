@@ -67,7 +67,7 @@ def test_pii_bench_noise() -> None:
           len(spans) > 0, f"spans={spans}")
 
 
-__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825", "test_adjacent_pii_glue_r826", "test_rare_tail_names_r828"]
+__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825", "test_adjacent_pii_glue_r826", "test_rare_tail_names_r828", "test_r829_person_recall_fixes"]
 
 
 def test_en_person_names() -> None:
@@ -206,6 +206,55 @@ def test_adjacent_pii_glue_r826() -> None:
                 if s.type == "PHONE"]
         check(f"r826 相邻 PII 各自识别 {t[:8]!r}", len(hits) == 2,
               f"hits={len(hits)}")
+
+
+def test_r829_person_recall_fixes() -> None:
+    """r829 审计：冷僻尾字人名 + 人名边界吞功能字。
+
+    「李欢」（执行裁定公告当事人）、「廖世剖」（家装文书「姓名为」）
+    尾字不在 GIVEN_TAIL，产品默认 auto 亦漏——补欢剖。
+    「被告黄涛买卖合同」→「黄涛买」吞功能字「买」，产物断字成
+    「被告华嘉超卖合同纠纷」——3 字分支尾字未排除动词/功能字，
+    补 _VERB_FUNC_TAILS 排除后回退 2 字「黄涛」正确脱敏。
+    """
+    print("\n=== r829 人名召回与边界回归 ===")
+    from redact import rules_person as rp
+
+    # 尾字白名单：欢剖补入，业务词不受影响
+    for n in ["李欢", "廖世剖"]:
+        check(f"r829 冷僻尾字 {n!r} 放行", rp.is_plausible_person_name(n),
+              f"plausible={rp.is_plausible_person_name(n)}")
+    for n in ["欢迎", "社会", "欢乐"]:
+        check(f"r829 业务词 {n!r} 拦截", not rp.is_plausible_person_name(n),
+              f"plausible={rp.is_plausible_person_name(n)}")
+
+    # 功能字边界：姓+名+功能字不放行（回退 2 字），真实 3 字名不受影响
+    for n in ["黄涛买", "黄涛于", "黄涛向", "黄涛和"]:
+        check(f"r829 功能字尾 {n!r} 拦截", not rp.is_plausible_person_name(n),
+              f"plausible={rp.is_plausible_person_name(n)}")
+    for n in ["黄涛", "曹胜奎", "陈增社"]:
+        check(f"r829 真名 {n!r} 放行", rp.is_plausible_person_name(n),
+              f"plausible={rp.is_plausible_person_name(n)}")
+
+    # 端到端：公文句式产物不断字
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        src = _P(td) / "n.md"
+        src.write_text("被告黄涛买卖合同纠纷一案，黄涛于本判决生效之日。",
+                       encoding="utf-8")
+        subprocess.run(
+            [sys.executable, "main.py", "redact", "-i", str(src),
+             "--strategy", "pseudonym", "-p", "AcalaSelfImp2026",
+             "--json-report", str(_P(td) / "r.json"),
+             "--no-ocr", "--skip-images", "--skip-pdf", "--skip-ofd"],
+            check=True, capture_output=True, cwd=str(_P(__file__).resolve().parent.parent))
+        out = (_P(td) / "n_脱敏.md").read_text(encoding="utf-8")
+        check("r829 公文句式产物完整", "买卖合同纠纷一案" in out
+              and "于本判决生效之日" in out, f"out={out!r}")
 
 
 def test_rare_tail_names_r828() -> None:
