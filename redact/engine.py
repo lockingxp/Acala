@@ -241,6 +241,35 @@ def _org_fragment_chunk(key: str) -> Optional[Tuple[str, int]]:
 
 # ---------------------------------------------------------------- 数据结构
 
+# r732（大功能·网络资料2 英文小说人名）：raw 文本英文称谓+人名模式。
+# 折叠文本删除拉丁空格（词界丢失，r731 折叠通道实验失败回退）；raw 保留
+# 真实空格——「Colonel Dent」「Mr. Edward」「COLONEL DENT」词界可靠。
+# 称谓双形态枚举（Title 大小写 + 全大写）；ST/SAINT 剔除（St Louis 类
+# 城市名风险）；称谓链/称谓词入块名单（Major General、MISSISSIPPI 类）。
+_EN_TITLE_NAME_BLOCK = frozenset({
+    "GENERAL", "ADMIRAL", "COLONEL", "MAJOR", "CAPTAIN", "SERGEANT",
+    "LIEUTENANT", "BISHOP", "PROFESSOR", "REVEREND", "MISTER", "MISSES",
+    "PRESIDENT", "GOVERNOR", "JUDGE", "CHANCELLOR", "MINISTER", "POPE",
+    "KING", "QUEEN", "PRINCE", "PRINCESS", "EMPEROR", "SULTAN", "CZAR",
+    "TSAR", "SENATOR", "AMBASSADOR", "DEACON",
+    "PASTOR", "CLERGY", "PILGRIM", "NOBLE", "LORD", "LADY", "SIR",
+    "SPEAKER", "CHAIRMAN", "MODERATOR", "PRESIDING",
+})
+_EN_TITLE_NAME_RE_RAW = re.compile(
+    r"(?<![A-Za-z.])"
+    r"(?:MRS|MISS|MS|DR|COLONEL|MAJOR|CAPTAIN|SIR|LORD|LADY"
+    r"|PROFESSOR|MADAM|SERGEANT|LIEUTENANT|BISHOP|REVEREND|MR"
+    r"|Mrs|Miss|Dr|Colonel|Major|Captain|Sir|Lord|Lady|Professor"
+    r"|Madam|Sergeant|Lieutenant|Bishop|Reverend|Mr)"
+    r"[.．]?\s+"
+    r"(?P<name>[A-Z][a-z]{2,20}|[A-Z]{3,20})(?![A-Za-z])"
+    # r733：bare 二人名（r786 折叠通道漏「saidKevin」类无称谓真名）——raw 空格
+    # 切词可靠；守卫：不跟第三个大写词（New York City/Harvard University
+    # 类多词专名防误召）、两词均 Title 大小写。
+    r"|(?<![A-Za-z.])(?P<bname>[A-Z][a-z]{3,20}\s+[A-Z][a-z]{3,20})"
+    r"(?![A-Za-z])(?!\s+[A-Z][a-z])"
+)
+
 
 @dataclass
 class Span:
@@ -441,7 +470,34 @@ _EN_PERSON_STOP = frozenset({
     "Press", "Media", "State", "National", "International", "Global",
     "Annual", "Quarterly", "Monthly", "New", "Year", "First", "Second",
     "Third", "Last", "Next", "Major", "Key", "Top", "High", "Low", "New",
+    # r733：动词/系词词首扩充——整句误当人名的第二「词」常是这些
+    "Is", "Was", "Has", "Have", "Had", "Are", "Be", "Been", "Being",
+    "Can", "Will", "Would", "Should", "Could", "May", "Might", "Must",
+    "Do", "Does", "Did", "Done", "Go", "Gone", "See", "Seen", "Say",
+    "Said", "Know", "Knew", "Think", "Thought", "Get", "Got", "Make",
+    "Made", "Take", "Took", "Come", "Came", "Find", "Found", "Want",
+    "Wanted", "Need", "Needed", "Use", "Used", "Tell", "Told", "Feel",
+    "Felt", "Try", "Tried", "Ask", "Asked", "Show", "Shown", "Shows",
+    "Leave", "Left", "Keep", "Kept", "Let", "Put", "Set", "Run", "Ran",
+    "Add", "Added", "Turn", "Turned", "Start", "Started", "Stop",
+    "Stopped", "Work", "Worked", "Play", "Played", "Live", "Lived",
+    "Believe", "Believed", "Happen", "Happened", "Bring", "Brought",
+    "Hold", "Held", "Catch", "Caught", "Carry", "Carried", "Meet",
+    "Met", "Pay", "Paid", "Send", "Sent", "Sit", "Sat", "Speak",
+    "Spoken", "Stand", "Stood", "Understand", "Understood", "Watch",
+    "Watched", "Follow", "Followed", "Save", "Saved", "Remember",
+    "Remembered", "Change", "Changed",
+    # r733：报刊/机构尾词——Wall Street Journal 类多词专名第二词误召
+    "Street", "Journal", "Wall", "Square", "Avenue", "Road", "Park",
+    "Center", "Centre", "Plaza", "Market", "Plaza", "Garden", "Tower",
+    "House", "Press", "Herald", "Gazette", "Courier", "Chronicle",
+    "Tribune", "Globe", "Outlook", "Observer", "Guardian", "Post",
+    "Times", "Sun", "Star", "Record", "News", "Daily", "Today",
 })
+# r733：停用表小写镜像——原查询 w.lower() not in _EN_PERSON_STOP_LOWER 大小写
+# 不匹配（条目 Title 大小写、查询小写）致停用表整体失效（New York/It is
+# 类从未被挡）。查询统一走本镜像。
+_EN_PERSON_STOP_LOWER = frozenset(w.lower() for w in _EN_PERSON_STOP)
 
 
 # 强结构类型：格式固定、内容确定，里面不可能藏人名。
@@ -676,6 +732,41 @@ class RedactionEngine:
             rule_hits.append(hit)
             out.append(Candidate(hit.type, hit.start, hit.end, hit.score,
                                  "rule", getattr(hit, "category", "")))
+        # r732（大功能·网络资料2 英文小说人名）：raw 文本英文称谓+人名通道。
+        # 折叠文本删除拉丁空格（词界丢失，r731 实验证明折叠通道不可行）；
+        # raw 文本保留真实空格——「Colonel Dent」「Mr. Edward」「COLONEL
+        # DENT」在 raw 上词界可靠。称谓双形态枚举（大小写/全大写），人名
+        # Title 大小写或全大写 3-20 字母；称谓链（Major General）与称谓词
+        # 入块名单防误召；ST/SAINT 剔除（城市名 St Louis 风险）。span 经
+        # from_raw_span 换算回 folded 坐标。
+        if "PERSON" in (cfg.enabled or []):
+            for _m in _EN_TITLE_NAME_RE_RAW.finditer(folded.raw):
+                _name = _m.group("name")
+                _bname = _m.group("bname")
+                if _name is not None:
+                    if _name in _EN_TITLE_NAME_BLOCK:
+                        continue
+                elif _bname is not None:
+                    # r733：bare 二人名两词均须非停用词（New York 类）且非称谓链；
+                    # 前导词守卫——pair 前一个词若为 Title 大小写（Greater London
+                    # Authority 类多词专名续接），说明是机构/地名链尾而非人名。
+                    _bw = _bname.split()
+                    if any(w in _EN_TITLE_NAME_BLOCK or
+                           w.lower() in _EN_PERSON_STOP_LOWER
+                           for w in _bw):
+                        continue
+                    _prev = folded.raw[:_m.start()].rsplit(None, 1)
+                    if _prev and re.fullmatch(r"[A-Z][a-z]+", _prev[-1]):
+                        continue
+                _fs, _fe = folded.from_raw_span(_m.start(), _m.end())
+                if _fe <= _fs:
+                    continue
+                _txt = folded.folded[_fs:_fe]
+                if not _txt or not _txt.isascii() or not _txt.replace(".", "").replace(" ", "").isalpha():
+                    continue
+                rule_hits.append(rules.RuleHit("PERSON", _fs, _fe, _txt, 0.58))
+                out.append(Candidate("PERSON", _fs, _fe, 0.58, "rule"))
+
         # 规则已命中的区间：传给重模型(ONNX)作排除区，省掉重复算力
         exclude = [(h.start, h.end) for h in rule_hits]
 
@@ -756,9 +847,20 @@ class RedactionEngine:
                            for rs, re_ in exclude):
                         continue
                     _w = folded.folded[_s:_e]
-                    if not all(w[0].isupper() and w.isalpha() and
-                             w.lower() not in _EN_PERSON_STOP
-                             for w in _w.split()):
+                    # r733 修复（r786 守卫失效）：折叠文本删除拉丁空格——
+                    # 「ItisnotnecessarythatIshouldprolong…」整句被 [A-Z][a-z]+
+                    # 切成 2 个「词」，_w.split() 无空格退化为单 token、停用词
+                    # 守卫失效，整句英文被误当人名（rj730-rj732 PERSON 长键
+                    # 残留主因，真实键值 ITISNOTNECESSARYTHAT…52 字）。守卫改用
+                    # raw 文本真实空格切词：须 ≥2 个真实 Title-case 词且全部
+                    # 不在停用表（Kevin Pead ✓；整句含 It/That 停用词 ✗）。
+                    _rs, _re_ = folded.to_raw_span(_s, _e)
+                    _raw_words = folded.raw[_rs:_re_].split()
+                    if len(_raw_words) < 2:
+                        continue
+                    if not all(w[:1].isupper() and w.isalpha() and
+                             w.lower() not in _EN_PERSON_STOP_LOWER
+                             for w in _raw_words):
                         continue
                     out.append(Candidate("PERSON", _s, _e, 0.9, "rule"))
 

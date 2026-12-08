@@ -67,7 +67,7 @@ def test_pii_bench_noise() -> None:
           len(spans) > 0, f"spans={spans}")
 
 
-__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names"]
+__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732"]
 
 
 def test_en_person_names() -> None:
@@ -92,6 +92,40 @@ def test_en_person_names() -> None:
     # 中文署名行仍生效
     spans = [s for s in eng.find(FoldedText("本报记者 陶軍飛"), MappingStore()) if s.type == "PERSON"]
     check("r786 中文署名行生效", len(spans) == 1, f"spans={spans}")
+
+
+def test_en_title_names_r732() -> None:
+    """r732/r733（协作机交接合入）：英文称谓+人名 raw 通道、全大写、
+    bare 二人名；守卫防整句/多词专名误召。"""
+    print("\n=== 英文称谓人名回归（r732/r733）===")
+    from redact.config import RedactConfig, ENTITY_LABELS
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    cfg = RedactConfig(use_ner="max_recall", session_salt="")
+    cfg.enabled = list(ENTITY_LABELS.keys())
+    eng = RedactionEngine(cfg, ner=None)
+    # 称谓+人名（Title Case 与全大写双形态）
+    for t in ["Colonel Dent went home.", "Mr. Edward arrived.",
+              "COLONEL DENT retired.", "Major General Smith spoke."]:
+        spans = [s for s in eng.find(FoldedText(t), MappingStore()) if s.type == "PERSON"]
+        check(f"r732 {t!r} → 称谓人名脱敏", len(spans) >= 1, f"spans={spans}")
+    # bare 二人名（无称谓，r733）
+    for t in ["said Kevin Pead.", "asked Jonathan Swift."]:
+        spans = [s for s in eng.find(FoldedText(t), MappingStore()) if s.type == "PERSON"]
+        check(f"r733 {t!r} → bare 二人名脱敏", len(spans) >= 1, f"spans={spans}")
+    # 守卫：整句/多词专名/停用词不误判
+    for t in ["It is not necessary that they go.",
+              "New York City is big.",
+              "He said That was wrong."]:
+        spans = [s for s in eng.find(FoldedText(t), MappingStore()) if s.type == "PERSON"]
+        check(f"r733 {t!r} → 不误判", not spans, f"spans={spans}")
+    # to_raw_span/from_raw_span 互逆（r732 textnorm 新增）
+    ft = FoldedText("Hello Colonel Dent.")
+    rs = ft.to_raw_span(5, 15)  # folded「ColonelDent」→ raw 坐标
+    check("r732 from_raw_span 互逆", ft.from_raw_span(*rs) == (5, 15),
+          f"{rs} -> {ft.from_raw_span(*rs)}")
 
 
 def test_latin_pseudonym() -> None:

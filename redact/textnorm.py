@@ -253,6 +253,30 @@ class FoldedText:
         end = max(start + 1, min(end, n))
         return (self._to_raw(start), self._to_raw(end - 1) + 1)
 
+    def from_raw_span(self, start: int, end: int) -> tuple[int, int]:
+        """r732：把原始文本的 [start, end) 映射回 folded 的 [start, end)。
+
+        to_raw_span 的逆（bp 表单调同向：fpos/rpos 同序递增，二分即可）。
+        用于 raw 文本通道（英文人名等折叠会丢词界的形态）产出的 span
+        换算回 folded 坐标。raw 空白段被折叠/删除——映射对跨空白段
+        的 raw span 按段钳制（保守，宁可少映射不可多映射）。
+        """
+        bp = self._bp
+        if not bp:
+            return (max(0, min(start, len(self.folded))),
+                    max(0, min(end, len(self.folded))))
+        import bisect
+        rpos = [b[1] for b in bp]
+        # 覆盖 raw [start, end) 的首/末段
+        i0 = bisect.bisect_right(rpos, start) - 1
+        i1 = bisect.bisect_right(rpos, max(start, end - 1)) - 1
+        i0 = max(0, min(i0, len(bp) - 1))
+        i1 = max(0, min(i1, len(bp) - 1))
+        f0 = bp[i0][0] + max(0, start - bp[i0][1])
+        f1 = bp[i1][0] + max(0, end - bp[i1][1])
+        f1 = max(f1, f0 + 1 if end > start else f0)
+        return (max(0, f0), min(f1, len(self.folded)))
+
     def __len__(self) -> int:
         return len(self.folded)
 
