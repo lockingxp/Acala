@@ -67,7 +67,7 @@ def test_pii_bench_noise() -> None:
           len(spans) > 0, f"spans={spans}")
 
 
-__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825", "test_adjacent_pii_glue_r826"]
+__all__ = ["test_pii_bench_noise", "test_latin_pseudonym", "test_en_person_names", "test_en_title_names_r732", "test_email_glue_r825", "test_adjacent_pii_glue_r826", "test_rare_tail_names_r828"]
 
 
 def test_en_person_names() -> None:
@@ -206,3 +206,21 @@ def test_adjacent_pii_glue_r826() -> None:
                 if s.type == "PHONE"]
         check(f"r826 相邻 PII 各自识别 {t[:8]!r}", len(hits) == 2,
               f"hits={len(hits)}")
+
+
+def test_rare_tail_names_r828() -> None:
+    """r825~r828 审计：冷僻尾字人名（朱沙/陈增社/刘溦）整名漏召回。
+
+    尾字「沙/社/溦」不在 GIVEN_TAIL 白名单，产品默认 auto 模式亦漏，
+    同段其他人名已伪化形成半脱敏。补入白名单后须保证业务词
+    （社会/沙漠/沙场）不被误判成人名。
+    """
+    print("\n=== 冷僻尾字人名回归（r828）===")
+    from redact.rules_person import is_plausible_person_name
+
+    for name in ["朱沙", "陈增社", "刘溦"]:
+        check(f"r828 冷僻尾字人名放行 {name}",
+              is_plausible_person_name(name), f"{name} 仍被拒")
+    for word in ["社会", "沙漠", "沙场", "社团"]:
+        check(f"r828 业务词不误判 {word}",
+              not is_plausible_person_name(word), f"{word} 误判为人名")
