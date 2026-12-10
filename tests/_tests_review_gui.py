@@ -2886,13 +2886,14 @@ def test_r534_firewall_and_style() -> None:
 
     # ② GUI 静态守卫（PySide6 未装也能验证 UI 契约字符串）
     gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    # r616：按钮收窄为「禁止联网」（固定宽 96px），语义完整说明移到 tooltip。
     check("r534 脱敏页顶部醒目按钮",
-          "禁止本项目联网（防火墙兜底）" in gui_src)
+          "QPushButton(\"禁止联网\")" in gui_src)
     check("r534 防火墙对话框方法存在",
           "def _open_firewall_dialog" in gui_src)
     check("r534 按钮红色醒目样式", "#c0392b" in gui_src)
     check("r534 tooltip 已注册",
-          '"禁止本项目联网（防火墙兜底）":' in gui_src)
+          '"禁止联网":' in gui_src)
     check("r534 对话框含恢复联网动作", "恢复本项目联网" in gui_src)
     check("r534 对话框说明不依赖网络", "不依赖网络" in gui_src)
     check("r534 样式按钮动态摘要方法",

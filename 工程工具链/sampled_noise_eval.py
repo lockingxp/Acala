@@ -183,6 +183,27 @@ def _web_batches(files: List[Path],
 _DIAG_PW = "wb-noise-diag-20261205"
 
 
+def src_fingerprint(src: str) -> str:
+    """J787/J-0272/J789：源文件零明文指纹（sha256 前 32 位）。
+
+    供 residual 画像附加，使源文件随语料滚动不在后仍能凭内容指纹定点
+    replay。J789 审计修正：初版返回文件名 + 哈希，但真实文件名常含机构名
+    或人名（如「处罚〔2026〕46号」），文件名本身就是明文 PII 落盘——与
+    J781 同型缺陷。改为只返回不可逆哈希：内容寻址已足够 replay，文件名
+    并非必需。源不可读返回空串，不抛异常。
+    """
+    import hashlib as _hl
+    if not src:
+        return ""
+    try:
+        p = Path(src)
+        if not p.is_file():
+            return ""
+        return _hl.sha256(p.read_bytes()).hexdigest()[:32]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _residual_profile(src_dir: Path, ner_mode: str = "max_recall") -> List[Dict[str, Any]]:
     """r684：残留/疑似批次的画像采集（用户 12-05 令：噪声轮产物直接落盘，
     免二次诊断复跑）。进程内重跑管线（映射表落临时产物目录）→ 逐产物文件
@@ -253,8 +274,17 @@ def _residual_profile(src_dir: Path, ner_mode: str = "max_recall") -> List[Dict[
                           else k[0] + "*" * (len(k) - 2) + k[-1])
                 keys_img.append({"type": type_of.get(k, "?"),
                                 "len": len(k), "masked": masked})
+            # J787/J-0272：画像附源文件指纹（零明文：sha256 + 文件名），
+            # 使后续轮次源文件随语料滚动不在时仍能凭指纹定点 replay 重建
+            # 源↔产物同偏移对照（J772 铁律：先实证再判守卫，禁止产物文本盲判）。
+            src_sha = src_fingerprint(getattr(f, "source", "") or "")
+            # J789：产物文件名同样可能含机构名/人名（如「处罚〔2026〕46号」），
+            # 按 J781 范式指纹化——只留扩展名 + 内容哈希，绝不写 basename。
+            out_p = Path(out)
             profile.append({"status": status,
-                            "file": Path(out).name,
+                            "file_ext": out_p.suffix,
+                            "file_sha256": src_fingerprint(out),
+                            "src_sha256": src_sha,
                             "keys": keys_img})
     finally:
         _shutil.rmtree(work, ignore_errors=True)

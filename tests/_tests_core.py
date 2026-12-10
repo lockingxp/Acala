@@ -1586,6 +1586,102 @@ def test_r259_pypdf_floor():
           PypdfStatus._parse("6.21.4rc1") == (6, 21, 4))
 
 
+def test_j783_pth_exec_audit():
+    """J783/J-0270：.pth 启动执行面只读审计。
+
+    LiteLLM 事件证明 --require-hashes 拦不住合法令牌发布的恶意 .pth（正常列入
+    RECORD 且哈希匹配、解释器启动即执行、无需 import）。本自检按三态分类：
+    已知合法白名单 / 纯路径 / 未知可执行；零明文、纯只读、异常不阻断。
+    """
+    print("\n=== J783. .pth 执行面审计 ===")
+    from redact.dep_audit import (
+        PthExecStatus, KNOWN_PTH_IMPORTS, classify_pth_text,
+        read_pth_exec_status, read_dependency_status,
+    )
+
+    # ① 五类 fixture 双向分类（含白名单文件被注入额外载荷仍告警）
+    cases = [
+        ("pywin32.pth", "# header\nwin32\nimport pywin32_bootstrap\n", "known_exec"),
+        ("clean.pth", "C:/some/path\nC:/another\n", "path_only"),
+        ("evil.pth", "import evil_payload\n", "unknown_exec"),
+        ("obf.pth", 'import base64;exec(base64.b64decode("xxx"))\n', "unknown_exec"),
+        ("pywin32.pth", "win32\nimport pywin32_bootstrap\nimport evil_extra\n", "unknown_exec"),
+        # J785 审计：from X import Y 形态同样启动即执行，不得 fail-open 判纯路径
+        ("from_evil.pth", "from evil import payload\n", "unknown_exec"),
+        # ZJL：官方主动执行型 .pth 内容锚定（逐字一致放行，注入/偏离仍告警）
+        ("coloredlogs.pth",
+         'import os; exec(\'try: __import__("coloredlogs").auto_install() '
+         'if os.environ.get("COLOREDLOGS_AUTO_INSTALL") else None\\nexcept ImportError: pass\')\n',
+         "known_exec"),
+        ("distutils-precedence.pth",
+         "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') "
+         "== 'local'; enabled and __import__('_distutils_hack').add_shim();\n",
+         "known_exec"),
+        ("coloredlogs.pth",
+         'import os; exec(\'try: __import__("coloredlogs").auto_install() '
+         'if os.environ.get("COLOREDLOGS_AUTO_INSTALL") else None\\nexcept ImportError: pass\')\n'
+         "import evil_extra\n",
+         "unknown_exec"),
+        ("distutils-precedence.pth", "import os\n", "unknown_exec"),
+    ]
+    for name, text, want in cases:
+        got, reason = classify_pth_text(name, text)
+        check(f"{name} 分类为 {want}", got == want, f"got={got} reason={reason}")
+    check("白名单按文件名+模块名双条件",
+          "pywin32.pth" in KNOWN_PTH_IMPORTS
+          and "pywin32_bootstrap" in KNOWN_PTH_IMPORTS["pywin32.pth"])
+    check("混淆载荷原因标记准确",
+          classify_pth_text("obf.pth", 'exec(base64.b64decode("x"))')[1]
+          == "obfuscated_or_active_payload")
+
+    # ② 注入临时 site 目录验证聚合（零明文：结果无正文 token）
+    import tempfile as _tf
+    from pathlib import Path as _P
+    with _tf.TemporaryDirectory(prefix="acala_pth_test_") as td:
+        d = _P(td)
+        (d / "ok.pth").write_text("C:/lib/path\n", encoding="utf-8")
+        (d / "pywin32.pth").write_text("win32\nimport pywin32_bootstrap\n", encoding="utf-8")
+        (d / "bad.pth").write_text("import shady_module\n", encoding="utf-8")
+        st = read_pth_exec_status([td])
+        check("注入目录扫描数=3", st.scanned == 3, str(st))
+        check("纯路径/已知合法/未知各 1",
+              (st.path_only, st.known_exec, st.unknown_exec) == (1, 1, 1), str(st))
+        check("未知引用只含文件名与固定原因，无正文",
+              st.unknown_refs == (("bad.pth", "unexpected_import"),), str(st.unknown_refs))
+        check("clean 属性随未知可执行为 False", st.clean is False)
+        blob = repr(st)
+        check("状态对象不含 payload 明文 token",
+              "shady_module" not in blob and "b64decode" not in blob, blob)
+
+    # ③ 真实环境只读扫描 + 聚合入口接入（pywin32 合法依赖不得误报）
+    real = read_pth_exec_status()
+    check("真实环境扫描可读、不抛异常", real.readable is True, str(real))
+    check("真实环境无未知可执行 .pth（pywin32 白名单生效）",
+          real.unknown_exec == 0, str(real))
+    agg = read_dependency_status()
+    check("聚合入口含 pth_exec 键且为 PthExecStatus",
+          isinstance(agg.get("pth_exec"), PthExecStatus), str(list(agg.keys())))
+
+    # ④ J785 审计：fail-closed——空目录 / 异常回退不得报 clean
+    with _tf.TemporaryDirectory(prefix="acala_pth_empty_") as td2:
+        empty = read_pth_exec_status([td2])
+        check("空站点目录 scanned=0 且 clean=False（fail-closed）",
+              empty.scanned == 0 and empty.clean is False, str(empty))
+        check("未覆盖时 note 如实提示而非无需告警",
+              "未能覆盖" in empty.note and "无需告警" not in empty.note, empty.note)
+
+    class _Boom:
+        def __iter__(self):
+            raise RuntimeError("site dirs unavailable")
+
+    broken = read_pth_exec_status(_Boom())
+    check("异常回退不抛异常且 readable=False", broken.readable is False, str(broken))
+    check("异常回退 scanned 为整数 0（非布尔 False）",
+          broken.scanned == 0 and type(broken.scanned) is int, repr(broken.scanned))
+    check("异常回退 clean=False（fail-closed，不得掩盖审计失效）",
+          broken.clean is False, str(broken))
+
+
 def test_r261_tmp_cleanup():
     """r261：webgui 临时目录用完即清，系统临时目录不残留明文（Z-0019）。
 
@@ -2641,6 +2737,7 @@ __all__ = [
     "test_ocr_degraded_notice",
     "test_r244_residual_count_bars",
     "test_r259_pypdf_floor",
+    "test_j783_pth_exec_audit",
     "test_r261_tmp_cleanup",
     "test_r265_batch_dir_cleanup",
     "test_r269_state_write_concurrency",

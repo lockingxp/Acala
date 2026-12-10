@@ -141,7 +141,10 @@ def _collect_sources() -> dict:
             if not (fn.endswith(".py") or is_asset):
                 continue
             if is_asset and os.path.getsize(full) > 1024 * 1024:
-                raise SystemExit(f"资产超过 1MB，不应进补丁：{rel}")
+                # r150：大资产（ONNX NER 模型 35.6MB + tokenizer 4.3MB）跳过补丁，
+                # 走全量包分发
+                print(f"  [SKIP] {rel} ({os.path.getsize(full)//1024}KB) 超过 1MB，跳过补丁")
+                continue
             out[rel] = _hash_file(full)
     return out
 

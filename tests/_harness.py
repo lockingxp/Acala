@@ -433,7 +433,7 @@ _TEST_SEQUENCE: List[str] = [
     "test_r205_pdf_full_rewrite", "test_r205_ocr_models_pinned",
     "test_r205_nfkc_pre_detection", "test_r209_strip_link_annotations", "test_r213_strip_dangerous_annotations", "test_r218_map_stats",
     "test_r222_audit_ledger", "test_r226_evidence_bundle", "test_r239_ner_degraded_notice", "test_r244_residual_count_bars",
-    "test_r259_pypdf_floor", "test_r261_tmp_cleanup", "test_r265_batch_dir_cleanup", "test_r269_state_write_concurrency",
+    "test_r259_pypdf_floor", "test_j783_pth_exec_audit", "test_r261_tmp_cleanup", "test_r265_batch_dir_cleanup", "test_r269_state_write_concurrency",
     "test_r273_overlap_trim", "test_r277_image_metadata_strip", "test_r279_cpu_tier_arm", "test_r284_ner_label_guard_removed",
     "test_r289_six_entity_assertions", "test_r293_merge_same_type", "test_r297_birth_date_validation", "test_r301_whitelist_separator_normalization",
     "test_r305_invisible_chars", "test_r307_address_person_false_positive", "test_r334_pseudonym_randomization", "test_r335_mapping_requires_password",
@@ -589,7 +589,7 @@ _TEST_COST: dict = {
     "test_r205_ocr_models_pinned": 0.01,
     "test_r205_nfkc_pre_detection": 0.00, "test_r209_strip_link_annotations": 0.18, "test_r213_strip_dangerous_annotations": 0.17, "test_r218_map_stats": 0.95,
     "test_r222_audit_ledger": 0.26, "test_r226_evidence_bundle": 0.36, "test_r239_ner_degraded_notice": 0.00, "test_r244_residual_count_bars": 0.00,
-    "test_r259_pypdf_floor": 0.00, "test_r261_tmp_cleanup": 0.13, "test_r265_batch_dir_cleanup": 0.13, "test_r269_state_write_concurrency": 3.4,
+    "test_r259_pypdf_floor": 0.00, "test_j783_pth_exec_audit": 0.10, "test_r261_tmp_cleanup": 0.13, "test_r265_batch_dir_cleanup": 0.13, "test_r269_state_write_concurrency": 3.4,
     "test_r273_overlap_trim": 0.00, "test_r277_image_metadata_strip": 0.29, "test_r279_cpu_tier_arm": 0.00, "test_r284_ner_label_guard_removed": 0.00,
     "test_r289_six_entity_assertions": 0.00, "test_r293_merge_same_type": 0.00, "test_r297_birth_date_validation": 0.00, "test_r301_whitelist_separator_normalization": 0.00,
     "test_r305_invisible_chars": 0.00, "test_r307_address_person_false_positive": 0.00, "test_r334_pseudonym_randomization": 0.00, "test_r335_mapping_requires_password": 0.78,
@@ -759,6 +759,10 @@ _KERNEL_EXCLUSIVE: frozenset = frozenset({
     "test_r199_shard_crossproc",
     "test_r197_shard_split_equality",
     "test_r174_shard_byte_equality",
+    # J-0264：吞吐守卫是 min-of-N 计时测试，并行分片 CPU 争抢会把 14-17 KB/s
+    # 压到 7-11 KB/s 触发阈值 12 的假失败（独占 AB 实测 14.6-17.1 PASS；
+    # 并发 1 路负载 10.9 FAIL）。放入 Phase 1 串行独占，保留阈值语义不重校。
+    "test_perf_budget",
 })
 
 

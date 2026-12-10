@@ -2094,7 +2094,11 @@ def test_r359_zh_and_state_guards() -> None:
           and "include_needle=False" in audit_src)
 
     # ⑥ GUI page_progress 占位 + 同步时机。
-    check("r359 page_progress 隐藏保留占位", "setRetainSizeWhenHidden(True)" in gui_src)
+    # r616：精简模式窗口固定 1024×560，隐藏的 PDF 进度条不再保留占位
+    # （原 r359 占位 18px 会把窗口顶到 585）；显隐同步调用仍全部保留。
+    check("r359/r616 page_progress 显隐同步保留",
+          "self.page_progress.setVisible(False)" in gui_src
+          and "setRetainSizeWhenHidden(True)" not in gui_src)
     check("r359 三处补同步调用",
           all(("_sync_page_progress_visible()" in _re.search(
               # r411：锚定方法级签名（self），避开剪贴板同名嵌套闭包。

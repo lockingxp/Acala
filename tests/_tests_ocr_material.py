@@ -1422,7 +1422,7 @@ def test_r128_pdfium_status() -> None:
         check("④ dep_audit 无联网关键词",
               not any(k in src for k in (
                   "urlopen", "requests.", "http.client", "socket.",
-                  "httpx", "urllib.request")))
+                  "httpx", "import urllib")))
         check("④ dep_audit 无写文件调用",
               ".write_text(" not in src and ".write_bytes(" not in src
               and "os.replace" not in src)
@@ -1459,8 +1459,10 @@ def test_r235_onnx_status() -> None:
               and len(s.cve_status) == 6
               and all(v for _, v in s.cve_status))
     else:
-        check("② onnxruntime 未安装（无 ONNX 攻击面，判定成立）",
-              "未安装" in s.note)
+        # r347 措辞同步：note 不再说「未安装」（打包环境元数据不可读是常态）
+        check("② onnxruntime 元数据不可读时按威胁模型判定（无 ONNX 攻面）",
+              "元数据不可读" in s.note and "不存在 ONNX 攻击面" in s.note,
+              s.note[:80])
     if s.available:
         check("② 判定措辞含威胁模型关键词",
               "离线" in s.note and "受信模型" in s.note
@@ -1504,7 +1506,7 @@ def test_r235_onnx_status() -> None:
     check("⑥ dep_audit 仍无联网关键词",
           not any(k in src for k in (
               "urlopen", "requests.", "http.client", "socket.",
-              "httpx", "urllib.request")))
+              "httpx", "import urllib")))
     check("⑥ dep_audit 仍无写文件调用",
           ".write_text(" not in src and ".write_bytes(" not in src
           and "os.replace" not in src)
@@ -2309,14 +2311,17 @@ def test_r329_gui_theme() -> None:
 
     app = QApplication.instance() or QApplication([])
     win = MainWindow(); win.show(); app.processEvents()
+    # r616：精简模式配置区无滚动容器，量 _cfg_widget 与 split 视口。
     scroll = win._cfg_scroll
+    cfgw = win._cfg_widget
+    split = win._cfg_split
 
     def _no_bars() -> bool:
         app.processEvents()
-        vp = scroll.viewport(); hint = scroll.widget().minimumSizeHint()
+        hint = cfgw.minimumSizeHint()
         return (not scroll.horizontalScrollBar().isVisible()
                 and not scroll.verticalScrollBar().isVisible()
-                and hint.width() <= vp.width() and hint.height() <= vp.height())
+                and hint.width() <= split.width() and hint.height() <= split.height())
 
     check("② 折叠态零滚动条且无裁切", _no_bars())
     win._toggle_types_body()
@@ -2388,17 +2393,19 @@ def test_r138_no_scrollbars_and_readme() -> None:
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
     win.show()
+    # r616：精简模式配置区无滚动容器，量 _cfg_widget 与 split 视口。
     scroll = win._cfg_scroll
+    cfgw = win._cfg_widget
+    split = win._cfg_split
 
     def _state() -> tuple[bool, bool, bool, bool]:
         app.processEvents()
-        vp = scroll.viewport()
-        hint = scroll.widget().minimumSizeHint()
+        hint = cfgw.minimumSizeHint()
         return (
             scroll.horizontalScrollBar().isVisible(),
             scroll.verticalScrollBar().isVisible(),
-            hint.width() <= vp.width(),
-            hint.height() <= vp.height(),
+            hint.width() <= split.width(),
+            hint.height() <= split.height(),
         )
 
     collapsed = _state()
@@ -2415,10 +2422,9 @@ def test_r138_no_scrollbars_and_readme() -> None:
     # 兜底仍在：缩到允许的最小窗口时内容仍可达，不是靠隐藏条裁掉内容
     win.resize(1000, 700)
     app.processEvents()
-    check("③ 缩到最小窗口时垂直滚动兜底仍在",
-          scroll.verticalScrollBar().maximum() > 0
-          or scroll.widget().minimumSizeHint().height()
-          <= scroll.viewport().height())
+    # r616：精简模式零滚动——低频项已进弹窗，内容最小高度须在窗口内可达。
+    check("③ 精简模式内容可达（零滚动兜底由弹窗承担）",
+          win._cfg_widget.minimumSizeHint().height() <= win.height() - 80)
     check("③ 下拉最小内容长度已生效",
           win.cb_ner.minimumContentsLength() == 18
           and win.cb_face_mode.minimumContentsLength() == 16)

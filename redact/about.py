@@ -299,6 +299,9 @@ WHATSNEW_DOC = r"""
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
 
+## v1.0.302-20261210（r832 启动执行面自检 · 2026-12-10 19:00:00）
+- **新增：「关于」页新增 .pth 启动执行面自检。** 此类文件会随 Python 启动自动执行、常被恶意软件利用；现在关于页只读盘点本机全部 .pth，按已知合法/纯路径/未知分类，来源不明时明确告警。
+
 ## v1.0.301-20261210（r831 合并识别与确定性修复 · 2026-12-10 11:50:00）
 - **修复：同一份文档多次脱敏的结果不一致的问题。** 此前跨段落拼合的姓名每次生成的假名不同、且无法从映射表还原；现在多次脱敏结果完全一致，映射表也能完整还原。
 - **修复：表格窄列里被换行拆开的姓名、机构名不再漏脱敏。** 此前逐字换行的姓名（如签字栏）或被拆成两行的机构名（如「深」「圳市税务局」）会漏脱；现在都能识别。
@@ -1450,8 +1453,10 @@ def summary_text(version: str = "") -> str:
     r128：最后一行由 dep_audit 只读本机 ``version.json`` 生成，不联网、
     不写文件；读取失败也只显示「无法判断」，绝不让关于页打不开。
     r235：追加 onnxruntime 一行（ONNX 生态 CVE 判定，同为只读、零联网）。
+    J783：追加 .pth 启动执行面一行（J-0270 供应链执行面审计，只读、零明文、
+    已知合法白名单不误报本机必备 pywin32）。
     """
-    from .dep_audit import read_onnx_status, read_pdfium_status
+    from .dep_audit import read_onnx_status, read_pdfium_status, read_pth_exec_status
 
     title = "不动脱敏"
     if version:
@@ -1463,4 +1468,5 @@ def summary_text(version: str = "") -> str:
         "本工具完全离线运行，不联网、不回传任何数据。",
         read_pdfium_status().note,
         read_onnx_status().note,
+        read_pth_exec_status().note,
     ))

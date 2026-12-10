@@ -2588,9 +2588,11 @@ def test_r450_regression_arch_and_mapping() -> None:
     finally:
         _sys.path.pop(0)
 
-    # ① 调度：核独占集 = 嵌套子进程三项，其余重测试进并行池
-    check("r450 调度核独占仅三项",
-          len(_KERNEL_EXCLUSIVE) == 3, str(sorted(_KERNEL_EXCLUSIVE)))
+    # ① 调度：核独占集 = 嵌套子进程三项 + J-0264 吞吐计时守卫，其余重测试进并行池
+    check("r450 调度核独占四项（含 J-0264 吞吐守卫）",
+          len(_KERNEL_EXCLUSIVE) == 4, str(sorted(_KERNEL_EXCLUSIVE)))
+    check("J-0264 吞吐守卫串行独占免争抢",
+          "test_perf_budget" in _KERNEL_EXCLUSIVE, str(sorted(_KERNEL_EXCLUSIVE)))
     check("r450 其余重测试进并行池",
           len(_HEAVY_TESTS) - len(_KERNEL_EXCLUSIVE) >= 15,
           f"{len(_HEAVY_TESTS)}-{len(_KERNEL_EXCLUSIVE)}")
