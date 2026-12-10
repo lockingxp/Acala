@@ -1908,6 +1908,60 @@ class RedactionEngine:
                 if len(bucket) < 200:
                     bucket.append((plain, value, "known", 1.0))
 
+        # J761c（2026-12-09 J766 batch-06 实证）：跨行已知键补召——换行
+        # 把 ORG/ADDRESS 键拆到两行（表格窄列逐字换行或段落换行行尾行首
+        # 拆分，如「深\n圳市税务局」），folded 换行硬边界（r016 防误连）
+        # 致主路径 pattern 漏匹配，产物原文保留、审计报真残留。与 J762
+        # 跨行人名同范式：去换行视图跑同一 pattern，坐标映射回原 folded。
+        # 门控（J761c 三次修订）：性能-覆盖权衡。全键视图跑吞吐 10.2
+        # KB/s（<12 阈值，压测实测）；收敛到**仅 2 字键**——三轮噪声
+        # 抽样（J764/J765/J766）跨行拆键实证均为 2 字形态（「深圳」），
+        # 3+ 字键跨行拆分零案例；2 字键数量少（通常 <20），视图 finditer
+        # 成本约为全键的十分之一。3+ 字键跨行拆分留待后续审计报出再扩
+        # （与 J762 门控演进同策略）。视图补召自带「原文区间含换行」
+        # 守卫，连续命中跳过、只补跨行，正确性不依赖门控。
+        if "\n" in folded.folded:
+            _view_keys = [(o, t) for o, t in keys if len(o) == 2]
+        else:
+            _view_keys = []
+        if _view_keys:
+            _v_chars, _v_pos = [], []
+            for _i, _ch in enumerate(folded.folded):
+                if _ch in "\r\n":
+                    continue
+                _v_chars.append(_ch)
+                _v_pos.append(_i)
+            _v_norm = "".join(_v_chars)
+            for original, etype in _view_keys:
+                if original not in _v_norm:
+                    continue  # C 级快筛：视图中无此键，省掉 regex finditer
+                pattern = cache.get(original)
+                if pattern is None:
+                    pattern = build_loose_pattern(original, loose=False)
+                    cache[original] = pattern
+                for m in pattern.finditer(_v_norm):
+                    s = _v_pos[m.start()]
+                    e = _v_pos[m.end() - 1] + 1
+                    if "\n" not in folded.folded[s:e]:
+                        continue  # 普通形态主路径已覆盖
+                    if any(not (e <= cs or s >= ce) for cs, ce in covered):
+                        continue  # 与既有 span 重叠跳过
+                    text = folded.folded[s:e]
+                    plain = strip_separators(text)
+                    if not plain:
+                        continue
+                    value = self._resolve_value(etype, plain, mapping)
+                    raw_s, raw_e = folded.to_raw_span(s, e)
+                    raw_text = folded.raw[raw_s:raw_e]
+                    replacement = self._rebuild(raw_text, value, etype)
+                    spans.append(
+                        Span(s, e, etype, text, replacement, "known", 1.0))
+                    covered.append((s, e))
+                    self.stats[etype] = self.stats.get(etype, 0) + 1
+                    bucket = self.detected.setdefault(etype, [])
+                    if len(bucket) < 200:
+                        bucket.append((plain, value, "known", 1.0))
+
     def _index_org_fragments(self, mapping) -> None:
         """r015：增量索引映射表中新增 ORG/ADDRESS 键的字号 chunk。
 

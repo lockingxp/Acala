@@ -70,8 +70,17 @@ def stitch_spans(folded_a: FoldedText, folded_b: FoldedText,
     # 出的假实体（「案件名称烟台」）污染，后续块内 find 经
     # _add_known_person_spans 召回产生「案件霖海」类 FP。
     # 临时映射不继承原键（继承也会污染），仅用于本次窗口识别。
+    # J768 审计（2026-12-10）：临时映射必须**继承主映射的 session_salt**——
+    # 无参 MappingStore() 走 secrets.token_hex 随机盐，缝合腰斩实体的假名
+    # 每次运行不同（实测同一「宋 伟」三次得钱娜佳/褚斌飛/杨雪偉），且临时
+    # 表用完即弃、假名不入主映射表 → 产物跨次不确定（speed_probe digest
+    # 7 个唯一值 FAIL）+ 映射表无法还原（击穿可逆假名可采性基础）。
+    # 同盐同键经 _stable_seq 必得同 seq → 缝合假名与主表假名逐字一致，
+    # 确定性与可还原性同时恢复；不继承键，r453 防污染语义不变。
     from ..mapping import MappingStore
-    spans = engine.find(win, MappingStore()) or []
+    _stitch_mapping = MappingStore(
+        session_salt=getattr(mapping, "session_salt", ""))
+    spans = engine.find(win, _stitch_mapping) or []
     boundary = len(tail)
     left_off = len(ta) - len(tail)
     left: List[Span] = []

@@ -161,7 +161,17 @@ def build_audit_context(mapping) -> AuditContext:
     # r498：只收「同构假名」类型产出的假名值——DATE/AMOUNT 的假名
     # 与原文同形态（合法日期/金额），才会碰撞到别的原文键。人名/机构/
     # 证件号假名与本类型原文不同构，不会造成此类误报。
-    isomorphic_pseudos: set[str] = set()
+    #
+    # r755（多文件共享映射表假阳性根治）：上段的「人名/机构不同构、不会
+    # 碰撞」假设在**单文件**成立，在多文件共享映射表下失效——假名池是
+    # 全局的：文件 A 的原文键「李明」可能恰是文件 B 某人的假名，产物里
+    # 出现「李明」是「别人的假名」而非「本文件原文残留」。若 collision
+    # 只收 DATE/AMOUNT，这类跨文件假名碰撞会被 audit_output 升级成 residual
+    # 高置信（实测 unit 复现：产物「李明到庭」误判残留）。
+    # 根治：collision 覆盖**全部类型**的假名值（all_pseudos），凡假名值恰好
+    # 等于某原文键者即视为碰撞键、降级 suspect；真残留（原文键从未作任何
+    # 假名出现）不受影响，仍报 residual。护栏：只取 all_pseudos ∩ keys，
+    # 不引入任何新键、不改 _fully_covered 子串口径。
     for (etype, key), value in entries.items():
         if not isinstance(key, str) or len(key) < _MIN_KEY_LEN:
             continue
@@ -169,12 +179,11 @@ def build_audit_context(mapping) -> AuditContext:
         if isinstance(value, str) and value:
             pseudo = normalize_for_key(value)
             pseudos.setdefault(key, set()).add(pseudo)
-            if etype in ("DATE", "AMOUNT"):
-                isomorphic_pseudos.add(pseudo)
-    collision_keys = frozenset(k for k in keys if k in isomorphic_pseudos)
     all_pseudos: set[str] = set()
     for values in pseudos.values():
         all_pseudos.update(values)
+    # r755：全类型假名碰撞（原 r498 仅 DATE/AMOUNT，此为超集，语义兼容）
+    collision_keys = frozenset(k for k in keys if k in all_pseudos)
     return AuditContext(
         tuple(sorted(keys, key=len, reverse=True)),
         {key: frozenset(values) for key, values in pseudos.items()},
