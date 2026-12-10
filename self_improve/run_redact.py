@@ -12,13 +12,16 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "self_improve" / "runs"
 MAIN = ROOT / "main.py"
-PY = ROOT / ".venv" / "Scripts" / "python.exe"
+_VENV_PY = ROOT / ".venv" / "Scripts" / "python.exe"
+# 环境重置后本机无 .venv：有则用（ZJL 行为不变），否则回退当前解释器。
+PY = _VENV_PY if _VENV_PY.is_file() else Path(sys.executable)
 MAX_FILES_PER_CASE = 30  # 单目录最多喂 30 个文本文件（网络资料大目录可上千文件，全量喂会超时）
 # r010（20 案卷大样本实证）：文件数护栏不够——「05-函件与证明」30 个文件
 # 每个约 1MB（共 30MB），规则层+全类型扫描跑 20 分钟无产出。补总字节预算：
@@ -106,7 +109,10 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
     results = []
     for case in sampled["cases"]:
         src = Path(case["path"])
-        jreport = out_root / (src.name + "_报告.json")
+        # 2026-12-08 文件级 1:15 抽样：7 个网络批次的 src 都是网络资料根，
+        # 用 src.name 命名会让前 6 批报告被末批覆写（审计摘要 paired:false
+        # 根因）。改用 case name（含批次号）保证每批报告独立留存。
+        jreport = out_root / (case["name"] + "_报告.json")
         # r392（用户口径）：迭代聚焦**规则层**，不跑 OCR。
         # 喂「文本类」文件：OOXML（docx/xlsx/pptx）、纯文本、以及 .doc/.wps
         # 二进制 OLE（实测走等长替换规则层，约 1 秒/文件，非 OCR 慢路径；
@@ -200,11 +206,14 @@ def run_round(round_no: int, password: str = "AcalaSelfImp2026",
         before_ok = _verify_no_pollution(case)
         _t0 = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", cwd=str(ROOT))
+                              encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=300)
         _elapsed = time.perf_counter() - _t0
         after_ok = _verify_no_pollution(case)
         # r819：源目录新增污染文件扫描（sha 校验查不出新增文件——这是真污染形态）
-        src_pollution = _scan_src_pollution(case)
+        # 2026-12-08 文件级抽样（1:15）：网络 case 的 src=网络资料根，整目录
+        # rglob 会把未抽中的海量文件当「新增」误报——散文件批次跳过整目录扫描，
+        # 仅靠上面逐文件 sha 校验（before_ok/after_ok）保证零污染。
+        src_pollution = [] if case.get("file_batch") else _scan_src_pollution(case)
         if src_pollution:
             after_ok = False
             print(f"[污染报警] {case['name']} 源目录新增污染文件: "

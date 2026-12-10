@@ -17,7 +17,11 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "self_improve" / "runs"
-PY = ROOT / ".venv" / "Scripts" / "python.exe"
+_VENV_PY = ROOT / ".venv" / "Scripts" / "python.exe"
+# 环境重置后本机无 .venv（依赖装在系统 Python），硬编码路径致门禁
+# FileNotFoundError；有 .venv 仍优先用它（ZJL 环境行为不变），否则回退
+# 当前解释器。纯向后兼容 fallback，不改变有 venv 环境的执行路径。
+PY = _VENV_PY if _VENV_PY.is_file() else Path(sys.executable)
 
 
 def _run(cmd: list[str], timeout: int = 900) -> tuple[int, str]:

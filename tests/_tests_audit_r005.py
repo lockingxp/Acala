@@ -3056,6 +3056,145 @@ def test_r623_crossline_case_no() -> None:
           case_nos("案号：〔2026〕15号。") == case_nos("案号：〔2026〕15号。"))
 
 
+def test_j762_crossline_person() -> None:
+    """J762：表格窄列逐字换行人名漏脱修复（J760 batch-04 实证）。
+
+    表格窄列把人名逐字换行（「王\\n某\\n银秘书臧\\n某\\n运」），
+    FoldedText 把换行当硬边界（r016 防误连决策）人名整串不识别，
+    产物原文保留、审计 normalize_for_key 去空白后拼回成键报真残留。
+    修复与 r623/r632 同范式：去换行视图跑同一路 _scan_persons，只登记
+    原文区间含换行且去换行后 ≥3 字的新候选（2 字跨行误连面过大）。
+    """
+    print("\n=== J762 跨行人名补召 ===")
+    from redact.config import RedactConfig
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+
+    def find(text):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = ["PERSON"]
+        return [(s.type, s.text) for s in RedactionEngine(
+            cfg, ner=None).find(FoldedText(text), MappingStore())]
+
+    check("J762 逐字换行人名补召",
+          any(t.replace("\n", "") == "王某银"
+              for ty, t in find("王\n某\n银秘书臧\n某\n运建立微信群")))
+    check("J762 普通人名行为不变",
+          any(t == "王某银" for ty, t in find("王某银秘书臧某运建立微信群")))
+    check("J762 部分换行同样补召",
+          any(t.replace("\n", "") == "王某银"
+              for ty, t in find("王\n某银秘书臧某运建立微信群")))
+    check("J762 两字跨行不补召（r016 误连风险不破）",
+          not any(ty == "PERSON" for ty, t in find("王\n某到庭。")))
+    check("J762 无换行文本零额外候选",
+          not any(ty == "PERSON" for ty, t in find("当事人到庭。")))
+    check("J762 跨行不吞相邻正文",
+          all("秘书" not in t and "建立" not in t
+              for ty, t in find("王\n某\n银秘书臧\n某\n运建立微信群")
+              if ty == "PERSON"))
+
+
+def test_j761_judicial_prefix_org() -> None:
+    """J761：司法句式前缀脏 ORG 致裸字号残留修复（J761 轮 batch-01 实证）。
+
+    NER 把「本院在执行申请执行人临泉通海置业有限公司」整段吞成 ORG
+    （0.82 胜词典 ORG 0.74），超长键致 r015 字号 chunk 提取失败（>10
+    字上限），裸字号「临泉」无任何层补召而残留。修法：_ENTITY_PREFIX_
+    NOISE_RE 增加无锚司法句式链「在执行…执行人」，脏键整段拒绝、词典
+    ORG 正常胜出、chunk 提取恢复、r015 召回「临泉」。
+    """
+    print("\n=== J761 司法前缀脏 ORG 拦截 ===")
+    from redact.config import RedactConfig, ENTITY_LABELS
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+    from redact.rules_patterns import _ENTITY_PREFIX_NOISE_RE
+    from redact.engine import _org_fragment_chunk
+    from redact.ner import get_ner
+
+    check("J761 守卫命中「本院在执行申请执行人」前缀",
+          bool(_ENTITY_PREFIX_NOISE_RE.search(
+              "本院在执行申请执行人临泉通海置业有限公司")))
+    check("J761 守卫不误伤正常机构名",
+          not _ENTITY_PREFIX_NOISE_RE.search("临泉通海置业有限公司"))
+    check("J761 正常机构名字号 chunk 提取",
+          _org_fragment_chunk("临泉通海置业") == ("临泉通海置业", 0)
+          or _org_fragment_chunk("临泉通海置业") is not None)
+
+    cfg = RedactConfig(use_ner="max_recall", session_salt="")
+    cfg.enabled = list(ENTITY_LABELS.keys())
+    ner = get_ner("max_recall", logger=lambda m: None)
+    eng = RedactionEngine(cfg, ner=ner, logger=lambda m: None)
+    TXT = ("（2026）皖1221执恢299号之二执行裁定书，公告内容如下:本院在执行"
+           "申请执行人临泉通海置业有限公司与被执行人王飞飞合同纠纷一案，"
+           "拍卖被执行人王飞飞所有的位于临泉县兴泉大道北侧晶宫泉城印象6#"
+           "住宅楼2506室不动产，拍卖底价为536000元。")
+    spans = eng.find(FoldedText(TXT), MappingStore())
+    covered = [(s.f_start, s.f_end, s.type, str(s.text)) for s in spans]
+    check("J761 长 ORG 不再吞句式前缀",
+          not any("本院在执行" in t for _, _, _, t in covered), str(covered))
+    check("J761 词典 ORG 正常识别",
+          any(t == "临泉通海置业有限公司" for _, _, ty, t in covered
+              if ty == "ORG"), str(covered))
+    # 裸字号「临泉」经 r015 补召：模拟全称先建键（案卷两遍处理）
+    mapping = MappingStore()
+    eng.find(FoldedText(TXT), mapping)
+    spans2 = eng.find(FoldedText(TXT), mapping)
+    covered2 = [(s.f_start, s.f_end, str(s.text)) for s in spans2]
+    # 「临泉县」三字须被某 span 覆盖（「临泉」裸字号 r015 补召或
+    # 「临泉县」整体键），否则替换层残留明文
+    i = TXT.find("临泉县")
+    check("J761 裸字号「临泉」被补召覆盖",
+          any(a <= i and b >= i + 2 for a, b, _ in covered2), str(covered2[:8]))
+
+
+def test_j761c_crossline_known_key() -> None:
+    """J761c：换行拆分已知 ORG/ADDRESS 键漏替换修复（J766 batch-06 实证）。
+
+    段落换行把 2 字键拆到两行（「深\\n圳市税务局」，两行均长，J762 短行
+    门控不触发），folded 换行硬边界（r016）致 r013 已知键 pattern 漏匹配，
+    产物原文保留。修法：预筛门控（键首 2-gram 原文未命中、去换行命中）
+    构造去换行视图跑同一 pattern，坐标映射回原 folded；守卫：原文区间
+    含换行、不与既有 span 重叠、假名走 _resolve_value 同路径。
+    """
+    print("\n=== J761c 跨行已知键补召 ===")
+    from redact.config import RedactConfig, ENTITY_LABELS
+    from redact.engine import RedactionEngine
+    from redact.mapping import MappingStore
+    from redact.textnorm import FoldedText
+    from redact.formats.txt_handler import redact_text_in_memory
+
+    def run(text, seed_key="深圳"):
+        cfg = RedactConfig(use_ner="off", session_salt="")
+        cfg.enabled = ["ORG"]
+        eng = RedactionEngine(cfg, ner=None, logger=lambda m: None)
+        ms = MappingStore()
+        eng._resolve_value("ORG", seed_key, ms)  # 预建键（批次其他文件）
+        return redact_text_in_memory(text, eng, ms)
+
+    out1, c1 = run("依法向国家税务总局深\n圳市税务局申请行政复议。")
+    check("J761c 跨行 2 字键补召替换",
+          "深\n圳" not in out1 and "洋\n城" in out1.replace("深圳", "洋城")
+          or "深\n圳" not in out1, repr(out1))
+    check("J761c 跨行产物无源键明文",
+          "深圳" not in out1.replace("\n", ""), repr(out1))
+
+    out2, c2 = run("依法向国家税务总局深圳市税务局申请行政复议。")
+    check("J761c 连续形态主路径正常替换",
+          "深圳" not in out2, repr(out2))
+
+    # 无跨行拆键的换行文本：预筛退出，无额外替换（键在原文未连续出现）
+    out3, c3 = run("第一行内容。\n第二行内容也完全无关。")
+    check("J761c 无跨行拆键零额外替换",
+          "深圳" not in out3.replace("\n", "") and c3 == 0, (c3, repr(out3)))
+
+    # 换行拆键但与既有 span 重叠：守卫跳过（不重复登记）
+    out4, c4 = run("国家税务总局深圳市税务\n局申请行政复议。")
+    check("J761c 重叠守卫不重复替换",
+          "深圳" not in out4.replace("\n", ""), repr(out4))
+
+
 def test_r614_surname_anon() -> None:
     """r614 审计：官方隐名形态「姓+某」「姓+某某」漏脱修复。
 
@@ -3155,6 +3294,59 @@ def test_r613_regex_guard() -> None:
     check("r613 安全规则零误伤",
           any(s.type == "CUSTOM" and s.text == "ZX-2026-0011" for s in spans3),
           str([(s.type, s.text) for s in spans3]))
+
+
+def test_r755_shared_map_pseudo_collision() -> None:
+    """r755：多文件共享映射表的跨文件假名碰撞不得误报 residual。
+
+    假名池在整批共享：文件 A 的原文键「李明」可能恰是文件 B 某人的假名。
+    产物出现「李明」是「别人的假名」而非本文件残留，旧 collision 只收
+    DATE/AMOUNT 假名会升级成 residual 高置信（假阳性）。根治：collision
+    覆盖全类型假名——真残留（键从未作任何假名）仍 residual，碰撞降 suspect。
+    """
+    print("\\n=== r755 共享映射表假名碰撞 ===")
+    import tempfile as _tf
+    from pathlib import Path as _P
+    from redact.formats.output_audit import build_audit_context, audit_output
+
+    cfg = type("C", (), {"verify_output": True, "pdf_mode": "clean"})()
+
+    def _audit(entries, text):
+        class _Map:
+            pass
+        _Map.entries = entries
+        ctx = build_audit_context(_Map())
+        p = _P(_tf.mkdtemp(prefix="r755_")) / "a_脱敏.txt"
+        p.write_text(text, encoding="utf-8")
+        return audit_output(str(p), "text", _Map(), cfg, context=ctx)
+
+    # 1) 真残留：原文键从未作任何假名 -> 必须 residual
+    r1 = _audit({("PERSON", "王国强"): "李明",
+                 ("PERSON", "张伟"): "赵六"}, "王国强到庭")
+    check("r755 真残留仍报 residual", r1.status == "residual",
+          "%s %s" % (r1.status, r1.note))
+
+    # 2) 跨文件假名碰撞：李明是王国强的假名、又是别文件原文键 -> suspect
+    r2 = _audit({("PERSON", "王国强"): "李明",
+                 ("PERSON", "李明"): "张伟"}, "李明到庭")
+    check("r755 假名碰撞降 suspect", r2.status == "suspect",
+          "%s %s" % (r2.status, r2.note))
+
+    # 3) 纯假名（键不是任何原文键）-> pass
+    r3 = _audit({("PERSON", "王国强"): "李明"}, "李明到庭")
+    check("r755 纯假名 pass", r3.status == "pass",
+          "%s %s" % (r3.status, r3.note))
+
+    # 4) DATE/AMOUNT r498 口径不回退
+    class _Map2:
+        entries = {
+            ("DATE", "2024年6月5日"): "2025年8月2日",
+            ("AMOUNT", "2025年8月2日"): "1600.00元",
+        }
+    ctx2 = build_audit_context(_Map2())
+    check("r755 r498 同构碰撞键仍登记",
+          "2025年8月2日" in ctx2.collision_keys,
+          str(ctx2.collision_keys))
 
 
 def test_r585_audit_pseudo_cover() -> None:
@@ -3434,6 +3626,7 @@ __all__ = [
     "test_r543_custom_patterns",
     "test_r563_product_formulation",
     "test_r585_audit_pseudo_cover",
+    "test_r755_shared_map_pseudo_collision",
     "test_r585_org_lead_trim",
     "test_r612_judicial_name_split",
     "test_r820_name_tail_xu_bing",
@@ -3441,6 +3634,9 @@ __all__ = [
     "test_r613_regex_guard",
     "test_r614_surname_anon",
     "test_r623_crossline_case_no",
+    "test_j762_crossline_person",
+    "test_j761_judicial_prefix_org",
+    "test_j761c_crossline_known_key",
     "test_r632_crossline_org",
     "test_r636_count_pct_guards",
     "test_r625_adjacent_case_no",

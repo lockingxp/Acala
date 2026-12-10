@@ -1562,26 +1562,28 @@ def test_r244_residual_count_bars():
 
 
 def test_r259_pypdf_floor():
-    """r259：pypdf 安全下限从 6.21.0 收紧到 6.21.3。
+    """r259/J761：pypdf 安全下限收紧历程 6.21.0 → 6.21.3 → 6.21.4。
 
     r258 情报发现 11 月 4 个 DoS CVE 修于 6.21.3，旧下限会对 6.21.0~6.21.2
-    误报安全。本机锁定 6.21.4 实际已含修复，改的是下限声明而非运行时。
+    误报安全。J761 搜索轮（2026-12-09）发现 r258 清单漏掉同族相邻号
+    CVE-2026-119203（trailer 搜索无限循环，修于 6.21.4），6.21.3 旧下限
+    会对 6.21.3 本身误报安全（本机曾实际运行 6.21.3），故收紧到 6.21.4。
     """
-    print("\n=== r259. pypdf 安全下限 6.21.3 ===")
+    print("\n=== r259/J761. pypdf 安全下限 6.21.4 ===")
     from redact.dep_audit import (
         PYPDF_MIN_VERSION, PYPDF_MIN_VERSION_STR, PypdfStatus,
     )
 
-    check("下限常量为 6.21.3",
-          PYPDF_MIN_VERSION == (6, 21, 3) and PYPDF_MIN_VERSION_STR == "6.21.3")
-    check("6.21.2 低于新下限（旧版会误报安全）",
-          PypdfStatus._parse("6.21.2") < PYPDF_MIN_VERSION)
-    check("6.21.3 恰达新下限",
-          PypdfStatus._parse("6.21.3") >= PYPDF_MIN_VERSION)
-    check("本机锁定 6.21.4 达新下限",
+    check("下限常量为 6.21.4",
+          PYPDF_MIN_VERSION == (6, 21, 4) and PYPDF_MIN_VERSION_STR == "6.21.4")
+    check("6.21.3 低于新下限（r259 旧下限会对自身误报安全）",
+          PypdfStatus._parse("6.21.3") < PYPDF_MIN_VERSION)
+    check("6.21.4 恰达新下限",
           PypdfStatus._parse("6.21.4") >= PYPDF_MIN_VERSION)
+    check("6.21.5（假想后续补丁）达新下限",
+          PypdfStatus._parse("6.21.5") >= PYPDF_MIN_VERSION)
     check("版本比较不被字母后缀干扰",
-          PypdfStatus._parse("6.21.3rc1") == (6, 21, 3))
+          PypdfStatus._parse("6.21.4rc1") == (6, 21, 4))
 
 
 def test_r261_tmp_cleanup():

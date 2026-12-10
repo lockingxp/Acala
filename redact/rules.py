@@ -1766,6 +1766,59 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         addr_ranges = [(h.start, h.end) for h in hits if h.type == "ADDRESS"]
         hits.extend(_scan_persons(folded, exclude=org_ranges + addr_ranges,
                                  blacklist=getattr(cfg, "blacklist", ())))
+        # J762（网络语料逐字换行人名补召）：表格窄列/签名栏把人名逐字
+        # 换行（「王\n某\n银秘书臧\n某\n运」），FoldedText 把换行当硬边界
+        # （r016 防误连决策），人名整串不识别，产物原文保留、审计
+        # normalize_for_key 去空白后拼回成键报真残留（J760 batch-04
+        # 「王某银」实证，单上下文可识别、全文件因换行漏识别）。与
+        # r623 案号/r632 机构名同范式：仅在 folded 含换行时构造去换行
+        # 视图跑同一路 _scan_persons，只登记「原文区间含换行」且去换行
+        # 后 ≥3 字的新候选——2 字跨行误连面过大（换行点落在两个人名
+        # 之间时姓+单字即可拼出假名），r016 风险不破；去换行后 ≥3 字
+        # 与连续形态的主路径行为对齐（王某银 3 字可识别、王某 2 字豁免）。
+        # 无换行文本零行为变化、零性能开销。
+        # J761 压测相（AB/BA 实测）：无门控时去换行视图全量跑
+        # _scan_persons 使规则吞吐 18-19→8-8.6 KB/s（-55%，跌破 12 阈值）——
+        # 段落换行文档（perf 语料即此类）白付一次全量人名扫描。实测漏脱
+        # 唯一来源是窄列表格的逐字/逐二字换行（行长 ≤2），故加短行门控：
+        # 仅存在 ≤2 字短行时才构造视图补召，段落换行文档零开销、表格
+        # 文档才付成本。段落换行切断的人名（长行）不在门控内——九轮噪声
+        # 抽样零案例，若后续审计报出再扩门控。
+        if "\n" in folded and any(
+                0 < len(_ln) <= 2 for _ln in folded.split("\n")):
+            _p_chars, _p_pos = [], []
+            for _i, _ch in enumerate(folded):
+                if _ch in "\r\n":
+                    continue
+                _p_chars.append(_ch)
+                _p_pos.append(_i)
+            _p_norm = "".join(_p_chars)
+            # ORG/ADDRESS 排除区间换算到去换行视图坐标（视图下标 =
+            # 该位置前的非换行字符数；r632 补召的机构命中自身含换行，
+            # 同样按非换行字符数折算）。
+            _p_view_exclude = []
+            for _cs, _ce in org_ranges + addr_ranges:
+                _vcs = 0
+                for _ch in folded[:_cs]:
+                    if _ch not in "\r\n":
+                        _vcs += 1
+                _vce = _vcs
+                for _ch in folded[_cs:_ce]:
+                    if _ch not in "\r\n":
+                        _vce += 1
+                _p_view_exclude.append((_vcs, _vce))
+            for _h in _scan_persons(_p_norm, exclude=_p_view_exclude,
+                                    blacklist=getattr(cfg, "blacklist", ())):
+                if _h.type != "PERSON":
+                    continue  # 外族地名路产 ORG，不归本补召
+                _s, _e = _p_pos[_h.start], _p_pos[_h.end - 1] + 1
+                if sum(1 for _ch in folded[_s:_e] if _ch not in "\r\n") < 3:
+                    continue  # 去换行后 2 字：跨行误连风险高，不补召
+                if "\n" not in folded[_s:_e]:
+                    continue  # 普通形态已由主路径覆盖
+                if any(h.start < _e and h.end > _s for h in hits):
+                    continue  # 与既有候选重叠，不重复登记
+                hits.append(RuleHit("PERSON", _s, _e, folded[_s:_e], _h.score))
         # r486 审计 P1：负责人/法定代表人栏人名确定性规则（高置信，
         # 与 NER 候选同区间时仲裁按高分胜出；与 ORG/ADDRESS 区间重叠时
         # 同样让位——表格键值行人名通常不在机构区间内，此守卫防误伤）。

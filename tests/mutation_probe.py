@@ -73,6 +73,7 @@ def main() -> int:
     from redact import watermark as W
     from redact import pseudonym_guard as G
     from redact import ocr_confusable as O
+    from redact.formats import output_audit as OA
 
     results = []
 
@@ -217,11 +218,39 @@ def main() -> int:
         "噪声 salvage 恒等", R, "_org_strip_prefix_noise",
         lambda name, min_len=4: name, "test_r468_noise_salvage"))
 
-    # r819 探针退役：「院停漏察」（院停集合去掉「察」）实测变异前后
-    # 行为等价——r468 后 ORG salvage/后续修复已覆盖检察院用例（插桩实测：
-    # 变异版与基线 hits 完全一致），风险不再存在，断言无法将其杀死。
-    # 继续保留只会虚报盲区。_extend_case_prefix 现役风险面（括号对跳过/
-    # 号尾停/引导动词停）已由 test_r468/r470 断言覆盖。
+    # 变异 15（r755 审计轮替换）：原「院停漏察」（_extend_case_prefix 停集合
+    # 去掉「察」）经实证为**等价变异**——r696 后置钳制层已接管该场景，patch
+    # 后引擎输出不变（BASELINE == MUTATED），任何断言都无法 KILLED，导致
+    # verify 门禁 survived!=0 永久 FAIL。替换为 r755 共享映射表假阳性根治的
+    # 有效变异：collision_keys 回退为 r498 旧口径（仅 DATE/AMOUNT 假名），
+    # 由 test_r755 断言②「假名碰撞降 suspect」拦截（实测基线 0 FAIL /
+    # 变异 1 FAIL，KILLED）。
+    def _build_context_collision_r498(mapping):
+        entries = getattr(mapping, "entries", {})
+        keys: set = set()
+        pseudos: dict = {}
+        iso: set = set()
+        for (etype, key), value in entries.items():
+            if not isinstance(key, str) or len(key) < OA._MIN_KEY_LEN:
+                continue
+            keys.add(key)
+            if isinstance(value, str) and value:
+                pseudo = OA.normalize_for_key(value)
+                pseudos.setdefault(key, set()).add(pseudo)
+                if etype in ("DATE", "AMOUNT"):
+                    iso.add(pseudo)
+        all_pseudos: set = set()
+        for values in pseudos.values():
+            all_pseudos.update(values)
+        collision = frozenset(k for k in keys if k in iso)
+        return OA.AuditContext(
+            tuple(sorted(keys, key=len, reverse=True)),
+            {k: frozenset(v) for k, v in pseudos.items()},
+            collision, frozenset(all_pseudos))
+
+    results.append(probe(
+        "共享碰撞口径回退", OA, "build_audit_context",
+        _build_context_collision_r498, "test_r755_shared_map_pseudo_collision"))
 
     # 变异 16（r469 审计轮）：键卫生守卫失效（恒 False）→
     # r469 的三条 prose 脏键「不命中」断言拦截。
