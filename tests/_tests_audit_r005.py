@@ -3594,6 +3594,64 @@ def test_r821_responsible_business_word() -> None:
         check("r821 %s 王醒真实短名仍识别" % mode, "王醒" in texts, str(texts))
 
 
+def test_j770_deterministic_mapping_under_shuffle() -> None:
+    """J770（J-0261）：固定盐下乱序喂入同一批实体，映射表必须逐条一致。
+
+    竞品 incident-mind 的确定性口径——token 不依赖 map 迭代/调用顺序，
+    「乱序 reseed 20 次输出逐字相同」做成回归断言。本项目 J768 曾因
+    cross_block 缝合用无参临时映射（随机盐）致同位置假名跨次漂移、不入
+    主表；端到端 speed_probe digest 覆盖不到底层路径。本测试在映射层
+    直接守门：20 种乱序 + 跨实例，固定盐下 sorted_pairs 逐条相等。
+    """
+    print("\n=== J770 固定盐乱序确定性断言 ===")
+    import random as _random
+    from redact.mapping import MappingStore
+    from redact.pseudonym import PseudonymGenerator
+
+    SALT = "j770_fixture_salt"
+    ENTITIES = [
+        ("PERSON", "李英静"), ("PERSON", "宋伟"), ("PERSON", "张长虹"),
+        ("ORG", "深圳市税务局"), ("ORG", "临泉县人民法院"),
+        ("ADDRESS", "北京市朝阳区建国路88号"),
+        ("DATE", "2020年3月5日"), ("CASE_NO", "（2022）粤0304民初1234号"),
+        ("AMOUNT", "人民币5000元"), ("PERSON", "王玫"),
+    ]
+
+    def _build(order):
+        ms = MappingStore(session_salt=SALT)
+        g = PseudonymGenerator()
+        f = lambda et, plain, seq: g.generate(et, plain, seq)
+        for et, plain in order:
+            ms.get_or_create(et, plain, f)
+        # 按 key 排序比较：sorted_pairs() 按假名长度降序、同长度条目随插入序
+        # 浮动（restore 只需长假名优先），不是顺序无关的判定口径。
+        return sorted(ms.entries.items())
+
+    base = _build(ENTITIES)
+    check("J770 固定盐映射表非空", len(base) == len(ENTITIES), str(len(base)))
+    stable = True
+    for i in range(20):
+        shuffled = ENTITIES[:]
+        _random.Random(i).shuffle(shuffled)  # 20 种乱序，非随机不可控
+        if _build(shuffled) != base:
+            stable = False
+            break
+    check("J770 乱序 20 次映射逐条一致", stable, f"first divergence at shuffle {i}")
+
+    # 跨实例同盐同键：模拟跨分片各自 load，不得分叉（r396 口径）
+    ms_a = MappingStore(session_salt=SALT)
+    ms_b = MappingStore(session_salt=SALT)
+    # 每实例独立 generator：真实跨分片每进程独立，共享 generator 的 _used
+    # 碰撞去重状态会让第二次生成走重试分叉（测试陷阱，非产品缺陷）。
+    ga = PseudonymGenerator()
+    gb = PseudonymGenerator()
+    fa = lambda et, plain, seq: ga.generate(et, plain, seq)
+    fb = lambda et, plain, seq: gb.generate(et, plain, seq)
+    va = ms_a.get_or_create("PERSON", "宋伟", fa)
+    vb = ms_b.get_or_create("PERSON", "宋伟", fb)
+    check("J770 跨实例同盐同键同假名", va == vb and bool(va), (va, vb))
+
+
 __all__ = [
     "test_r006_hotline_protection",
     "test_r432_security_code_linkage",
@@ -3641,5 +3699,6 @@ __all__ = [
     "test_r636_count_pct_guards",
     "test_r625_adjacent_case_no",
     "test_r626_crossline_case_guard",
-    "test_r627_amount_id_context"
+    "test_r627_amount_id_context",
+    "test_j770_deterministic_mapping_under_shuffle"
 ]
