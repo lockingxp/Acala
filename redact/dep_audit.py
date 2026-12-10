@@ -317,6 +317,7 @@ def read_dependency_status() -> dict:
         "pdfium": read_pdfium_status(),
         "pypdf": read_pypdf_status(),
         "onnx": read_onnx_status(),
+        "pth_exec": read_pth_exec_status(),
     }
 
 
@@ -425,3 +426,166 @@ def read_pdfium_status(version_json: Optional[Path] = None) -> PdfiumStatus:
     raw = (Path(pypdfium2.__file__).resolve().parent.parent
            / "pypdfium2_raw" / "version.json")
     return status_from_version_json(raw)
+
+# ------------------------------------------------------------------ J783: .pth 执行面审计
+# 背景（J782 轴 30 高价值线索 / J-0270）：LiteLLM 事件实证 --require-hashes 拦不住
+# 用被盗合法令牌发布的恶意包——恶意 .pth 正常列入 wheel RECORD 且哈希匹配，
+# 在 Python 解释器启动时自动执行、无需 import。哈希锁定只回答「是不是我审过的
+# 那个文件」，不回答「该文件该不该被信任」。本自检补执行面画像：扫描本机所有
+# site-packages 的 .pth，按已知合法 / 纯路径 / 未知可执行三态分类。
+#
+# 硬口径（沿用 dep_audit 既有铁律）：
+# * 只读 .pth 文本文件，绝不写入/执行/导入其内容；
+# * 零明文落盘——结果只含文件名、行数、分类，绝不携带任何一行正文；
+# * 已知合法白名单用「文件名 + 允许的 import 模块名」双条件（非纯哈希，
+#   兼容 pywin32 版本升级的内容变动，同时对白名单文件被注入额外载荷仍告警）；
+# * 任何异常回退 unknown 状态，绝不抛出、绝不阻断关于页 / 主链路；
+# * 不进 pipeline._dispatch 热路径，只在 read_dependency_status 聚合时调用一次。
+
+# 已知合法可执行 .pth：文件名 -> 允许出现的 import 模块名集合。
+# pywin32.pth 末行 import pywin32_bootstrap 是 pywin32 官方启动机制，
+# 本机 .doc COM 转换必备依赖（记忆环境清单），不能按「含 import 即告警」误报。
+KNOWN_PTH_IMPORTS = {
+    "pywin32.pth": frozenset({"pywin32_bootstrap"}),
+}
+
+# 官方「主动执行型」.pth 内容锚定：文件名 + 全部实质行逐字一致才判 known_exec。
+# coloredlogs.pth（coloredlogs 官方自启）与 distutils-precedence.pth（setuptools
+# 标准垫片）含 exec(/__import__(，白名单 not-obfuscated 分支救不了；内容锚定
+# 后任何增删改（注入载荷/升级换内容）都落回 unknown_exec，fail-closed 更严。
+KNOWN_PTH_CANONICAL_LINES = {
+    "coloredlogs.pth": (
+        "import os; exec('try: __import__(\"coloredlogs\").auto_install() if os.environ.get(\"COLOREDLOGS_AUTO_INSTALL\") else None\\nexcept ImportError: pass')",
+    ),
+    "distutils-precedence.pth": (
+        "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') == 'local'; enabled and __import__('_distutils_hack').add_shim();",
+    ),
+}
+
+# 混淆/主动执行特征（pipsentinel 同口径，纯字符串静态匹配，不执行）。
+_PTH_EXEC_TOKENS = ("base64", "b64decode", "exec(", "eval(",
+                    "__import__(", "subprocess", "Popen", "urllib.request")
+
+
+@dataclass(frozen=True)
+class PthExecStatus:
+    """本机 .pth 执行面只读画像；``note`` 可直接展示给用户，零明文。"""
+
+    scanned: int = 0
+    path_only: int = 0       # 纯路径行，无 import / 混淆载荷
+    known_exec: int = 0      # 命中白名单的已知合法可执行
+    unknown_exec: int = 0    # 未知可执行，需关注
+    unknown_refs: tuple = ()  # 每条为 (文件名, 固定原因标记)，无正文
+    note: str = ""
+    readable: bool = True
+
+    @property
+    def clean(self) -> bool:
+        # J785 审计：异常回退 / 站点目录不可读（scanned=0）都不能算 clean——
+        # 否则审计失效时关于页反而显示「无异常」，是 fail-open。必须三者同时
+        # 成立：审计可读、确实扫到 .pth、且没有未知可执行项。
+        return self.readable and self.scanned > 0 and self.unknown_exec == 0
+
+
+def classify_pth_text(name: str, text: str) -> tuple:
+    """把单个 .pth 正文分类为 ``(kind, reason)``。
+
+    ``kind`` ∈ path_only / known_exec / unknown_exec；``reason`` 仅固定标记，
+    绝不带回原始行文本。纯函数、无副作用，便于测试喂临时字符串。
+    """
+    import re as _re
+    imports: set = set()
+    obfuscated = False
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if any(tok in line for tok in _PTH_EXEC_TOKENS):
+            obfuscated = True
+        m = _re.match(r"^import\s+([A-Za-z_][\w.]*)", line)
+        if m:
+            imports.add(m.group(1).split(".")[0])
+        # J785 审计：from X import Y 在 .pth 中同样于解释器启动时执行，
+        # 不识别会 fail-open 把恶意加载判为 path_only。
+        fm = _re.match(r"^from\s+([A-Za-z_][\w.]*)\s+import\s+", line)
+        if fm:
+            imports.add(fm.group(1).split(".")[0])
+    # 内容锚定：官方主动执行型 .pth 逐字一致才放行；锚定文件任何偏离直接
+    # 判未知可执行（fail-closed），不走白名单、不看 obfuscated。
+    canon = KNOWN_PTH_CANONICAL_LINES.get(Path(name).name)
+    if canon is not None:
+        substantive = tuple(
+            ln.strip() for ln in (text or "").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        )
+        if substantive == canon:
+            return "known_exec", ""
+        return "unknown_exec", "canonical_content_deviation"
+    allowed = KNOWN_PTH_IMPORTS.get(Path(name).name)
+    if allowed is not None and not obfuscated and imports and imports <= allowed:
+        return "known_exec", ""
+    if not imports and not obfuscated:
+        return "path_only", ""
+    if obfuscated:
+        return "unknown_exec", "obfuscated_or_active_payload"
+    unexpected = imports - (allowed or frozenset())
+    return "unknown_exec", ("unexpected_import" if unexpected else "active_import")
+
+
+def read_pth_exec_status(site_dirs=None) -> PthExecStatus:
+    """扫描本机 site-packages 全部 .pth 的执行面，零明文只读。
+
+    ``site_dirs`` 仅供测试注入临时目录；生产不传，永远只读本机安装目录。
+    任何异常回退 readable=False 的 unknown 状态，不抛出、不阻断。
+    """
+    import glob as _glob
+    scanned = path_only = known_exec = unknown_exec = 0
+    refs: list = []
+    try:
+        if site_dirs is None:
+            import site as _site
+            dirs = list(_site.getsitepackages())
+            try:
+                dirs.append(_site.getusersitepackages())
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            dirs = list(site_dirs)
+    except Exception as exc:  # noqa: BLE001
+        return PthExecStatus(0, note=f".pth 审计不可用（{type(exc).__name__}）",
+                             readable=False)
+
+    for directory in dirs:
+        try:
+            pattern = str(Path(directory) / "*.pth")
+            paths = sorted(_glob.glob(pattern))
+        except Exception:  # noqa: BLE001
+            continue
+        for path in paths:
+            try:
+                text = Path(path).read_text(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                continue
+            scanned += 1
+            kind, reason = classify_pth_text(Path(path).name, text)
+            if kind == "path_only":
+                path_only += 1
+            elif kind == "known_exec":
+                known_exec += 1
+            else:
+                unknown_exec += 1
+                refs.append((Path(path).name, reason))
+
+    if not scanned:
+        # J785 审计：扫不到不等于安全——可能是站点目录不可读/路径异常，
+        # 如实提示「未能覆盖」，不给出「无需告警」的 fail-open 结论。
+        note = "未扫描到任何 .pth（站点目录不可读或不存在），执行面未能覆盖，请核对环境"
+    elif unknown_exec:
+        note = (f"扫描 {scanned} 个 .pth：已知合法 {known_exec}、纯路径 {path_only}、"
+                f"未知可执行 {unknown_exec} ⚠ 启动时自动执行，请核对来源")
+    else:
+        note = (f"扫描 {scanned} 个 .pth：已知合法 {known_exec}、纯路径 {path_only}、"
+                "未知可执行 0，执行面无异常")
+    return PthExecStatus(scanned, path_only, known_exec, unknown_exec,
+                         tuple(refs), note)
+
