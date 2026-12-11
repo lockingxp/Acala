@@ -2959,6 +2959,104 @@ def test_j0258_review_risk() -> None:
     check("⑥ 评分输出不含原文", "370102196301024517" not in blob)
 
 
+def test_j0258_gui_wiring() -> None:
+    """J-0258 GUI 接线：复核风险排序/自动批准按钮 + 审计文档级门禁面板。
+
+    静态断言按钮/方法在位；offscreen live 实测：排序高风险置顶且不改决策、
+    撤销栈按置换重排后 undo 决策落回正确行、自动批准聚焦待决行、审计门禁
+    判定入日志且渲染复核确认后发布通过、AI 回稿回填接还原校验。
+    """
+    print("\n=== J-0258 GUI 接线 ===")
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1]
+    gui_src = (root / "redact" / "gui.py").read_text(encoding="utf-8")
+    check("① 复核页风险排序/自动批准按钮在位",
+          "按风险排序" in gui_src and "自动批准低风险" in gui_src
+          and "_review_sort_by_risk" in gui_src
+          and "_review_auto_approve" in gui_src)
+    check("① 审计页门禁按钮在位",
+          "生成门禁判定" in gui_src and "渲染复核确认…" in gui_src
+          and "_audit_gate_build" in gui_src and "_audit_gate_acknowledge" in gui_src)
+    check("① AI 回稿回填接还原校验",
+          "还原校验：机会" in gui_src and "verify_restore" in gui_src)
+
+    try:
+        import os as _os
+        _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+    except Exception as exc:                                    # noqa: BLE001
+        check("GUI 环境可用（无 PySide6 则跳过）", True, f"skip: {exc}")
+        return
+    from unittest import mock as _mock
+
+    from redact.audit import AuditReport
+    from redact.gui import MainWindow
+    from redact.review import ReviewPair
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    # 合成对：短日期（风险≈0.3 可自动批准）与长身份证（0.95 置顶）与短人名。
+    pairs = [
+        ReviewPair(type="DATE", original="1月1日", pseudonym="2月2日"),
+        ReviewPair(type="ID_CARD", original="110101199003078415",
+                   pseudonym="11010119900307841X"),
+        ReviewPair(type="PERSON", original="张三", pseudonym="李四"),
+    ]
+    win._review_load_done(pairs)
+    check("② 表格行数与载入一致", win.review_table.rowCount() == 3)
+
+    order_before = [win.review_table.item(i, 1).text() for i in range(3)]
+    win.btn_review_risk_sort.click()
+    order_after = [win.review_table.item(i, 1).text() for i in range(3)]
+    check("③ 排序后 ID_CARD 置顶且顺序变化",
+          order_after[0] == "110101199003078415" and order_after != order_before,
+          str(order_after))
+    check("③ 排序不改决策",
+          all(win.review_rows[i][0].currentData() == "keep" for i in range(3)))
+
+    # 撤销栈对齐：改当前行决策 → 再排序 → undo → 决策落回正确行
+    win.review_rows[0][0].setCurrentIndex(1)
+    win.btn_review_risk_sort.click()
+    win._review_undo()
+    restored = {win.review_table.item(i, 1).text():
+                win.review_rows[i][0].currentData() for i in range(3)}
+    check("④ 排序后撤销决策落回正确行",
+          restored.get("110101199003078415") == "keep"
+          and all(v == "keep" for v in restored.values()), str(restored))
+
+    # 自动批准：短日期可批（0.3 < 0.35），身份证/人名留人工并选中第一条
+    win.btn_review_auto_approve.click()
+    rlog = win.review_log.toPlainText()
+    check("⑤ 自动批准日志含计数与阈值",
+          "自动批准：1 条" in rlog and "2 条需人工" in rlog)
+    check("⑤ 选中第一条待复核行（ID_CARD）",
+          win.review_table.currentRow() == 0
+          and win.review_table.item(0, 1).text() == "110101199003078415")
+
+    # 审计门禁：合成报告 → 生成判定 → 渲染复核确认 → 发布通过
+    report = AuditReport()
+    txt = "C:/_j258_t/docA_脱敏.txt"
+    pdf = "C:/_j258_t/docB_脱敏.pdf"
+    report.files = {txt: {}, pdf: {}}
+    win._last_audit_report = report
+    with _mock.patch.object(QMessageBox, "information"):
+        win.btn_audit_gate.click()
+    glog = win.audit_log.toPlainText()
+    check("⑥ 门禁判定入日志且 PDF 待确认",
+          "[门禁]" in glog and "渲染复核待确认 1 份" in glog
+          and "发布门禁未通过" in glog)
+    with _mock.patch.object(QMessageBox, "information"), \
+            _mock.patch.object(QInputDialog, "getItem",
+                               return_value=("docB_脱敏.pdf", True)):
+        win.btn_audit_ack.click()
+    glog2 = win.audit_log.toPlainText()
+    check("⑥ 渲染确认后发布门禁通过",
+          "渲染复核已确认" in glog2 and "发布门禁通过" in glog2)
+    win.deleteLater()
+    app.processEvents()
+
+
 __all__ = [
     "test_surname_strategy",
     "test_report_disclosure_notice",
@@ -2985,5 +3083,6 @@ __all__ = [
     "test_r487_pseudonym_style",
     "test_r534_firewall_and_style",
     "test_r535_legacy_doc_output",
-    "test_j0258_review_risk"
+    "test_j0258_review_risk",
+    "test_j0258_gui_wiring",
 ]

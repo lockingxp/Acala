@@ -185,6 +185,20 @@ class ReviewHistory:
         self._states.clear()
         self._cursor = -1
 
+    def reorder(self, perm: Sequence[int]) -> None:
+        """按 perm（新索引 -> 旧索引）整体重排历史状态（J-0258 排序对齐）。
+
+        快照按「位置」存决策，复核列表重排（如按风险排序）后若不同步，
+        undo 会把决策改到错误的行。DecisionSnapshot 只含 decision/custom
+        （无条目身份），按同一置换重排即保持行对齐：新状态[i] = 旧状态[perm[i]]。
+        perm 长度须与现有条目数一致；不一致时安全跳过（不崩）。
+        """
+        if not self._states:
+            return
+        if len(perm) != len(self._states[0]):
+            return
+        self._states = [tuple(s[i] for i in perm) for s in self._states]
+
 
 # ---------------------------------------------------------------- D 复核进度
 
