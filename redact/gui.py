@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -1949,7 +1950,25 @@ class MainWindow(QMainWindow):
         self.btn_audit = QPushButton("开始审计")
         self.btn_audit.setMinimumWidth(120)
         self.btn_audit.clicked.connect(self._audit)
-        v.addWidget(self.btn_audit)
+        # J-0273：文档级泄漏门禁（业务逻辑在 audit_gate，GUI 只接线）。
+        self.btn_audit_gate = QPushButton("生成门禁判定")
+        self.btn_audit_gate.setToolTip(
+            "按文档级口径判定上一次审计结果：任一份文档有残留或不可判定即不合格，\n"
+            "PDF 产物还须逐份完成渲染页复核确认后才算发布通过。需先点「开始审计」。")
+        self.btn_audit_gate.clicked.connect(self._audit_gate_build)
+        self.btn_audit_ack = QPushButton("渲染复核确认…")
+        self.btn_audit_ack.setToolTip(
+            "对 PDF 产物逐份确认已完成人工渲染页复核（红章/图片/签名等渲染层\n"
+            "残留无法被文本抽取发现，须人工查看渲染页）。")
+        self.btn_audit_ack.clicked.connect(self._audit_gate_acknowledge)
+        row_gate = QHBoxLayout()
+        row_gate.addWidget(self.btn_audit)
+        row_gate.addStretch(1)
+        row_gate.addWidget(self.btn_audit_gate)
+        row_gate.addWidget(self.btn_audit_ack)
+        v.addLayout(row_gate)
+        self._last_audit_report = None
+        self._release_gate = None
 
         # r152：离线完整性清单入口。放在「审计」标签页内部（该页不属于
         # r138 测量的 _cfg_scroll 配置区，也不新增标签页），复用上面的
@@ -2001,6 +2020,9 @@ class MainWindow(QMainWindow):
             self.btn_integrity_verify.setEnabled(False)
         self.btn_audit.setEnabled(False)
         self.audit_log.clear()
+        # 新审计开始：上一轮报告与门禁判定全部失效（结果须与审计一一对应）。
+        self._last_audit_report = None
+        self._release_gate = None
         self.audit_log.append(f"[audit] 审计目录：{d}")
         password = self.ed_audit_password.text()
         whitelist = [w.strip() for w in self.ed_audit_whitelist.text().split(",")
@@ -2023,6 +2045,7 @@ class MainWindow(QMainWindow):
 
     def _audit_done(self, report) -> None:
         self._release_worker()
+        self._last_audit_report = report
         self.audit_log.append("")
         self.audit_log.append(report.render())
         # r401/r405：摘要带上「无法判定」计数——passed=False 时用户需要
@@ -2045,6 +2068,64 @@ class MainWindow(QMainWindow):
         if hasattr(self, "btn_integrity_create"):
             self.btn_integrity_create.setEnabled(True)
             self.btn_integrity_verify.setEnabled(True)
+
+    def _audit_gate_build(self) -> None:
+        """J-0273：按文档级口径判定上一次审计结果（任一残留/不可判定 → 不合格）。"""
+        from .audit_gate import ReleaseGate, document_verdicts
+
+        report = getattr(self, "_last_audit_report", None)
+        if report is None:
+            QMessageBox.information(self, "提示", "请先「开始审计」，再生成门禁判定。")
+            return
+        gate = ReleaseGate(document_verdicts(report))
+        self._release_gate = gate
+        self.audit_log.append("")
+        self.audit_log.append("[门禁] 文档级判定（任一残留/不可判定 → 该文档不合格）：")
+        for v in gate.verdicts:
+            state = "合格" if v.passed else "不合格"
+            pages = "，%d 页" % v.pages if v.pages >= 0 else ""
+            self.audit_log.append(
+                "  %s（%s%s）：泄漏 %d，重扫描 %d，不可判定 %s → %s"
+                % (os.path.basename(v.file), v.file_ext or "(无扩展名)", pages,
+                   v.leaks, v.re_scan, "是" if v.unverifiable else "否", state))
+        s = gate.summary()
+        self.audit_log.append(
+            "[门禁] 汇总：文档 %d/%d 合格，泄漏合计 %d，重扫描合计 %d，"
+            "不可判定 %d，PDF 渲染复核待确认 %d 份，发布门禁%s"
+            % (s["docs_pass"], s["docs_total"], s["leaks_total"],
+               s["re_scan_total"], s["unverifiable_total"],
+               s["pdf_render_pending"], "通过" if s["release_ready"] else "未通过"))
+        QMessageBox.information(
+            self, "文档级门禁",
+            "合格 %d/%d 份；PDF 渲染复核待确认 %d 份；发布门禁%s。"
+            % (s["docs_pass"], s["docs_total"], s["pdf_render_pending"],
+               "通过" if s["release_ready"] else "未通过"))
+
+    def _audit_gate_acknowledge(self) -> None:
+        """J-0273：逐份确认 PDF 渲染页人工复核完成（文本抽取通过 ≠ 渲染层无残留）。"""
+        gate = getattr(self, "_release_gate", None)
+        if gate is None:
+            QMessageBox.information(self, "提示", "请先「生成门禁判定」。")
+            return
+        pending = gate.render_pending
+        if not pending:
+            QMessageBox.information(
+                self, "提示", "没有待确认的 PDF 渲染复核（全部已确认或本批无 PDF 产物）。")
+            return
+        names = [os.path.basename(v.file) for v in pending]
+        sel, ok = QInputDialog.getItem(
+            self, "渲染复核确认",
+            "选择已完成人工渲染页复核的 PDF（逐份确认）：",
+            names, 0, False)
+        if not ok:
+            return
+        gate.acknowledge_render(pending[names.index(sel)].file)
+        self.audit_log.append("[门禁] 渲染复核已确认：%s（剩余待确认 %d 份）"
+                              % (sel, len(gate.render_pending)))
+        if gate.release_ready:
+            self.audit_log.append("[门禁] 发布门禁通过：全部文档合格且渲染复核已完成。")
+            QMessageBox.information(
+                self, "发布门禁", "通过：全部文档合格且 PDF 渲染复核已完成。")
 
     # -------------------------------------------------- 离线完整性清单（r152）
 
@@ -2230,12 +2311,25 @@ class MainWindow(QMainWindow):
         self.btn_review_load.clicked.connect(self._review_load)
         self.btn_review_all_keep = QPushButton("全部设为保留")
         self.btn_review_all_keep.clicked.connect(self._review_all_keep)
+        # J-0258：风险排序 + 低风险自动批准（业务逻辑在 review_risk，GUI 只接线）。
+        self.btn_review_risk_sort = QPushButton("按风险排序")
+        self.btn_review_risk_sort.setToolTip(
+            "按风险分降序重排复核列表：证件/人名等直接标识符与长文本优先，\n"
+            "同分保持原序；AI 建议列与撤销栈同步重排，排序不改变任何决策。")
+        self.btn_review_risk_sort.clicked.connect(self._review_sort_by_risk)
+        self.btn_review_auto_approve = QPushButton("自动批准低风险")
+        self.btn_review_auto_approve.setToolTip(
+            "标出低风险保留项（如短日期/金额）无需逐条确认，并选中第一条\n"
+            "需人工复核的行；证件/人名等直接标识符与回填/改名决策永不自动批准。")
+        self.btn_review_auto_approve.clicked.connect(self._review_auto_approve)
         self.btn_review_record = QPushButton("导出复核记录")
         self.btn_review_record.clicked.connect(self._review_export_record)
         self.btn_review_export = QPushButton("导出复核稿")
         self.btn_review_export.clicked.connect(self._review_export)
         hb.addWidget(self.btn_review_load)
         hb.addWidget(self.btn_review_all_keep)
+        hb.addWidget(self.btn_review_risk_sort)
+        hb.addWidget(self.btn_review_auto_approve)
         hb.addStretch(1)
         hb.addWidget(self.btn_review_record)
         hb.addWidget(self.btn_review_export)
@@ -2482,7 +2576,6 @@ class MainWindow(QMainWindow):
 
     def _review_load_done(self, pairs) -> None:
         from . import review_enhance
-        from .review import ReviewDecision
 
         self._release_review_worker()
         self.btn_review_load.setEnabled(True)
@@ -2496,39 +2589,78 @@ class MainWindow(QMainWindow):
         self.btn_review_ai_apply.setEnabled(False)
         self._review_manual_render()
         self.review_history = review_enhance.ReviewHistory()
-        self._review_guard = True
-        self.review_table.setRowCount(len(pairs))
-        self.review_rows = []
-        counts: dict = {}
-        for i, p in enumerate(pairs):
-            counts[p.type] = counts.get(p.type, 0) + 1
-            self.review_table.setItem(i, 0, QTableWidgetItem(ENTITY_LABELS.get(p.type, p.type)))
-            self.review_table.setItem(i, 1, QTableWidgetItem(p.original))
-            self.review_table.setItem(i, 2, QTableWidgetItem(p.pseudonym))
-            combo = QComboBox()
-            combo.addItem("保留", ReviewDecision.KEEP)
-            combo.addItem("授权回填（恢复原文）", ReviewDecision.RESTORE)
-            combo.addItem("修改假名", ReviewDecision.CUSTOM)
-            combo.setCurrentIndex(0)
-            custom = QLineEdit()
-            custom.setEnabled(False)
-            custom.setPlaceholderText("选「修改假名」后填写")
-            combo.currentIndexChanged.connect(
-                lambda idx, c=custom, cb=combo: c.setEnabled(
-                    cb.itemData(idx) == ReviewDecision.CUSTOM))
-            # r131：用户改动入撤销栈；程序化恢复时用 _review_guard 抑制。
-            # 用无参 lambda 包装，避免 currentIndexChanged(int) 的参数传到槽。
-            combo.currentIndexChanged.connect(lambda *_: self._review_on_edit())
-            custom.editingFinished.connect(lambda: self._review_on_edit())
-            self.review_table.setCellWidget(i, 3, combo)
-            self.review_table.setCellWidget(i, 4, custom)
-            self.review_rows.append((combo, custom))
-        self._review_guard = False
+        self._review_build_table_body(pairs)
         self.review_history.push(self.review_history.snapshot(self._review_decisions()))
         self._review_sync_history_buttons()
         self._review_log(
             "已载入 %d 条；类型分布：" % len(pairs)
-            + "，".join("%s %d" % (ENTITY_LABELS.get(t, t), n) for t, n in counts.items()))
+            + "，".join("%s %d" % (ENTITY_LABELS.get(t, t), n)
+                        for t, n in getattr(self, "_review_table_counts", {}).items()))
+
+    def _review_build_table_body(self, pairs) -> None:
+        """按 pairs 顺序重建复核表格行体（J-0258 排序/撤销共用）。
+
+        条目携带当前决策（decision/custom_pseudonym），重建即还原界面；
+        guard 抑制程序化改动重复入撤销栈。AI 建议列单独渲染。
+        """
+        from .review import ReviewDecision
+
+        counts: dict = {}
+        self._review_guard = True
+        try:
+            self.review_table.setRowCount(len(pairs))
+            self.review_rows = []
+            for i, p in enumerate(pairs):
+                counts[p.type] = counts.get(p.type, 0) + 1
+                self.review_table.setItem(
+                    i, 0, QTableWidgetItem(ENTITY_LABELS.get(p.type, p.type)))
+                self.review_table.setItem(i, 1, QTableWidgetItem(p.original))
+                self.review_table.setItem(i, 2, QTableWidgetItem(p.pseudonym))
+                combo = QComboBox()
+                combo.addItem("保留", ReviewDecision.KEEP)
+                combo.addItem("授权回填（恢复原文）", ReviewDecision.RESTORE)
+                combo.addItem("修改假名", ReviewDecision.CUSTOM)
+                cur = combo.findData(p.decision)
+                combo.setCurrentIndex(cur if cur >= 0 else 0)
+                custom = QLineEdit()
+                custom.setEnabled(p.decision == ReviewDecision.CUSTOM)
+                custom.setText(p.custom_pseudonym
+                               if p.decision == ReviewDecision.CUSTOM else "")
+                custom.setPlaceholderText("选「修改假名」后填写")
+                combo.currentIndexChanged.connect(
+                    lambda idx_, c=custom, cb=combo: c.setEnabled(
+                        cb.itemData(idx_) == ReviewDecision.CUSTOM))
+                # r131：用户改动入撤销栈；程序化恢复时用 _review_guard 抑制。
+                # 用无参 lambda 包装，避免 currentIndexChanged(int) 的参数传到槽。
+                combo.currentIndexChanged.connect(lambda *_: self._review_on_edit())
+                custom.editingFinished.connect(lambda: self._review_on_edit())
+                self.review_table.setCellWidget(i, 3, combo)
+                self.review_table.setCellWidget(i, 4, custom)
+                self.review_rows.append((combo, custom))
+        finally:
+            self._review_guard = False
+        self._review_render_ai_column()
+        self._review_table_counts = counts
+
+    def _review_render_ai_column(self) -> None:
+        """把 self.review_ai_suggestions（按行键）渲染进「AI 建议」列。
+
+        J-0258：排序会重排行序，建议字典随置换同步重键后调用本方法重画。
+        """
+        from .review_ai import LEVEL_WARN
+
+        sug = getattr(self, "review_ai_suggestions", {}) or {}
+        for i in range(len(self.review_pairs)):
+            s = sug.get(i)
+            if s is None:
+                # 与原同步版一致：无建议行写「—」占位，保持表格列对齐。
+                self.review_table.setItem(i, 5, QTableWidgetItem("—"))
+                continue
+            item = QTableWidgetItem(s.render())
+            item.setToolTip(s.detail)
+            if s.level == LEVEL_WARN:
+                item.setForeground(Qt.red)
+            self.review_table.setItem(i, 5, item)
 
     def _review_load_failed(self, tb: str) -> None:
         self._release_review_worker()
@@ -2540,6 +2672,52 @@ class MainWindow(QMainWindow):
     def _review_all_keep(self) -> None:
         for combo, _ in self.review_rows:
             combo.setCurrentIndex(0)
+
+    def _review_sort_by_risk(self) -> None:
+        """J-0258：按风险分降序重排复核列表（高风险优先，不改任何决策）。"""
+        from . import review_risk
+
+        if not self.review_pairs:
+            QMessageBox.information(self, "提示", "请先载入映射表。")
+            return
+        decisions = self._review_decisions()
+        ordered = review_risk.sort_by_risk(decisions)
+        if [id(p) for p in ordered] == [id(p) for p in decisions]:
+            self._review_log("当前顺序已是风险降序，无需重排。")
+            return
+        # 新索引 -> 旧索引 的置换：AI 建议列与撤销栈同步重排，保持行对齐
+        # （撤销栈快照按位置存决策，排序不同步会让 undo 改错行）。
+        index_of = {id(p): i for i, p in enumerate(decisions)}
+        perm = [index_of[id(p)] for p in ordered]
+        sug = getattr(self, "review_ai_suggestions", {}) or {}
+        if sug:
+            self.review_ai_suggestions = {new_i: sug[old_i]
+                                          for new_i, old_i in enumerate(perm)
+                                          if old_i in sug}
+        if self.review_history is not None:
+            self.review_history.reorder(perm)
+        self.review_pairs = ordered
+        self._review_build_table_body(ordered)
+        self._review_log("已按风险降序排序（高风险优先）；决策与 AI 建议未改变，撤销栈已同步。")
+
+    def _review_auto_approve(self) -> None:
+        """J-0258：标出低风险保留项（无需逐条确认），聚焦高风险待决条目。"""
+        from . import review_risk
+
+        if not self.review_pairs:
+            QMessageBox.information(self, "提示", "请先载入映射表。")
+            return
+        decisions = self._review_decisions()
+        approved, pending = review_risk.auto_approve(decisions)
+        self._review_log(
+            "自动批准：%d 条低风险保留项可保持默认（阈值 %.2f）；%d 条需人工逐条确认"
+            "（证件/人名等直接标识符与回填/改名决策永不自动批准）。"
+            % (len(approved), review_risk.AUTO_APPROVE_THRESHOLD, len(pending)))
+        if pending:
+            index_of = {id(p): i for i, p in enumerate(decisions)}
+            row = index_of[id(pending[0])]
+            self.review_table.selectRow(row)
+            self.review_table.scrollTo(self.review_table.currentIndex())
 
     # ---------------- r149 路线 C：AI 辅助复核（本地模型，绝不自动套用） ----------------
 
@@ -2589,26 +2767,13 @@ class MainWindow(QMainWindow):
         w.start()
 
     def _review_ai_gen_done(self, suggestions) -> None:
-        from .review_ai import LEVEL_WARN
-
         self._release_review_worker()
         self.btn_review_ai_gen.setEnabled(True)
-        suggestions = suggestions or {}
-        for i in range(len(self.review_pairs)):
-            s = suggestions.get(i)
-            if s is None:
-                # 与原同步版一致：无建议行写「—」占位，保持表格列对齐。
-                self.review_table.setItem(i, 5, QTableWidgetItem("—"))
-                continue
-            item = QTableWidgetItem(s.render())
-            item.setToolTip(s.detail)
-            if s.level == LEVEL_WARN:
-                item.setForeground(Qt.red)
-            self.review_table.setItem(i, 5, item)
-        self.review_ai_suggestions = suggestions
-        self.btn_review_ai_apply.setEnabled(bool(suggestions))
+        self.review_ai_suggestions = suggestions or {}
+        self._review_render_ai_column()
+        self.btn_review_ai_apply.setEnabled(bool(self.review_ai_suggestions))
         self._review_log("AI 建议已生成：%d / %d 条有提示（仅辅助，未套用任何决策）。"
-                         % (len(suggestions), len(self.review_pairs)))
+                         % (len(self.review_ai_suggestions), len(self.review_pairs)))
 
     def _review_ai_gen_failed(self, tb: str) -> None:
         self._release_review_worker()
@@ -4444,13 +4609,26 @@ class MainWindow(QMainWindow):
             def fn(log, progress, cancel, page_progress=None):
                 store = MappingStore.load(map_path, pwd_snap)
                 result, count = restore_ai_text(raw, store)
-                return result, count
+                # J-0282：回填后即时校验（假名残留检测 + 覆盖统计，零明文）。
+                from .restore_verify import verify_restore
+
+                vr = verify_restore(raw, result, store)
+                return result, count, vr
 
             def _on_done(res) -> None:
-                result, count = res
+                result, count, vr = res
                 te_out.setPlainText(result)
-                status.setText("已回填 %d 处；结果仅在内存，未写盘、未联网，请人工复核。" % count)
-                status.setStyleSheet(_QSS_OK)
+                msg = "已回填 %d 处；结果仅在内存，未写盘、未联网，请人工复核。" % count
+                if vr.matched:
+                    msg += "\n还原校验：机会 %d，已还原 %d，残留 %d" % (
+                        vr.opportunities, vr.restored, vr.leftover)
+                if vr.leftover > 0:
+                    msg += "\n⚠ 有假名残留，回填不完整：请确认使用的是产生这批假名的同一张映射表。"
+                    status.setText(msg)
+                    status.setStyleSheet("color:#ff7b7b;font-size:11px;")
+                else:
+                    status.setText(msg)
+                    status.setStyleSheet(_QSS_OK)
                 self._log(f"AI 回稿回填：{count} 处（映射表 {os.path.basename(map_path)}）")
                 dlg._working = False
                 btn_run.setEnabled(True)
