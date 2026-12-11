@@ -2575,6 +2575,95 @@ def test_r483_audit_p1_fixes() -> None:
           "count=%d" % n)
 
 
+def test_j816_restore_verify() -> None:
+    """J-0282：还原校验（还原侧追平脱敏侧完成度）。
+
+    脱敏侧有 audit_verify + audit_gate，还原侧此前只有粗糙计数
+    （`0 if new == raw else 1`），假名残留无从发现。本测试覆盖：
+      ① 完整还原：残留 0、还原率 1、passed；
+      ② 不完整还原：残留假名 → fail（宁可误报不可放过）；
+      ③ 空白变形：r473 空白容忍口径下同样计入机会与残留检测；
+      ④ 无机会：matched=False 提示确认映射表匹配；
+      ⑤ 零明文：摘要键全在允许清单、无原文/假名字面；
+      ⑥ run_restore 钩子：notes 出现还原校验一行。
+    """
+    print("\n=== J-0282 还原校验 ===")
+    import json as _json
+    from redact.mapping import MappingStore, restore_text
+    from redact.restore_verify import (
+        SUMMARY_ALLOWED_KEYS, note_for, verify_restore, verify_result_summary)
+
+    store = MappingStore("", session_salt="s")
+    store.get_or_create("PERSON", "张伟", lambda _t, _p, _s: "李四")
+    store.get_or_create("ORG", "山东烟草公司", lambda _t, _p, _s: "山东某公司")
+    store.get_or_create("DATE", "2024年6月5日", lambda _t, _p, _s: "2025年8月2日")
+
+    # ① 完整还原
+    pseudo = "李四与山东某公司于2025年8月2日签订合同。"
+    restored = restore_text(pseudo, store)
+    vr = verify_restore(pseudo, restored, store)
+    check("① 完整还原残留 0", vr.passed and vr.leftover == 0,
+          (vr.opportunities, vr.leftover))
+    check("① 还原率 1", vr.coverage == 1.0, vr.coverage)
+    check("① 机会含三类", vr.opportunities >= 3
+          and set(vr.types_opportunities) == {"PERSON", "ORG", "DATE"},
+          vr.types_opportunities)
+
+    # ② 不完整还原：还原稿仍带假名
+    bad = "李四与山东某公司签订合同，另一处仍写作山东某公司。"
+    vr2 = verify_restore(pseudo, bad, store)
+    check("② 残留假名判 fail", not vr2.passed and vr2.leftover >= 1,
+          (vr2.opportunities, vr2.leftover))
+    check("② 类型分布登记", vr2.types_leftover.get("ORG", 0) >= 1,
+          vr2.types_leftover)
+    check("② 提示人工核对", "还原不完整" in note_for(vr2))
+
+    # ③ 空白变形（r473 口径）：假名被空格拆开仍计入
+    pseudo_sp = "李 四 与山东某公司签订合同。"
+    restored_sp = restore_text(pseudo_sp, store)
+    vr3 = verify_restore(pseudo_sp, restored_sp, store)
+    check("③ 空白变形计入机会", vr3.opportunities >= 1, vr3.opportunities)
+    check("③ 空白变形还原无残留", vr3.passed, vr3.leftover)
+
+    # ④ 无机会：映射表与稿件不匹配
+    vr4 = verify_restore("完全无关的文本", "完全无关的文本", store)
+    check("④ 无机会 matched=False", not vr4.matched and vr4.opportunities == 0)
+    check("④ 无机会仍 passed", vr4.passed)
+    check("④ 提示确认映射表", "确认映射表" in note_for(vr4))
+
+    # ⑤ 零明文
+    s = verify_result_summary(vr2, source_path="C:/_j816_t/稿_脱敏.txt")
+    blob = _json.dumps(s, ensure_ascii=False)
+    check("⑤ 摘要键全在允许清单", set(s) <= set(SUMMARY_ALLOWED_KEYS),
+          str(set(s) - set(SUMMARY_ALLOWED_KEYS)))
+    check("⑤ 摘要无原文/假名字面",
+          "张伟" not in blob and "李四" not in blob
+          and "山东烟草公司" not in blob and "山东某公司" not in blob)
+    check("⑤ 路径只以哈希出现",
+          "稿_脱敏" not in blob and len(s["source_sha256"]) == 16)
+
+    # ⑥ run_restore 钩子：txt 还原后 notes 含还原校验
+    import tempfile as _tf
+    from redact.config import RedactConfig
+    from redact.pipeline import run_restore
+    td = _tf.mkdtemp(prefix="j816_")
+    src = os.path.join(td, "稿_脱敏.txt")
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(pseudo)
+    mp = os.path.join(td, "map.map")
+    store.save(mp)
+    rep = run_restore([src], RedactConfig(), mp)
+    res = rep.results[0]
+    check("⑥ notes 含还原校验行",
+          any("还原校验" in n for n in res.notes), res.notes)
+    check("⑥ 完整还原无警告",
+          not any("⚠" in n for n in res.notes), res.notes)
+    # 文本格式下 restore 与 scan 同款宽松模式，结构性无残留；警告路径
+    # 已在 ② note_for 层覆盖。此处另断言机会数与稿件一致。
+    check("⑥ 机会数与稿件一致",
+          any("机会 3" in n for n in res.notes), res.notes)
+
+
 __all__ = [
     "test_j0008_ofd_signature_warning",
     "test_j0033_identifiability",
@@ -2617,5 +2706,6 @@ __all__ = [
     "test_r006_legal_phrase_protection",
     "test_r006_date_amount_channels",
     "test_r006_person_org_boundary",
-    "test_r483_audit_p1_fixes"
+    "test_r483_audit_p1_fixes",
+    "test_j816_restore_verify"
 ]

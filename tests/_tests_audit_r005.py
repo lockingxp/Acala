@@ -3654,6 +3654,79 @@ def test_j770_deterministic_mapping_under_shuffle() -> None:
     check("J770 跨实例同盐同键同假名", va == vb and bool(va), (va, vb))
 
 
+def test_j0273_audit_gate() -> None:
+    """J-0273：文档级泄漏门禁（LeakageBench 对标）。
+
+    按键统计会稀释单文档灾难（100 份 99 过、1 份带 1 条泄漏，按命中
+    数看万分之一、按文档看百分之一）。门禁口径：任一残留/不可判定 →
+    该文档不合格；PDF 产物发布前须逐份渲染页复核确认。零明文摘要只含
+    计数/扩展名/路径哈希。另覆盖 audit.py per-file 重扫描计数修复
+    （旧实现存全局累计值，多文件时前序文件数字被污染）。
+    """
+    print("\n=== J-0273 文档级泄漏门禁 ===")
+    import json as _json
+    from redact.audit import AuditHit, AuditReport
+    from redact.audit_gate import ReleaseGate, document_verdicts
+
+    report = AuditReport()
+    a = "C:/_j273_t/docA_脱敏.txt"
+    pdf = "C:/_j273_t/docB_脱敏.pdf"
+    clean = "C:/_j273_t/docC_脱敏.docx"
+    report.files = {a: {}, pdf: {}, clean: {}}
+    report.leaks.append(AuditHit(a, "张三", "……张三……", "leak"))
+
+    vs = document_verdicts(report)
+    by = {v.file: v for v in vs}
+    check("① 三文档全登记", len(vs) == 3, str(len(vs)))
+    check("② 泄漏文档判 fail", not by[a].passed and by[a].leaks == 1)
+    check("③ 干净文档 pass", by[clean].passed)
+    check("④ PDF 标渲染复核义务", by[pdf].render_review_required)
+    check("⑤ 非 PDF 无渲染义务", not by[clean].render_review_required)
+
+    gate = ReleaseGate(vs)
+    check("⑥ 泄漏未修不放行", not gate.release_ready)
+    check("⑦ 摘要 docs_fail=1", gate.summary()["docs_fail"] == 1)
+
+    # 修复泄漏后：文档全 pass，但 PDF 渲染复核未确认仍不放行
+    report.leaks.clear()
+    vs2 = document_verdicts(report)
+    gate2 = ReleaseGate(vs2)
+    check("⑧ 修复后文档全 pass", all(v.passed for v in vs2))
+    check("⑨ PDF 渲染未确认不放行", not gate2.release_ready)
+    check("⑩ render_pending=1", len(gate2.render_pending) == 1)
+    check("⑪ 非 PDF ack 无效", not gate2.acknowledge_render(clean))
+    check("⑫ PDF ack 成功", gate2.acknowledge_render(pdf))
+    check("⑬ ack 后放行", gate2.release_ready)
+
+    # 不可判定 → fail（r401「不可判定 ≠ 通过」同源口径）
+    report.unverifiable.append(clean)
+    vs3 = document_verdicts(report)
+    by3 = {v.file: v for v in vs3}
+    check("⑭ 不可判定文档 fail", not by3[clean].passed)
+    check("⑮ 放行收回", not ReleaseGate(vs3).release_ready)
+
+    # per-file 重扫描计数：两文件各 2 处 → 各自 2，不是 2/4 污染
+    report.files[a]["re_scan"] = 2
+    report.files[clean]["re_scan"] = 2
+    vs4 = document_verdicts(report)
+    by4 = {v.file: v for v in vs4}
+    check("⑯ 重扫描逐文件计数", by4[a].re_scan == 2 and by4[clean].re_scan == 2,
+          (by4[a].re_scan, by4[clean].re_scan))
+    check("⑰ 重扫描文档 fail", not by4[a].passed and not by4[clean].passed)
+
+    # 零明文：摘要不含 needle/原文/上下文，键全在允许清单
+    s = ReleaseGate(vs4).summary()
+    blob = _json.dumps(s, ensure_ascii=False)
+    check("⑱ 摘要无 needle 字面", "张三" not in blob and "……" not in blob)
+    allowed = {"tool", "docs_total", "docs_pass", "docs_fail", "leaks_total",
+               "re_scan_total", "unverifiable_total", "pdf_total",
+               "pdf_render_pending", "release_ready", "failed_profiles"}
+    check("⑲ 摘要键全在允许清单", set(s) <= allowed, str(set(s) - allowed))
+    prof_allowed = {"file_sha256", "file_ext", "leaks", "re_scan", "unverifiable"}
+    check("⑳ 失败画像键全在允许清单",
+          all(set(p) <= prof_allowed for p in s["failed_profiles"]))
+
+
 __all__ = [
     "test_r006_hotline_protection",
     "test_r432_security_code_linkage",
@@ -3702,5 +3775,6 @@ __all__ = [
     "test_r625_adjacent_case_no",
     "test_r626_crossline_case_guard",
     "test_r627_amount_id_context",
-    "test_j770_deterministic_mapping_under_shuffle"
+    "test_j770_deterministic_mapping_under_shuffle",
+    "test_j0273_audit_gate"
 ]

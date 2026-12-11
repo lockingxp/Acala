@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ast as _ast
 import os as _os
 import sys as _sys
 
@@ -14,6 +15,30 @@ if _here not in _sys.path:
     _sys.path.insert(0, _here)
 
 from _harness import *  # noqa: F401,F403
+
+
+def _dep_audit_net_calls(src: str) -> list:
+    """J799：只抓源码中真实的联网调用，避免审计特征串（登记在字符串
+    常量/注释里）误触发离线断言。"""
+    def _dotted(node: _ast.AST) -> str:
+        parts = []
+        while isinstance(node, _ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, _ast.Name):
+            parts.append(node.id)
+        return ".".join(reversed(parts))
+
+    calls = []
+    for node in _ast.walk(_ast.parse(src)):
+        if not isinstance(node, _ast.Call):
+            continue
+        name = _dotted(node.func)
+        if name == "urlopen" or name.startswith((
+                "urllib.request", "requests.", "httpx.",
+                "socket.", "http.client")):
+            calls.append(name)
+    return calls
 
 
 def test_r119_birthday_link() -> None:
@@ -1419,10 +1444,11 @@ def test_r128_pdfium_status() -> None:
                   "迟荣海", "370102196301024517", "13805311234")))
 
         src = Path(dep_audit.__file__).read_text(encoding="utf-8")
-        check("④ dep_audit 无联网关键词",
-              not any(k in src for k in (
-                  "urlopen", "requests.", "http.client", "socket.",
-                  "httpx", "import urllib")))
+
+        # J799：J783 在源码里登记 urllib.request 等审计特征串，旧「源码含
+        # 关键词即失败」断言会误报；改为 AST 只抓真实调用，离线口径不放松。
+        net_calls = _dep_audit_net_calls(src)
+        check("④ dep_audit 无联网关键词", not net_calls, repr(net_calls[:5]))
         check("④ dep_audit 无写文件调用",
               ".write_text(" not in src and ".write_bytes(" not in src
               and "os.replace" not in src)
@@ -1503,10 +1529,9 @@ def test_r235_onnx_status() -> None:
               "迟荣海", "370102196301024517", "13805311234")))
 
     src = Path(dep_audit.__file__).read_text(encoding="utf-8")
-    check("⑥ dep_audit 仍无联网关键词",
-          not any(k in src for k in (
-              "urlopen", "requests.", "http.client", "socket.",
-              "httpx", "import urllib")))
+    # J799：同 ④，改 AST 调用检测，避免登记在源码文本里的特征串误报。
+    net_calls = _dep_audit_net_calls(src)
+    check("⑥ dep_audit 仍无联网关键词", not net_calls, repr(net_calls[:5]))
     check("⑥ dep_audit 仍无写文件调用",
           ".write_text(" not in src and ".write_bytes(" not in src
           and "os.replace" not in src)

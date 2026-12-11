@@ -501,12 +501,18 @@ def audit_verify(output_root: str, mapping_files: Optional[Sequence[str]] = None
                 eng_cache = eng
             ft = FoldedText(text)
             spans = eng.find(ft, MappingStore())
+            # J-0273：逐文件计数（旧实现把全局累计值 report.re_scan_hits
+            # 存进每份文件的 dict，多文件时前序文件数字被后续命中污染，
+            # 文档级门禁据此判定会误扩散）。
+            file_rescan = 0
             for s in spans:
                 report.re_scan_hits += 1
+                file_rescan += 1
                 if log:
                     log(f"  [重扫描] '{s.text}' ({s.type}) in {os.path.basename(fp)}")
+            if file_rescan:
                 report.files.setdefault(fp, {})
-                report.files[fp]["re_scan"] = report.re_scan_hits
+                report.files[fp]["re_scan"] = file_rescan
         except Exception as exc:
             if log:
                 log(f"[audit] 重扫描 {os.path.basename(fp)} 失败：{exc}")

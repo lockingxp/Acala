@@ -520,10 +520,22 @@ def test_r205_ocr_models_pinned() -> None:
 
     wheels = os.path.join(ROOT, "dist", "_env_lock", "wheels.manifest.sha256")
     models = os.path.join(ROOT, "dist", "_env_lock", "env", "models.sha256")
-    check("r205 wheels.manifest.sha256 存在", os.path.isfile(wheels), wheels)
-    check("r205 env/models.sha256 存在", os.path.isfile(models), models)
+    # J-0279：清单缺失时按「本机是否配置过环境包」分流——有 wheel 缓存却
+    # 无清单属真缺口，仍判 FAIL；无缓存（本机从未生成环境包，第四域常态）
+    # 显式 skip 并说明，避免长期失败噪声掩盖真回归。云端/ZJL 有缓存时缺失
+    # 依旧 FAIL，守卫不弱化。
+    _cache_dir = os.path.join(ROOT, "dist", "_env_wheels_cache")
+    _has_cache = bool(os.path.isdir(_cache_dir) and os.listdir(_cache_dir))
     if not (os.path.isfile(wheels) and os.path.isfile(models)):
+        if _has_cache:
+            check("r205 环境锁清单存在", False,
+                  "wheel 缓存存在但清单缺失，应重新生成 _env_lock")
+            return
+        skip("r205 环境锁清单存在",
+             "本机未生成环境包（无 dist/_env_wheels_cache），属第四域环境差异")
         return
+    check("r205 wheels.manifest.sha256 存在", True, wheels)
+    check("r205 env/models.sha256 存在", True, models)
     wtext = open(wheels, encoding="utf-8").read()
     mtext = open(models, encoding="utf-8").read()
     sha_re = _re.compile(r"^[0-9a-f]{64}\s", _re.M)

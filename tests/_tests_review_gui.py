@@ -2902,6 +2902,63 @@ def test_r534_firewall_and_style() -> None:
           '"#FF0000": "红"' in gui_src and "粗" in gui_src)
 
 
+def test_j0258_review_risk() -> None:
+    """J-0258：复核台风险评分与自动批准（Philter Workspace / PIIQ 对标）。
+
+    覆盖：① 类型敏感度排序（ID_CARD > PERSON > DATE）；② 长度因子
+    （同类型长键风险更高）；③ restore/custom 决策加权；④ 降序稳定排序；
+    ⑤ 自动批准只批低风险 keep，restore/custom 与高风险留待人工；
+    ⑥ 评分输出不泄漏原文。
+    """
+    print("\n=== J-0258. 复核台风险评分与自动批准 ===")
+    import json as _json
+
+    from redact.review import ReviewDecision, ReviewPair
+    from redact.review_risk import (
+        AUTO_APPROVE_THRESHOLD, auto_approve, sort_by_risk, span_risk,
+    )
+
+    id_long = ReviewPair(type="ID_CARD", original="370102196301024517", pseudonym="P1")
+    person_short = ReviewPair(type="PERSON", original="张伟", pseudonym="P2")
+    date_short = ReviewPair(type="DATE", original="2026", pseudonym="P3")
+    restore_date = ReviewPair(type="DATE", original="2026", pseudonym="P4",
+                              decision=ReviewDecision.RESTORE)
+    custom_org = ReviewPair(type="ORG", original="某机密机构有限责任公司", pseudonym="P5",
+                            decision=ReviewDecision.CUSTOM, custom_pseudonym="X")
+    org_long = ReviewPair(type="ORG", original="某机密机构有限责任公司", pseudonym="P6")
+    org_short = ReviewPair(type="ORG", original="某公司", pseudonym="P7")
+
+    # ① 类型敏感度
+    check("① 证件风险高于人名", span_risk(id_long) > span_risk(person_short))
+    check("① 人名风险高于日期", span_risk(person_short) > span_risk(date_short))
+    # ② 长度因子
+    check("② 同类型长键风险更高", span_risk(org_long) > span_risk(org_short))
+    # ③ 决策加权
+    check("③ restore 决策风险更高", span_risk(restore_date) > span_risk(date_short))
+    check("③ custom 决策风险更高", span_risk(custom_org) > span_risk(org_long))
+    # ④ 降序稳定排序
+    pairs = [date_short, id_long, person_short, restore_date, custom_org, org_long, org_short]
+    ordered = sort_by_risk(pairs)
+    risks = [span_risk(p) for p in ordered]
+    check("④ 排序降序", risks == sorted(risks, reverse=True))
+    check("④ 首位为证件或加权决策",
+          span_risk(ordered[0]) >= max(span_risk(id_long), span_risk(restore_date)) - 1e-9)
+    check("④ 稳定排序同分原序", sort_by_risk(pairs) == sort_by_risk(pairs))
+    # ⑤ 自动批准
+    approved, pending = auto_approve(pairs)
+    check("⑤ restore/custom 不自动批准",
+          all(p.decision == ReviewDecision.KEEP for p in approved))
+    check("⑤ 高风险 keep 不自动批准",
+          all(span_risk(p) < AUTO_APPROVE_THRESHOLD for p in approved))
+    check("⑤ 批准+待决=全量", len(approved) + len(pending) == len(pairs))
+    check("⑤ ID_CARD 不在自动批准", id_long not in approved)
+    check("⑤ DATE 短键在自动批准", date_short in approved)
+    # ⑥ 零明文：评分输出不泄漏原文
+    probe = {"risk": span_risk(id_long), "type": id_long.type}
+    blob = _json.dumps(probe, ensure_ascii=False)
+    check("⑥ 评分输出不含原文", "370102196301024517" not in blob)
+
+
 __all__ = [
     "test_surname_strategy",
     "test_report_disclosure_notice",
@@ -2927,5 +2984,6 @@ __all__ = [
     "test_r117_amount_and_dates",
     "test_r487_pseudonym_style",
     "test_r534_firewall_and_style",
-    "test_r535_legacy_doc_output"
+    "test_r535_legacy_doc_output",
+    "test_j0258_review_risk"
 ]

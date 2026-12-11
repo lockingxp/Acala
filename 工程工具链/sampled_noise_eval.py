@@ -161,14 +161,18 @@ def _web_batches(files: List[Path],
                 size += p.stat().st_size
             except OSError:
                 size += 0
-            # 网络资料文件名可能跨目录重名，加序号前缀防覆盖
-            arc_name = "%04d_%s" % (idx, p.name)
-            shutil.copy2(str(p), str(work / arc_name))
+            # J791：网络资料文件名可能跨目录重名，且 basename 常含明文
+            # PII；改用序号 + 相对路径指纹 + 扩展名，跨目录重名仍唯一
             try:
                 rel = str(p.relative_to(WEB_ROOT))
             except ValueError:
                 rel = str(p)
-            batch_items.append({"batch_file": arc_name, "source_rel": rel})
+            arc_name = safe_batch_name(idx, p, rel)
+            shutil.copy2(str(p), str(work / arc_name))
+            batch_items.append({
+                "batch_file": arc_name,
+                "source_rel": "rel-" + rel_fingerprint(rel),
+            })
             i += 1
             idx += 1
             if size >= MAX_BYTES_PER_CASE:
@@ -202,6 +206,49 @@ def src_fingerprint(src: str) -> str:
         return _hl.sha256(p.read_bytes()).hexdigest()[:32]
     except Exception:  # noqa: BLE001
         return ""
+
+
+def rel_fingerprint(rel: str) -> str:
+    """J791：相对路径零明文指纹（sha256 前 32 位）。
+
+    案卷夹名与文件名常含机构名、人名（J789 已在 residual 画像实证）。
+    路径哈希不可逆但确定性，可凭当前语料的相对路径反查 replays，
+    无需把明文路径写进轮次 JSON 或日志。
+    """
+    import hashlib as _hl
+    if not rel:
+        return ""
+    return _hl.sha256(rel.encode("utf-8")).hexdigest()[:32]
+
+
+def safe_batch_name(idx: int, path: Path, rel: str) -> str:
+    """J791：批内文件名只保留序号、路径指纹与扩展名，绝不写 basename。"""
+    suffix = path.suffix.lower()
+    return "%04d_%s%s" % (idx, rel_fingerprint(rel)[:20], suffix)
+
+
+def safe_case_dir(case: Path, source_root: Path) -> str:
+    """J791：案卷夹相对路径改写为不可逆指纹令牌。"""
+    try:
+        rel = str(case.relative_to(source_root))
+    except ValueError:
+        rel = str(case)
+    return "dir-" + rel_fingerprint(rel)
+
+
+def safe_manifest_items(files: List[Path], source_root: Path) -> List[Dict[str, str]]:
+    """J791：抽样清单零明文化——批内名/相对路径均为指纹令牌。"""
+    items: List[Dict[str, str]] = []
+    for p in files:
+        try:
+            rel = str(p.relative_to(source_root))
+        except ValueError:
+            rel = str(p)
+        items.append({
+            "batch_file": "%s%s" % (rel_fingerprint(rel)[:20], p.suffix.lower()),
+            "source_rel": "rel-" + rel_fingerprint(rel),
+        })
+    return items
 
 
 def _residual_profile(src_dir: Path, ner_mode: str = "max_recall") -> List[Dict[str, Any]]:
@@ -416,11 +463,10 @@ def main() -> int:
         if source in ("web_material",):
             web_temps.append(case.parent)
         # r757（P0）：零明文抽样清单——诊断按此 replay 精确重建同一批文件
+        # J791：J789 只指纹化 residual 画像，case_dir/manifest/日志仍明文；
+        # 此处统一改写为不可逆指纹令牌，replay 侧按当前语料相对路径反查。
         if source == "case_bundle":
-            sample_manifest = [{
-                "batch_file": p.name,
-                "source_rel": str(p.relative_to(source_root)),
-            } for p in case_files]
+            sample_manifest = safe_manifest_items(case_files, source_root)
         else:
             _bno = web_temps.index(case.parent) + 1  # 1-based，与 batch-XX 一致
             sample_manifest = list(batch_manifest.get(_bno, []))
@@ -444,7 +490,7 @@ def main() -> int:
         cases.append({
             "source": source,
             "case_dir": (
-                str(case.relative_to(source_root)) if source == "case_bundle"
+                safe_case_dir(case, source_root) if source == "case_bundle"
                 else "batch-%02d" % (web_temps.index(case.parent) + 1)),
             "input_count": r.get("input_count"),
             "returncode": r.get("returncode"),
