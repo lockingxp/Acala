@@ -47,6 +47,8 @@ from .config import (
 )
 from .mapping import MappingStore, restore_text
 from .material import MATERIAL_CTX, note_for, resolve_material
+from .restore_verify import note_for as restore_note_for
+from .restore_verify import verify_restore
 
 # r436（r408 后启动提速专项）：engine（含 rules 正则表 0.48s）与 formats
 # （含 eml/email 0.33s）原先在模块级导入，gui→pipeline 把它们拖进「窗口
@@ -2308,6 +2310,11 @@ def run_restore(inputs: Sequence[str], cfg: RedactConfig, mapping_path: str,
                     new = restore_text(raw, mapping)
                     _write_text(dst, new)
                     count = 0 if new == raw else 1
+                    # J-0282：还原校验（残留假名检测 + 覆盖统计，零明文）。
+                    # 旧实现只有 `0 if new == raw else 1` 的粗糙计数，
+                    # 还原不完整（假名残留）无从发现。
+                    vr = verify_restore(raw, new, mapping)
+                    res.notes.append(restore_note_for(vr))
                 elif ext in (".docx", ".wps"):
                     count = _restore_docx(f, dst, mapping)
                 elif ext == ".xlsx":

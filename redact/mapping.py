@@ -337,7 +337,12 @@ class MappingStore:
         # 的 "张  伟"=="张伟"）在任何进程 / 分片 / 批处理顺序下必得同一 seq →
         # 同一假名，修复「大批量跨分片同一真实人被打成两个不同假名」的批内
         # 匿名化一致性缺陷，并恢复 r174「分片不改脱敏结果」的字节级承诺。
-        value = factory(entity_type, plain, _stable_seq(key[0], key[1], self.session_salt))
+        # J799（确定性硬断言实证）：人名族跨类型同原文必须以规范类型派生，
+        # 否则「先遇 PERSON 得甲假名 / 先遇 OFFICER_NAME 得乙假名」——同批
+        # 同人跨分片因实体出现顺序不同产出不同假名，击穿 r198 的顺序无关
+        # 承诺。PERSON 为规范类型，r410 同组复用语义不变。
+        seq_type = "PERSON" if entity_type in _SAME_PSEUDO_TYPES else entity_type
+        value = factory(seq_type, plain, _stable_seq(seq_type, plain, self.session_salt))
         self.entries[key] = value
         self.order.append(key)
         self._sorted_pairs_cache = None  # r416：写路径失效
