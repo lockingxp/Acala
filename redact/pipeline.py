@@ -48,7 +48,7 @@ from .config import (
 from .mapping import MappingStore, restore_text
 from .material import MATERIAL_CTX, note_for, resolve_material
 from .restore_verify import note_for as restore_note_for
-from .restore_verify import verify_restore
+from .restore_verify import verify_restore, verify_restore_file
 
 # r436（r408 后启动提速专项）：engine（含 rules 正则表 0.48s）与 formats
 # （含 eml/email 0.33s）原先在模块级导入，gui→pipeline 把它们拖进「窗口
@@ -109,6 +109,15 @@ def _watermark_dropped_frames() -> int:
     try:
         from .formats import ocr as _ocr_mod
         return int(getattr(_ocr_mod, "watermark_dropped", lambda: 0)())
+    except Exception:
+        return 0
+
+
+def _red_seal_recovered_total() -> int:
+    """取红章区恢复的遮盖文字框数（J-0259）。模块缺失时按 0 处理。"""
+    try:
+        from .formats import ocr as _ocr_mod
+        return int(getattr(_ocr_mod, "red_seal_recovered", lambda: 0)())
     except Exception:
         return 0
 
@@ -462,6 +471,8 @@ class BatchReport:
     degraded_ner: int = 0
     # r115：剔除的文本型水印框数（>0 表示 OCR 输入侧已滤掉斜向重复水印）
     watermark_dropped: int = 0
+    # J-0259：红章区恢复的遮盖文字框数（>0 表示章下文字已增量召回）
+    red_seal_recovered: int = 0
     # r450：未脱敏的扫描页数（>0 表示原扫描页含未脱敏信息已保留，禁止外发）
     scan_unredacted: int = 0
     # r88：本次自适应档的决策信息（档位 / 理由 / 机器画像）
@@ -649,6 +660,12 @@ class BatchReport:
             lines.append(f"  本次从扫描件/图片的 OCR 输入中剔除 {self.watermark_dropped} 个"
                          "斜向重复文本型水印框，")
             lines.append("  水印文字不再混入正文参与识别（防假实体）。")
+            lines.append("")
+        if self.red_seal_recovered:
+            lines.append("--- ℹ 红章遮盖文字恢复（J-0259）---")
+            lines.append(f"  本次从扫描件/图片的红章区域恢复 {self.red_seal_recovered} 个"
+                         "被红墨遮盖的文字框，")
+            lines.append("  章下敏感信息已纳入识别与涂黑（红通道第二遍推理）。")
             lines.append("")
         if self.audit_structural_warn or self.audit_structural_err:
             lines.append("--- ⚠ PDF 取证级结构残留自检（r156 / r161 深化）---")
@@ -1828,6 +1845,12 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         _ocr_mod.reset_watermark()
     except Exception:
         pass
+    # J-0259：清零红章恢复计数
+    try:
+        from .formats import ocr as _ocr_mod
+        _ocr_mod.reset_red_seal()
+    except Exception:
+        pass
     # r239：每批次清零 NER 降级计数（跨次运行不得累积）
     try:
         from . import engine as _engine_mod
@@ -2132,6 +2155,7 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         grp.degraded_ocr = _degraded_ocr_frames()
         grp.degraded_ner = _ner_degraded_segments()
         grp.watermark_dropped = _watermark_dropped_frames()
+        grp.red_seal_recovered = _red_seal_recovered_total()
         grp.ner_info = _last_ner_info()
         grp.blacklist_words = report.blacklist_words
         grp.stats = dict(engine.stats)
@@ -2165,6 +2189,8 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         report.degraded_ner = max(report.degraded_ner, grp.degraded_ner)
         report.watermark_dropped = max(report.watermark_dropped,
                                         grp.watermark_dropped)
+        report.red_seal_recovered = max(report.red_seal_recovered,
+                                        grp.red_seal_recovered)
         report.groups.append(root)
 
     report.strategy = cfg.strategy
@@ -2317,8 +2343,16 @@ def run_restore(inputs: Sequence[str], cfg: RedactConfig, mapping_path: str,
                     res.notes.append(restore_note_for(vr))
                 elif ext in (".docx", ".wps"):
                     count = _restore_docx(f, dst, mapping)
+                    # J-0282 扩展：文件级还原校验（w:t 抽取口径）。docx 的
+                    # r473 等长守卫会整块跳过占位符模式条目——假名留在产物
+                    # 旧计数（changed 块数）无从发现，文件级 leftover 可捕获。
+                    vr = verify_restore_file(f, dst, mapping, kind="docx")
+                    res.notes.append(restore_note_for(vr))
                 elif ext == ".xlsx":
                     count = _restore_xlsx(f, dst, mapping)
+                    # J-0282 扩展：同上（<t> 抽取口径，与 _restore_xlsx 一致）。
+                    vr = verify_restore_file(f, dst, mapping, kind="xlsx")
+                    res.notes.append(restore_note_for(vr))
                 elif ext == ".pdf":
                     from .formats import pdf_handler
 

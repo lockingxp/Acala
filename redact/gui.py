@@ -1961,14 +1961,31 @@ class MainWindow(QMainWindow):
             "对 PDF 产物逐份确认已完成人工渲染页复核（红章/图片/签名等渲染层\n"
             "残留无法被文本抽取发现，须人工查看渲染页）。")
         self.btn_audit_ack.clicked.connect(self._audit_gate_acknowledge)
+        # J-0285：审计证明文件导出（指纹+分类计数+门禁结论，零明文）。
+        self.btn_audit_export = QPushButton("导出证明文件…")
+        self.btn_audit_export.setToolTip(
+            "把上一次审计结果导出为可交付的 JSON 证明文件：逐文件 SHA256 指纹、\n"
+            "分类计数与文档级门禁结论。零明文（路径只出指纹），可用「生成完整性\n"
+            "清单」复算核对。须先点「开始审计」。")
+        self.btn_audit_export.clicked.connect(self._audit_export_proof)
+        # J-0291：审计报告对比（整改前后有效性证据，GB/T 46903 整改台账）。
+        self.btn_audit_diff = QPushButton("对比上次报告")
+        self.btn_audit_diff.setToolTip(
+            "把本次审计结果与会话内上一次审计对比：泄漏新增/解决/持续计数与\n"
+            "各项计数变化，用于整改复测闭环。零明文（路径只出指纹、命中词\n"
+            "不出现）。须在本会话内审计过两次。")
+        self.btn_audit_diff.clicked.connect(self._audit_diff_last)
         row_gate = QHBoxLayout()
         row_gate.addWidget(self.btn_audit)
         row_gate.addStretch(1)
         row_gate.addWidget(self.btn_audit_gate)
         row_gate.addWidget(self.btn_audit_ack)
+        row_gate.addWidget(self.btn_audit_export)
+        row_gate.addWidget(self.btn_audit_diff)
         v.addLayout(row_gate)
         self._last_audit_report = None
         self._release_gate = None
+        self._prev_audit_report = None
 
         # r152：离线完整性清单入口。放在「审计」标签页内部（该页不属于
         # r138 测量的 _cfg_scroll 配置区，也不新增标签页），复用上面的
@@ -2021,6 +2038,8 @@ class MainWindow(QMainWindow):
         self.btn_audit.setEnabled(False)
         self.audit_log.clear()
         # 新审计开始：上一轮报告与门禁判定全部失效（结果须与审计一一对应）。
+        # J-0291：旧报告移入 _prev（会话内对比用），不落盘零明文风险。
+        self._prev_audit_report = getattr(self, "_last_audit_report", None)
         self._last_audit_report = None
         self._release_gate = None
         self.audit_log.append(f"[audit] 审计目录：{d}")
@@ -2058,6 +2077,38 @@ class MainWindow(QMainWindow):
         if hasattr(self, "btn_integrity_create"):
             self.btn_integrity_create.setEnabled(True)
             self.btn_integrity_verify.setEnabled(True)
+
+    def _audit_diff_last(self) -> None:
+        """J-0291：本次审计 vs 会话内上一次审计（整改复测闭环，零明文）。"""
+        from .audit_proof import diff_reports
+
+        prev = getattr(self, "_prev_audit_report", None)
+        curr = getattr(self, "_last_audit_report", None)
+        if prev is None or curr is None:
+            QMessageBox.information(
+                self, "提示", "须在本会话内审计两次后才能对比"
+                "（当前对比的是最近两次结果）。")
+            return
+        d = diff_reports(prev, curr)
+        self.audit_log.append("")
+        self.audit_log.append("[对比] 最近两次审计（整改复测）：")
+        self.audit_log.append(
+            "  泄漏：解决 %d，新增 %d，持续 %d（改进=%s）"
+            % (d["leaks_resolved"], d["leaks_new"], d["leaks_persist"],
+               "是" if d["improved"] else "否"))
+        self.audit_log.append(
+            "  计数变化字段：%s" % ("、".join(d["changed_fields"])
+                                    if d["changed_fields"] else "无"))
+        for k in ("files_checked", "leaks_total", "whitelist_total",
+                  "re_scan_total", "unverifiable_total"):
+            self.audit_log.append(
+                "  %s：%s → %s" % (k, d["prev_counts"][k],
+                                   d["curr_counts"][k]))
+        QMessageBox.information(
+            self, "审计报告对比",
+            "泄漏：解决 %d / 新增 %d / 持续 %d；%s"
+            % (d["leaks_resolved"], d["leaks_new"], d["leaks_persist"],
+               "整改有效" if d["improved"] else "未见改善，须复核整改措施"))
 
     def _audit_failed(self, tb: str) -> None:
         self._release_worker()
@@ -2126,6 +2177,37 @@ class MainWindow(QMainWindow):
             self.audit_log.append("[门禁] 发布门禁通过：全部文档合格且渲染复核已完成。")
             QMessageBox.information(
                 self, "发布门禁", "通过：全部文档合格且 PDF 渲染复核已完成。")
+
+    def _audit_export_proof(self) -> None:
+        """J-0285：导出审计证明文件（指纹+分类计数+门禁结论，零明文 JSON）。"""
+        from .audit_proof import build_proof, write_proof
+
+        report = getattr(self, "_last_audit_report", None)
+        if report is None:
+            QMessageBox.information(self, "提示", "请先「开始审计」，再导出证明文件。")
+            return
+        gate = getattr(self, "_release_gate", None)
+        default_name = time.strftime("审计证明_%Y%m%d_%H%M%S.json")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出审计证明文件", default_name,
+            "JSON 证明文件 (*.json);;所有文件 (*)")
+        if not path:
+            return
+        proof = build_proof(report, gate=gate,
+                            created=time.strftime("%Y-%m-%d %H:%M:%S"))
+        write_proof(proof, path)
+        n_docs = len(proof["documents"])
+        self.audit_log.append(
+            "[证明] 已导出：%s（文档 %d 份，门禁%s生成，发布结论 %s）"
+            % (os.path.basename(path), n_docs,
+               "已" if gate is not None else "未",
+               "通过" if proof["release_ready"] else
+               ("未通过" if gate is not None else "未判定")))
+        QMessageBox.information(
+            self, "审计证明文件",
+            "已导出：%s\n文档 %d 份；零明文（路径只出指纹），"
+            "可用「生成完整性清单」复算核对。"
+            % (path, n_docs))
 
     # -------------------------------------------------- 离线完整性清单（r152）
 
@@ -2374,6 +2456,12 @@ class MainWindow(QMainWindow):
         # r131：支持多行选中，供「批量同代号」使用（按行选，不含表头）。
         self.review_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.review_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        # J-0290：键盘优先 triage——表格聚焦时 A=保留假名 R=回填原文 Z=预览。
+        # eventFilter 只在 review_table 有焦点时拦截按键，输入框打字不受影响。
+        self.review_table.installEventFilter(self)
+        self.review_table.setToolTip(
+            "键盘操作（表格聚焦时）：A=保留假名（通过）· R=回填原文 · Z=预览详情；\n"
+            "裁决后自动跳到下一行。方向键/Home/End 照常导航。")
         v.addWidget(self.review_table, 1)
 
         # r131：批量同代号 + 撤销栈（纯内存，不落盘）。
@@ -2709,10 +2797,17 @@ class MainWindow(QMainWindow):
             return
         decisions = self._review_decisions()
         approved, pending = review_risk.auto_approve(decisions)
+        # J-0290：三区计数（auto_pass/抽查/人工），只做展示不改决策口径。
+        zones = {"auto_pass": 0, "spot_check": 0, "manual": 0}
+        for p in decisions:
+            zones[review_risk.risk_zone(p)] = \
+                zones.get(review_risk.risk_zone(p), 0) + 1
         self._review_log(
             "自动批准：%d 条低风险保留项可保持默认（阈值 %.2f）；%d 条需人工逐条确认"
             "（证件/人名等直接标识符与回填/改名决策永不自动批准）。"
-            % (len(approved), review_risk.AUTO_APPROVE_THRESHOLD, len(pending)))
+            "三区分布：自动通过 %d / 抽查 %d / 人工 %d。"
+            % (len(approved), review_risk.AUTO_APPROVE_THRESHOLD, len(pending),
+               zones["auto_pass"], zones["spot_check"], zones["manual"]))
         if pending:
             index_of = {id(p): i for i, p in enumerate(decisions)}
             row = index_of[id(pending[0])]
@@ -2846,6 +2941,77 @@ class MainWindow(QMainWindow):
             return
         self.review_history.push(self.review_history.snapshot(self._review_decisions()))
         self._review_sync_history_buttons()
+
+    def eventFilter(self, obj, event):
+        """J-0290：复核表格键盘优先 triage（A=保留假名 R=回填原文 Z=预览）。
+
+        只拦截 review_table 自身的按键（表格有焦点时）；输入框/下拉的
+        打字与选择不受影响。方向键导航交回 Qt 默认处理。
+        """
+        from PySide6.QtCore import QEvent
+
+        if obj is self.review_table and event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key == Qt.Key_A:
+                self._review_keyboard_decide("keep")
+                return True
+            if key == Qt.Key_R:
+                self._review_keyboard_decide("restore")
+                return True
+            if key == Qt.Key_Z:
+                self._review_preview_current()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _review_keyboard_decide(self, action: str) -> None:
+        """单键裁决当前行并自动前进到下一行（J-0290）。
+
+        经 combo.setCurrentIndex 改决策——自然触发 _review_on_edit 入撤销栈，
+        与鼠标操作完全同路径；已是目标决策时不产生重复栈帧。
+        """
+        from .review import ReviewDecision
+
+        if not self.review_rows:
+            return
+        row = self.review_table.currentRow()
+        if row < 0 or row >= len(self.review_rows):
+            return
+        combo, _custom = self.review_rows[row]
+        want = (ReviewDecision.KEEP if action == "keep"
+                else ReviewDecision.RESTORE)
+        idx = combo.findData(want)
+        if idx >= 0 and idx != combo.currentIndex():
+            combo.setCurrentIndex(idx)
+        nxt = row + 1
+        if nxt < self.review_table.rowCount():
+            self.review_table.selectRow(nxt)
+            self.review_table.setCurrentCell(nxt, 1)
+
+    def _review_preview_current(self) -> None:
+        """Z 键：当前行候选详情预览（原文/假名/风险分/三区/决策）。"""
+        from .review import ReviewDecision
+        from .review_risk import risk_zone, span_risk
+
+        if not self.review_pairs:
+            return
+        row = self.review_table.currentRow()
+        if row < 0 or row >= len(self.review_pairs):
+            return
+        p = self.review_pairs[row]
+        combo, custom = self.review_rows[row]
+        dec = combo.currentData()
+        dec_name = {ReviewDecision.KEEP: "保留假名",
+                    ReviewDecision.RESTORE: "授权回填",
+                    ReviewDecision.CUSTOM: "修改假名"}.get(dec, str(dec))
+        if dec == ReviewDecision.CUSTOM and custom.text().strip():
+            dec_name += "（%s）" % custom.text().strip()
+        zone = {"auto_pass": "自动通过区", "spot_check": "抽查区",
+                "manual": "人工区"}.get(risk_zone(p), risk_zone(p))
+        QMessageBox.information(
+            self, "候选预览（Z）",
+            "类型：%s\n原文：%s\n默认假名：%s\n风险分：%.2f（%s）\n当前决策：%s"
+            % (ENTITY_LABELS.get(p.type, p.type), p.original, p.pseudonym,
+               span_risk(p), zone, dec_name))
 
     def _review_batch_apply(self) -> None:
         from . import review_enhance

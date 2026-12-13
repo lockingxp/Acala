@@ -1033,12 +1033,206 @@ def reset_watermark() -> None:
         _WATERMARK_DROPPED = 0
 
 
+# ---------------------------------------------------------------------------
+# 红章遮盖文字恢复（J-0259：red-ink suppression）。
+#
+# 问题：案卷红章（公章/红头）压在黑色正文上时，扫描图上章下文字与红墨混色，
+# OCR 主通道读出乱码或低置信文本 → 规则匹配不上 → 章下 PII 不涂黑（漏脱）。
+#
+# 原理：半透明红墨（α·ink + (1-α)·底色）叠在黑字上时，章下文字像素的
+# G/B 分量 ≈ α·ink_G（恒为暗，≤25），而纸上红墨 G = 255-230α（57~186 灰幽灵）
+# ——G 通道里正文连续暗、红墨半透明灰，章下文字「浮出」。R 通道不可用：
+# 章下文字 R≈α·ink_R 与纸上红墨 R 只差 ~30 级且同向偏亮，文字被提亮断裂。
+# 取 G 通道做第二遍推理，两遍结果按框合并：第二遍框仅在「与膨胀后红色
+# 掩膜面积重叠≥5%」且置信度达标时采纳；页面无红 / 红占比异常 / 第二遍
+# 失败时原样返回主框（零行为变化）。
+#
+# 保守边界：
+#   * 主通道结果永不删改——第二遍只做增量，宁可重复涂黑不可漏涂；
+#   * 红色文字（红头标题）在 G 通道灰幽灵化且阈值漂白 → 第二遍不会为它
+#     产出可用框，主通道照常识别，红字内容不受影响；
+#   * 恢复框不做水印剔除（红字在 G 通道被漂白，物理上不可能成为恢复框；
+#     章下正文误判为水印属 fail-open 方向，不做剔除）；
+#   * 确定性：HSV / 二值化 / 膨胀 / 合并全程无随机，同一输入恒得同一输出。
+# ---------------------------------------------------------------------------
+# RCS_REALSEAL=0 可运维侧一键关闭（默认开；无红页只付掩膜计算约 10ms）。
+def _env_enabled(name: str, default: bool = True) -> bool:
+    """读布尔环境变量：未设置取 default；"0/false/no/off" 视为关。"""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in {"0", "false", "no", "off"}
+
+
+RED_SEAL_RECOVER = _env_enabled("RCS_REALSEAL")
+# 红色像素占比门控：低于下限=页面无章（跳过第二遍推理）；高于上限=满页红
+#（反色/纯红图），通道法失效，跳过。
+_RED_RATIO_MIN = 0.002
+_RED_RATIO_MAX = 0.50
+# 掩膜计算前把最长边压到该值以内（与 seal_detect._MAX_SIDE 同思路，
+# HSV 转换省 3 倍内存；框中心按比例映射回掩膜坐标系）。
+_RED_MASK_MAX_SIDE = 1600
+# 恢复框置信度下限：第二遍图像对比度分布与主通道不同，阈值过松会收进噪点框。
+_RED_SCORE_MIN = 0.5
+# 框与（膨胀后）红色掩膜的最小面积重叠率：印章是环状，穿过印章的文本行
+# 中心可能落在环内空白（无红像素），只查中心会漏掉整行穿越的恢复。
+# 5% 约等于「框内确有红墨压字」；重复框在下游幂等无害（同文本同 spans），
+# 宁可多收不可漏收。
+_RED_BOX_OVERLAP_MIN = 0.05
+# 单页恢复框上限（防御性：第二遍病态输出时不至于无限追加）。
+_RED_MAX_RECOVER = 100
+_RECOVERED_TOTAL = 0
+_RECOVERED_LOCK = threading.Lock()
+
+
+def _to_bgr_array(image):
+    """把 word_boxes 的输入（PIL / ndarray）统一成 BGR ndarray；失败返回 None。
+
+    灰度图（PIL "L" / 2 维 ndarray）无色彩信息，返回 None（不可能有红章）。
+    """
+    if isinstance(image, np.ndarray):
+        if image.ndim == 3 and image.shape[2] == 3:
+            return image
+        return None
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    if isinstance(image, Image.Image):
+        try:
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            return np.asarray(image)[:, :, ::-1].copy()  # RGB -> BGR
+        except Exception:
+            return None
+    return None
+
+
+def _red_pixel_mask(bgr):
+    """红色像素掩膜（uint8 0/255，已缩小并闭运算）与红色占比。
+
+    HSV 阈值与 seal_detect 同口径（红跨 0/180 边界取两段并集）；
+    闭运算连接断开的印泥笔画，让章下文字落在掩膜邻域内。
+    """
+    h, w = bgr.shape[:2]
+    scale = min(1.0, _RED_MASK_MAX_SIDE / float(max(h, w)))
+    if scale < 1.0:
+        small = cv2.resize(
+            bgr, (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA)
+    else:
+        small = bgr
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    low = cv2.inRange(hsv, (0, 70, 50), (12, 255, 255))
+    high = cv2.inRange(hsv, (168, 70, 50), (180, 255, 255))
+    mask = cv2.bitwise_or(low, high)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    ratio = float(np.count_nonzero(mask)) / float(max(1, mask.size))
+    return mask, ratio
+
+
+def _recover_red_seal_boxes(boxes, image, logger=None):
+    """红章遮盖文字恢复：G 通道第二遍推理，返回 (合并后框列表, 恢复数)。
+
+    任何一步失败都返回 (原框列表, 0)——恢复是增量增强，绝不拖垮主通道。
+    """
+    if not RED_SEAL_RECOVER or cv2 is None:
+        return boxes, 0
+    bgr = _to_bgr_array(image)
+    if bgr is None or min(bgr.shape[:2]) < 32:
+        return boxes, 0
+    try:
+        mask, ratio = _red_pixel_mask(bgr)
+        if not (_RED_RATIO_MIN <= ratio <= _RED_RATIO_MAX):
+            return boxes, 0
+        # G 通道 + 幽灵自适应二值化：半透明红墨下章下文字恒暗（G ≈ α·ink_G
+        # ≤ 25），纸上红墨是灰幽灵（G = 255-230α）。以红掩膜像素 G 的 60
+        # 分位估幽灵亮度（多数红墨压在纸上、少数压在字上），取中点为阈值
+        # ——文字（含章下部分）连续保黑、红墨整片漂白，章下文字浮出。
+        # 实测（J-0259 验证脚本，α=220/240）：二值化载荷完整读出被章压住
+        # 的 18 位证件号；CLAHE/原始 G 通道均读花（点号断裂）不可用。
+        g_ch = bgr[:, :, 1]
+        mh, mw = mask.shape[:2]
+        g_small = (cv2.resize(g_ch, (mw, mh), interpolation=cv2.INTER_AREA)
+                   if (mh, mw) != g_ch.shape[:2] else g_ch)
+        red_g = g_small[mask > 0]
+        if red_g.size == 0:
+            return boxes, 0
+        ghost = float(np.percentile(red_g, 60))
+        thr = min(140.0, max(30.0, (30.0 + ghost) * 0.5))
+        _, bw_img = cv2.threshold(g_ch, thr, 255, cv2.THRESH_BINARY)
+        payload = cv2.cvtColor(bw_img, cv2.COLOR_GRAY2BGR)
+        result, word_result, inv = _infer_with_budget(payload, logger)
+        extra = _rescale_boxes(_repair_boxes(_parse_boxes(result)), inv)
+        if not extra and word_result is not None:
+            extra = _rescale_boxes(_repair_boxes(_parse_boxes(word_result)), inv)
+        extra = _unrotate_boxes(extra, payload)
+    except Exception:
+        return boxes, 0
+    if not extra:
+        return boxes, 0
+    # 掩膜坐标换算（掩膜在缩小图上，框在原图坐标系）。
+    mh, mw = mask.shape[:2]
+    bh, bw = bgr.shape[:2]
+    sy, sx = mh / float(bh), mw / float(bw)
+    # 膨胀掩膜：允许框略越出红笔画（章下文字与红墨相邻）。
+    k = max(3, int(round(min(mh, mw) * 0.01)))
+    dil = cv2.dilate(mask, np.ones((k, k), np.uint8)) > 0
+
+    def _red_overlap(box) -> float:
+        """框四点外接矩形内，落在膨胀红掩膜里的像素占比。"""
+        try:
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            mx0 = max(0, int(min(xs) * sx))
+            mx1 = min(mw, int(max(xs) * sx) + 1)
+            my0 = max(0, int(min(ys) * sy))
+            my1 = min(mh, int(max(ys) * sy) + 1)
+            if mx1 <= mx0 or my1 <= my0:
+                return 0.0
+            sub = dil[my0:my1, mx0:mx1]
+            return float(np.count_nonzero(sub)) / float(sub.size)
+        except Exception:
+            return 0.0
+
+    kept = []
+    for box, text, score in extra:
+        if len(kept) >= _RED_MAX_RECOVER:
+            break
+        if score < _RED_SCORE_MIN or not text or not text.strip():
+            continue
+        if _red_overlap(box) < _RED_BOX_OVERLAP_MIN:
+            continue
+        kept.append((box, text, score))
+    if not kept:
+        return boxes, 0
+    global _RECOVERED_TOTAL
+    with _RECOVERED_LOCK:
+        _RECOVERED_TOTAL += len(kept)
+    if callable(logger):
+        logger("红章区恢复 %d 处遮盖文字" % len(kept))
+    return list(boxes) + kept, len(kept)
+
+
+def red_seal_recovered() -> int:
+    """累计红章区恢复的遮盖文字框数（每次批处理开始时 reset）。"""
+    return _RECOVERED_TOTAL
+
+
+def reset_red_seal() -> None:
+    """清零红章恢复计数（每次批处理开始时调用）。"""
+    global _RECOVERED_TOTAL
+    with _RECOVERED_LOCK:
+        _RECOVERED_TOTAL = 0
+
+
 def word_boxes(image, logger=None):
     """
     返回 (box, text, score) 列表。优先用 result（标准 [box,text,score] 结构）；
     仅当 result 为空且 word_result 可解析时才回退到 word_result。
     大图按 MAX_OCR_SIDE / MAX_OCR_PIXELS 预算降采样后推理，
     框坐标按还原倍率映射回原图，涂黑位置保持不变。
+    J-0259：红章页做第二遍红通道推理，增量恢复章下遮盖文字（无红页零变化）。
     """
     get_engine(logger)
     result, word_result, inv = _infer_with_budget(image, logger)
@@ -1047,6 +1241,10 @@ def word_boxes(image, logger=None):
         boxes = _rescale_boxes(_repair_boxes(_parse_boxes(word_result)), inv)
     # J-0063：deskew 旋转回原图坐标系（涂黑在原图上做，坐标系必须一致）
     boxes = _unrotate_boxes(boxes, image)
-    # r115：文本型水印剔除（斜向重复文本），防假实体；无水印页零作用
+    # r115：文本型水印剔除（斜向重复文本），防假实体；无水印页零作用。
+    # 必须先于红章恢复执行：主通道框的去留与改动前完全一致（恢复框不参与
+    # 水印判定，不改变 mainstream 计数），恢复只做纯增量。
     boxes, _dropped = filter_watermark_boxes(boxes)
+    # J-0259：红章遮盖文字恢复（红通道第二遍，增量合并）
+    boxes, _recovered = _recover_red_seal_boxes(boxes, image, logger)
     return boxes

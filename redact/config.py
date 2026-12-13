@@ -447,6 +447,16 @@ class RedactConfig:
     # 边界：与身份证联动的出生日期仍走 r119 生日链，不参与统一平移。
     formula_transform: bool = False
 
+    # J862（J-0276）：司法公开模式——按最高法 2026-01 口径（上网裁判文书
+    # 不得隐去法官姓名和案号），为目标场景提供可配置保留白名单。
+    # 开启后引擎侧跳过：①CASE_NO 全部；②ORG 中以「人民法院」结尾的；
+    # ③PERSON 中带「审判员/审判长/书记员」前缀锚的。
+    # 防误用四道闸：默认关（默认产物逐字节不变）；GUI 开关带二次确认
+    # 弹窗；日志显式记档每类保留数量；CLI --judicial-public 显式传参。
+    # 仅在用户显式选择司法公开用途时启用——under-mask 风险由启用动作
+    # 自担，文档与弹窗均须警示。
+    judicial_public_mode: bool = False
+
     # r107：强制脱敏词库（黑名单）。用户事前指定「必须脱敏」的词：
     #   * 识别器漏掉的出现在 find() 末尾按填缝隙语义强制遮罩；
     #   * 命中优先于白名单豁免（_allowed 中黑名单胜出）；
@@ -731,6 +741,7 @@ def save_config_template(path: str) -> None:
         "material_routing": False,
         "material_profile": "",         # r140 GUI/网页端材料模板手动选择（默认空=自动或关闭）
         "formula_transform": False,     # r136 金额/日期公式变形（默认关）
+        "judicial_public_mode": False,  # J862/J-0276 司法公开保留白名单（默认关）
         "pdf_mode": "clean",
         "pdf_dpi": 180,
         "pdf_rasterize_scan": True,

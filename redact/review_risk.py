@@ -43,6 +43,27 @@ _DEFAULT_SENSITIVITY = 0.5
 # （ID_CARD/PERSON 等）即使最短也 ≥0.475，不会被自动批准。
 AUTO_APPROVE_THRESHOLD = 0.35
 
+# 置信度三区路由（J-0290，业界 HITL triage 对标：auto-pass/auto-reject/
+# 人工三区）。风险分与置信度反向：< AUTO_PASS_ZONE 为高置信自动通过区；
+# 介于两者之间为抽查区（可自动批准但建议抽样复核，业界「每周抽小样本
+# 防漂移」同型）；≥ AUTO_APPROVE_THRESHOLD 为人工区。直接标识符与
+# restore/custom 决策（加权 1.2）永不进自动通过区。
+AUTO_PASS_ZONE = 0.3
+
+
+def risk_zone(pair: ReviewPair) -> str:
+    """三区路由：返回 "auto_pass" / "spot_check" / "manual"。
+
+    纯分类不改变任何决策；GUI 据此渲染区带与计数，自动批准仍走
+    auto_approve（0.35 阈值语义不变）。
+    """
+    r = span_risk(pair)
+    if r <= AUTO_PASS_ZONE:
+        return "auto_pass"
+    if r <= AUTO_APPROVE_THRESHOLD:
+        return "spot_check"
+    return "manual"
+
 
 def span_risk(pair: ReviewPair) -> float:
     """单条映射的风险分（0-1，越高越需要人工关注）。

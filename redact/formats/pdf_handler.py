@@ -221,6 +221,53 @@ def _serialize_operations(ops: Sequence[Tuple[list, bytes]]) -> bytes:
     return bytes(out)
 
 
+def _pypdf_major() -> int:
+    """pypdf 主版本号（J-0295：7.x 起 reader 页就地修改范式被移除）。
+
+    解析失败按 0 处理（视为旧版，走 6.x 原路径）。
+    """
+    try:
+        import pypdf
+        return int(pypdf.__version__.split(".")[0])
+    except Exception:
+        return 0
+
+
+def _replace_page_contents(page, content) -> None:
+    """
+    pypdf 6/7 双兼容的页面 /Contents 替换（J-0295）。
+
+    pypdf 7.0.0 起 replace_contents() 对未 attach 到 writer 的页面
+    （reader 页）直接抛 DeprecationError——产品两处调用（脱敏/还原）
+    传的都是 reader 页，异常会被 _strip_text_operations 的宽 except
+    吞掉，真清洗静默降级为覆盖遮罩（原文文本指令残留，安全回归）。
+
+    pypdf 6.x 对 reader 页该路径的净效果就是「直接赋值 /Contents」
+    （旧内容对象置空在 reader 上静默失败、不生效），故：
+      * writer 页 → 仍走 replace_contents 规范路径（两版本都支持）；
+      * reader 页 / 未 attach 页 → 直接管 /Contents，与 6.x 净效果
+        逐字段一致，7.x 兼容；
+      * BytesIO 内容（老版本无 operations setter 的回退路径）先包成
+        合法流对象再赋值。
+    """
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, NameObject
+
+    ref = getattr(page, "indirect_reference", None)
+    if ref is not None and isinstance(getattr(ref, "pdf", None), PdfWriter):
+        page.replace_contents(content)
+        return
+    if isinstance(content, io.BytesIO):
+        stream = DecodedStreamObject()
+        stream.set_data(content.getvalue())
+        content = stream
+    page[NameObject("/Contents")] = content
+    try:
+        page._content_stream_images = None  # 与 6.x replace_contents 对齐
+    except Exception:
+        pass
+
+
 def _strip_text_operations(page) -> bool:
     """
     删除页面内容流里的所有文本绘制指令。
@@ -247,10 +294,10 @@ def _strip_text_operations(page) -> bool:
             return False
         try:
             cs.operations = kept
-            page.replace_contents(cs)
+            _replace_page_contents(page, cs)
         except Exception:
             # 老版本 pypdf 没有 operations setter —— 自己序列化回写
-            page.replace_contents(io.BytesIO(_serialize_operations(kept)))
+            _replace_page_contents(page, io.BytesIO(_serialize_operations(kept)))
         return True
     except Exception:
         return False
@@ -952,11 +999,16 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     sidecar_pages: List[Tuple[int, List[str]]] = []
 
     reader = PdfReader(src)
-    writer = PdfWriter()
+    # J-0295：pypdf 7 起 reader 页就地修改（replace_contents/merge_page）
+    # 被移除，须在 writer 附着页上操作（clone_from 预附着，代价是多一次
+    # 全文档克隆）；6.x 维持原路径，产物字节级零回归。
+    _py7 = _pypdf_major() >= 7
+    writer = PdfWriter(clone_from=reader) if _py7 else PdfWriter()
 
     with _SafePdfDocument(src) as pdf:
         n_pages = len(pdf)
-        pages_out = [reader.pages[i] for i in range(n_pages)]
+        _src_pages = writer.pages if _py7 else reader.pages
+        pages_out = [_src_pages[i] for i in range(n_pages)]
 
         # ---- 预分类：哪些页是文字页（供预取窗口判断；~0.02s/页，成本可忽略）----
         # r417 提速：预分类已 get_text_range() 抽取全文，主循环文字页还要再
@@ -1029,7 +1081,7 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
             for page_index in range(n_pages):
                 if cancel is not None and cancel():
                     raise CancelledByUser("用户取消")
-                src_page = reader.pages[page_index]
+                src_page = (writer if _py7 else reader).pages[page_index]
                 with _pdfium_section():
                     fpage = pdf[page_index]
                 page_note = "处理中"
@@ -1062,6 +1114,12 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                         _paint_boxes(img, runs, cfg, _ph, scale)
                         pg = _image_to_pdf_page(img, src_page)
                         if pg is not None:
+                            if _py7:
+                                # 7.x：新页插入原位并移除克隆原页（保持页序）；
+                                # 后续注解剥离须作用于 writer 内的克隆
+                                writer.insert_page(pg, page_index)
+                                writer.remove_page(page_index + 1)
+                                pg = writer.pages[page_index]
                             src_page = pg
                             n_raster += 1
                             page_note = "文字页 光栅化脱敏"
@@ -1157,6 +1215,12 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
                                 except Exception:
                                     pg = None
                             if pg is not None:
+                                if _py7:
+                                    # 7.x：新页插入原位并移除克隆原页；
+                                    # 后续注解剥离须作用于 writer 内的克隆
+                                    writer.insert_page(pg, page_index)
+                                    writer.remove_page(page_index + 1)
+                                    pg = writer.pages[page_index]
                                 pages_out[page_index] = pg
                                 n_raster += 1
                                 if note:
@@ -1197,7 +1261,8 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
         for pg in pages_out:
             if pg is not None:
                 _strip_dangerous_annotations(pg)  # r209/r213：剥离危险注释防 PII 泄漏
-                writer.add_page(pg)
+                if not _py7:
+                    writer.add_page(pg)  # 7.x 页已随 clone_from 附着，勿重复
 
     with open(dst, "wb") as fh:
         writer.write(fh)
@@ -1331,20 +1396,23 @@ def restore_pdf(src: str, dst: str, mapping, cfg=None, log=None) -> Tuple[int, L
     reverse.sort(key=lambda x: -len(x[0]))
 
     reader = PdfReader(src)
-    writer = PdfWriter()
+    # J-0295：同 redact_pdf——7.x 用 clone_from 预附着页，6.x 原路径
+    _py7 = _pypdf_major() >= 7
+    writer = PdfWriter(clone_from=reader) if _py7 else PdfWriter()
     total = 0
     n_restored = 0
 
     with _SafePdfDocument(src, hold=True) as pdf:
         for page_index in range(len(pdf)):
-            src_page = reader.pages[page_index]
+            src_page = (writer if _py7 else reader).pages[page_index]
             fpage = pdf[page_index]
             tp = fpage.get_textpage()
             page_text = tp.get_text_range()
             spans = _find_restore_spans(page_text, reverse)
 
             if not spans:
-                writer.add_page(src_page)
+                if not _py7:
+                    writer.add_page(src_page)  # 7.x 页已随 clone_from 附着
                 fpage.close()
                 tp.close()
                 continue
@@ -1378,7 +1446,8 @@ def restore_pdf(src: str, dst: str, mapping, cfg=None, log=None) -> Tuple[int, L
                     f"第 {page_index + 1} 页无法删除文本绘制指令，已跳过还原"
                     f"（可能不是本工具生成的 PDF，或页面结构特殊）")
 
-            writer.add_page(src_page)
+            if not _py7:
+                writer.add_page(src_page)  # 7.x 页已随 clone_from 附着
 
     with open(dst, "wb") as fh:
         writer.write(fh)

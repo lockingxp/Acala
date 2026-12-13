@@ -38,6 +38,8 @@ BLOCK_TAGS = (_A_P,)
 _META_LOCAL = {
     "creator", "lastModifiedBy", "author", "Company", "Manager",
     "company", "lastAuthor", "modifier",
+    # J-0284：标题/主题/描述常含案卷名与当事人名，一并清空。
+    "title", "subject", "description",
 }
 
 
@@ -54,6 +56,10 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()
+
+                # J-0284：首页缩略图是原文档首页渲染的视觉信息，产物不保留。
+                if low.startswith("docprops/thumbnail"):
+                    continue
 
                 # r170/r176：内嵌图片脱敏。pptx 的图片全在 ppt/media/*，是独立的
                 # 位图/照片，正好复用独立图片的 OCR 涂黑核心。等长约束不适用

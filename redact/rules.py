@@ -1530,6 +1530,11 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # 「调查笔录」被召回成「调查汉江」）。文件名括注（人物注记/
             # 序号）是结构分隔符不是机构名成分；正常含括号机构名
             # 「XX公司（分公司）」成对保留。
+            # J851 记档：噪声 851 case1「合同包1(2026年度XX部分）」形态
+            # 残留——lazy 28 字长候选吞掉短键区域，r016 拒绝后短键一并
+            # 漏召；但剥后键含嵌套括注不成对，salvage 三验未改变行为
+            # （_post_org 对「2(2026年」起候选已有剥离能力），维持原语义
+            # 待 J852 instrument 深挖（monkeypatch spy 逐守卫定位）。
             if name.count("(") != name.count(")") or name.count("（") != name.count("）"):
                 return
             if name in JUDICIAL_STOPWORDS:
@@ -1555,6 +1560,14 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
 
         for m in RE_ORG.finditer(folded):
             _org_raw_spans.append(m.span())
+            _emit_org(m)
+        # J848（J-0289）：股份类机构全称补召——r632 同范式（第二循环）。
+        # RE_ORG lazy 左端在「中国银行」处最短完成（「银行」是后缀锚），
+        # 中段「股份有限公司」整串==后缀被 r008 丢弃、尾段「福州市分行」
+        # 独立成键——全称被切 3 段，中段 6 字系统性漏召（J827 T1/T3 双证）。
+        # 全称长键直接登记（不查重叠——与既有短命中同类型包含），由仲裁层
+        # r412 长者胜出自动收敛为单键。
+        for m in RE_ORG_LTD_FULL.finditer(folded):
             _emit_org(m)
         # r632（网络语料跨行机构名补召）：md 文书排版换行把机构名
         # 打断（「中国证券监督管\n理委员会」），RE_ORG 字符类不含换行
@@ -2010,6 +2023,45 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         for m in RE_AMOUNT_CN.finditer(folded):
             if _CN_NUMERAL_RE.search(m.group(0)):
                 add("AMOUNT", m, 0.50)
+        # J854（J-0294）：跨行中文大写金额补召——r632 同范式。md 文书
+        # 排版换行把大写金额打断（「伍万玖仟陆\n佰元整」），RE_AMOUNT_CN
+        # 字符类不含换行整串不命中，罚款/赔偿大写金额原样残留（J853
+        # 噪声轮 P1 实证：case4 两条全为跨行形态）。仅在 folded 含换行
+        # 时构造去换行视图补召，只登记「原文区间含换行」的新候选；
+        # 替身 match 的 group(0) 用 folded 原文区间（坐标一致）。
+        if "\n" in folded:
+            _amt_chars, _amt_pos = [], []
+            for _i, _ch in enumerate(folded):
+                if _ch in "\r\n":
+                    continue
+                _amt_chars.append(_ch)
+                _amt_pos.append(_i)
+            _amt_norm = "".join(_amt_chars)
+
+            class _AmtNormSpan:
+                def __init__(self, text, s, e):
+                    self._t, self._s, self._e = text, s, e
+
+                def group(self, _n=0):
+                    return self._t
+
+                def start(self, _n=0):
+                    return self._s
+
+                def end(self, _n=0):
+                    return self._e
+
+                def span(self, _n=0):
+                    return (self._s, self._e)
+
+            for _m in RE_AMOUNT_CN.finditer(_amt_norm):
+                _s0, _e0 = _m.span()
+                _s, _e = _amt_pos[_s0], _amt_pos[_e0 - 1] + 1
+                if "\n" not in folded[_s:_e]:
+                    continue  # 普通形态已由主路径覆盖
+                if not _CN_NUMERAL_RE.search(_m.group(0)):
+                    continue
+                add("AMOUNT", _AmtNormSpan(folded[_s:_e], _s, _e), 0.50)
     if has_digit and "ACCOUNT" in enabled:
         for m in re.finditer(r"(?<!\d)\d{16,25}(?!\d)", folded):
             add("ACCOUNT", m, 0.70)

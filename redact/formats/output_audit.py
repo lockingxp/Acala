@@ -85,6 +85,12 @@ class AuditContext:
     # 「安徽舒俊生物科技有限公司」的假名「江城半岛生物科技有限公司」
     # 的子串，裸子串比对把假名里的字当残留报（实测一卷 13 处假残留）。
     all_pseudos: frozenset[str] = frozenset()
+    # r824（J-0286）：AMOUNT 类型键集合。跨文件共享映射表下，A 文件的
+    # 金额键（如 190）会在 B 文件命中无隐私风险的百分比形态（190%、
+    # 190‰）——比例不是金额、NER 不召正确，属共享键语义漂移误报
+    # （J823 batch-05 实证：源文与产物该处均原样保留「190%」）。
+    # find_residual_keys 对这类命中位置做后邻守卫（见该函数内注释）。
+    amount_keys: frozenset[str] = frozenset()
     # r585：键→包含该键的假名列表，惰性构建、跨产物共享（frozen dataclass
     # 只锁字段绑定，dict 内容可原地更新）。
     cover_cache: dict = field(default_factory=dict, compare=False)
@@ -158,6 +164,7 @@ def build_audit_context(mapping) -> AuditContext:
     entries = getattr(mapping, "entries", {})
     keys: set[str] = set()
     pseudos: dict[str, set[str]] = {}
+    amount_keys: set[str] = set()
     # r498：只收「同构假名」类型产出的假名值——DATE/AMOUNT 的假名
     # 与原文同形态（合法日期/金额），才会碰撞到别的原文键。人名/机构/
     # 证件号假名与本类型原文不同构，不会造成此类误报。
@@ -176,6 +183,8 @@ def build_audit_context(mapping) -> AuditContext:
         if not isinstance(key, str) or len(key) < _MIN_KEY_LEN:
             continue
         keys.add(key)
+        if etype == "AMOUNT":
+            amount_keys.add(key)
         if isinstance(value, str) and value:
             pseudo = normalize_for_key(value)
             pseudos.setdefault(key, set()).add(pseudo)
@@ -189,6 +198,7 @@ def build_audit_context(mapping) -> AuditContext:
         {key: frozenset(values) for key, values in pseudos.items()},
         collision_keys,
         frozenset(all_pseudos),
+        frozenset(amount_keys),
     )
 
 
@@ -463,6 +473,16 @@ def find_residual_keys(folded: str, ctx: AuditContext) -> list:
             positions = [pos for pos in positions
                         if not (pos + len(key) < len(folded)
                                 and folded[pos + len(key)] in _ek)]
+            if not positions:
+                continue
+        if key in ctx.amount_keys:
+            # r824（J-0286）：AMOUNT 键命中处后邻为比例符号（%/‰）时，
+            # 该位置是百分比形态而非金额——比例无识别力、NER 不召正确，
+            # 命中来自跨文件共享键的语义漂移（J823 batch-05 实证），
+            # 剔除该位置。不收「折」：促销文案「满190折」的 190 是真金额。
+            positions = [pos for pos in positions
+                         if not (pos + len(key) < len(folded)
+                                 and folded[pos + len(key)] in "%‰")]
             if not positions:
                 continue
         if _fully_covered(folded, ctx, key, positions):

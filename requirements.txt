@@ -29,7 +29,7 @@ pypdfium2>=5.15.2        # PDF 文字坐标提取 + 扫描页渲染（BSD-3，�
 # PYPDF_MIN_VERSION 对齐）。不纳入 7.0.0：其移除短过滤器名（/A85 等）为
 # 破坏性变更，会在不可信 PDF 上抛 DeprecationError 并丢弃文件，且破坏
 # 「默认产物逐字节不变」红线，故冻结在 6.x。
-pypdf>=6.21.4            # PDF 页面合并/覆盖层叠加（BSD-3）
+pypdf>=6.21.4,<7         # PDF 页面合并/覆盖层叠加（BSD-3）；<7 上界防 pip 拉 7.x（J859 实测 7.0.0 移除 replace_contents/短过滤器名，破坏逐字节红线）。J871 已双兼容（reader 页直赋值 /Contents + 7.x clone_from 预附着路径，PDF 域 6.21.4/7.3.1 双绿），上界保留待 ZJL 评估跨版本产物序列化一致性后放开
 reportlab>=4.0.0         # 生成遮罩覆盖层（BSD）
 # 图片
 # 安全下限：Pillow>=13.0.0（J761 从 10.0.0 上调）。本工具处理不可信图片，

@@ -1217,6 +1217,34 @@ class RedactionEngine:
                 # 与解析循环同一归一（r113：中文数字身份证归一为 ASCII）
                 self._link_id_birthday(
                     mapping, cn_digits_to_arabic(strip_separators(text)))
+        # J862（J-0276）：司法公开保留白名单——默认关（零行为变化）。
+        # 开启时引擎侧跳过：CASE_NO 全部 / ORG 尾「人民法院」/ PERSON
+        # 带审判角色前缀锚。识别照常、替换跳过——键不入 mapping，
+        # 审计无残留误报；保留数量记 stats 供日志显式记档（防误用）。
+        if getattr(_cfg, "judicial_public_mode", False):
+            kept = []
+            for c in cands:
+                text = folded.folded[c.start: c.end]
+                if c.type == "CASE_NO":
+                    self.stats["JUDICIAL_KEEP_CASE_NO"] = \
+                        self.stats.get("JUDICIAL_KEEP_CASE_NO", 0) + 1
+                    continue
+                if c.type == "ORG" and text.endswith("人民法院"):
+                    self.stats["JUDICIAL_KEEP_COURT"] = \
+                        self.stats.get("JUDICIAL_KEEP_COURT", 0) + 1
+                    continue
+                if c.type == "PERSON":
+                    # 审判角色锚：span 自身带前缀（「审判员张三」整段召出）
+                    # 或 span 前文紧邻角色词（NER 只召「张三」）——两者择一。
+                    prefix = folded.folded[max(0, c.start - 4):c.start]
+                    if re.match(r"^(?:审判长|审判员|书记员|执行员|陪审员)", text) \
+                            or re.search(r"(?:审判长|审判员|书记员|执行员|陪审员)$",
+                                         prefix):
+                        self.stats["JUDICIAL_KEEP_JUDGE"] = \
+                            self.stats.get("JUDICIAL_KEEP_JUDGE", 0) + 1
+                        continue
+                kept.append(c)
+            cands = kept
         spans: List[Span] = []
         for c in cands:
             text = folded.folded[c.start: c.end]

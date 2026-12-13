@@ -38,6 +38,9 @@ BLOCK_TAGS = (_P,)
 _META_LOCAL = {
     "creator", "lastModifiedBy", "author", "Company", "Manager",
     "company", "lastAuthor", "modifier",
+    # J-0284：标题/主题/描述常含案卷名与当事人名（「张三诉李四纠纷一案」），
+    # 与作者同属 docProps 隐私属性，一并清空。
+    "title", "subject", "description",
 }
 
 
@@ -54,6 +57,11 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()
+
+                # J-0284：首页缩略图（docProps/thumbnail.*）是原文档首页的
+                # 渲染视觉信息，脱敏正文不改变它——产物不保留该部件。
+                if low.startswith("docprops/thumbnail"):
+                    continue
 
                 # r170：内嵌图片脱敏。docx 的图片全在 word/media/*，是独立的
                 # 位图/照片，正好复用独立图片的 OCR 涂黑核心。等长约束不适用

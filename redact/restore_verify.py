@@ -122,3 +122,54 @@ def note_for(result: RestoreVerifyResult) -> str:
     elif not result.passed:
         base += " ⚠ 还原不完整：仍有假名未还原，须人工核对"
     return base
+
+
+# ---------------------------------------------------------------- 文件级校验
+
+def _extract_xlsx_text(path: str) -> str:
+    """xlsx 包内 XML 文本（sharedStrings/sheet 的 <t>，与 _restore_xlsx 同口径）。"""
+    import zipfile
+
+    from lxml import etree
+
+    parts: list[str] = []
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            low = name.lower()
+            if not (low.endswith(".xml") and ("sharedstrings" in low or "sheet" in low)):
+                continue
+            try:
+                root = etree.fromstring(z.read(name))
+            except Exception:
+                continue
+            for el in root.iter():
+                if el.tag.endswith("}t") and el.text:
+                    parts.append(el.text)
+    return "\n".join(parts)
+
+
+def _extract_for_verify(path: str, kind: str) -> str:
+    """按还原产物形态抽取文本（kind: auto/docx/xlsx/text）。"""
+    if kind == "xlsx":
+        return _extract_xlsx_text(path)
+    if kind == "docx":
+        from .audit import _extract_docx_text
+        return _extract_docx_text(path)
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".xlsx":
+        return _extract_xlsx_text(path)
+    from .audit import extract_text
+    return extract_text(path)
+
+
+def verify_restore_file(src: str, dst: str, mapping: MappingStore,
+                        kind: str = "auto") -> RestoreVerifyResult:
+    """文件级还原校验：分别抽取脱敏稿与还原稿文本后 verify_restore。
+
+    :param kind: 抽取器强制口径——docx/wps 还原产物是 docx 包（按 docx 抽），
+        xlsx 按 <t> 抽，auto 按扩展名（txt/md/csv/pdf/doc 走 audit.extract_text）。
+    覆盖 run_restore 文本钩子之外的 docx/xlsx：docx 侧可捕获 r473 等长守卫
+    跳块导致的真实残留（占位符模式整块跳过 → 假名留在产物 → leftover>0）。
+    """
+    return verify_restore(_extract_for_verify(src, kind),
+                          _extract_for_verify(dst, kind), mapping)

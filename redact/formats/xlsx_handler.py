@@ -24,7 +24,7 @@ _SI = "{%s}si" % S
 _IS = "{%s}is" % S
 _F = "{%s}f" % S
 
-_META_LOCAL = {"creator", "lastModifiedBy"}
+_META_LOCAL = {"creator", "lastModifiedBy", "title", "subject", "description"}
 
 
 def _process_pivot_cache(data: bytes, engine, mapping) -> tuple:
@@ -92,11 +92,24 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 data = zin.read(name)
                 low = name.lower()
 
+                # J-0284：首页缩略图（docProps/thumbnail.*）是原文档首页的
+                # 渲染视觉信息，脱敏正文不改变它——产物不保留该部件
+                # （Office 对缺失缩略图容忍，不影响打开）。
+                if low.startswith("docprops/thumbnail"):
+                    continue
+
                 if low.endswith(".xml"):
                     if low.startswith("xl/sharedstrings"):
                         # r416：解析失败抛 XMLSyntaxError 冒泡（fail-closed），
                         # 同 docx_handler 口径。
                         data, count = process_xml(data, (_T,), (_SI,), engine, mapping)
+                        total += count
+                    elif low.startswith("xl/comments"):
+                        # J-0284：批注文本与单元格同口径脱敏——批注的
+                        # <t> 在 <text><r><t> 结构，_T 文本标签直接覆盖。
+                        # 实证（J844）：xl/comments1.xml 原样复制致批注
+                        # 敏感信息残留，属旁路面。
+                        data, count = process_xml(data, (_T,), (), engine, mapping)
                         total += count
                     elif low.startswith("xl/worksheets/") or low.startswith("xl/chartsheets/"):
                         data, count = _process_sheet(data, engine, mapping)
