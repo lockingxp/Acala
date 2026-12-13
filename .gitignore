@@ -2,3 +2,11 @@ self_improve/runs/
 
 # r424：成本表为各机私有实测数据，不入库（不入 tests 包，也不入 git）
 tests/_cost_local.json
+
+# r845 仓库卫生：编译产物不入 git（交接前脏区阻断的根因之一）
+__pycache__/
+*.pyc
+
+# r845：pack 基线快照的模型资产不入 git（35MB 二进制，可从 models/ 重建；
+# 否则每次发版增量 bundle 都重复携带）
+_patch_baseline/snapshot/assets/
