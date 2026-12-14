@@ -27,6 +27,7 @@ from PIL import Image
 from ..config import RedactConfig
 from . import image_handler
 from .ooxml_text import process_xml
+from .xml_text import redact_mixed_bytes
 
 DRAWINGML = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _A_T = "{%s}t" % DRAWINGML
@@ -106,6 +107,12 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 if low.endswith(".xml") and _looks_like_presentationml(data):
                     new_data, count = process_xml(
                         data, TEXT_TAGS, BLOCK_TAGS, engine, mapping)
+                    data = new_data
+                    total += count
+                elif low.startswith("ppt/customxml/"):
+                    # R888：customXml 数据岛任意 XML 两面不沾（探针实证
+                    # PII 穿透），全文本节点扫描脱敏（结构保留）。
+                    new_data, count = redact_mixed_bytes(data, engine, mapping)
                     data = new_data
                     total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:

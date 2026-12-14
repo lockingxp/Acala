@@ -23,6 +23,7 @@ from PIL import Image
 from ..config import RedactConfig
 from . import image_handler
 from .ooxml_text import process_xml
+from .xml_text import redact_mixed_bytes
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _T = "{%s}t" % W
@@ -142,6 +143,15 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     if count and cfg.pseudonym_style:
                         new_data = _style_pseudonym_runs(
                             new_data, mapping, cfg.pseudonym_style, log)
+                    data = new_data
+                    total += count
+                elif low.startswith("word/customxml/"):
+                    # R888：customXml 数据岛（文档管理系统写入的任意 XML，
+                    # 含当事人/案号/内网路径）不匹配 WordprocessingML 检测、
+                    # 也不属 docprops，两面都不沾——PII 原样穿透（探针实证）。
+                    # 全文本节点扫描脱敏（结构保留，与 ODF content.xml 同
+                    # redact_mixed_bytes 通道，空 tags=整树一块）。
+                    new_data, count = redact_mixed_bytes(data, engine, mapping)
                     data = new_data
                     total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
