@@ -2,7 +2,9 @@
 docx / wps(OOXML) 脱敏。
 
 覆盖：正文段落、表格（含嵌套表格）、**文本框**、页眉页脚、脚注尾注、批注、
-      修订残留文本（w:delText）、域代码（w:instrText）。
+      修订残留文本（w:delText）、域代码（w:instrText）、
+      修订/协同身份属性（w:ins/w:del/w:comment 的 w:author/w:date/initials、
+      people.xml 的 w15:author、协同上下文的 w:userId——J879/J-0297）。
 做法：整个包里凡是含 w:t 的 XML 部件都过一遍，按「段落」分块、跨 run 拼接后识别。
 因为替换串等长，字体/加粗/颜色/表格边框全部原样保留。
 """
@@ -42,6 +44,11 @@ _META_LOCAL = {
     # 与作者同属 docProps 隐私属性，一并清空。
     "title", "subject", "description",
 }
+
+# J879（J-0297）：修订/协同身份属性（按本地名匹配，w: 与 w15: 前缀一并覆盖）。
+# w:author=编辑者真名、w:date=修订时间、w:initials=批注者缩写、
+# w:userId/w15:localTime=协同在线身份与本地时间。全部为可选属性，可安全删除。
+_REV_ATTR_LOCALS = {"author", "date", "initials", "userId", "localTime"}
 
 
 def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
@@ -111,6 +118,11 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     # 关键字与列名本身不是实体、必然残留——它们对下游文本
                     # 提取可见（Word 界面不显示），整段清空即彻底无残留。
                     new_data = _strip_field_instructions(new_data, log)
+                    # J879（J-0297）：修订/协同身份属性面——w:ins/w:del/w:comment
+                    # 的作者真名与时间、people.xml 的协同人员、revisions.xml
+                    # 的协同 ID 都在属性上，正文替换不触碰，clean_metadata 时剥离。
+                    if cfg.clean_metadata:
+                        new_data = _strip_revision_metadata(new_data, log)
                     # P0 可读性（2026-11-27 用户令）：假名视觉样式注入。
                     # 等长替换保住了原格式；本步再把含假名的 run 加粗/着色/
                     # 下划线/斜体，让脱敏部分一眼可辨。默认全关（零产物变化）。
@@ -123,6 +135,10 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     data = _clean_docprops(data)
                 elif low.endswith((".xml", ".rels")) and cfg.clean_metadata:
                     data = _strip_comments_persons(data)
+                    # J879：people.xml / revisions.xml 等无 w:t 部件走此分支，
+                    # _strip_comments_persons 的 personId 子串门对它们不命中
+                    # （元素叫 person、属性叫 author/userId）——原样放行即泄漏。
+                    data = _strip_revision_metadata(data, log)
 
                 zout.writestr(info, data)
     return total
@@ -216,16 +232,58 @@ def _strip_field_instructions(data: bytes, log=None) -> bytes:
                            standalone=True)
 
 
+def _strip_revision_metadata(data: bytes, log=None) -> bytes:
+    """清空修订/协同身份属性（J879/J-0297）。
+
+    正文替换只动文本节点（w:t/w:delText/w:instrText/m:t），属性面是相邻
+    未验面：w:ins/w:del/w:comment 的 w:author（编辑者真名）、w:date（修订
+    时间）、w:initials（批注者缩写），people.xml 的 w15:author、协同上下文
+    的 w:userId/w15:localTime 全部原样残留（J879 探针五面实证）。
+    目标属性均为可选，整体删除不影响包结构与 Word 打开；w:id 为必填属性
+    保留（删除反而 schema 非法）。尽力而为：非 XML / 解析失败原样返回；
+    无目标属性时字节级原样返回（子串门零开销）。clean_metadata=False 时
+    调用方整体跳过（与批注作者清理同口径——保留元数据按用户明示意愿）。
+    """
+    if not (b"author" in data or b"initials" in data or b"userId" in data
+            or b"date" in data):
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+    n = 0
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        for attr in list(el.attrib.keys()):
+            if local_name(attr) in _REV_ATTR_LOCALS:
+                del el.attrib[attr]
+                n += 1
+    if not n:
+        return data
+    if log:
+        log(f"修订属性剥离：清空 {n} 处 author/date/initials/userId 身份属性")
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8",
+                           standalone=True)
+
+
 def _looks_like_wordprocessingml(data: bytes) -> bool:
     """快速判断该 XML 是否含 wordprocessingml / OMML 文本节点（避免解析无关部件）。
 
     收口：标准 `<w:t>`、无命名空间变体 `<t>`、`<w:t `（属性前）；
     r175 增补 OMML 公式 `<m:t` / `<m:oMath`（公式所在的 document.xml 通常也含
-    `<w:t`，但独立公式部件或仅含公式的页眉页脚也可能只有 `<m:t`，须一并识别）。"""
+    `<w:t`，但独立公式部件或仅含公式的页眉页脚也可能只有 `<m:t`，须一并识别）。
+    J879 增补 `<w:delText`（纯删除修订部件只有 w:del/w:delText、无任何 w:t）
+    与 `<w:instrText`（纯域代码部件）——漏检会把整部件明文 PII 原样放行
+    （J879 探针 E 面实证：纯删除脚注身份证号零替换残留）。"""
     return (b"<w:t" in data[:20000] or b"<w:t" in data[-20000:]
             or b"<w:t " in data
             or b"<t>" in data[:20000] or b"<t>" in data[-20000:]
-            or b"<m:t" in data or b"<m:oMath" in data)
+            or b"<m:t" in data or b"<m:oMath" in data
+            or b"<w:delText" in data or b"<w:instrText" in data)
 
 
 def _clean_docprops(data: bytes) -> bytes:
