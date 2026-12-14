@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import clean_docprops, ensure_dest_dir
+from ._common import (clean_docprops, clear_element_text, ensure_dest_dir,
+                      strip_identity_attrs)
 from typing import Callable
 
 from ..config import RedactConfig
@@ -23,6 +24,9 @@ _T = "{%s}t" % S
 _SI = "{%s}si" % S
 _IS = "{%s}is" % S
 _F = "{%s}f" % S
+# J895：现代线程批注文本标签（pT:text，命名空间非 spreadsheetml 主）
+_PT = "http://schemas.microsoft.com/office/spreadsheetml/2017/threadedcomments"
+_PT_TEXT = "{%s}text" % _PT
 
 _META_LOCAL = {"creator", "lastModifiedBy", "title", "subject", "description"}
 
@@ -111,6 +115,33 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         # 敏感信息残留，属旁路面。
                         data, count = process_xml(data, (_T,), (), engine, mapping)
                         total += count
+                        # J895：legacy 作者块 <authors><author>真名</author>
+                        # </authors> 的作者名是元素文本而非 <t>，按
+                        # clean_metadata 清空（元素结构保留）。
+                        if cfg.clean_metadata:
+                            data = clear_element_text(data, ("author",))
+                    elif low.startswith("xl/threadedcomments"):
+                        # J895：现代线程批注文本在 <pT:text>（非 <t>），
+                        # 原样复制致 PII 明文残留（探针实证真漏脱）；
+                        # dateTime 时间属性按 clean_metadata 剥离。
+                        data, count = process_xml(
+                            data, (_PT_TEXT,), (), engine, mapping)
+                        total += count
+                        if cfg.clean_metadata:
+                            data = strip_identity_attrs(data, ("dateTime",))
+                    elif low.startswith("xl/revisions"):
+                        # J895：共享工作簿修订日志 author/dateTime/userId
+                        # 等身份属性（revision 的 rId 数值键保留）。
+                        if cfg.clean_metadata:
+                            data = strip_identity_attrs(
+                                data, ("author", "dateTime", "userId",
+                                       "date", "localTime", "providerId"))
+                    elif low.startswith("xl/persons"):
+                        # J895：协同作者表 author/userId/providerId
+                        # （authorId 数值键保留）。
+                        if cfg.clean_metadata:
+                            data = strip_identity_attrs(
+                                data, ("author", "userId", "providerId"))
                     elif low.startswith("xl/worksheets/") or low.startswith("xl/chartsheets/"):
                         data, count = _process_sheet(data, engine, mapping)
                         total += count

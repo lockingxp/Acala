@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import clean_docprops, ensure_dest_dir
+from ._common import (clean_docprops, ensure_dest_dir, strip_identity_attrs)
 from typing import Callable
 
 from PIL import Image
@@ -103,6 +103,18 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
                     data = _clean_docprops(data)
+
+                # J895：批注作者面按专属部件后置剥离（name/dt 是通用
+                # local 名，作用域必须限本部件，否则误伤其他部件）。
+                if cfg.clean_metadata and low.endswith(".xml"):
+                    if low.startswith("ppt/commentauthors"):
+                        # 作者表 name/initials/userId（id/lastIdx 数值键保留）
+                        data = strip_identity_attrs(
+                            data, ("name", "initials", "userId"))
+                    elif low.startswith("ppt/comments/"):
+                        # 批注体 dt 时间属性（authorId/idx 数值键保留；
+                        # 批注文本已走上方 presentationml a:t 分支）
+                        data = strip_identity_attrs(data, ("dt",))
 
                 zout.writestr(info, data)
     return total

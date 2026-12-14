@@ -39,6 +39,67 @@ def local_name(tag) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+def strip_identity_attrs(data: bytes, local_names) -> bytes:
+    """按 local 名剥离身份属性（J895 通用化；docx J879 同范式抽公共）。
+
+    对 data 里所有元素的属性做 local 名匹配，命中即整属性删除。目标属性
+    均为可选（删除不影响包结构与 Office 打开）；数值键（w:id/authorId 等
+    不在名单）保留。尽力而为：非 XML / 解析失败原样返回；无命中字节级
+    原样返回（子串门零开销）。调用方须把作用域限定在专属部件
+    （commentAuthors.xml 等）——name/dt 等通用 local 名出部件可能误伤。
+    """
+    lns = list(local_names)
+    if not any(ln.encode("utf-8") in data for ln in lns):
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+    n = 0
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        for attr in list(el.attrib.keys()):
+            if local_name(attr) in lns:
+                del el.attrib[attr]
+                n += 1
+    if not n:
+        return data
+    return _etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def clear_element_text(data: bytes, local_names) -> bytes:
+    """清空指定 local 名元素的文本（保留元素与结构，J895）。
+
+    用于 legacy 批注作者块（xlsx <authors><author>真名</author></authors>）：
+    作者名是元素文本而非属性，process_xml 的文本标签面不覆盖。尽力而为
+    口径同 strip_identity_attrs。
+    """
+    lns = list(local_names)
+    if not any(ln.encode("utf-8") in data for ln in lns):
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+    n = 0
+    for el in root.iter():
+        if isinstance(el.tag, str) and local_name(el.tag) in lns and el.text:
+            el.text = ""
+            n += 1
+    if not n:
+        return data
+    return _etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
 def clean_docprops(data: bytes, meta_local) -> bytes:
     """清空 docProps 里与 meta_local 匹配元素的文本（作者 / 公司等隐私属性）。
 

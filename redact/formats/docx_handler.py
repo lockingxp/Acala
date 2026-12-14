@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import clean_docprops, ensure_dest_dir, local_name
+from ._common import (clean_docprops, ensure_dest_dir, local_name,
+                      strip_identity_attrs)
 from typing import Callable, List
 
 from PIL import Image
@@ -236,7 +237,7 @@ def _strip_field_instructions(data: bytes, log=None) -> bytes:
 
 
 def _strip_revision_metadata(data: bytes, log=None) -> bytes:
-    """清空修订/协同身份属性（J879/J-0297）。
+    """清空修订/协同身份属性（J879/J-0297；J895 抽公共转调）。
 
     正文替换只动文本节点（w:t/w:delText/w:instrText/m:t），属性面是相邻
     未验面：w:ins/w:del/w:comment 的 w:author（编辑者真名）、w:date（修订
@@ -246,31 +247,14 @@ def _strip_revision_metadata(data: bytes, log=None) -> bytes:
     保留（删除反而 schema 非法）。尽力而为：非 XML / 解析失败原样返回；
     无目标属性时字节级原样返回（子串门零开销）。clean_metadata=False 时
     调用方整体跳过（与批注作者清理同口径——保留元数据按用户明示意愿）。
+    J895：实现抽到 _common.strip_identity_attrs（xlsx/pptx 共用），本壳
+    仅保留日志口径——子串门含 localTime（修复 J879 门未含 localTime 的
+    孤属性角落，剥离行为严格超集）。
     """
-    if not (b"author" in data or b"initials" in data or b"userId" in data
-            or b"date" in data):
-        return data
-    from lxml import etree as _etree
-
-    try:
-        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
-        root = _etree.fromstring(data, parser)
-    except Exception:
-        return data
-    n = 0
-    for el in root.iter():
-        if not isinstance(el.tag, str):
-            continue
-        for attr in list(el.attrib.keys()):
-            if local_name(attr) in _REV_ATTR_LOCALS:
-                del el.attrib[attr]
-                n += 1
-    if not n:
-        return data
-    if log:
-        log(f"修订属性剥离：清空 {n} 处 author/date/initials/userId 身份属性")
-    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8",
-                           standalone=True)
+    out = strip_identity_attrs(data, _REV_ATTR_LOCALS)
+    if out is not data and log:
+        log("修订属性剥离：清空 author/date/initials/userId 身份属性")
+    return out
 
 
 def _looks_like_wordprocessingml(data: bytes) -> bool:
