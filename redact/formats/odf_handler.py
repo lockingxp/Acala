@@ -147,7 +147,7 @@ def _strip_local_links(data: bytes) -> bytes:
     """删除 text:a 指向本机路径的 xlink:href 属性（R883）。
 
     file:///C:/Users/某人/... 与 UNC/盘符路径含用户名与目录结构（探针实证
-    残留）；链接文字是内容，保留。    http(s)/mailto 等内容性外链不受影响。
+    残留）；链接文字是内容，保留。http(s)/mailto 等内容性外链不受影响。
     尽力而为：解析失败原样返回；无命中字节级原样返回。
     """
     if b"href" not in data:
