@@ -52,7 +52,12 @@ _META_LOCAL = {
 # J879（J-0297）：修订/协同身份属性（按本地名匹配，w: 与 w15: 前缀一并覆盖）。
 # w:author=编辑者真名、w:date=修订时间、w:initials=批注者缩写、
 # w:userId/w15:localTime=协同在线身份与本地时间。全部为可选属性，可安全删除。
-_REV_ATTR_LOCALS = {"author", "date", "initials", "userId", "localTime"}
+# J903（J-0303）：补 wt:personId——word/threadedComments.xml 文本在 w:t、
+# 走主处理分支，其协同身份 GUID（关联 people.xml 作者）此前残留（xlsx 侧
+# J895 已剥同型属性，docx 侧漏）。durableId/paraId 属批注锚点结构性 ID
+# （与 rsid 同类），保留。
+_REV_ATTR_LOCALS = {"author", "date", "initials", "userId", "localTime",
+                    "personId"}
 
 
 def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
