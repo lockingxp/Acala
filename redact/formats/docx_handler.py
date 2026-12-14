@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import (clean_docprops, ensure_dest_dir, ensure_safe_part_name,
-                      local_name, strip_identity_attrs)
+from ._common import (clean_custom_props, clean_docprops, ensure_dest_dir,
+                      ensure_safe_part_name, local_name,
+                      strip_attached_template, strip_identity_attrs)
 from typing import Callable, List
 
 from PIL import Image
@@ -144,12 +145,20 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
                     data = _clean_docprops(data)
+                    # R882：custom.xml 的 <property name=..><vt:lpwstr>值</vt:lpwstr>
+                    # 结构，clean_docprops 的 local-name 匹配不覆盖——员工号/
+                    # 案号/内路径等身份值残留（探针实证），清空值文本。
+                    data = clean_custom_props(data)
                 elif low.endswith((".xml", ".rels")) and cfg.clean_metadata:
                     data = _strip_comments_persons(data)
                     # J879：people.xml / revisions.xml 等无 w:t 部件走此分支，
                     # _strip_comments_persons 的 personId 子串门对它们不命中
                     # （元素叫 person、属性叫 author/userId）——原样放行即泄漏。
                     data = _strip_revision_metadata(data, log)
+                    # R882：settings.xml.rels 的 attachedTemplate 外链含本机
+                    # 用户名与模板路径（探针实证残留），整条关系移除。
+                    if low.endswith(".rels"):
+                        data = strip_attached_template(data)
 
                 zout.writestr(info, data)
     return total

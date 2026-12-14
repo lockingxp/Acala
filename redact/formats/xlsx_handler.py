@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import (clean_docprops, clear_element_text, ensure_dest_dir,
-                      ensure_safe_part_name, strip_identity_attrs)
+from ._common import (clean_custom_props, clean_docprops, clear_element_text,
+                      ensure_dest_dir, ensure_safe_part_name,
+                      strip_attached_template, strip_identity_attrs)
 from typing import Callable
 
 from ..config import RedactConfig
@@ -158,6 +159,14 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         total += count
                     elif "docprops" in low and cfg.clean_metadata:
                         data = _clean_docprops(data)
+                        # R882：custom.xml 的 <property name=..><vt:lpwstr>值
+                        # </vt:lpwstr> 结构，clean_docprops 不覆盖——员工号/
+                        # 案号等身份值残留（探针实证），清空值文本。
+                        data = clean_custom_props(data)
+                # R882：.rels 的 attachedTemplate 外链含本机用户名与模板
+                # 路径（docx 专属类型，此处统一防线），整条关系移除。
+                elif low.endswith(".rels") and cfg.clean_metadata:
+                    data = strip_attached_template(data)
                 # r441 用户口径：skip_images 只管独立图片文件，文档内嵌图片
                 # 一律脱敏（见 docx_handler 注）。
                 elif (low.startswith("xl/media/")

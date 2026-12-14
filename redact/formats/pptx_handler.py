@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import (clean_docprops, ensure_dest_dir, ensure_safe_part_name,
+from ._common import (clean_custom_props, clean_docprops, ensure_dest_dir,
+                      ensure_safe_part_name, strip_attached_template,
                       strip_identity_attrs)
 from typing import Callable
 
@@ -109,6 +110,14 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
                     data = _clean_docprops(data)
+                    # R882：custom.xml 的 <property name=..><vt:lpwstr>值
+                    # </vt:lpwstr> 结构，clean_docprops 不覆盖——员工号/
+                    # 案号等身份值残留（探针实证），清空值文本。
+                    data = clean_custom_props(data)
+                # R882：.rels 的 attachedTemplate 外链含本机用户名与模板
+                # 路径（docx 专属类型，此处统一防线），整条关系移除。
+                elif low.endswith(".rels") and cfg.clean_metadata:
+                    data = strip_attached_template(data)
 
                 # J895：批注作者面按专属部件后置剥离（name/dt 是通用
                 # local 名，作用域必须限本部件，否则误伤其他部件）。

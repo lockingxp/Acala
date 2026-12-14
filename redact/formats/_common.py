@@ -162,6 +162,71 @@ def clean_docprops(data: bytes, meta_local) -> bytes:
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
+def clean_custom_props(data: bytes) -> bytes:
+    """清空 docProps/custom.xml 自定义属性的值文本（R882）。
+
+    custom.xml 的结构是 <Properties><property name="X"><vt:lpwstr>值
+    </vt:lpwstr></property></Properties>——值在 vt:* 子元素的文本上，
+    clean_docprops 的 local-name 匹配（creator/author 等）不覆盖 property，
+    探针 _r882_probe.py 实证：员工号 / 案号 / 内网 UNC 路径等身份值三格式
+    全数残留。自定义属性不参与文档渲染，清空值零副作用；name（字段名）
+    与结构保留。尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"property" not in data:
+        return data
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        if local_name(el.tag) == "property":
+            for child in el:
+                if isinstance(child.tag, str) and child.text:
+                    child.text = ""
+                    changed = True
+    if not changed:
+        return data
+    return etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def strip_attached_template(data: bytes) -> bytes:
+    """移除 .rels 里 attachedTemplate 关系（R882）。
+
+    settings.xml 用 r:id 引用外部模板，真实路径在 settings.xml.rels 的
+    Relationship@Target（file:///C:/Users/某人/.../模板.dotm）——含本机
+    用户名与模板名，探针实证残留。外链模板对脱敏产物无意义（Word 找不到
+    即回退默认模板，不影响内容版式），整条 Relationship 移除最干净；
+    其余关系（超链接等 TargetMode=External 的内容性外链）原样保留。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"attachedTemplate" not in data:
+        return data
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    removed = 0
+    for el in list(root):
+        if (isinstance(el.tag, str) and local_name(el.tag) == "Relationship"
+                and "attachedTemplate" in el.get("Type", "")):
+            root.remove(el)
+            removed += 1
+    if not removed:
+        return data
+    return etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
 class LengthMismatchError(ValueError):
     """替换串与原文不等长。
 
