@@ -40,6 +40,9 @@ _META_LOCAL = {
     "company", "lastAuthor", "modifier",
     # J-0284：标题/主题/描述常含案卷名与当事人名，一并清空。
     "title", "subject", "description",
+    # J899：模板路径可含内网服务器名/用户目录/人员组名（J-0302，与 docx
+    # J-0298 同型推广）。
+    "Template",
 }
 
 

@@ -28,7 +28,12 @@ _F = "{%s}f" % S
 _PT = "http://schemas.microsoft.com/office/spreadsheetml/2017/threadedcomments"
 _PT_TEXT = "{%s}text" % _PT
 
-_META_LOCAL = {"creator", "lastModifiedBy", "title", "subject", "description"}
+# J899：Template=模板路径（可含内网服务器名/用户目录/人员组名，J-0302）；
+# Company 首字母大写修正——app.xml 实际元素名是 Company（OOXML 扩展属性
+# 规范），此前小写 "company" 永不匹配致单位名从未清空（J899 探针实证）。
+# 保留小写 "company" 向后兼容历史样例。
+_META_LOCAL = {"creator", "lastModifiedBy", "title", "subject", "description",
+               "Template", "Company", "company"}
 
 
 def _process_pivot_cache(data: bytes, engine, mapping) -> tuple:
