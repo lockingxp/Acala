@@ -38,6 +38,9 @@ ODF_SKIP_TAGS: Set[str] = set()
 ODF_META_LOCAL = {"creator", "initial-creator", "author", "company",
                   "user-defined"}
 
+# R885：meta 命名空间（meta:name 属性的 namespace URI）。
+_META_NS = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
+
 
 def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                log: Callable[[str], None] | None = None) -> int:
@@ -191,6 +194,10 @@ def _clean_meta(data: bytes) -> bytes:
         if not isinstance(el.tag, str):
             continue
         local = local_name(el.tag)
+        # R885：meta:name="AIGC" 的 user-defined 是 GB 45438-2025 规定的
+        # AI 生成合成内容隐式标识，《标识办法》第十一条禁止隐匿——保留值。
+        if local == "user-defined" and el.get("{%s}name" % _META_NS) == "AIGC":
+            continue
         if local in ODF_META_LOCAL and el.text and el.text.strip():
             el.text = ""
             changed = True

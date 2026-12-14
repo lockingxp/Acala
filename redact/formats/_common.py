@@ -186,6 +186,11 @@ def clean_custom_props(data: bytes) -> bytes:
         if not isinstance(el.tag, str):
             continue
         if local_name(el.tag) == "property":
+            # R885：name="AIGC" 的 property 是 GB 45438-2025 规定的 AI 生成
+            # 合成内容隐式标识（文件元数据溯源要素），《标识办法》第十一条
+            # 禁止隐匿——保留值，不清空（AIGC 标识不是 PII，无脱敏收益）。
+            if el.get("name") == "AIGC":
+                continue
             for child in el:
                 if isinstance(child.tag, str) and child.text:
                     child.text = ""

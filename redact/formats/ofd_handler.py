@@ -204,7 +204,12 @@ def _clean_docinfo(data: bytes) -> bytes:
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
-        if local_name(el.tag) in _DOCINFO_CLEAR_LOCALS and el.text:
+        local = local_name(el.tag)
+        # R885：Name="AIGC" 的 Tag 是 GB 45438-2025 规定的 AI 生成合成内容
+        # 隐式标识，《标识办法》第十一条禁止隐匿——保留值。
+        if local == "Tag" and el.get("Name") == "AIGC":
+            continue
+        if local in _DOCINFO_CLEAR_LOCALS and el.text:
             el.text = ""
             changed = True
     if not changed:
