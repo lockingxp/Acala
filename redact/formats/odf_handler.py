@@ -22,7 +22,7 @@ from typing import Callable, Set
 from PIL import Image
 from ..config import RedactConfig
 from . import image_handler
-from ._common import ensure_dest_dir, local_name
+from ._common import ensure_dest_dir, ensure_safe_part_name, local_name
 from .xml_text import redact_mixed_bytes
 
 # ODF 文本块边界：段落 / 标题（单元格内 <text:p> 会作为独立块被递归处理，
@@ -45,6 +45,8 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         names = zin.namelist()
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for name in names:
+                # R881（R-0305）：部件名穿越校验——恶意 `../` 名不得进产物。
+                ensure_safe_part_name(name)
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()

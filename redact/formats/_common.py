@@ -13,6 +13,7 @@ xml_text 与测试引用），为免动已发布核心、控制爆破半径，�
 from __future__ import annotations
 
 import os
+import re
 
 
 def ensure_dest_dir(dst: str) -> None:
@@ -20,6 +21,38 @@ def ensure_dest_dir(dst: str) -> None:
     parent = os.path.dirname(os.path.abspath(dst))
     if parent:
         os.makedirs(parent, exist_ok=True)
+
+
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+class UnsafePartNameError(ValueError):
+    """容器部件名含路径穿越序列（R881 / R-0305）。
+
+    OOXML/ODF/OFD 的 ZIP 部件名按规范只允许正斜杠相对路径；`../` 段、
+    反斜杠、盘符前缀在真实文档中零出现（探针 _r881_probe.py 实证：
+    恶意部件名会被 docx/xlsx/pptx handler 原样复制进脱敏产物，把穿越
+    风险转移给下游解压者）。宁可明确失败，也不产出带穿越名的文件。
+    """
+
+
+def ensure_safe_part_name(name: str) -> None:
+    """校验容器部件名；含穿越序列即抛 UnsafePartNameError（fail-closed）。
+
+    判定（段精确匹配，非子串——`..data.xml` 这类合法名不受影响）：
+      * 任意路径段等于 `..`（按 / 切；反斜杠已在上一步整体拦截）；
+      * 名字中出现反斜杠（OOXML/ODF/OFD 部件名规范只用正斜杠）；
+      * 盘符前缀（如 `C:/`）；
+      * NUL 字节。
+    以 `/` 开头不算穿越（OPC 规范部件名形式即带前导斜杠，解压时也只落到
+    解压根目录内），不拦截。
+    """
+    if not name:
+        return
+    if "\x00" in name or "\\" in name or _DRIVE_RE.match(name):
+        raise UnsafePartNameError(f"容器部件名含非法序列：{name!r}")
+    if any(seg == ".." for seg in name.split("/")):
+        raise UnsafePartNameError(f"容器部件名含路径穿越段：{name!r}")
 
 
 def find_spans_in_text(text: str, engine, mapping) -> list:

@@ -13,7 +13,7 @@ from __future__ import annotations
 import io
 import zipfile
 from ._common import (clean_docprops, clear_element_text, ensure_dest_dir,
-                      strip_identity_attrs)
+                      ensure_safe_part_name, strip_identity_attrs)
 from typing import Callable
 
 from ..config import RedactConfig
@@ -97,6 +97,8 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
             engine._xlsx_styles = {}
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for name in names:
+                # R881（R-0305）：部件名穿越校验——恶意 `../` 名不得进产物。
+                ensure_safe_part_name(name)
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()

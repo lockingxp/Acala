@@ -42,7 +42,7 @@ from typing import Callable, List, Optional
 from lxml import etree
 
 from .ooxml_text import LengthMismatchError, redact_blocks
-from ._common import ensure_dest_dir
+from ._common import ensure_dest_dir, ensure_safe_part_name, UnsafePartNameError
 
 # OFD 命名空间（GB/T 33190-2016）。实际文件可能带不同前缀或无前缀，
 # 故解析时一律用「标签后缀匹配」，不依赖具体前缀。
@@ -235,6 +235,8 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                     "产物须由签发方重新签章后方可正式使用。" % _sig_n)
             with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
                 for name in names:
+                    # R881（R-0305）：部件名穿越校验——恶意 `../` 名不得进产物。
+                    ensure_safe_part_name(name)
                     info = zin.getinfo(name)
                     data = zin.read(name)
                     low = name.lower()
@@ -294,7 +296,7 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                             data = _ih.fail_closed_image_bytes(
                                 data, fmt_hint, log, name=name)
                     zout.writestr(info, data)
-    except (OFDFormatError, LengthMismatchError) as exc:
+    except (OFDFormatError, LengthMismatchError, UnsafePartNameError) as exc:
         # 结构校验失败时 zip 已经开了个头，必须删掉半成品，避免输出目录里
         # 留一份「看似脱敏、其实含原文」的坏文件被误当成品。
         try:
