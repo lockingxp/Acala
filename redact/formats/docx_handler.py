@@ -15,7 +15,8 @@ import io
 import zipfile
 from ._common import (clean_custom_props, clean_docprops, ensure_dest_dir,
                       ensure_safe_part_name, local_name,
-                      strip_attached_template, strip_identity_attrs)
+                      strip_attached_template, strip_identity_attrs,
+                      strip_local_relationships)
 from typing import Callable, List
 
 from PIL import Image
@@ -159,6 +160,10 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     # 用户名与模板路径（探针实证残留），整条关系移除。
                     if low.endswith(".rels"):
                         data = strip_attached_template(data)
+                        # R887：超链接等 Target 指向本机路径（file:///、
+                        # 盘符、UNC）含用户名与目录结构（探针实证残留），
+                        # 与 ODF/OFD 本机链接口径对齐——删 Target 属性。
+                        data = strip_local_relationships(data)
 
                 zout.writestr(info, data)
     return total

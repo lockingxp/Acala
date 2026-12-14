@@ -232,6 +232,79 @@ def strip_attached_template(data: bytes) -> bytes:
         root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
+# 本机路径形态：file:///、盘符（C:\）、UNC（\\server\...）。
+# 与 ODF/OFD 的 _LOCAL_LINK_RE 同口径（R883/R884）。
+_LOCAL_TARGET_RE = re.compile(r"^(?:file:|[A-Za-z]:|\\\\)")
+# definedName 公式文本里路径可出现在中部（'C:\Users\...'[书]!$A$1），
+# 用 search 而非 match；要求盘符后跟反斜杠，避开 "http://"、"12:30" 误伤。
+_LOCAL_PATH_ANYWHERE_RE = re.compile(r"(?:file:|[A-Za-z]:\\|\\\\)")
+
+
+def strip_local_relationships(data: bytes) -> bytes:
+    """清空 .rels 里本机路径外链的 Target 属性（R887）。
+
+    超链接 / externalLinkPath 等 Relationship@Target 指向本机路径
+    （file:///、盘符、UNC）时含本机用户名与目录结构（探针实证残留）；
+    与 ODF/OFD 的本机链接口径对齐——删 Target 属性（链接退化为纯文本/
+    断链），Relationship 元素保留（避免 document.xml 的 r:id 悬空触发
+    修复提示）。http(s)/mailto 等内容性外链与包内相对 Target 原样保留。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"Target" not in data:
+        return data
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    changed = False
+    for el in root:
+        if not isinstance(el.tag, str) or local_name(el.tag) != "Relationship":
+            continue
+        target = el.get("Target")
+        if target and _LOCAL_TARGET_RE.match(target):
+            del el.attrib["Target"]
+            el.attrib.pop("TargetMode", None)
+            changed = True
+    if not changed:
+        return data
+    return etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def clear_local_defined_names(data: bytes) -> bytes:
+    """清空 workbook.xml 里含本机路径的 definedName 文本（R887）。
+
+    definedName 的公式文本可含本机路径（'C:\\Users\\某人\\[源数据.xlsx]
+    Sheet1'!$A$1），暴露用户名与目录结构（探针实证残留）。名称属性保留
+    （下游公式引用名不悬空），含本机路径的公式文本清空——脱敏产物里指向
+    本机的外部引用本就无意义。非路径公式（税率、常量等）原样保留。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"definedName" not in data:
+        return data
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str) or local_name(el.tag) != "definedName":
+            continue
+        if el.text and _LOCAL_PATH_ANYWHERE_RE.search(el.text):
+            el.text = ""
+            changed = True
+    if not changed:
+        return data
+    return etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
 class LengthMismatchError(ValueError):
     """替换串与原文不等长。
 

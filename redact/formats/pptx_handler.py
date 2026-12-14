@@ -20,7 +20,7 @@ import io
 import zipfile
 from ._common import (clean_custom_props, clean_docprops, ensure_dest_dir,
                       ensure_safe_part_name, strip_attached_template,
-                      strip_identity_attrs)
+                      strip_identity_attrs, strip_local_relationships)
 from typing import Callable
 
 from PIL import Image
@@ -118,6 +118,9 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 # 路径（docx 专属类型，此处统一防线），整条关系移除。
                 elif low.endswith(".rels") and cfg.clean_metadata:
                     data = strip_attached_template(data)
+                    # R887：超链接 Target 指向本机路径（file:///、盘符、
+                    # UNC）含用户名与目录结构（探针实证残留），删 Target。
+                    data = strip_local_relationships(data)
 
                 # J895：批注作者面按专属部件后置剥离（name/dt 是通用
                 # local 名，作用域必须限本部件，否则误伤其他部件）。
