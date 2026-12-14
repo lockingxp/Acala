@@ -36,13 +36,15 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import zipfile
 from typing import Callable, List, Optional
 
 from lxml import etree
 
 from .ooxml_text import LengthMismatchError, redact_blocks
-from ._common import ensure_dest_dir, ensure_safe_part_name, UnsafePartNameError
+from ._common import (ensure_dest_dir, ensure_safe_part_name, local_name,
+                      UnsafePartNameError)
 
 # OFD 命名空间（GB/T 33190-2016）。实际文件可能带不同前缀或无前缀，
 # 故解析时一律用「标签后缀匹配」，不依赖具体前缀。
@@ -115,7 +117,72 @@ def _looks_like_ofd_xml(data: bytes) -> bool:
 
 
 # J887（J-0299）：DocInfo 里需清空文本的标签本地名（责任者/时间/自定义标签）。
-_DOCINFO_CLEAR_LOCALS = {"Creator", "CreationDate", "ModDate", "Name", "Value"}
+_DOCINFO_CLEAR_LOCALS = {"Creator", "CreationDate", "ModDate", "Name", "Value",
+                         # R884：ofd:Author（作者真名，元素文本）与 ofd:Tag
+                         # （自定义标签，值在 Tag 元素文本上——探针实证
+                         # EMP-2023-8842 残留，J887 只覆盖 Name/Value 形态）。
+                         "Author", "Tag"}
+
+
+def _strip_annotation_attrs(data: bytes) -> bytes:
+    """删除 OFD 批注（ofd:Annotation）的 Creator/Date 属性（R884）。
+
+    批注正文在 TextObject 里走文本层；Creator（批注人）与 Date（时间）是
+    Annotation 元素的属性，文本层不触碰——探针实证「李四（批注人）」残留。
+    作用域限 Annotation 元素。尽力而为：解析失败原样返回；无命中原样返回。
+    """
+    if b"Annotation" not in data:
+        return data
+    try:
+        root = etree.fromstring(data, etree.XMLParser(remove_blank_text=False))
+    except Exception:  # noqa: BLE001 - 尽力而为，不阻断主流程
+        return data
+    removed = 0
+    for el in root.iter():
+        if not isinstance(el.tag, str) or local_name(el.tag) != "Annotation":
+            continue
+        for attr in ("Creator", "Date"):
+            if attr in el.attrib:
+                del el.attrib[attr]
+                removed += 1
+    if not removed:
+        return data
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8",
+                          standalone=True)
+
+
+_LOCAL_LINK_RE = re.compile(r"^(?:file:|[A-Za-z]:|\\\\)")
+
+
+def _strip_local_links(data: bytes) -> bytes:
+    """删除 OFD 本机链接目标（R884）。
+
+    ofd:PageLink 的 Dest 属性与通用 xlink:href 指向 file:///、盘符、UNC
+    路径时含用户名与目录结构（探针实证残留）；链接文字（TextCode 文本，
+    内容）保留。http(s)/mailto 等内容性外链不受影响。尽力而为：解析失败
+    原样返回；无命中原样返回。
+    """
+    if b"Dest" not in data and b"href" not in data:
+        return data
+    try:
+        root = etree.fromstring(data, etree.XMLParser(remove_blank_text=False))
+    except Exception:  # noqa: BLE001 - 尽力而为，不阻断主流程
+        return data
+    removed = 0
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        for attr in list(el.attrib.keys()):
+            a = local_name(attr)
+            if a not in ("Dest", "href"):
+                continue
+            if _LOCAL_LINK_RE.match(el.attrib[attr]):
+                del el.attrib[attr]
+                removed += 1
+    if not removed:
+        return data
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8",
+                          standalone=True)
 
 
 def _clean_docinfo(data: bytes) -> bytes:
@@ -255,6 +322,15 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                             data = new_data
                             total += count
                             pages += npages
+                        if getattr(cfg, "clean_metadata", True):
+                            # R884：批注人面（ofd:Annotation 的 Creator 属性
+                            # 与 Date 属性）——文本层只走 TextObject，注释
+                            # 元数据属性不触碰（探针实证「李四（批注人）」残留）。
+                            data = _strip_annotation_attrs(data)
+                            # R884：本机链接路径（ofd:PageLink 的 Dest 属性、
+                            # 通用 xlink:href）——file:///、盘符、UNC 含用户名
+                            # 与目录结构，链接文字（内容）保留。
+                            data = _strip_local_links(data)
                     # r441 用户口径：skip_images 只管独立图片文件，文档内嵌
                     # 图片一律脱敏（见 docx_handler 注）。
                     elif _is_ofd_image(name, data):
