@@ -16,6 +16,7 @@ ODF 是 ZIP 容器（与 docx / ofd 同构）：
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 from typing import Callable, Set
 
@@ -32,7 +33,10 @@ ODF_BLOCK_TAGS: Set[str] = {"p", "h"}
 ODF_SKIP_TAGS: Set[str] = set()
 
 # 需清空的文档属性本地名（meta.xml）。作者类 PII 是脱敏重点。
-ODF_META_LOCAL = {"creator", "initial-creator", "author", "company"}
+# R883：meta:user-defined（自定义属性，值在元素文本上）——员工号/案号等
+# 身份值残留（探针 _r883_probe.py 实证），与 OOXML custom.xml 同型双格式缺口。
+ODF_META_LOCAL = {"creator", "initial-creator", "author", "company",
+                  "user-defined"}
 
 
 def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
@@ -86,12 +90,90 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         block_tags=ODF_BLOCK_TAGS, skip_tags=ODF_SKIP_TAGS)
                     data = new_data
                     total += count
+                    if cfg.clean_metadata:
+                        # R883：批注作者面（office:annotation 的 dc:creator 真名
+                        # 与 dc:date 时间）——文本层只走 text:p，annotation 的
+                        # 身份元素不触碰（探针实证「李四（主办人）」残留）。
+                        data = _strip_annotation_identity(data)
+                        # R883：text:a 的本机链接路径（file:///、盘符、UNC）——
+                        # 含用户名与目录结构，链接文字（内容）保留。
+                        data = _strip_local_links(data)
                 elif (low.endswith(".xml") and low == "meta.xml"
                       and getattr(cfg, "clean_metadata", False)):
                     data = _clean_meta(data)
 
                 zout.writestr(info, data)
     return total
+
+
+def _strip_annotation_identity(data: bytes) -> bytes:
+    """清空 content.xml 批注（office:annotation）的作者与时间（R883）。
+
+    批注正文在 text:p 里走文本层；dc:creator（作者真名）与 dc:date（时间）
+    是 annotation 下的独立元素，文本层不触碰——探针实证「李四（主办人）」
+    残留。作用域限 annotation 后代（content.xml 其余 creator 无此语义）。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"annotation" not in data:
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str) or local_name(el.tag) != "annotation":
+            continue
+        for child in el.iter():
+            if not isinstance(child.tag, str):
+                continue
+            cl = local_name(child.tag)
+            if cl in ("creator", "date") and child.text:
+                child.text = ""
+                changed = True
+    if not changed:
+        return data
+    return _etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+_LOCAL_LINK_RE = re.compile(r"^(?:file:|[A-Za-z]:|\\\\)")
+
+
+def _strip_local_links(data: bytes) -> bytes:
+    """删除 text:a 指向本机路径的 xlink:href 属性（R883）。
+
+    file:///C:/Users/某人/... 与 UNC/盘符路径含用户名与目录结构（探针实证
+    残留）；链接文字是内容，保留。    http(s)/mailto 等内容性外链不受影响。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"href" not in data:
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    removed = 0
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        for attr in list(el.attrib.keys()):
+            if local_name(attr) != "href":
+                continue
+            val = el.attrib[attr]
+            if _LOCAL_LINK_RE.match(val):
+                del el.attrib[attr]
+                removed += 1
+    if not removed:
+        return data
+    return _etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
 def _clean_meta(data: bytes) -> bytes:
