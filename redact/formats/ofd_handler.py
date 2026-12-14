@@ -24,6 +24,12 @@ OFD 本质是 **ZIP 容器 + XML 描述**：
 时需 OCR，那是另一条链路（本项目当前不覆盖）。
 
 依赖：仅标准库（zipfile）+ lxml（项目已依赖），**零新增第三方依赖**。
+
+J887（J-0299）：Doc_0/DocInfo.xml 元数据面——GB/T 48666—2026（OFD-H）
+点名的「责任者/创建时间/关键词」存于该部件的 ofd:Creator/CreationDate/
+ModDate/CustomTags 文本节点，原实现只处理含 TextObject/TextCode 的 XML，
+DocInfo 整部件原样回写（探针实证全串残留）。按 clean_metadata 清空上述
+标签文本（元素保留、包结构与版式不变）。
 """
 
 from __future__ import annotations
@@ -106,6 +112,38 @@ def _looks_like_ofd_xml(data: bytes) -> bool:
     """快速判断该 XML 是否含 OFD 文本对象（避免解析无关部件）。"""
     head = data[:400000]
     return b"TextObject" in head or b"TextCode" in head
+
+
+# J887（J-0299）：DocInfo 里需清空文本的标签本地名（责任者/时间/自定义标签）。
+_DOCINFO_CLEAR_LOCALS = {"Creator", "CreationDate", "ModDate", "Name", "Value"}
+
+
+def _clean_docinfo(data: bytes) -> bytes:
+    """清空 OFD DocInfo.xml 的隐私元数据文本（元素保留、尽力而为）。
+
+    GB/T 48666—2026（OFD-H）点名的身份面：Creator/责任者/关键词落在
+    ofd:CustomTags 的 Name/Value 文本上，CreationDate/ModDate 为时间。
+    docinfo 不含 TextObject/TextCode，原实现整部件原样回写——本函数按
+    本地名清空上述标签文本，元素与命名空间保留（与 docx _clean_docprops
+    同范式）；解析失败原样返回，不阻断主流程。
+    """
+    try:
+        root = etree.fromstring(data, etree.XMLParser(remove_blank_text=False))
+    except Exception:  # noqa: BLE001 - 尽力而为，不阻断主流程
+        return data
+    from ._common import local_name
+
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        if local_name(el.tag) in _DOCINFO_CLEAR_LOCALS and el.text:
+            el.text = ""
+            changed = True
+    if not changed:
+        return data
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8",
+                          standalone=True)
 
 
 # r175：OFD 内嵌栅格图片（印章 / 证件照 / 扫描页）的底层文件，需像素级脱敏。
@@ -201,7 +239,14 @@ def redact_ofd(src: str, dst: str, engine, mapping, cfg,
                     data = zin.read(name)
                     low = name.lower()
 
-                    if low.endswith(".xml") and _looks_like_ofd_xml(data):
+                    if low.endswith("docinfo.xml") and getattr(
+                            cfg, "clean_metadata", True):
+                        # J887（J-0299）：DocInfo 元数据面按 clean_metadata
+                        # 清空责任者/创建时间/修改时间/自定义标签文本。
+                        # 元素结构保留（OFD 包签名覆盖版面描述，清空文本不
+                        # 改变包结构），解析失败尽力而为不阻断脱敏。
+                        data = _clean_docinfo(data)
+                    elif low.endswith(".xml") and _looks_like_ofd_xml(data):
                         new_data, count, npages = _process_ofd_xml(
                             data, engine, mapping)
                         if count:
