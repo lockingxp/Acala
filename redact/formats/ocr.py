@@ -370,9 +370,13 @@ def get_engine(logger: Optional[Callable[[str], None]] = None):
             if logger:
                 logger("正在初始化 OCR 引擎（首次使用需下载模型，请稍候）…")
             _ENGINE = RapidOCR(return_word_box=True)
-            # 文字识别器按最优切块大小重建
-            rec = _ENGINE.text_recognizer
-            if _REC_BATCH_NUM and hasattr(rec, "rec_batch_num"):
+            # 文字识别器按最优切块大小重建。
+            # r891：rapidocr 1.4.x 把 text_recognizer 改名 text_rec（两者都带
+            # rec_batch_num）；getattr 双名兼容，1.2.3 行为零变化。
+            rec = getattr(_ENGINE, "text_recognizer", None)
+            if rec is None:
+                rec = getattr(_ENGINE, "text_rec", None)
+            if rec is not None and _REC_BATCH_NUM and hasattr(rec, "rec_batch_num"):
                 rec.rec_batch_num = _REC_BATCH_NUM
             if logger:
                 logger("OCR 引擎就绪（rec batch=%d）" % _REC_BATCH_NUM)
