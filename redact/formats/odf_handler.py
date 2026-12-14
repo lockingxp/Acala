@@ -7,7 +7,11 @@ ODF 是 ZIP 容器（与 docx / ofd 同构）：
     （混合内容核心）；
   * 图片层：Pictures/* 内嵌位图，复用 image_handler._redact_image_obj 像素涂黑；
   * 文档属性：meta.xml 的 dc:creator / meta:initial-creator 等，按 cfg.clean_metadata
-    清空。
+    清空；J907 补齐 OOXML 口径（title/subject/description/keyword 文本面 +
+    meta:template xlink:href 模板路径属性面）。
+  * 修订身份：content.xml 的 office:change-info（编辑者/修订时间）——J907。
+  * 缩略图：Thumbnails/thumbnail.* 首页渲染视觉信息，产物不保留——J907
+    （与 OOXML J-0284 同口径），manifest 声明同步移除。
 
 整包遍历，文本 / 图片 / 属性部件分别处理，其余部件原样回写；包结构不变，版式不跳。
 零新增第三方依赖（仅 zipfile + lxml + PIL，均为项目既有依赖）。
@@ -32,7 +36,20 @@ ODF_BLOCK_TAGS: Set[str] = {"p", "h"}
 ODF_SKIP_TAGS: Set[str] = set()
 
 # 需清空的文档属性本地名（meta.xml）。作者类 PII 是脱敏重点。
-ODF_META_LOCAL = {"creator", "initial-creator", "author", "company"}
+# J907（J-0305）：补齐 OOXML _META_LOCAL 口径——title/subject/description
+# 常含案卷名与当事人名（J-0284 同源判定），ODF 另有 meta:keyword 关键词面。
+ODF_META_LOCAL = {"creator", "initial-creator", "author", "company",
+                  "title", "subject", "description", "keyword"}
+
+# J907：meta:template 的模板路径/显示名属性。xlink:href 可含内网服务器名/
+# 用户目录/人员组名（J899 docProps/app.xml Template 同型面，属性承载），
+# 删除属性、保留空元素（与 OOXML 清文本保结构口径等效）。
+_TEMPLATE_ATTR_LOCALS = {"href", "title"}
+
+# J907：修订身份面。text:tracked-changes 的 office:change-info 内
+# dc:creator=修订编辑者真名、meta:date=修订时间（J879 docx w:author/w:date
+# 同型面）。作用域限 change-info 子树，防误伤正文同名元素。
+_CHANGE_INFO_TEXT_LOCALS = {"creator", "author", "initial-creator", "date"}
 
 
 def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
@@ -48,6 +65,17 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()
+
+                # J907：首页缩略图（Thumbnails/thumbnail.*）是原文档首页的
+                # 渲染视觉信息，脱敏正文不改变它——产物不保留该部件
+                # （与 OOXML J-0284 docProps/thumbnail 同口径）。
+                if low.startswith("thumbnails/thumbnail"):
+                    continue
+
+                # J907：manifest 同步移除缩略图声明（ODF 规范要求 manifest
+                # 与包内容一致，避免悬空 file-entry）。
+                if low == "meta-inf/manifest.xml":
+                    data = _clean_manifest(data)
 
                 # 内嵌图片：Pictures/ 下的位图。r441 用户口径——skip_images
                 # 只管独立图片文件，文档内嵌图片一律脱敏（见 docx_handler 注）。
@@ -79,6 +107,11 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     continue
 
                 if low.endswith(".xml") and low in ("content.xml", "styles.xml"):
+                    # J907：content.xml 先清修订身份面（change-info 子树内的
+                    # 编辑者/时间元素文本），再走混合内容文本管线。门控与
+                    # J879 docx 修订剥离同口径（clean_metadata）。
+                    if low == "content.xml" and getattr(cfg, "clean_metadata", False):
+                        data = _clean_change_info(data)
                     new_data, count = redact_mixed_bytes(
                         data, engine, mapping,
                         block_tags=ODF_BLOCK_TAGS, skip_tags=ODF_SKIP_TAGS)
@@ -110,6 +143,80 @@ def _clean_meta(data: bytes) -> bytes:
         if local in ODF_META_LOCAL and el.text and el.text.strip():
             el.text = ""
             changed = True
+        # J907：meta:template 的 xlink:href / xlink:title（模板路径/显示名）
+        if local == "template":
+            for attr in list(el.attrib):
+                if local_name(attr) in _TEMPLATE_ATTR_LOCALS:
+                    del el.attrib[attr]
+                    changed = True
+
+    if not changed:
+        return data
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _clean_manifest(data: bytes) -> bytes:
+    """J907：manifest.xml 移除 Thumbnails/thumbnail 的 file-entry 声明。
+
+    缩略图部件已不保留（J-0284 同口径），ODF 规范要求 manifest 与包内容
+    一致，悬空声明交由严格校验器报错；同步移除保持包自洽。
+    解析失败原样返回，保证批处理不中断。
+    """
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+
+    changed = False
+    for el in list(root.iter()):
+        if not isinstance(el.tag, str):
+            continue
+        if local_name(el.tag) != "file-entry":
+            continue
+        for attr, val in list(el.attrib.items()):
+            if (local_name(attr) == "full-path"
+                    and val.lower().startswith("thumbnails/thumbnail")):
+                parent = el.getparent()
+                if parent is not None:
+                    parent.remove(el)
+                    changed = True
+                break
+
+    if not changed:
+        return data
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _clean_change_info(data: bytes) -> bytes:
+    """J907：清空 content.xml 里 office:change-info 子树的修订身份文本。
+
+    text:tracked-changes 的 office:change-info 持有修订编辑者（dc:creator）
+    与修订时间（meta:date），非 p/h 文本块、混合内容管线不触及——探针实证
+    编辑者真名全串残留。只清 change-info 子树内匹配元素文本，结构保留；
+    无修订样例逐字节零变化。解析失败原样返回，保证批处理不中断。
+    """
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+
+    changed = False
+    for ci in root.iter():
+        if not isinstance(ci.tag, str) or local_name(ci.tag) != "change-info":
+            continue
+        for el in ci.iter():
+            if not isinstance(el.tag, str):
+                continue
+            if (local_name(el.tag) in _CHANGE_INFO_TEXT_LOCALS
+                    and el.text and el.text.strip()):
+                el.text = ""
+                changed = True
 
     if not changed:
         return data
