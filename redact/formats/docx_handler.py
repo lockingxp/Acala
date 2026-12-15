@@ -25,6 +25,8 @@ from . import image_handler
 from .ooxml_text import process_xml
 from .xml_text import redact_mixed_bytes
 
+_CV = "{http://schemas.openxmlformats.org/drawingml/2006/chart}v"
+
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _T = "{%s}t" % W
 _DEL = "{%s}delText" % W
@@ -143,6 +145,14 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     if count and cfg.pseudonym_style:
                         new_data = _style_pseudonym_runs(
                             new_data, mapping, cfg.pseudonym_style, log)
+                    data = new_data
+                    total += count
+                elif low.startswith("word/charts/"):
+                    # R889：图表缓存是独立 PII 副本（与 J-0043 透视缓存
+                    # 同型）——单元格/正文替换后，strCache/numCache 的 c:v
+                    # 仍持原始分类标签与系列名（探针实证）。
+                    new_data, count = process_xml(data, (_CV,), (),
+                                                  engine, mapping)
                     data = new_data
                     total += count
                 elif low.startswith("word/customxml/"):

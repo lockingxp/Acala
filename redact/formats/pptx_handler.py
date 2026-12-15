@@ -29,6 +29,8 @@ from . import image_handler
 from .ooxml_text import process_xml
 from .xml_text import redact_mixed_bytes
 
+_CV = "{http://schemas.openxmlformats.org/drawingml/2006/chart}v"
+
 DRAWINGML = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _A_T = "{%s}t" % DRAWINGML
 _A_P = "{%s}p" % DRAWINGML
@@ -107,6 +109,13 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                 if low.endswith(".xml") and _looks_like_presentationml(data):
                     new_data, count = process_xml(
                         data, TEXT_TAGS, BLOCK_TAGS, engine, mapping)
+                    data = new_data
+                    total += count
+                elif low.startswith("ppt/charts/"):
+                    # R889：图表缓存独立 PII 副本（J-0043 同型），c:v
+                    # 缓存值与正文同口径脱敏（探针实证）。
+                    new_data, count = process_xml(data, (_CV,), (),
+                                                  engine, mapping)
                     data = new_data
                     total += count
                 elif low.startswith("ppt/customxml/"):
