@@ -38,18 +38,23 @@ ODF_SKIP_TAGS: Set[str] = set()
 # 需清空的文档属性本地名（meta.xml）。作者类 PII 是脱敏重点。
 # J907（J-0305）：补齐 OOXML _META_LOCAL 口径——title/subject/description
 # 常含案卷名与当事人名（J-0284 同源判定），ODF 另有 meta:keyword 关键词面。
+# J911（J-0306）：meta:user-defined 自定义属性的值文本可含案号/客户码/
+# 评审人名（企业工作流经模板注入），清值保键名。
 ODF_META_LOCAL = {"creator", "initial-creator", "author", "company",
-                  "title", "subject", "description", "keyword"}
+                  "title", "subject", "description", "keyword",
+                  "user-defined"}
 
 # J907：meta:template 的模板路径/显示名属性。xlink:href 可含内网服务器名/
 # 用户目录/人员组名（J899 docProps/app.xml Template 同型面，属性承载），
 # 删除属性、保留空元素（与 OOXML 清文本保结构口径等效）。
 _TEMPLATE_ATTR_LOCALS = {"href", "title"}
 
-# J907：修订身份面。text:tracked-changes 的 office:change-info 内
-# dc:creator=修订编辑者真名、meta:date=修订时间（J879 docx w:author/w:date
-# 同型面）。作用域限 change-info 子树，防误伤正文同名元素。
-_CHANGE_INFO_TEXT_LOCALS = {"creator", "author", "initial-creator", "date"}
+# J907/J911：修订与批注身份面。office:change-info（修订）与
+# office:annotation（批注）同构——作者在 dc:creator 子元素文本、时间在
+# dc:date/meta:date 子元素文本（J879 docx w:author/w:date 同型面）。
+# 作用域限子树，防误伤正文同名元素；批注正文 text:p 仍走混合内容管线。
+_IDENTITY_SUBTREE_LOCALS = {"change-info", "annotation"}
+_IDENTITY_TEXT_LOCALS = {"creator", "author", "initial-creator", "date"}
 
 
 def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
@@ -107,11 +112,14 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                     continue
 
                 if low.endswith(".xml") and low in ("content.xml", "styles.xml"):
-                    # J907：content.xml 先清修订身份面（change-info 子树内的
-                    # 编辑者/时间元素文本），再走混合内容文本管线。门控与
-                    # J879 docx 修订剥离同口径（clean_metadata）。
-                    if low == "content.xml" and getattr(cfg, "clean_metadata", False):
-                        data = _clean_change_info(data)
+                    # J907/J911：先清修订与批注身份面（change-info/annotation
+                    # 子树内的编辑者/时间元素文本）、剥 file:// 链接目标，
+                    # 再走混合内容文本管线。styles.xml 页眉页脚同样可含
+                    # 批注与链接。门控与 J879 docx 修订剥离同口径
+                    # （clean_metadata）。
+                    if getattr(cfg, "clean_metadata", False):
+                        data = _clean_identity_subtrees(data)
+                        data = _strip_file_links(data)
                     new_data, count = redact_mixed_bytes(
                         data, engine, mapping,
                         block_tags=ODF_BLOCK_TAGS, skip_tags=ODF_SKIP_TAGS)
@@ -190,13 +198,15 @@ def _clean_manifest(data: bytes) -> bytes:
     return _etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
-def _clean_change_info(data: bytes) -> bytes:
-    """J907：清空 content.xml 里 office:change-info 子树的修订身份文本。
+def _clean_identity_subtrees(data: bytes) -> bytes:
+    """J907/J911：清空 content.xml 里修订与批注子树的编辑者/时间文本。
 
-    text:tracked-changes 的 office:change-info 持有修订编辑者（dc:creator）
-    与修订时间（meta:date），非 p/h 文本块、混合内容管线不触及——探针实证
-    编辑者真名全串残留。只清 change-info 子树内匹配元素文本，结构保留；
-    无修订样例逐字节零变化。解析失败原样返回，保证批处理不中断。
+    text:tracked-changes 的 office:change-info 与 office:annotation
+    持有修订/批注编辑者（dc:creator）与时间（dc:date/meta:date），
+    非 p/h 文本块、混合内容管线不触及——探针实证编辑者真名全串残留
+    （J911 探针：批注面与修订面同型）。只清匹配子树内元素文本，结构
+    保留；批注正文 text:p 不受影响（仍走文本管线）；无修订/批注样例
+    逐字节零变化。解析失败原样返回，保证批处理不中断。
     """
     from lxml import etree as _etree
 
@@ -207,15 +217,49 @@ def _clean_change_info(data: bytes) -> bytes:
         return data
 
     changed = False
-    for ci in root.iter():
-        if not isinstance(ci.tag, str) or local_name(ci.tag) != "change-info":
+    for subtree in root.iter():
+        if not isinstance(subtree.tag, str):
             continue
-        for el in ci.iter():
+        if local_name(subtree.tag) not in _IDENTITY_SUBTREE_LOCALS:
+            continue
+        for el in subtree.iter():
             if not isinstance(el.tag, str):
                 continue
-            if (local_name(el.tag) in _CHANGE_INFO_TEXT_LOCALS
+            if (local_name(el.tag) in _IDENTITY_TEXT_LOCALS
                     and el.text and el.text.strip()):
                 el.text = ""
+                changed = True
+
+    if not changed:
+        return data
+    return _etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _strip_file_links(data: bytes) -> bytes:
+    """J911：content.xml 剥除 text:a 的 file:// 链接目标。
+
+    链接目标命名盘符/用户目录/网络共享（filexray 字段手册「Linked File
+    Path」面），且不是可见内容——删属性不影响版式与文本。http/https
+    外链保留（文书正常引用，剥离破坏文档功能）。解析失败原样返回。
+    """
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:
+        return data
+
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str) or local_name(el.tag) != "a":
+            continue
+        for attr in list(el.attrib):
+            if local_name(attr) != "href":
+                continue
+            val = el.attrib[attr]
+            if val.strip().lower().startswith("file:"):
+                del el.attrib[attr]
                 changed = True
 
     if not changed:
