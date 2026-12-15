@@ -274,9 +274,14 @@ def _inject_ooxml_meta(zf_bytes: bytes, wm_id: str) -> bytes:
 
         # 重写 ZIP（替换 core.xml，其余不变）
         buf = io.BytesIO()
+        from ._common import ensure_safe_part_name
+
         with zipfile.ZipFile(io.BytesIO(zf_bytes), "r") as zin2:
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
                 for name in zin2.namelist():
+                    # R881（R-0305）：部件名穿越校验；触发即放弃注水（返回原字节），
+                    # 与本函数「失败不抛」的降级口径一致。
+                    ensure_safe_part_name(name)
                     if name == "docProps/core.xml":
                         zout.writestr(name, core_data)
                     else:

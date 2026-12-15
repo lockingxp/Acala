@@ -12,15 +12,19 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import (clean_docprops, clear_element_text, ensure_dest_dir,
-                      strip_identity_attrs)
+from ._common import (clean_custom_props, clean_docprops, clear_element_text,
+                      clear_local_defined_names, ensure_dest_dir,
+                      ensure_safe_part_name, strip_attached_template,
+                      strip_identity_attrs, strip_local_relationships)
 from typing import Callable
 
 from ..config import RedactConfig
 from .ooxml_text import process_xml
+from .xml_text import redact_mixed_bytes
 
 S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _T = "{%s}t" % S
+_CV = "{http://schemas.openxmlformats.org/drawingml/2006/chart}v"
 _SI = "{%s}si" % S
 _IS = "{%s}is" % S
 _F = "{%s}f" % S
@@ -97,6 +101,8 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
             engine._xlsx_styles = {}
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for name in names:
+                # R881（R-0305）：部件名穿越校验——恶意 `../` 名不得进产物。
+                ensure_safe_part_name(name)
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()
@@ -156,6 +162,35 @@ def redact_xlsx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         total += count
                     elif "docprops" in low and cfg.clean_metadata:
                         data = _clean_docprops(data)
+                        # R882：custom.xml 的 <property name=..><vt:lpwstr>值
+                        # </vt:lpwstr> 结构，clean_docprops 不覆盖——员工号/
+                        # 案号等身份值残留（探针实证），清空值文本。
+                        data = clean_custom_props(data)
+                    elif low.startswith("xl/charts/"):
+                        # R889：图表缓存独立 PII 副本（J-0043 同型），
+                        # c:v 缓存值与单元格同口径脱敏（探针实证）。
+                        new_data, count = process_xml(data, (_CV,), (),
+                                                      engine, mapping)
+                        data = new_data
+                        total += count
+                    elif low.startswith("xl/customxml/"):
+                        # R888：customXml 数据岛任意 XML 两面不沾（探针实证
+                        # PII 穿透），全文本节点扫描脱敏（结构保留）。
+                        new_data, count = redact_mixed_bytes(data, engine, mapping)
+                        data = new_data
+                        total += count
+                    elif low.startswith("xl/workbook") and cfg.clean_metadata:
+                        # R887：definedName 公式文本可含本机路径
+                        # （'C:\Users\某人\[源数据.xlsx]Sheet1'!$A$1），
+                        # 暴露用户名与目录结构（探针实证残留）。
+                        data = clear_local_defined_names(data)
+                # R882：.rels 的 attachedTemplate 外链含本机用户名与模板
+                # 路径（docx 专属类型，此处统一防线），整条关系移除。
+                elif low.endswith(".rels") and cfg.clean_metadata:
+                    data = strip_attached_template(data)
+                    # R887：超链接 / externalLinkPath 等 Target 指向本机
+                    # 路径含用户名与目录结构（探针实证残留），删 Target。
+                    data = strip_local_relationships(data)
                 # r441 用户口径：skip_images 只管独立图片文件，文档内嵌图片
                 # 一律脱敏（见 docx_handler 注）。
                 elif (low.startswith("xl/media/")

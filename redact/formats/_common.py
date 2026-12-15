@@ -13,6 +13,7 @@ xml_text 与测试引用），为免动已发布核心、控制爆破半径，�
 from __future__ import annotations
 
 import os
+import re
 
 
 def ensure_dest_dir(dst: str) -> None:
@@ -20,6 +21,38 @@ def ensure_dest_dir(dst: str) -> None:
     parent = os.path.dirname(os.path.abspath(dst))
     if parent:
         os.makedirs(parent, exist_ok=True)
+
+
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+class UnsafePartNameError(ValueError):
+    """容器部件名含路径穿越序列（R881 / R-0305）。
+
+    OOXML/ODF/OFD 的 ZIP 部件名按规范只允许正斜杠相对路径；`../` 段、
+    反斜杠、盘符前缀在真实文档中零出现（探针 _r881_probe.py 实证：
+    恶意部件名会被 docx/xlsx/pptx handler 原样复制进脱敏产物，把穿越
+    风险转移给下游解压者）。宁可明确失败，也不产出带穿越名的文件。
+    """
+
+
+def ensure_safe_part_name(name: str) -> None:
+    """校验容器部件名；含穿越序列即抛 UnsafePartNameError（fail-closed）。
+
+    判定（段精确匹配，非子串——`..data.xml` 这类合法名不受影响）：
+      * 任意路径段等于 `..`（按 / 切；反斜杠已在上一步整体拦截）；
+      * 名字中出现反斜杠（OOXML/ODF/OFD 部件名规范只用正斜杠）；
+      * 盘符前缀（如 `C:/`）；
+      * NUL 字节。
+    以 `/` 开头不算穿越（OPC 规范部件名形式即带前导斜杠，解压时也只落到
+    解压根目录内），不拦截。
+    """
+    if not name:
+        return
+    if "\x00" in name or "\\" in name or _DRIVE_RE.match(name):
+        raise UnsafePartNameError(f"容器部件名含非法序列：{name!r}")
+    if any(seg == ".." for seg in name.split("/")):
+        raise UnsafePartNameError(f"容器部件名含路径穿越段：{name!r}")
 
 
 def find_spans_in_text(text: str, engine, mapping) -> list:
@@ -127,6 +160,149 @@ def clean_docprops(data: bytes, meta_local) -> bytes:
     if not changed:
         return data
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def clean_custom_props(data: bytes) -> bytes:
+    """清空 docProps/custom.xml 自定义属性的值文本（R882）。
+
+    custom.xml 的结构是 <Properties><property name="X"><vt:lpwstr>值
+    </vt:lpwstr></property></Properties>——值在 vt:* 子元素的文本上，
+    clean_docprops 的 local-name 匹配（creator/author 等）不覆盖 property，
+    探针 _r882_probe.py 实证：员工号 / 案号 / 内网 UNC 路径等身份值三格式
+    全数残留。自定义属性不参与文档渲染，清空值零副作用；name（字段名）
+    与结构保留。尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"property" not in data:
+        return data
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        if local_name(el.tag) == "property":
+            # R885：name="AIGC" 的 property 是 GB 45438-2025 规定的 AI 生成
+            # 合成内容隐式标识（文件元数据溯源要素），《标识办法》第十一条
+            # 禁止隐匿——保留值，不清空（AIGC 标识不是 PII，无脱敏收益）。
+            if el.get("name") == "AIGC":
+                continue
+            for child in el:
+                if isinstance(child.tag, str) and child.text:
+                    child.text = ""
+                    changed = True
+    if not changed:
+        return data
+    return etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def strip_attached_template(data: bytes) -> bytes:
+    """移除 .rels 里 attachedTemplate 关系（R882）。
+
+    settings.xml 用 r:id 引用外部模板，真实路径在 settings.xml.rels 的
+    Relationship@Target（file:///C:/Users/某人/.../模板.dotm）——含本机
+    用户名与模板名，探针实证残留。外链模板对脱敏产物无意义（Word 找不到
+    即回退默认模板，不影响内容版式），整条 Relationship 移除最干净；
+    其余关系（超链接等 TargetMode=External 的内容性外链）原样保留。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"attachedTemplate" not in data:
+        return data
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    removed = 0
+    for el in list(root):
+        if (isinstance(el.tag, str) and local_name(el.tag) == "Relationship"
+                and "attachedTemplate" in el.get("Type", "")):
+            root.remove(el)
+            removed += 1
+    if not removed:
+        return data
+    return etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+# 本机路径形态：file:///、盘符（C:\）、UNC（\\server\...）。
+# 与 ODF/OFD 的 _LOCAL_LINK_RE 同口径（R883/R884）。
+_LOCAL_TARGET_RE = re.compile(r"^(?:file:|[A-Za-z]:|\\\\)")
+# definedName 公式文本里路径可出现在中部（'C:\Users\...'[书]!$A$1），
+# 用 search 而非 match；要求盘符后跟反斜杠，避开 "http://"、"12:30" 误伤。
+_LOCAL_PATH_ANYWHERE_RE = re.compile(r"(?:file:|[A-Za-z]:\\|\\\\)")
+
+
+def strip_local_relationships(data: bytes) -> bytes:
+    """清空 .rels 里本机路径外链的 Target 属性（R887）。
+
+    超链接 / externalLinkPath 等 Relationship@Target 指向本机路径
+    （file:///、盘符、UNC）时含本机用户名与目录结构（探针实证残留）；
+    与 ODF/OFD 的本机链接口径对齐——删 Target 属性（链接退化为纯文本/
+    断链），Relationship 元素保留（避免 document.xml 的 r:id 悬空触发
+    修复提示）。http(s)/mailto 等内容性外链与包内相对 Target 原样保留。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"Target" not in data:
+        return data
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    changed = False
+    for el in root:
+        if not isinstance(el.tag, str) or local_name(el.tag) != "Relationship":
+            continue
+        target = el.get("Target")
+        if target and _LOCAL_TARGET_RE.match(target):
+            del el.attrib["Target"]
+            el.attrib.pop("TargetMode", None)
+            changed = True
+    if not changed:
+        return data
+    return etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def clear_local_defined_names(data: bytes) -> bytes:
+    """清空 workbook.xml 里含本机路径的 definedName 文本（R887）。
+
+    definedName 的公式文本可含本机路径（'C:\\Users\\某人\\[源数据.xlsx]
+    Sheet1'!$A$1），暴露用户名与目录结构（探针实证残留）。名称属性保留
+    （下游公式引用名不悬空），含本机路径的公式文本清空——脱敏产物里指向
+    本机的外部引用本就无意义。非路径公式（税率、常量等）原样保留。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"definedName" not in data:
+        return data
+    from lxml import etree
+
+    try:
+        parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str) or local_name(el.tag) != "definedName":
+            continue
+        if el.text and _LOCAL_PATH_ANYWHERE_RE.search(el.text):
+            el.text = ""
+            changed = True
+    if not changed:
+        return data
+    return etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
 class LengthMismatchError(ValueError):

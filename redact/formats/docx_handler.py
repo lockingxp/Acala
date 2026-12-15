@@ -13,14 +13,19 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import (clean_docprops, ensure_dest_dir, local_name,
-                      strip_identity_attrs)
+from ._common import (clean_custom_props, clean_docprops, ensure_dest_dir,
+                      ensure_safe_part_name, local_name,
+                      strip_attached_template, strip_identity_attrs,
+                      strip_local_relationships)
 from typing import Callable, List
 
 from PIL import Image
 from ..config import RedactConfig
 from . import image_handler
 from .ooxml_text import process_xml
+from .xml_text import redact_mixed_bytes
+
+_CV = "{http://schemas.openxmlformats.org/drawingml/2006/chart}v"
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _T = "{%s}t" % W
@@ -70,6 +75,8 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         names = zin.namelist()
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for name in names:
+                # R881（R-0305）：部件名穿越校验——恶意 `../` 名不得进产物。
+                ensure_safe_part_name(name)
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()
@@ -140,14 +147,43 @@ def redact_docx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                             new_data, mapping, cfg.pseudonym_style, log)
                     data = new_data
                     total += count
+                elif low.startswith("word/charts/"):
+                    # R889：图表缓存是独立 PII 副本（与 J-0043 透视缓存
+                    # 同型）——单元格/正文替换后，strCache/numCache 的 c:v
+                    # 仍持原始分类标签与系列名（探针实证）。
+                    new_data, count = process_xml(data, (_CV,), (),
+                                                  engine, mapping)
+                    data = new_data
+                    total += count
+                elif low.startswith("word/customxml/"):
+                    # R888：customXml 数据岛（文档管理系统写入的任意 XML，
+                    # 含当事人/案号/内网路径）不匹配 WordprocessingML 检测、
+                    # 也不属 docprops，两面都不沾——PII 原样穿透（探针实证）。
+                    # 全文本节点扫描脱敏（结构保留，与 ODF content.xml 同
+                    # redact_mixed_bytes 通道，空 tags=整树一块）。
+                    new_data, count = redact_mixed_bytes(data, engine, mapping)
+                    data = new_data
+                    total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
                     data = _clean_docprops(data)
+                    # R882：custom.xml 的 <property name=..><vt:lpwstr>值</vt:lpwstr>
+                    # 结构，clean_docprops 的 local-name 匹配不覆盖——员工号/
+                    # 案号/内路径等身份值残留（探针实证），清空值文本。
+                    data = clean_custom_props(data)
                 elif low.endswith((".xml", ".rels")) and cfg.clean_metadata:
                     data = _strip_comments_persons(data)
                     # J879：people.xml / revisions.xml 等无 w:t 部件走此分支，
                     # _strip_comments_persons 的 personId 子串门对它们不命中
                     # （元素叫 person、属性叫 author/userId）——原样放行即泄漏。
                     data = _strip_revision_metadata(data, log)
+                    # R882：settings.xml.rels 的 attachedTemplate 外链含本机
+                    # 用户名与模板路径（探针实证残留），整条关系移除。
+                    if low.endswith(".rels"):
+                        data = strip_attached_template(data)
+                        # R887：超链接等 Target 指向本机路径（file:///、
+                        # 盘符、UNC）含用户名与目录结构（探针实证残留），
+                        # 与 ODF/OFD 本机链接口径对齐——删 Target 属性。
+                        data = strip_local_relationships(data)
 
                 zout.writestr(info, data)
     return total

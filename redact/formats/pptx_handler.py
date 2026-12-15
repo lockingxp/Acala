@@ -18,13 +18,18 @@ from __future__ import annotations
 
 import io
 import zipfile
-from ._common import (clean_docprops, ensure_dest_dir, strip_identity_attrs)
+from ._common import (clean_custom_props, clean_docprops, ensure_dest_dir,
+                      ensure_safe_part_name, strip_attached_template,
+                      strip_identity_attrs, strip_local_relationships)
 from typing import Callable
 
 from PIL import Image
 from ..config import RedactConfig
 from . import image_handler
 from .ooxml_text import process_xml
+from .xml_text import redact_mixed_bytes
+
+_CV = "{http://schemas.openxmlformats.org/drawingml/2006/chart}v"
 
 DRAWINGML = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _A_T = "{%s}t" % DRAWINGML
@@ -56,6 +61,8 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         names = zin.namelist()
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for name in names:
+                # R881（R-0305）：部件名穿越校验——恶意 `../` 名不得进产物。
+                ensure_safe_part_name(name)
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()
@@ -104,8 +111,32 @@ def redact_pptx(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         data, TEXT_TAGS, BLOCK_TAGS, engine, mapping)
                     data = new_data
                     total += count
+                elif low.startswith("ppt/charts/"):
+                    # R889：图表缓存独立 PII 副本（J-0043 同型），c:v
+                    # 缓存值与正文同口径脱敏（探针实证）。
+                    new_data, count = process_xml(data, (_CV,), (),
+                                                  engine, mapping)
+                    data = new_data
+                    total += count
+                elif low.startswith("ppt/customxml/"):
+                    # R888：customXml 数据岛任意 XML 两面不沾（探针实证
+                    # PII 穿透），全文本节点扫描脱敏（结构保留）。
+                    new_data, count = redact_mixed_bytes(data, engine, mapping)
+                    data = new_data
+                    total += count
                 elif low.endswith(".xml") and cfg.clean_metadata and "docprops" in low:
                     data = _clean_docprops(data)
+                    # R882：custom.xml 的 <property name=..><vt:lpwstr>值
+                    # </vt:lpwstr> 结构，clean_docprops 不覆盖——员工号/
+                    # 案号等身份值残留（探针实证），清空值文本。
+                    data = clean_custom_props(data)
+                # R882：.rels 的 attachedTemplate 外链含本机用户名与模板
+                # 路径（docx 专属类型，此处统一防线），整条关系移除。
+                elif low.endswith(".rels") and cfg.clean_metadata:
+                    data = strip_attached_template(data)
+                    # R887：超链接 Target 指向本机路径（file:///、盘符、
+                    # UNC）含用户名与目录结构（探针实证残留），删 Target。
+                    data = strip_local_relationships(data)
 
                 # J895：批注作者面按专属部件后置剥离（name/dt 是通用
                 # local 名，作用域必须限本部件，否则误伤其他部件）。

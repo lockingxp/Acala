@@ -2393,12 +2393,15 @@ def _restore_xlsx(src: str, dst: str, mapping) -> int:
 
     from lxml import etree
 
+    from .formats._common import ensure_safe_part_name
     from .formats.xlsx_handler import _T
 
     os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
     count = 0
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
         for name in zin.namelist():
+            # R881（R-0305）：恢复路径同样复制部件名，穿越名不得进产物。
+            ensure_safe_part_name(name)
             info, data = zin.getinfo(name), zin.read(name)
             low = name.lower()
             if low.endswith(".xml") and (
@@ -2434,6 +2437,7 @@ def _restore_docx(src: str, dst: str, mapping) -> int:
 
     from lxml import etree
 
+    from .formats._common import ensure_safe_part_name
     from .formats.docx_handler import BLOCK_TAGS, TEXT_TAGS
     from .formats.ooxml_text import collect_blocks
 
@@ -2441,6 +2445,8 @@ def _restore_docx(src: str, dst: str, mapping) -> int:
     count = 0
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
         for name in zin.namelist():
+            # R881（R-0305）：恢复路径同样复制部件名，穿越名不得进产物。
+            ensure_safe_part_name(name)
             info, data = zin.getinfo(name), zin.read(name)
             if name.lower().endswith(".xml") and b"<w:t" in data:
                 parser = etree.XMLParser(remove_blank_text=False,

@@ -20,13 +20,14 @@ ODF 是 ZIP 容器（与 docx / ofd 同构）：
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 from typing import Callable, Set
 
 from PIL import Image
 from ..config import RedactConfig
 from . import image_handler
-from ._common import ensure_dest_dir, local_name
+from ._common import ensure_dest_dir, ensure_safe_part_name, local_name
 from .xml_text import redact_mixed_bytes
 
 # ODF 文本块边界：段落 / 标题（单元格内 <text:p> 会作为独立块被递归处理，
@@ -36,10 +37,6 @@ ODF_BLOCK_TAGS: Set[str] = {"p", "h"}
 ODF_SKIP_TAGS: Set[str] = set()
 
 # 需清空的文档属性本地名（meta.xml）。作者类 PII 是脱敏重点。
-# J907（J-0305）：补齐 OOXML _META_LOCAL 口径——title/subject/description
-# 常含案卷名与当事人名（J-0284 同源判定），ODF 另有 meta:keyword 关键词面。
-# J911（J-0306）：meta:user-defined 自定义属性的值文本可含案号/客户码/
-# 评审人名（企业工作流经模板注入），清值保键名。
 ODF_META_LOCAL = {"creator", "initial-creator", "author", "company",
                   "title", "subject", "description", "keyword",
                   "user-defined"}
@@ -56,6 +53,9 @@ _TEMPLATE_ATTR_LOCALS = {"href", "title"}
 _IDENTITY_SUBTREE_LOCALS = {"change-info", "annotation"}
 _IDENTITY_TEXT_LOCALS = {"creator", "author", "initial-creator", "date"}
 
+# R885：meta 命名空间（meta:name 属性的 namespace URI）。
+_META_NS = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
+
 
 def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                log: Callable[[str], None] | None = None) -> int:
@@ -67,6 +67,8 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
         names = zin.namelist()
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for name in names:
+                # R881（R-0305）：部件名穿越校验——恶意 `../` 名不得进产物。
+                ensure_safe_part_name(name)
                 info = zin.getinfo(name)
                 data = zin.read(name)
                 low = name.lower()
@@ -125,12 +127,90 @@ def redact_odf(src: str, dst: str, engine, mapping, cfg: RedactConfig,
                         block_tags=ODF_BLOCK_TAGS, skip_tags=ODF_SKIP_TAGS)
                     data = new_data
                     total += count
+                    if cfg.clean_metadata:
+                        # R883：批注作者面（office:annotation 的 dc:creator 真名
+                        # 与 dc:date 时间）——文本层只走 text:p，annotation 的
+                        # 身份元素不触碰（探针实证「李四（主办人）」残留）。
+                        data = _strip_annotation_identity(data)
+                        # R883：text:a 的本机链接路径（file:///、盘符、UNC）——
+                        # 含用户名与目录结构，链接文字（内容）保留。
+                        data = _strip_local_links(data)
                 elif (low.endswith(".xml") and low == "meta.xml"
                       and getattr(cfg, "clean_metadata", False)):
                     data = _clean_meta(data)
 
                 zout.writestr(info, data)
     return total
+
+
+def _strip_annotation_identity(data: bytes) -> bytes:
+    """清空 content.xml 批注（office:annotation）的作者与时间（R883）。
+
+    批注正文在 text:p 里走文本层；dc:creator（作者真名）与 dc:date（时间）
+    是 annotation 下的独立元素，文本层不触碰——探针实证「李四（主办人）」
+    残留。作用域限 annotation 后代（content.xml 其余 creator 无此语义）。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"annotation" not in data:
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    changed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str) or local_name(el.tag) != "annotation":
+            continue
+        for child in el.iter():
+            if not isinstance(child.tag, str):
+                continue
+            cl = local_name(child.tag)
+            if cl in ("creator", "date") and child.text:
+                child.text = ""
+                changed = True
+    if not changed:
+        return data
+    return _etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+_LOCAL_LINK_RE = re.compile(r"^(?:file:|[A-Za-z]:|\\\\)")
+
+
+def _strip_local_links(data: bytes) -> bytes:
+    """删除 text:a 指向本机路径的 xlink:href 属性（R883）。
+
+    file:///C:/Users/某人/... 与 UNC/盘符路径含用户名与目录结构（探针实证
+    残留）；链接文字是内容，保留。http(s)/mailto 等内容性外链不受影响。
+    尽力而为：解析失败原样返回；无命中字节级原样返回。
+    """
+    if b"href" not in data:
+        return data
+    from lxml import etree as _etree
+
+    try:
+        parser = _etree.XMLParser(remove_blank_text=False, remove_comments=False)
+        root = _etree.fromstring(data, parser)
+    except Exception:  # noqa: BLE001 - 解析失败原样返回，不中断批处理
+        return data
+    removed = 0
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        for attr in list(el.attrib.keys()):
+            if local_name(attr) != "href":
+                continue
+            val = el.attrib[attr]
+            if _LOCAL_LINK_RE.match(val):
+                del el.attrib[attr]
+                removed += 1
+    if not removed:
+        return data
+    return _etree.tostring(
+        root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
 def _clean_meta(data: bytes) -> bytes:
@@ -148,6 +228,10 @@ def _clean_meta(data: bytes) -> bytes:
         if not isinstance(el.tag, str):
             continue
         local = local_name(el.tag)
+        # R885：meta:name="AIGC" 的 user-defined 是 GB 45438-2025 规定的
+        # AI 生成合成内容隐式标识，《标识办法》第十一条禁止隐匿——保留值。
+        if local == "user-defined" and el.get("{%s}name" % _META_NS) == "AIGC":
+            continue
         if local in ODF_META_LOCAL and el.text and el.text.strip():
             el.text = ""
             changed = True
