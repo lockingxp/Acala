@@ -1932,6 +1932,12 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(
             {"ok": False, "error": message}, ensure_ascii=False).encode("utf-8"))
 
+    def do_OPTIONS(self):
+        # r936：兑现 _send 注释承诺——CORS 预检统一 403（本机单用户服务
+        # 无跨域需求；此前 do_OPTIONS 缺失，BaseHTTPRequestHandler 默认
+        # 501 也能挡预检，但与注释不符，补齐实现）。
+        self._send_error(403, "本服务仅限本机同源访问。")
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):

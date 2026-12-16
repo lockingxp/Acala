@@ -732,6 +732,10 @@ def _verify_output(path: str, secrets: Sequence[str]) -> List[str]:
 
     这是clean 模式的保险栓：PDF 里嵌 XObject 等边角情况可能留下残字，
     与其让人误以为干净了，不如把残留点名报出来交给人工复核。
+
+    返回 None 表示无法复核（重抽取失败）——按 r401「不可判定≠通过」
+    口径，调用方必须显式告警而非当作无残留（r936：原 except return []
+    会把「查不了」当成「查不到」，保险栓 fail-open）。
     """
     if not secrets:
         return []
@@ -740,7 +744,7 @@ def _verify_output(path: str, secrets: Sequence[str]) -> List[str]:
             text = "\n".join(pdf[i].get_textpage().get_text_range()
                              for i in range(len(pdf)))
     except Exception:
-        return []
+        return None
 
     flat = re.sub(r"[\x00\s]", "", text)
     leaks = []
@@ -1270,7 +1274,12 @@ def redact_pdf(src: str, dst: str, engine, mapping, cfg, log=None,
     # ---- 收尾复核：原文是否真的没了 ----
     if mode == "clean" and secrets:
         leaks = _verify_output(dst, secrets)
-        if leaks:
+        if leaks is None:
+            # r936：抽取失败=不可判定≠通过（r401 口径），fail-closed 告警
+            notes.append(
+                "⚠ 复核无法执行：输出 PDF 重新抽取失败，无法确认原文是否"
+                "清除，本文件需人工复核。")
+        elif leaks:
             uniq = sorted(set(leaks))
             shown = "、".join(uniq[:10])
             more = "" if len(uniq) <= 10 else f" 等 {len(uniq)} 处"
