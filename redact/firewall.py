@@ -5,7 +5,7 @@
 联网」的系统级兜底——比代码自律更强，用户可一键开关、可在防火墙控制
 面板核验与撤销。
 
-规则名固定：不动脱敏_禁止联网（查询/删除/控制面板里都用它）。
+规则名固定：走马楼_禁止联网（查询/删除/控制面板里都用它）。
 实现：netsh advfirewall；无管理员权限时经 ShellExecuteW runas 触发 UAC，
 提权命令写 UTF-8 BOM 的临时 ps1（PowerShell 5.1 无 BOM 会按 GBK 读中文）。
 """
@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-RULE_NAME = "不动脱敏_禁止联网"
+RULE_NAME = "走马楼_禁止联网"
 _ELEVATE_TIMEOUT_S = 30
 
 
@@ -79,7 +79,7 @@ def _run_elevated(args: list, expect: bool) -> "tuple[bool, str]":
     # 旧实现固定名 _budong_fw.ps1 写默认权限——提权瞬间可被同机其他用户
     # 预建/替换（TOCTOU），提权 PowerShell 会执行攻击者内容；且执行后不
     # 清理，残留可预测路径。mkstemp 排他创建消抢占面，finally 兜底删除。
-    fd, _tmpname = tempfile.mkstemp(prefix="_budong_fw_", suffix=".ps1")
+    fd, _tmpname = tempfile.mkstemp(prefix="_zml_fw_", suffix=".ps1")
     ps1 = Path(_tmpname)
     with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as _fh:
         _fh.write(" ".join(quoted) + "\r\n")

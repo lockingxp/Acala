@@ -218,7 +218,7 @@ def _configure_jieba_cache():
         import jieba
 
         _JIEBA_CACHE_FILE = os.path.join(
-            tempfile.gettempdir(), "acala_jieba_prefix.cache")
+            tempfile.gettempdir(), "zoumalou_jieba_prefix.cache")
         jieba.dt.cache_file = _JIEBA_CACHE_FILE
 
         def _cleanup():

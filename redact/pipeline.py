@@ -124,7 +124,7 @@ def _red_seal_recovered_total() -> int:
 
 # ---------------------------------------------------------------- 脱敏日志落盘
 #
-# r85（用户指令）：脱敏日志要保存在「不动脱敏目录下的 log 文件夹」。
+# r85（用户指令）：脱敏日志要保存在「走马楼目录下的 log 文件夹」。
 # GUI 与 CLI 共用 pipeline.run，在此统一 tee：每条日志既走原 log 回调
 # （GUI 显示 / CLI 控制台），也追加到 log/脱敏日志_YYYYMMDD_HHMMSS.txt。
 # 一次运行一个文件；多 worker 线程用锁保证字节完整。
@@ -281,7 +281,7 @@ def _attach_output_audit(grp: "BatchReport", mapping,
 
     刻意放在 group 循环末尾而不是 _dispatch 里：① 避免并发遍历
     MappingStore.entries；② 看到的是全部产物写入后的最终状态；
-    ③ 不动脱敏热路径，spans / 映射表 / 产物字节全部零变化。
+    ③ 走马楼热路径，spans / 映射表 / 产物字节全部零变化。
 
     r98：自检索引（原文键 + 每个键的全部假名）在这里只构建一次并在循环里
     复用，不再每个产物重复遍历整个 MappingStore。
@@ -532,7 +532,7 @@ class BatchReport:
 
         lines: List[str] = []
         lines.append("=" * 60)
-        lines.append("不动脱敏报告")
+        lines.append("走马楼报告")
         lines.append("=" * 60)
         lines.append(f"处理文件数：{len(self.results)}（成功 {self.ok_count}"
                      + (f"，取消 {self.skipped_count}（未产出）" if self.skipped_count else "")
@@ -1874,9 +1874,9 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
     if not cfg.session_salt:
         import secrets as _secrets
         # r341：关闭批次随机化 → 明确无盐（""），退回 r201 确定性派生；
-        # 开启时可选环境变量 ACALA_SESSION_SALT 供跨任务对照固定盐。
+        # 开启时可选环境变量 ZOUMALOU_SESSION_SALT 供跨任务对照固定盐。
         if getattr(cfg, "pseudonym_randomize", True):
-            cfg.session_salt = (os.environ.get("ACALA_SESSION_SALT")
+            cfg.session_salt = (os.environ.get("ZOUMALOU_SESSION_SALT")
                                 or _secrets.token_hex(16))
         else:
             cfg.session_salt = ""

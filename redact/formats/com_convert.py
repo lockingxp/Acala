@@ -150,13 +150,13 @@ def cli_base_cmd() -> List[str]:
     """spawn 子进程的命令基（与 batch_runner 同口径）。
 
     冻结态 GUI 是 windowed exe（stdout→devnull），走同目录 console 兄弟
-    ``不动脱敏_CLI.exe``；冻结态 CLI 自身即入口。源码态用 ``-m redact.cli``。
+    ``走马楼_CLI.exe``；冻结态 CLI 自身即入口。源码态用 ``-m redact.cli``。
     """
     if getattr(sys, "frozen", False):
         exe = Path(sys.executable)
         # windowed GUI 进程改走 console 兄弟（stdout 可读、无黑窗抢占焦点）
-        if exe.stem not in ("不动脱敏_CLI",):
-            sib = exe.with_name("不动脱敏_CLI.exe")
+        if exe.stem not in ("走马楼_CLI",):
+            sib = exe.with_name("走马楼_CLI.exe")
             if sib.is_file():
                 return [str(sib)]
         return [sys.executable]

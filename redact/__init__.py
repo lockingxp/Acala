@@ -1,11 +1,11 @@
-"""不动脱敏包。"""
+"""走马楼包。"""
 
 from __future__ import annotations
 
 import importlib.util
 import sys
 
-__version__ = "1.0.318-20261215"
+__version__ = "1.0.319-20261217"
 
 
 def _preload_qt_before_onnxruntime() -> None:

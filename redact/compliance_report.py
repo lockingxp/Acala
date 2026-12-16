@@ -102,5 +102,5 @@ def generate_compliance_report(
         lines.append("- k-匿名风险：无")
 
     lines.append("")
-    lines.append("> 本报告由不动脱敏自动生成，仅供合规参考，不构成法律意见。")
+    lines.append("> 本报告由走马楼自动生成，仅供合规参考，不构成法律意见。")
     return "\n".join(lines)

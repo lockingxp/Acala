@@ -39,9 +39,9 @@ r221-r226 审计证据链上，ledger（r222）/ retention（r392）/ integrity�
      sha256 比对 + 台账副本链式校验，任何一项不符即 FAIL。
 
 CLI：
-    不动脱敏_CLI.exe evidence bundle -m D:/审计/台账.jsonl -o D:/证据包
-    不动脱敏_CLI.exe evidence bundle -m D:/审计/台账.jsonl -o D:/证据包 --reports-dir D:/报告
-    不动脱敏_CLI.exe evidence verify -o D:/证据包
+    走马楼_CLI.exe evidence bundle -m D:/审计/台账.jsonl -o D:/证据包
+    走马楼_CLI.exe evidence bundle -m D:/审计/台账.jsonl -o D:/证据包 --reports-dir D:/报告
+    走马楼_CLI.exe evidence verify -o D:/证据包
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ from . import __version__ as TOOL_VERSION
 from .ledger import (PRIVACY_NOTE, _sha256_file,
                      verify)
 
-SCHEMA = "acala.evidence.v1"
+SCHEMA = "zoumalou.evidence.v1"
 
 
 # ------------------------------------------------------------------ 派生记录
@@ -268,7 +268,7 @@ def build_bundle(ledger_path: str, out_dir: str,
         out_dir, covered, manifest_items)
 
     bundle_txt = (
-        f"ACALA 合规审计证据包 校验摘要\n"
+        f"ZOUMALOU 合规审计证据包 校验摘要\n"
         f"schema: {SCHEMA}\n"
         f"生成时间: {activity['generated_at']}\n"
         f"工具版本: {TOOL_VERSION}\n"
@@ -282,7 +282,7 @@ def build_bundle(ledger_path: str, out_dir: str,
             f"      collected_at={it['collected_at']}"
             for it in manifest_items
         )
-        + f"\n\n校验方法：运行 不动脱敏_CLI.exe evidence verify -o \"{out_dir}\"\n"
+        + f"\n\n校验方法：运行 走马楼_CLI.exe evidence verify -o \"{out_dir}\"\n"
         + f"{PRIVACY_NOTE}\n"
     )
 
@@ -308,7 +308,7 @@ def build_bundle(ledger_path: str, out_dir: str,
         + "）",
         f"  纳入包级摘要的文件数：{len(covered)}",
         f"  包级 sha256：{manifest['bundle_sha256']}",
-        f"  校验：不动脱敏_CLI.exe evidence verify -o \"{out_dir}\"",
+        f"  校验：走马楼_CLI.exe evidence verify -o \"{out_dir}\"",
         f"  {PRIVACY_NOTE}",
     ]
     return True, info
@@ -358,7 +358,8 @@ def verify_bundle(bundle_dir: str) -> dict:
         return {"ok": False, "error": f"manifest.json 不可读：{exc}",
                 "missing": [], "digest_match": False, "item_mismatch": [],
                 "ledger_chain": {}}
-    if str(data.get("schema", "")) != SCHEMA:
+    # r939 更名兼容：schema 标识 acala.* → zoumalou.*，旧包（更名前导出）仍可校验。
+    if str(data.get("schema", "")) not in (SCHEMA, "acala.evidence.v1"):
         return {"ok": False, "error": f"manifest schema 非 {SCHEMA}",
                 "missing": [], "digest_match": False, "item_mismatch": [],
                 "ledger_chain": {}}
@@ -450,7 +451,7 @@ def render_verify_text(bundle_dir: str, res: dict) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="不动脱敏 evidence",
+        prog="走马楼 evidence",
         description="组装合规审计证据导出包（r226，零原文，默认关）；"
                     "校验证据包完整性（r393）。",
     )

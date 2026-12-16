@@ -23,9 +23,9 @@ r221 搜索轮发现：GB/T 46903-2025《数据安全技术 个人信息保护�
   台账面向单进程 / 交互式批处理。
 
 CLI：
-    不动脱敏_CLI.exe redact -i <输入> --audit-ledger D:/审计/台账.jsonl
-    不动脱敏_CLI.exe ledger --ledger D:/审计/台账.jsonl --verify
-    不动脱敏_CLI.exe ledger --ledger D:/审计/台账.jsonl --export D:/证据/台账.jsonl
+    走马楼_CLI.exe redact -i <输入> --audit-ledger D:/审计/台账.jsonl
+    走马楼_CLI.exe ledger --ledger D:/审计/台账.jsonl --verify
+    走马楼_CLI.exe ledger --ledger D:/审计/台账.jsonl --export D:/证据/台账.jsonl
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from typing import Dict, List, Optional, Sequence
 
 from . import __version__ as TOOL_VERSION
 
-SCHEMA = "acala.ledger.v1"
+SCHEMA = "zoumalou.ledger.v1"
 from .hashutil import sha256_file as _sha256_file
 PRIVACY_NOTE = (
     "本台账只含时间、策略快照、计数与哈希；不含实体原文、假名、命中明细"
@@ -272,7 +272,7 @@ def render_verify_text(ledger_path: str, res: dict) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="不动脱敏 ledger",
+        prog="走马楼 ledger",
         description="校验 / 导出脱敏处理审计台账（append-only + 链式哈希，r222）。",
     )
     ap.add_argument("-m", "--ledger", required=True,

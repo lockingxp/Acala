@@ -28,7 +28,7 @@ _run_batch.py 已用这套思路在真实 2666 文件 / 118 目录实战验证�
 
 r178：GUI 大批量也走短生命周期子进程分片。GUI 是 windowed exe（子进程 stdout→
 devnull 会让看门狗失效），故分片子进程强制用同目录 console 兄弟 exe
-（不动脱敏_CLI.exe，通过 override_exe 注入）。纯 app/redact 源码改动随补丁即时
+（走马楼_CLI.exe，通过 override_exe 注入）。纯 app/redact 源码改动随补丁即时
 送达已发行 exe，无需重建 exe（_AppPackageFinder 优先磁盘源码覆盖）。
 """
 from __future__ import annotations
@@ -160,7 +160,7 @@ def _child_base_cmd(override_exe: Optional[str] = None) -> List[str]:
 
     override_exe：GUI 场景专用。GUI 自身是 windowed exe（stdout→devnull），
     若用它做子进程，batch_runner 的进度心跳读取/看门狗会失效。故 GUI 分片
-    必须改用同目录的 console 兄弟 exe（不动脱敏_CLI.exe）。仅冻结态生效，
+    必须改用同目录的 console 兄弟 exe（走马楼_CLI.exe）。仅冻结态生效，
     源码态忽略（源码态子进程走 ``-m redact.cli``，stdout 正常）。
     """
     if override_exe and _is_frozen():
@@ -379,7 +379,7 @@ def _write_batch_reports(summary: Dict[str, object], logs_dir: Path,
         ok = int(agg.get("ok", 0))
         replaced = int(agg.get("replaced", 0))
         out: List[str] = [
-            f"不动脱敏 批次汇总报告（v{__version__}）",
+            f"走马楼 批次汇总报告（v{__version__}）",
             f"生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}    输出根：{root}",
             f"本报告由批次编排器汇总 {int(agg.get('contribs', 0))} 个子进程分片生成，"
             "覆盖本输出根全部已处理文件（r354 修复前仅保留最后一个分片的统计）。",
@@ -501,7 +501,7 @@ def plan_shard(inputs: Sequence[str], cfg) -> ShardPlan:
     if use_shard:
         frozen = getattr(_sys, "frozen", False) and hasattr(_sys, "_MEIPASS")
         if frozen:
-            cli_exe = Path(_sys.executable).with_name("不动脱敏_CLI.exe")
+            cli_exe = Path(_sys.executable).with_name("走马楼_CLI.exe")
             if cli_exe.exists():
                 override_exe = str(cli_exe)
             else:
@@ -511,7 +511,7 @@ def plan_shard(inputs: Sequence[str], cfg) -> ShardPlan:
         # 源码态：子进程走 -m redact.cli，stdout 正常，无需 override_exe。
         # r265：批次目录按「进程号 + 毫秒时间戳」唯一化，多实例不互踩。
         if use_shard:
-            cfg_json_dir = (Path(_tempfile.gettempdir()) / "acala_batch"
+            cfg_json_dir = (Path(_tempfile.gettempdir()) / "zoumalou_batch"
                             / f"run_{os.getpid()}_{int(time.time() * 1000)}")
     return ShardPlan(use_shard=use_shard, override_exe=override_exe,
                      cfg_json_dir=cfg_json_dir)
@@ -1133,7 +1133,7 @@ def run_sharded(inputs: Sequence[str], cfg, log: Optional[Callable[[str], None]]
         import secrets as _secrets
         # 与 pipeline.run 同口径（r341）：关闭批次随机化 → 明确无盐 ""。
         if getattr(cfg, "pseudonym_randomize", True):
-            cfg.session_salt = (os.environ.get("ACALA_SESSION_SALT")
+            cfg.session_salt = (os.environ.get("ZOUMALOU_SESSION_SALT")
                                 or _secrets.token_hex(16))
         else:
             cfg.session_salt = ""

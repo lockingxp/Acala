@@ -16,9 +16,9 @@
 红线：零联网、零新增依赖、不写原文到水印（水印只含接收者 ID 与时间）。
 
 CLI：
-    不动脱敏_CLI.exe watermark embed -i <文本> --recipient <接收者> -o <输出>
-    不动脱敏_CLI.exe watermark extract -i <带水印文本>
-    不动脱敏_CLI.exe watermark strip -i <带水印文本> -o <输出>
+    走马楼_CLI.exe watermark embed -i <文本> --recipient <接收者> -o <输出>
+    走马楼_CLI.exe watermark extract -i <带水印文本>
+    走马楼_CLI.exe watermark strip -i <带水印文本> -o <输出>
 """
 from __future__ import annotations
 

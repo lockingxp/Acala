@@ -527,10 +527,10 @@ class MainWindow(QMainWindow):
         _ico = _asset_path("app_icon.png")
         if _ico:
             self.setWindowIcon(QIcon(_ico))
-        self.setWindowTitle(f"不动脱敏  v{_PKG_VERSION}")
+        self.setWindowTitle(f"走马楼  v{_PKG_VERSION}")
         # r616（双视图模式）：首次运行进精简 1024×560；完整模式 1180×800。
         # 偏好存 QSettings（用户配置目录，仅一条 view_mode，非明文业务数据）。
-        self._settings = QSettings("Acala", "RedactView")
+        self._settings = QSettings("Zoumalou", "RedactView")
         # r617：首次运行协议——同意后才能继续使用。
         if not str(self._settings.value("agreement_accepted", "")):
             if not self._show_first_run_agreement():
@@ -605,7 +605,7 @@ class MainWindow(QMainWindow):
     # —— r617：首次运行用户协议 ——
 
     _AGREEMENT_TEXT = (
-        "不动脱敏（本程序）使用协议\n\n"
+        "走马楼（本程序）使用协议\n\n"
         "一、工具用途\n"
         "本程序为离线文档脱敏工具，用于在完全离线的环境下，"
         "对包含个人信息的执法案卷等文档进行自动化脱敏处理，"
@@ -644,7 +644,7 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(8)
 
-        title = QLabel("不动脱敏 使用协议")
+        title = QLabel("走马楼 使用协议")
         title.setStyleSheet(
             "QLabel{font-size:15px;font-weight:700;color:#1f2329;}"
         )
@@ -4346,7 +4346,7 @@ class MainWindow(QMainWindow):
 
         # r178：大批量走短生命周期子进程分片（直击 r171 根因）；小批量仍进程内
         # pipeline.run（字节级产物逐字节不变）。GUI 是 windowed exe，分片子进程
-        # 必须改用同目录 console 兄弟 exe（不动脱敏_CLI.exe），否则 stdout→devnull
+        # 必须改用同目录 console 兄弟 exe（走马楼_CLI.exe），否则 stdout→devnull
         # 会让看门狗/进度心跳失效。
         # r409：分片决策（阈值判定 / 兄弟 exe 探测 / 批次临时目录）下沉
         # batch_runner.plan_shard，View 只消费 ShardPlan。

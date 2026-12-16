@@ -18,7 +18,7 @@ r332：ONNX NER 模型（CLUENER2020 / UER，许可链条不清晰 + 实测零�
 许可允许商用、修改与随包分发，须保留本许可与版权声明。
 随包资产：jieba/dict.txt 等词典文件（由 PyInstaller collect_data_files 收集），
 完全离线，无运行时联网。首次分词生成的前缀树缓存重定向到
-%TEMP%/acala_jieba_prefix.cache 并在进程退出时清理，不残留于系统临时目录。
+%TEMP%/zoumalou_jieba_prefix.cache 并在进程退出时清理，不残留于系统临时目录。
 
 
 二、OCR 模型（RapidOCR / PaddleOCR 系列）

@@ -84,8 +84,8 @@ def build_parser() -> argparse.ArgumentParser:
     from . import material
 
     p = ChineseArgumentParser(
-        prog="不动脱敏",
-        description="不动脱敏：doc/docx/wps/PDF/xlsx/扫描件/图片，本地离线运行",
+        prog="走马楼",
+        description="走马楼：doc/docx/wps/PDF/xlsx/扫描件/图片，本地离线运行",
     )
     sub = p.add_subparsers(dest="cmd", parser_class=ChineseArgumentParser)
 
@@ -268,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="文本报告输出路径")
     a.add_argument("--json-out", default="",
                    help="JSON 报告输出路径")
-    a.add_argument("--title", default="不动脱敏审计报告",
+    a.add_argument("--title", default="走马楼审计报告",
                    help="报告标题")
 
     g = sub.add_parser(

@@ -59,7 +59,7 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>不动脱敏 · 网页版</title>
+<title>走马楼 · 网页版</title>
 <style>
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
@@ -113,7 +113,7 @@ PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>不动脱敏 · 网页版</h1>
+  <h1>走马楼 · 网页版</h1>
   <div class="sub">本机离线运行，文件不上传任何外部服务器。两个标签页：脱敏 / 还原。</div>
 
   <div class="tabs">

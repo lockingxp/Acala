@@ -12,7 +12,7 @@
   * 纯标准库、零联网；``--json`` 为可选附加输出（原子写，失败不留半成品）。
 
 CLI：
-    不动脱敏_CLI.exe stats -m <映射表.map> [-p 密码] [--json out.json]
+    走马楼_CLI.exe stats -m <映射表.map> [-p 密码] [--json out.json]
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from .config import ENTITY_LABELS
 from .hashutil import sha256_file as _sha256
 from .mapping import MappingStore
 
-SCHEMA = "acala.stats.v1"
+SCHEMA = "zoumalou.stats.v1"
 PRIVACY_NOTE = (
     "本输出只含类型、计数与映射表文件哈希；不含实体原文、假名或任何条目内容。"
 )
@@ -106,7 +106,7 @@ def to_json_dict(data: dict) -> dict:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="不动脱敏 stats",
+        prog="走马楼 stats",
         description="统计映射表里分类型的去重实体数（只读，只含计数，零原文）。",
     )
     ap.add_argument("-m", "--mapping", required=True,

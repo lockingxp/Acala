@@ -86,7 +86,7 @@ def preset_lines() -> tuple:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        prog="不动脱敏 presets",
+        prog="走马楼 presets",
         description="r164 场景化隐名预设：列出两种用途的口径（默认不启用）")
     ap.parse_args(argv)
     for line in preset_lines():

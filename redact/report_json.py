@@ -15,7 +15,7 @@ r160 三十轴调研 D3：竞品（Philter / Apryse / Presidio / legal-anonymize
   * 原子写（同目录临时文件 + os.replace），失败不留半成品。
 
 CLI：
-    不动脱敏_CLI.exe redact -i <输入> --json-report D:/out/report.json
+    走马楼_CLI.exe redact -i <输入> --json-report D:/out/report.json
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ import tempfile
 from typing import Any, Optional
 from .hashutil import sha256_file as _sha256
 
-SCHEMA = "acala.report.v1"
+SCHEMA = "zoumalou.report.v1"
 
 # J-0208：处理方式安全标签（对齐 HL7 PSEUDED/REDACTED/MASKED 与 DICOM PS3.15
 # 逐属性动作表口径）。只描述本批次采用的策略语义，不含任何原文/假名/映射表。
@@ -93,7 +93,7 @@ def to_machine_dict(grp, version: str = "") -> dict:
         })
     payload: dict[str, Any] = {
         "schema": SCHEMA,
-        "tool": "不动脱敏",
+        "tool": "走马楼",
         "version": version,
         "privacy_note": PRIVACY_NOTE,
         "strategy": str(getattr(grp, "strategy", "") or ""),
@@ -135,7 +135,7 @@ def write_machine_report(path: str, grp, version: str = "") -> dict:
     os.makedirs(parent, exist_ok=True)
     data = (json.dumps(payload, ensure_ascii=False, indent=2,
                        sort_keys=True) + "\n").encode("utf-8")
-    fd, tmp = tempfile.mkstemp(prefix="._acala_report_", dir=parent)
+    fd, tmp = tempfile.mkstemp(prefix="._zoumalou_report_", dir=parent)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)

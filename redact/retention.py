@@ -13,9 +13,9 @@
   * 纯标准库 + 复用 mapping 的 AES-GCM 工具，零新增依赖、零联网。
 
 CLI：
-    不动脱敏_CLI.exe retention set -m <映射表.map> --days 90 [-p 密码]
-    不动脱敏_CLI.exe retention check -m <映射表.map> [-p 密码]
-    不动脱敏_CLI.exe retention destroy -m <映射表.map> [-p 密码] [--force] --log <留痕.jsonl>
+    走马楼_CLI.exe retention set -m <映射表.map> --days 90 [-p 密码]
+    走马楼_CLI.exe retention check -m <映射表.map> [-p 密码]
+    走马楼_CLI.exe retention destroy -m <映射表.map> [-p 密码] [--force] --log <留痕.jsonl>
 """
 from __future__ import annotations
 
@@ -184,7 +184,7 @@ def secure_destroy(path: str, password: str, reason: str,
         raise RuntimeError("销毁失败：%s" % exc)
 
     record = {
-        "tool": "不动脱敏",
+        "tool": "走马楼",
         "version": TOOL_VERSION,
         "action": "mapping_destroy",
         "at": datetime.now().astimezone().isoformat(timespec="seconds"),
