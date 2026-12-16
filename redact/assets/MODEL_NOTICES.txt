@@ -48,3 +48,22 @@ Pillow（HPND/BSD-like）、cryptography（Apache-2.0 / BSD 双许可）、
 PySide6（LGPL-3.0 / GPL-3 双许可）、numpy（BSD-3）、
 opencv-python-headless（MIT）等，许可证文本随各包 dist-info 分发，
 均为宽松许可，与本项目 LICENSE（GPL-3.0）兼容。
+
+五、中文 PII 标注模型（zh-pii-tagger-35m，r781 新增 / r940 补录）
+------------------------------------------
+组件：ickma2311/zh-pii-tagger-35m（INT8 ONNX，35M 参数）
+许可证：Apache-2.0（模型与训练代码）；上游 NOTICE 署名链条：
+  基座 cjhwong/seatbelt-pii-tagger（Apache-2.0），
+  其基座 microsoft/Multilingual-MiniLM-L12-H384（MIT）；
+  训练数据 FineWeb-2（ODC-By 1.0）/ Nemotron-PII（CC BY 4.0）/
+  pii-masking-openpii-1.5m（CC BY 4.0）/ nym-pii-multilingual（MIT）等，
+  逐项署名见上游 NOTICE（Apache-2.0 义务随分发履行）。
+出处（署名用途）：https://huggingface.co/ickma2311/zh-pii-tagger-35m
+用途：max_recall 档人名/邮箱/用户名等类型的补召（词典盲区：罕见姓氏、
+  英文名等）。完全本地推理，零联网。
+运行时依赖：onnxruntime==1.20.1 + tokenizers==0.21.1
+  （requirements-ai.txt；r940 前未声明 tokenizers，装齐仍 ImportError
+  导致 max_recall 静默降级——已修，J-0318 警告现区分归因）。
+分发状态：源码树随 assets/ner_zh_pii_hf/ 分发（开发者本机）；桌面版
+  dist 暂未打包该模型（35MB 体积与补召增益的权衡待 J-0316 评测数据
+  落地后决策）。dist 未打包时 max_recall 档显式告警降级（J-0318）。

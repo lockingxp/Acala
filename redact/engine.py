@@ -574,6 +574,16 @@ class RedactionEngine:
         from . import rules as _rules
         _rules.configure_noise_fixes()
         self.pseudo = PseudonymGenerator()
+        # J-0331（r940）：日期统一偏移——N 由任务盐确定性派生（批内/跨分片
+        # 同盐同 N；盐空时退化为常量偏移，确定性模式语义一致）。范围
+        # [-3650, 3650] 天；0 无偏移意义（value==plain 会被去重拒绝）映射为 1。
+        if getattr(cfg, "date_unified_shift", False):
+            import hashlib as _hl
+            _digest = _hl.sha256(
+                ("date-shift|" + (cfg.session_salt or "")).encode("utf-8")
+            ).digest()
+            _n = int.from_bytes(_digest[:4], "big") % 7301 - 3650
+            self.pseudo.date_shift_days = _n if _n != 0 else 1
         # r475：占位符序号按标签计数缓存（弱键按 mapping 隔离，O(1) 新建）
         self._placeholder_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self.stats: Dict[str, int] = {}

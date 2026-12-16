@@ -525,15 +525,20 @@ def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
             ner = None
         else:
             backends = []
+            _last_fail: dict = {}
             for p in parts:
                 if p == "dict":
                     backends.append(_build_single("dict", logger, model_dir))
                     continue
                 try:
                     b = _build_single(p, logger, model_dir)
-                except Exception:
+                except Exception as _exc:
+                    # r940：记录最后失败原因——J-0318 降级告警须区分
+                    # 「模型文件缺失」与「onnxruntime/tokenizers 运行时
+                    # 未安装」（后者装包即修，文案原先一律归因模型）。
+                    _last_fail[p] = str(_exc)
                     if logger:
-                        logger(f"中文 NER：{p} 后端不可用，已跳过")
+                        logger(f"中文 NER：{p} 后端不可用（{_exc}），已跳过")
                     continue
                 if b is not None:
                     backends.append(b)
@@ -546,9 +551,10 @@ def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
             if (normalized == "max_recall"
                     and not any(getattr(b, "name", "") == "zh_pii_tagger"
                                 for b in backends)):
-                _msg = ("max_recall 档降级：zh-pii-tagger-35m 模型未安装，"
-                        "本档实际等效于词典+jieba（与 auto 相同）。"
-                        "该档的补召能力不生效，请知悉。")
+                _cause = _last_fail.get("zh_pii_tagger", "模型未安装")
+                _msg = (f"max_recall 档降级：zh-pii-tagger-35m 不可用"
+                        f"（{_cause}），本档实际等效于词典+jieba（与 auto "
+                        "相同）。该档的补召能力不生效，请知悉。")
                 if logger:
                     logger(_msg)
                 warnings.warn(_msg, stacklevel=2)

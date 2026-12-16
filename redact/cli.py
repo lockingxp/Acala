@@ -230,6 +230,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--block-secret", action="store_true",
                    help="J-0309：含密级标识（绝密/机密/秘密/内部资料/工作秘密）的文件"
                         "直接阻断不脱敏不外发；默认不阻断，仅在报告告警")
+    r.add_argument("--date-unified-shift", action="store_true",
+                   help="J-0331：同批所有日期统一偏移同一 N 天（N 由任务盐确定性"
+                        "派生）——绝对日期隐藏但批内时间线间隔保留（执法时限可核）；"
+                        "默认关（逐日期独立漂移，抗链接性更强）")
     # r427：与产品默认值对齐——RedactConfig.redact_filenames 默认 True（r002 修），
     # 旧 CLI 用 store_true 默认 False 直接覆盖，导致 CLI 路径文件名明文泄漏。
     # 改为正向默认 True + 反向 --no-redact-filenames，互斥组保证不同时传。
@@ -661,6 +665,7 @@ def _run_redact(args) -> int:
     # r362：新增开关映射
     cfg.write_report = not args.no_report
     cfg.block_secret = getattr(args, "block_secret", False)
+    cfg.date_unified_shift = getattr(args, "date_unified_shift", False)
     cfg.redact_filenames = args.redact_filenames
     cfg.max_workers = max(0, args.max_workers)
     cfg.batch_workers = max(0, args.batch_workers)  # r444：0=自动分档

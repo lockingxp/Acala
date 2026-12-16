@@ -492,6 +492,10 @@ class PseudonymGenerator:
         # 对象分配，又让跨文件映射表天然可复现（零随机漂移）。
         self._used: set = set()
         self._counter = 0
+        # J-0331（r940）：日期统一偏移天数。0 = 关闭（默认，逐日期独立漂移）；
+        # 非 0 = 同批所有日期平移同一 N 天（N 由 engine 从 session_salt 确定性
+        # 派生，批内/跨分片一致）。批内时间线间隔保留，抗链接性让渡见 config。
+        self.date_shift_days = 0
 
     # ------------------------------------------------------------ 对外
 
@@ -517,7 +521,11 @@ class PseudonymGenerator:
                                  variant=attempt) if geo
                      else self._build(entity_type, plain, seq + attempt * 17,
                                       category=category))
-            if len(value) != len(plain):
+            if len(value) != len(plain) and not (
+                    entity_type == "DATE" and self.date_shift_days):
+                # J-0331：统一偏移模式下 DATE 允许自然变宽（月日进位，如
+                # 5月→12月），不做 _fit 截断/补齐——截断会砍掉「日」破坏
+                # 日期形态。独立漂移分支按构造等长，不受此豁免影响。
                 value = self._fit(value, len(plain))
             # r008（r007 审计 P2 复核）：人名假名不得与原文同姓——
             # 「蒋红波→蒋磊云」假名恰好复用真姓，单字部分泄漏；重试改选。
@@ -1078,6 +1086,21 @@ class PseudonymGenerator:
                                    alias_content=alias_base,
                                    industry_keep=True)
 
+    def _shift_date(self, y: int, mo: int, d: int):
+        """J-0331：统一偏移——真实历法平移 date_shift_days 天。
+
+        返回 (year, month, day)；非法日历（如 2 月 30 日，OCR 坏值）返回
+        None，调用方回退独立漂移。datetime 局部导入避免模块级开销。
+        """
+        days = getattr(self, "date_shift_days", 0)
+        from datetime import date as _date_cls, timedelta as _td
+        try:
+            base = _date_cls(y, mo, d)
+        except ValueError:
+            return None
+        shifted = base + _td(days=days)
+        return shifted.year, shifted.month, shifted.day
+
     def _date(self, plain: str, seq: int) -> str:
         """日期：保持 年/月/日 结构与其余分隔符，数字位替换。
 
@@ -1088,6 +1111,9 @@ class PseudonymGenerator:
         月日 1-2 位）以维持整体等长。解析失败（非日期形态）时回退
         逐位替换，保证任何输入都有输出。
         """
+        # r940：防御式读取——测试存在 __new__ 绕过 __init__ 的构造路径，
+        # 实例属性不可假设存在。
+        shift = getattr(self, "date_shift_days", 0)
         m = re.match(r"^(\d{4})\s*(\D{1,2})\s*(\d{1,2})\s*(\D{1,2})\s*(\d{1,2})(日?)$", plain)
         if m is None:
             # r008：年月形态（无日）——「自2025年4月至…」的起始年月。
@@ -1097,6 +1123,15 @@ class PseudonymGenerator:
             if m_ym is not None:
                 y, sep1, mo = (int(m_ym.group(1)), m_ym.group(2),
                                int(m_ym.group(3)))
+                # J-0331：统一偏移——年月形态按当月 1 日平移后取年月。
+                # 注意年月形态无「日」信息：偏移未跨月时平移值与原值相同
+                #（value==plain 会被去重拒绝→重试耗尽→打码），故此时回退
+                # 独立漂移（该值时间线近似，安全兜底优先）。
+                if shift:
+                    _s = self._shift_date(y, mo, 1)
+                    if _s is not None and (_s[0], _s[1]) != (y, mo):
+                        return (f"{_s[0]:04d}{sep1}"
+                                f"{_s[1]:0{len(m_ym.group(3))}d}月")
                 y_span = max(2, 2025 - 1920 + 1)
                 y2 = 1920 + (y - 1920 + seq * 37 + 5) % y_span
                 mo2 = (mo - 1 + seq * 5 + 2) % min(
@@ -1114,6 +1149,30 @@ class PseudonymGenerator:
             if m_dt is not None:
                 g = m_dt.groups()
                 y, mo, d = int(g[0]), int(g[2]), int(g[4])
+                # J-0331：统一偏移——日期部分平移；时刻（时不含日期信息）
+                # 原样保留以维持时间线可读；「至…」区间第二日期以首日期
+                # 平移后年份推算（跨年区间近似），非法日历回退独立漂移。
+                if shift:
+                    _s = self._shift_date(y, mo, d)
+                    if _s is not None:
+                        sy, smo, sd = _s
+                        out = (f"{sy:04d}{g[1]}{smo:0{len(g[2])}d}"
+                               f"{g[3]}{sd:0{len(g[4])}d}日")
+                        if g[5]:
+                            out += f"{g[5]}时" + (f"{g[6]}分" if g[6] else "")
+                        if g[7]:
+                            _sb = (self._shift_date(sy, int(g[7]), int(g[9]))
+                                   or self._shift_date(sy + 1, int(g[7]),
+                                                       int(g[9])))
+                            if _sb is not None:
+                                out += (f"至{_sb[1]:0{len(g[7])}d}{g[8]}"
+                                        f"{_sb[2]:0{len(g[9])}d}日")
+                                if g[10]:
+                                    out += (f"{g[10]}时"
+                                            + (f"{g[11]}分" if g[11] else ""))
+                                return out
+                        return out
+                    # 非法日历（OCR 坏值）→ 落回下方独立漂移
                 y_span = max(2, 2025 - 1920 + 1)
                 y2 = 1920 + (y - 1920 + seq * 37 + 5) % y_span
                 mo2 = (mo - 1 + seq * 5 + 2) % min(
@@ -1150,6 +1209,16 @@ class PseudonymGenerator:
             int(m.group(1)), m.group(2), int(m.group(3)),
             m.group(4), int(m.group(5)), m.group(6),
         )
+        # J-0331（r940）：统一偏移模式——同批所有日期平移同一 N 天（N 由
+        # session_salt 确定性派生，见 engine）。真实历法平移保证产物恒为
+        # 合法日期；月日按原位宽格式化，进位时自然变宽（如 5月→12月），
+        # 版式或轻微移动（opt-in 明示代价）。非法日历（OCR 坏值）回退下方
+        # 独立漂移。
+        if shift:
+            _s = self._shift_date(y, mo, d)
+            if _s is not None:
+                return (f"{_s[0]:04d}{sep1}{_s[1]:0{len(m.group(3))}d}"
+                        f"{sep2}{_s[2]:0{len(m.group(5))}d}{tail}")
         # 年：在 [1920, 2025] 内确定性漂移，保持 4 位。
         # r392（P1，IMA 噪声）：上界原为 2099，假生日会漂出「2094 年出生」
         # 这类未来值；r398（协作机复核）：上界不得随 date.today() 变化，

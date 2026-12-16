@@ -25,6 +25,13 @@ numpy==2.5.4
 pillow==13.0.0
 rapidocr-onnxruntime==1.2.3
 
+# r940：zh-pii-tagger-35m（max_recall 档补召）运行时链补齐——模型文件随包
+# 分发，但推理需 onnxruntime + 分词需 tokenizers；后者此前未声明（装齐
+# requirements-ai 仍会 ImportError，max_recall 静默降级，J-0318 警告归因
+# 误导）。tokenizers 须锁 0.x：1.0 为 Rust 重写版，Tokenizer.encode API
+# 已移除，与 ner.py 不兼容（实测 1.0.0 必挂）。
+tokenizers==0.21.1
+
 # r332：中文分词后端 jieba 0.42.1（MIT，可商用可随包分发，纯本地词典零联网）。
 # ONNX NER（CLUENER2020，许可链条不清晰 + 实测零增益）与 THULAC（商用许可冲突）
 # 已彻底移除；jieba 是唯一分词增强后端。onnxruntime 仍保留——OCR 依赖它。
