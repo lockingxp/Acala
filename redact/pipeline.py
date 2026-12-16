@@ -475,6 +475,10 @@ class BatchReport:
     red_seal_recovered: int = 0
     # r450：未脱敏的扫描页数（>0 表示原扫描页含未脱敏信息已保留，禁止外发）
     scan_unredacted: int = 0
+    # J-0309（r922）：检出密级标识的文件数与类别计数（只含固定类别名与整数，
+    # 零原文零路径片段）。>0 表示这批含密件，须按保密制度处置，禁止径直外发。
+    secret_files: int = 0
+    secret_bars: str = ""
     # r88：本次自适应档的决策信息（档位 / 理由 / 机器画像）
     ner_info: dict = field(default_factory=dict)
     mapping_files: List[str] = field(default_factory=list)
@@ -643,6 +647,13 @@ class BatchReport:
                          % ("仅内置词典" if self.ner_info.get("combo") == "dict"
                             else "词典 + thulac"))
             lines.append("  理由：%s" % self.ner_info.get("reason", ""))
+            lines.append("")
+        if self.secret_files:
+            lines.append("--- ⛔ 密级标识告警（含密件，禁止径直外发）---")
+            lines.append(f"  本批有 {self.secret_files} 个文件检出密级标识：{self.secret_bars}")
+            lines.append("  密级标记属合规红线，脱敏只清个人隐私、不改变文件密级。")
+            lines.append("  含密件须按本单位保密制度履行定密/解密/审批流程后再处置；")
+            lines.append("  本栏仅含固定类别名与计数，不含任何原文片段或位置。")
             lines.append("")
         if self.degraded_ocr:
             lines.append("--- ⚠ 资源受限提示（有图因内存不足降级识别，可能漏脱）---")
@@ -1992,6 +2003,41 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
         grp = BatchReport(started=report.started)
         grp.groups = [root]
 
+        # J-0309（r922）：密级标识入口检测。含密件默认只告警（记入报告，
+        # 不参与替换、零明文）；cfg.block_secret=True 时从本组剔除，不预扫描、
+        # 不建映射、不写产物——防密件静默脱敏后随稿外流。
+        try:
+            from .secret_marker import detect_secret_markers as _dsm
+        except Exception:
+            _dsm = None
+        secret_tally: Dict[str, int] = {}
+        secret_file_count = 0
+        blocked_files = set()
+        if _dsm is not None:
+            for src, _dst in items:
+                try:
+                    _hits = {}
+                    for folded in _prescan_folded(src):
+                        for _cat, _n in _dsm(folded.folded).items():
+                            _hits[_cat] = _hits.get(_cat, 0) + _n
+                    if _hits:
+                        secret_file_count += 1
+                        for _cat, _n in _hits.items():
+                            secret_tally[_cat] = secret_tally.get(_cat, 0) + _n
+                        if getattr(cfg, "block_secret", False):
+                            blocked_files.add(src)
+                            _log(f"⛔ 阻断含密件：{os.path.basename(src)}"
+                                 f"（类别 {','.join(sorted(_hits))}，本文件不脱敏不外发）")
+                except Exception as exc:
+                    _log(f"密级检测跳过 {os.path.basename(src)}：{exc}")
+        if blocked_files:
+            items = [(s, d) for s, d in items if s not in blocked_files]
+            _log(f"密级阻断：本组 {len(blocked_files)} 个含密件已排除，其余照常处理")
+        if secret_file_count:
+            grp.secret_files = secret_file_count
+            grp.secret_bars = "、".join(
+                f"{k}×{v}" for k, v in sorted(secret_tally.items()))
+
         # r013：两遍处理——先全量探测建全映射，再统一替换。
         # 单遍处理下映射键随文件处理逐个建立：后面的文件建立的键（裸地名
         # 「烟台市蓬莱区」类，规则/NER 单独不识别、靠后续上下文才建键）
@@ -2191,6 +2237,11 @@ def run(inputs: Sequence[str], cfg: RedactConfig,
                                         grp.watermark_dropped)
         report.red_seal_recovered = max(report.red_seal_recovered,
                                         grp.red_seal_recovered)
+        # J-0309：密级命中跨输出根累加（每个文件只属一组，累加不重复）
+        report.secret_files += grp.secret_files
+        if grp.secret_bars:
+            report.secret_bars = (report.secret_bars + "、" + grp.secret_bars
+                                  if report.secret_bars else grp.secret_bars)
         report.groups.append(root)
 
     report.strategy = cfg.strategy

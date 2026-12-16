@@ -227,6 +227,9 @@ def build_parser() -> argparse.ArgumentParser:
     # r362：新增配置入口（全部中文文案，遵守输出中文硬约束）
     r.add_argument("--no-report", action="store_true",
                    help="不生成落盘的脱敏报告文件（命令行仍显示报告，默认生成）")
+    r.add_argument("--block-secret", action="store_true",
+                   help="J-0309：含密级标识（绝密/机密/秘密/内部资料/工作秘密）的文件"
+                        "直接阻断不脱敏不外发；默认不阻断，仅在报告告警")
     # r427：与产品默认值对齐——RedactConfig.redact_filenames 默认 True（r002 修），
     # 旧 CLI 用 store_true 默认 False 直接覆盖，导致 CLI 路径文件名明文泄漏。
     # 改为正向默认 True + 反向 --no-redact-filenames，互斥组保证不同时传。
@@ -657,6 +660,7 @@ def _run_redact(args) -> int:
     cfg.reuse_mapping = getattr(args, "reuse_mapping", "") or ""
     # r362：新增开关映射
     cfg.write_report = not args.no_report
+    cfg.block_secret = getattr(args, "block_secret", False)
     cfg.redact_filenames = args.redact_filenames
     cfg.max_workers = max(0, args.max_workers)
     cfg.batch_workers = max(0, args.batch_workers)  # r444：0=自动分档
