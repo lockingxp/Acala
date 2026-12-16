@@ -19,6 +19,17 @@ from .dictionary import (ADDR_TAIL, ADMIN_LEVELS, CASE_PROC_CHARS,
 from .rules import make_id_region_code
 from .textnorm import is_blank
 
+# r937（外部评审 D3 核验坐实）：r150 为繁体人名识别追加的用字（偉/強/傑/
+# 紅/鵬/輝/國…）与假名生成共用 GIVEN_CHARS_1——简体文书会稳定产出
+# 「錢鵬成/呂偉春/孫斌輝」类繁体假名（实测 300 个假名 23% 含繁体），
+# 成品观感差且「这是脱敏稿」的暴露度高。修法：生成侧繁→简归一映射，
+# 表长与索引不变——仅原取到繁体字的值变为对应简体（其余锁值不动），
+# 识别侧仍用含繁体的原表（r150 能力不受影响）。
+_TRAD_TO_SIMP = str.maketrans(
+    "偉強傑瑩麗豔軍濤剛華飛峯紅鵬輝斌皓蘭曉國學",
+    "伟强杰莹丽艳军涛刚华飞峰红鹏辉斌皓兰晓国学")
+_GIVEN_CHARS_1_GEN = [c.translate(_TRAD_TO_SIMP) for c in GIVEN_CHARS_1]
+
 _USCC_CHARSET = "0123456789ABCDEFGHJKLMNPQRTUWXY"
 # r435：中文大写金额数字位（_amount 大写分支置换表）
 _CN_AMOUNT_NUMERALS = "零壹贰叁肆伍陆柒捌玖"
@@ -632,7 +643,7 @@ class PseudonymGenerator:
         """
         n = len(seg)
         if n <= 1:
-            return GIVEN_CHARS_1[self._pick(seq, "g1", len(GIVEN_CHARS_1))]
+            return _GIVEN_CHARS_1_GEN[self._pick(seq, "g1", len(GIVEN_CHARS_1))]
         # 复姓优先
         if n >= 4 and seg[:2] in COMPOUND_SURNAMES:
             surname = COMPOUND_SURNAMES[
@@ -644,13 +655,13 @@ class PseudonymGenerator:
         if rest <= 0:
             return seg  # 长度对不上，交回上层 fit
         if rest == 1:
-            given = GIVEN_CHARS_1[self._pick(seq, "g1", len(GIVEN_CHARS_1))]
+            given = _GIVEN_CHARS_1_GEN[self._pick(seq, "g1", len(GIVEN_CHARS_1))]
         elif rest == 2:
-            given = (GIVEN_CHARS_1[self._pick(seq, "ga", len(GIVEN_CHARS_1))]
-                     + GIVEN_CHARS_1[self._pick(seq, "gb", len(GIVEN_CHARS_1))])
+            given = (_GIVEN_CHARS_1_GEN[self._pick(seq, "ga", len(GIVEN_CHARS_1))]
+                     + _GIVEN_CHARS_1_GEN[self._pick(seq, "gb", len(GIVEN_CHARS_1))])
         else:
             given = "".join(
-                GIVEN_CHARS_1[self._pick(seq, "g%d" % i, len(GIVEN_CHARS_1))]
+                _GIVEN_CHARS_1_GEN[self._pick(seq, "g%d" % i, len(GIVEN_CHARS_1))]
                 for i in range(rest)
             )
         return surname + given
