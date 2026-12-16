@@ -10,6 +10,7 @@
 提权命令写 UTF-8 BOM 的临时 ps1（PowerShell 5.1 无 BOM 会按 GBK 读中文）。
 """
 import ctypes
+import os
 import subprocess
 import sys
 import tempfile
@@ -74,9 +75,14 @@ def _run_elevated(args: list, expect: bool) -> "tuple[bool, str]":
             quoted.append('program="%s"' % a[len("program="):])
         else:
             quoted.append(a)
-    ps1 = Path(tempfile.gettempdir()) / "_budong_fw.ps1"
-    ps1.write_text(" ".join(quoted) + "\r\n", encoding="utf-8-sig",
-                   newline="")
+    # r933 安全修正：临时 ps1 改 mkstemp 独占创建（随机名+属主受限 ACL）。
+    # 旧实现固定名 _budong_fw.ps1 写默认权限——提权瞬间可被同机其他用户
+    # 预建/替换（TOCTOU），提权 PowerShell 会执行攻击者内容；且执行后不
+    # 清理，残留可预测路径。mkstemp 排他创建消抢占面，finally 兜底删除。
+    fd, _tmpname = tempfile.mkstemp(prefix="_budong_fw_", suffix=".ps1")
+    ps1 = Path(_tmpname)
+    with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as _fh:
+        _fh.write(" ".join(quoted) + "\r\n")
     try:
         ret = ctypes.windll.shell32.ShellExecuteW(
             None, "runas", "powershell.exe",
@@ -87,15 +93,21 @@ def _run_elevated(args: list, expect: bool) -> "tuple[bool, str]":
                            "禁止），防火墙规则未修改。")
     except Exception as exc:
         return False, "提权启动失败：%s" % exc
-    deadline = time.time() + _ELEVATE_TIMEOUT_S
-    while time.time() < deadline:
-        if rule_exists() == expect:
-            return True, ("防火墙规则已生效。" if expect
-                          else "防火墙规则已删除，联网恢复。")
-        time.sleep(1)
-    return False, ("已发起提权请求但 %d 秒内未检测到规则%s，"
-                   "请确认 UAC 弹窗是否已确认。"
-                   % (_ELEVATE_TIMEOUT_S, "生效" if expect else "删除"))
+    try:
+        deadline = time.time() + _ELEVATE_TIMEOUT_S
+        while time.time() < deadline:
+            if rule_exists() == expect:
+                return True, ("防火墙规则已生效。" if expect
+                              else "防火墙规则已删除，联网恢复。")
+            time.sleep(1)
+        return False, ("已发起提权请求但 %d 秒内未检测到规则%s，"
+                       "请确认 UAC 弹窗是否已确认。"
+                       % (_ELEVATE_TIMEOUT_S, "生效" if expect else "删除"))
+    finally:
+        try:
+            ps1.unlink()
+        except OSError:
+            pass
 
 
 def block() -> "tuple[bool, str]":

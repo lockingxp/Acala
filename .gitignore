@@ -10,3 +10,6 @@ __pycache__/
 # r845：pack 基线快照的模型资产不入 git（35MB 二进制，可从 models/ 重建；
 # 否则每次发版增量 bundle 都重复携带）
 _patch_baseline/snapshot/assets/
+
+# r933（外部审计）：feedback 训练样本含原文片段明文，严禁入库/入网盘
+feedback_data/
