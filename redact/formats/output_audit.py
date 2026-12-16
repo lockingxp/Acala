@@ -578,13 +578,15 @@ def extract_source_folded(path, kind: str) -> str | None:
     """读源文件并归一化，供 verify_residual_spans 的 source_folded 入参。
 
     抽取失败返回 None（对应 unresolved 态），不抛异常——审计回验失败
-    必须可见但不阻断批次。
+    必须可见但不阻断批次。空文本返回 ""（非 None）：源为空则产物任何
+    命中都非原文，应走 suspect（源中零出现）而非 unresolved——J926
+    审计轮修正两态混用。
     """
     try:
         text = extract_output_text(str(path), kind)
     except (OutputAuditError, OSError, ValueError, RuntimeError):
         return None
-    return normalize_for_key(text) if text else None
+    return normalize_for_key(text) if text else ""
 
 
 def audit_output(dst: str, kind: str, mapping, cfg,
