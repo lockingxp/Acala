@@ -491,6 +491,102 @@ def find_residual_keys(folded: str, ctx: AuditContext) -> list:
     return hits
 
 
+@dataclass(frozen=True)
+class SpanVerdict:
+    """J-0312：单键残留定位回验三态结论（零明文——只有计数与数字偏移）。
+
+    state ∈ confirmed / suspect / unresolved / absent：
+      confirmed —— 产物 span 在源文本中找到实证（真残留，驱动改码）；
+      suspect   —— 产物命中但源中零出现（假名碰撞/结构词/归一化伪影，
+                   当轮定性，不驱动改码）；
+      unresolved — 源文本不可得或匹配异常（人工判定，不驱动改码）；
+      absent    —— 产物中无合法出现（上游判定不残留，无需回验）。
+    """
+
+    key: str
+    state: str
+    span_count: int = 0
+    source_offsets: tuple = ()
+    reason: str = ""
+
+
+def verify_residual_span(folded: str, source_folded: str | None,
+                         ctx: AuditContext, key: str) -> SpanVerdict:
+    """J-0312（J923 借鉴 open-code-review 定位回验）：对 find_residual_keys
+    报出的命中键做 span 级回验，输出三态，根治两类历史误伤：
+      - J772：凭产物文本盲加守卫误伤真残留 → 只有 confirmed（源中实证）
+        才驱动改码，suspect 一律不驱动；
+      - J915：假名与注册键碰撞误报要等整轮专项抽样才定性 → 源中零出现
+        即 suspect，当轮定性。
+
+    完全离线红线：待办描述中的「LLM 重定位」在零联网产品里不可用，以
+    确定性内容检索替代，语义等价——在源中定位到该串即确认残留，
+    定位不到即该串非原文。判定全程只用归一化文本与数字偏移，
+    零明文返回。
+
+    三级判定：
+      1. 同偏移匹配（产物 span 与源同位置逐字一致，最强证据；仅对
+         首个替换点之前的区域成立，成立即短路）；
+      2. 源全文检索（偏移漂移的真残留：替换导致长度变化后位置对不上，
+         但串本身仍在源中）；
+      3. 源中零出现 → suspect（假名碰撞 / 结构词 / 归一化伪影）。
+    """
+    positions = _valid_positions(folded, key)
+    if not positions:
+        return SpanVerdict(key, "absent", 0, (), "产物中无合法出现")
+    if source_folded is None:
+        return SpanVerdict(key, "unresolved", len(positions), (),
+                           "源文本不可得，人工判定")
+    # 1) 同偏移优先
+    same = [p for p in positions if source_folded[p:p + len(key)] == key]
+    if same:
+        return SpanVerdict(key, "confirmed", len(positions), tuple(same),
+                           "源同偏移实证")
+    # 2) 源全文检索（偏移漂移的真残留）
+    src_hits = []
+    start = 0
+    while True:
+        i = source_folded.find(key, start)
+        if i < 0:
+            break
+        src_hits.append(i)
+        start = i + 1
+    if src_hits:
+        return SpanVerdict(key, "confirmed", len(positions),
+                           tuple(src_hits), "源全文检索实证（偏移漂移）")
+    # 3) 源中零出现 → 非原文
+    return SpanVerdict(key, "suspect", len(positions), (),
+                       "源中零出现，疑似假名碰撞或结构词")
+
+
+def verify_residual_spans(folded: str, source_folded: str | None,
+                          ctx: AuditContext, keys) -> dict:
+    """批量回验：key → SpanVerdict，附汇总统计（J-0312 三态口径）。
+
+    返回 {"verdicts": {...}, "summary": {"confirmed": n, "suspect": n,
+    "unresolved": n, "absent": n}}。summary 只含计数，零明文。
+    """
+    verdicts = {k: verify_residual_span(folded, source_folded, ctx, k)
+                for k in keys}
+    summary = {"confirmed": 0, "suspect": 0, "unresolved": 0, "absent": 0}
+    for v in verdicts.values():
+        summary[v.state] = summary.get(v.state, 0) + 1
+    return {"verdicts": verdicts, "summary": summary}
+
+
+def extract_source_folded(path, kind: str) -> str | None:
+    """读源文件并归一化，供 verify_residual_spans 的 source_folded 入参。
+
+    抽取失败返回 None（对应 unresolved 态），不抛异常——审计回验失败
+    必须可见但不阻断批次。
+    """
+    try:
+        text = extract_output_text(str(path), kind)
+    except (OutputAuditError, OSError, ValueError, RuntimeError):
+        return None
+    return normalize_for_key(text) if text else None
+
+
 def audit_output(dst: str, kind: str, mapping, cfg,
                  context: AuditContext | None = None) -> AuditResult:
     """对一个已写盘的产物做残留自检；任何失败都返回可见的 error/skipped。
