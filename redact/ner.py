@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import warnings
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .dictionary import (
@@ -538,6 +539,19 @@ def get_ner(mode: str = "auto", logger=None, model_dir: Optional[str] = None):
                     backends.append(b)
             if not backends:
                 backends.append(DictionaryNER())
+            # J-0318（J-0316 评测发现）：max_recall 档 tagger 模型缺失时
+            # 静默降级为 jieba+dict——用户选「最高召回」实际得到与 auto
+            # 逐位一致的结果（CLUENER 实测两档数字相同）且无可见提示。
+            # 升级为 warnings + logger 双通道显式告警。
+            if (normalized == "max_recall"
+                    and not any(getattr(b, "name", "") == "zh_pii_tagger"
+                                for b in backends)):
+                _msg = ("max_recall 档降级：zh-pii-tagger-35m 模型未安装，"
+                        "本档实际等效于词典+jieba（与 auto 相同）。"
+                        "该档的补召能力不生效，请知悉。")
+                if logger:
+                    logger(_msg)
+                warnings.warn(_msg, stacklevel=2)
             # engine 统一以 predict(exclude=…, exclude_strong=…) 调用，
             # 裸单后端签名不接受 exclude_strong，故始终用 CompositeNER 包装。
             ner = CompositeNER(backends, logger=logger)
