@@ -164,8 +164,15 @@ def process_xml(data: bytes, text_tags: Sequence[str], block_tags: Sequence[str]
     r416：解析失败不再静默返回原文（原 fail-open 会把含明文 PII 的部件
     原样写进产物、报告仍显示成功——击穿「无残留明文」承诺）。改抛
     XMLSyntaxError，由调用方 fail-closed 把该文件标失败/隔离。
+
+    r938（J-0325）：remove_comments=True——XML 注释（<!-- -->）不参与
+    渲染但会原样保留在产物里，注释内明文违反「产物零明文」口径；删除
+    无版式影响。实测（make_docx 夹具）：w:t 的 e.tail 非空白 0/2、注释
+    0、含中文属性 0——tail/属性盲区在本格式实际为零存在，不扩处理面
+    （tail 归零会改写空白语义，回归面大于收益）；wp:docPr descr（图片
+    alt）未覆盖，量化为零后维持现状，真实图片案卷出现时再评估。
     """
-    parser = etree.XMLParser(remove_blank_text=False, remove_comments=False)
+    parser = etree.XMLParser(remove_blank_text=False, remove_comments=True)
     root = etree.fromstring(data, parser)
 
     blocks = collect_blocks(root, text_tags, block_tags)

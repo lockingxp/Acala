@@ -37,6 +37,7 @@ from __future__ import annotations
 import atexit
 import faulthandler
 import os
+import re
 import sys
 import threading
 import time
@@ -73,7 +74,16 @@ class _TeeStream:
     windowed 打包下原 stderr 指向 devnull；tee 后 Python 层异常与第三方
     native 组件打印到 stderr 的诊断信息会同时落盘，不再被静默吞掉。
     所有写操作收窄到 OSError/ValueError，绝不让日志问题打断脱敏主流程。
+
+    r938（J-0328，补读报告坐实）：落盘侧对 Windows 盘符路径做替换
+    （→ <path>）——traceback 的 File "C:\\...\\张三案卷.docx" 行会携带
+    输入文件名（含人名案号），与「产物零明文」口径有张力。只脱敏 sink
+    （诊断错误.log），原 stderr（控制台）保持原样便于现场排障。
     """
+
+    # 盘符路径：至少一级目录分隔（排除裸 C:\ 单盘根——那无文件名信息）。
+    # 注意字符类内用 \n/\r 真换行转义（raw string 的 \\n 会误排除字母 n/r）。
+    _PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\n\r\"']*?[\\/][^\n\r\"']*")
 
     def __init__(self, original: TextIO, sink: TextIO):
         self._original = original
@@ -87,7 +97,7 @@ class _TeeStream:
             except (OSError, ValueError):
                 pass
             try:
-                n = self._sink.write(data)
+                n = self._sink.write(self._PATH_RE.sub("<path>", data))
                 self._sink.flush()
             except (OSError, ValueError):
                 n = len(data)

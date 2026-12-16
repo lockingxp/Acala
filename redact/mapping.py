@@ -525,13 +525,21 @@ class MappingStore:
 
 
 def _encrypt(payload: bytes, password: str) -> bytes:
-    """AES-256-GCM 加密，输出 nonce(12) + ciphertext。"""
+    """AES-256-GCM 加密。
+
+    r938（J-0319）：每文件随机盐——输出 b"SALT1" + salt(16) + nonce(12)
+    + ciphertext。旧格式全部用户共用固定公开盐 SALT，是跨文件的多目标
+    预计算攻击面；随机盐后同密码不同文件密钥不同，盐随文件头明文存放
+    （盐非密钥，公开无妨）。读路径按头自动分流，旧文件完全兼容。
+    """
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-        key = _derive_key(password, SALT)
+        salt = os.urandom(16)
+        key = _derive_key(password, salt)
         nonce = os.urandom(12)
-        return nonce + AESGCM(key).encrypt(nonce, payload, None)
+        return (b"SALT1" + salt + nonce
+                + AESGCM(key).encrypt(nonce, payload, None))
     except ImportError:
         # 未装 cryptography：退化为密钥流混淆（弱保护，仅防误读）。
         # r416：映射表是可还原的唯一凭据，弱混淆必须显式告警——
@@ -541,14 +549,40 @@ def _encrypt(payload: bytes, password: str) -> bytes:
             "cryptography 未安装：映射表以弱混淆（XOR）保存，仅防误读、"
             "不抗蓄意还原。请安装 cryptography 后重新脱敏以获得 AESGCM 加密。",
             stacklevel=2)
-        key = _derive_key(password, SALT)
+        salt = os.urandom(16)
+        key = _derive_key(password, salt)
         stream = _keystream(key, len(payload))
-        return b"XOR1" + bytes(a ^ b for a, b in zip(payload, stream))
+        return b"XOR2" + salt + bytes(a ^ b for a, b in zip(payload, stream))
 
 
 def _decrypt(blob: bytes, password: str) -> bytes:
+    if blob[:5] == b"SALT1":
+        # r938（J-0319）：每文件随机盐格式——salt(16)+nonce(12)+ct。
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        salt, nonce, ct = blob[5:21], blob[21:33], blob[33:]
+        last_exc = None
+        for kdf in (KDF_SCRYPT, KDF_PBKDF2_LEGACY):
+            try:
+                key = _derive_key(password, salt, kdf)
+                return AESGCM(key).decrypt(nonce, ct, None)
+            except (InvalidTag, ValueError, TypeError, RuntimeError) as exc:
+                last_exc = exc
+        raise ValueError("密码错误，或映射表已损坏") from last_exc
+
+    if blob[:4] == b"XOR2":
+        # 随机盐弱混淆分支（r938）：与 SALT1 同盐布局，无认证标签。
+        salt = blob[4:20]
+        try:
+            key = _derive_key(password, salt)
+        except RuntimeError:
+            key = _derive_key(password, salt, KDF_PBKDF2_LEGACY)
+        stream = _keystream(key, len(blob) - 20)
+        return bytes(a ^ b for a, b in zip(blob[20:], stream))
+
     if blob[:4] == b"XOR1":
-        # 弱保护分支无认证标签，无法反推 KDF；仅在本机 scrypt 不可用时回退。
+        # 旧固定盐弱混淆格式（读兼容）。
         try:
             key = _derive_key(password, SALT)
         except RuntimeError:

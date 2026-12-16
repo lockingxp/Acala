@@ -1,0 +1,15 @@
+# 发运依赖冻结清单（r938 / J-0326 供应链加固）
+# 由 _r938_freeze.py 从本机 .venv 实测版本生成，供桌面版打包与发运核验。
+# 开发环境用 requirements.txt（>= 弹性）；发运必须用本清单（== 锁定），
+# 避免「本机绿、用户机红」的版本漂移。安全下限论证见 requirements.txt 注释。
+# 生成时间：2026-12-17 03:27
+
+lxml==6.2.1
+openpyxl==3.1.5
+pypdfium2==5.15.2
+pypdf==6.21.4
+reportlab==5.1.3
+Pillow==13.0.0
+cryptography==51.0.1
+jieba==0.42.1
+# PySide6：开发机刻意不装（GUI 测试走跳过常态），打包机安装版本以 build.bat 现场为准
