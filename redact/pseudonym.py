@@ -492,6 +492,10 @@ class PseudonymGenerator:
         # 对象分配，又让跨文件映射表天然可复现（零随机漂移）。
         self._used: set = set()
         self._counter = 0
+        # J-0330（r942）：geo 类（ADDRESS/ORG）plain→假名缓存——同一段文本
+        # 在同批内无论被哪个类型检出、检出几次，都返回同一个假名（跳过
+        # _used 撞车重试），兑现「同批次内同原文同假名」承诺。
+        self._geo_by_plain: dict = {}
         # J-0331（r940）：日期统一偏移天数。0 = 关闭（默认，逐日期独立漂移）；
         # 非 0 = 同批所有日期平移同一 N 天（N 由 engine 从 session_salt 确定性
         # 派生，批内/跨分片一致）。批内时间线间隔保留，抗链接性让渡见 config。
@@ -516,6 +520,12 @@ class PseudonymGenerator:
                 and sum(c.isascii() and c.isalpha() for c in plain) * 2 > len(plain)):
             return self._latin_pseudonym(entity_type, plain, seq)
         geo = entity_type in ("ADDRESS", "ORG")
+        # J-0330：geo 类同文同值——缓存命中直接返回（同文第二次检出不再
+        # 走生成/撞车重试，杜绝「谁先用谁定值」的跨类型漂移）。
+        if geo:
+            cached = self._geo_by_plain.get(plain)
+            if cached is not None:
+                return cached
         for attempt in range(12):
             value = (self._build(entity_type, plain, seq + attempt * 17,
                                  variant=attempt) if geo
@@ -533,8 +543,12 @@ class PseudonymGenerator:
                 continue
             if value not in self._used and value != plain:
                 self._used.add(value)
+                if geo:
+                    self._geo_by_plain[plain] = value
                 return value
         # 兜底：全掩码，绝不留原文
+        if geo:
+            self._geo_by_plain[plain] = self._fit("", len(plain))
         return self._fit("", len(plain))
 
     # ------------------------------------------------------------ 分发
@@ -576,10 +590,8 @@ class PseudonymGenerator:
             return self._coord(plain, seq)
         if entity_type == "EMAIL":
             return self._email(plain, seq)
-        if entity_type == "ADDRESS":
-            return self._address(plain, seq, variant)
-        if entity_type == "ORG":
-            return self._org(plain, seq, variant)
+        if entity_type in ("ADDRESS", "ORG"):
+            return self._geo_unified(plain, variant)
         if entity_type == "DATE":
             return self._date(plain, seq)
         if entity_type == "AMOUNT":
@@ -1047,36 +1059,32 @@ class PseudonymGenerator:
                 out.append(chr(ord("a") + (seq + i) % 26))
         return "".join(out)
 
-    def _address(self, plain: str, seq: int, variant: int = 0) -> str:
-        """地址假名（r390 可读地名版）：省/市两级用虚构地名，其后一律「某」，等长保版式。
+    def _geo_unified(self, plain: str, variant: int = 0) -> str:
+        """J-0330（r942）：ADDRESS/ORG 统一 geo 假名——假名由 plain 决定，
+        与检出类型完全无关（同文同值，配合 _geo_by_plain 缓存兑现
+        「同批次内同原文同假名」承诺；第三份外部评审 D2 坐实：
+        「蓬莱区」ORG→南州区 / ADDRESS→某某区 两套假名池）。
 
-        用「结构词」定义版式骨架：行政区划层级字（省/市/区/县/镇/乡/街道/村/社区/
-        馆/寨/组/队/路/街/巷/大道/胡同/工业园区/开发区/旗）和门牌字（号/栋/幢/单元/
-        室/楼/层/户/院/排/间）。骨架词原样保留，其余字逐字替换为「某」，保证
-        等长（docx/.doc 版式不跳）。
-
-        例：山东省烟台市蓬莱区大辛店镇 -> 汉东省江城市某某区某某某镇
-            幸福花园3栋2单元101室     -> 某某某某某栋某单元某某某室（无省市）
+        口径按 plain 形态二分（不是按类型；两类各自保持既有锁值行为）：
+        * 含机构结构词（ORG_SUFFIXES/ORG_TYPE_WORDS/大队/政府）→
+          **机构口径**（原 ORG 行为逐字节保持）：无省/市字走 r015
+          地名别名+行业词保留，有省/市字走 r390 省市虚构地名；
+        * 否则（纯区划/地址形态）→ **地址口径**（原 ADDRESS 行为）：
+          省市换虚构地名、内容字「某」、行业词不保留（「文化东街」的
+          「文化」∈行业词表，保留会漏真实街名）。
+        两类只会被各自形态检出，同文两类型并存的只有纯区划短名
+        （「蓬莱区」），其走地址口径→两类型同值。
+        variant>0（撞车重试）改用别名风格真正改值（r007/r395）。
         """
-        return _mask_structure_geo(plain, variant)
-
-    def _org(self, plain: str, seq: int, variant: int = 0) -> str:
-        """机构假名（r390）：与地址同规则——省/市两级虚构地名，其余内容字「某」。
-
-        例：烟台市蓬莱区市场监督管理局 -> 江城市某某区某某某某某某局
-            XX农业科技有限公司        -> 某某某某某某某有限公司（无省市）
-
-        r007：variant>0（撞车重试）且原文无省/市级时改用别名风格——
-        同构机构（XX银行/XX超市）确定性派生会产出同一假名，重试必须
-        真正改值，否则 12 次全同后堕成＊串（详见 _mask_structure_geo）。
-
-        r015：原文**无省/市字**的机构键基础路径也走地名别名风格——
-        全「某」无可读性（用户 2026-11-24 反馈：「烟台环众→某某某某」
-        实测；带市字的键本就有江城市这类假地名锚，无市字的键整串落「某」
-        桶失去全部可读性）。别名等长且随 variant 变化，r395 撞车重试
-        仍能真正改值。有省/市字的键维持 r390 口径不变。
-        """
-        alias_base = "省" not in plain and "市" not in plain
+        if _DOORPLATE_RE.search(plain):
+            alias_base = False
+            industry_keep = False
+        elif _ORG_FORM_RE.search(plain):
+            alias_base = "省" not in plain and "市" not in plain
+            industry_keep = True
+        else:
+            alias_base = False
+            industry_keep = False
         if variant:
             alt = _mask_structure_geo(plain, variant, alias_content=True,
                                       industry_keep=True)
@@ -1084,7 +1092,7 @@ class PseudonymGenerator:
                 return alt
         return _mask_structure_geo(plain, variant,
                                    alias_content=alias_base,
-                                   industry_keep=True)
+                                   industry_keep=industry_keep)
 
     def _shift_date(self, y: int, mo: int, d: int):
         """J-0331：统一偏移——真实历法平移 date_shift_days 天。
@@ -1328,6 +1336,19 @@ _ORG_INDUSTRY_WORDS = frozenset((
 # 长词优先（「农产品」先于「产品」），单条交替正则一次扫描。
 _ORG_INDUSTRY_RE = re.compile(
     "|".join(sorted(map(re.escape, _ORG_INDUSTRY_WORDS), key=len, reverse=True)))
+
+# J-0330（r942）：机构形态词——geo 统一口径的判定依据。plain 含任一机构
+# 结构词（后缀/类型词/大队/政府）即按机构口径（原 ORG 行为：r015 别名按
+# 省市字判定+行业词保留）；否则按地址口径（原 ADDRESS 行为：内容字某化、
+# 行业词不保留防「文化东街」类泄漏）。「大队」「政府」不在两表中，实测
+# 锁值（北京海淀区…执法大队/昌黎县人民政府）须按机构口径，显式补充。
+_ORG_FORM_WORDS = (list(ORG_SUFFIXES) + list(_ORG_TYPE_WORDS)
+                   + ["大队", "政府"])
+_ORG_FORM_RE = re.compile(
+    "|".join(sorted(map(re.escape, _ORG_FORM_WORDS), key=len, reverse=True)))
+# 门牌形态优先：含「数字+门牌尾」即地址口径——「文化东街56号院」的「院」
+# 撞机构类型词（医院/法院的「院」），门牌语境下须按地址口径脱「文化」。
+_DOORPLATE_RE = re.compile(r"\d+\s*(?:号|栋|幢|单元|室|楼|层|户|院|排|间)")
 
 # 按长度降序排列：`|`  Alternation 在每一匹配位置先试长的，
 # 保证「工业园区」先于「区」、「市政府」先于「市」。

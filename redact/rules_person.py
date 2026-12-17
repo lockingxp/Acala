@@ -772,12 +772,11 @@ _D0 = "0〇"                        # 座机首位
 # 「预编译正则」的通行做法；原 _clean / 校验函数每次调用都 re.compile，是被
 # cProfile 抓出的高频开销点）。
 _RE_CLEAN = re.compile(r"[\x00\s\-‐-―]")          # 去折叠哨兵/分隔符/连字符
-_RE_NON_ID = re.compile(r"[^0-9Xx]")              # 身份证提取数字与校验位字符
-_RE_NON_USCC = re.compile(r"[^0-9A-Z]")           # USCC 提取合法字符
-_RE_ID_SHAPE = re.compile(
-    r"^[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dX]$"
+# r942：四个形态正则随校验函数族迁至 validators.py，此处 import 转发
+# （__all__ 仍导出，测试直接引用的路径不变）。
+from .validators import (  # noqa: F401
+    _RE_NON_ID, _RE_NON_USCC, _RE_ID_SHAPE, _RE_NON_DIGIT,
 )
-_RE_NON_DIGIT = re.compile(r"\D")
 
 # 姓氏快速判定集合（人名必以姓氏起头，用于 _scan_persons 的起跳预筛）
 _SURNAME_FROZEN = frozenset(SURNAMES)
