@@ -176,6 +176,32 @@ _PERSON_CORE = (
 )
 RE_PERSON = re.compile(_PERSON_CORE)
 
+# r944（J-0332 借鉴项 2，源：Veil detect.py 三条 nick 规则）：
+# 昵称/称呼形态——老李/小张、王总/李姐/罗老板/赵先生、老李（李国栋）。
+# blind3 实测 PERSON 泄漏 353/630 的样例（小白/老张/刘姐/老周/Kevin/Tony 王）
+# 全是**无上下文 cue 的裸形态**，cue 扩充治不了；Veil 同规则在 blind3
+# 误伤仅 32 总数，风险可控。守卫：姓表字符类前置（老/小+姓）+ 称谓排除
+# 词表（总(!结|计|共|体|额|量|部|行|监|裁|经理|公司) 等复合词）+后界
+# 非 CN 断言。不走 is_plausible（「老/小」非姓会被拒），用形态守卫替代。
+_NICK_SURNAME_CLS = "[" + "".join(sorted(set("".join(SURNAMES)))) + "]"
+_NICK_TITLE = (
+    r"(?:总(?!结|计|共|体|额|量|部|行|监|裁|经理|公司)"
+    r"|姐|哥|老板|先生|女士|小姐|行长|董(?!事长?秘)|工|律师|经理|医生)"
+)
+RE_NICKNAME = re.compile(
+    r"(?<![一-老小])(?:老|小)" + _NICK_SURNAME_CLS + r"(?![一-龥]{2}[：:])"
+    r"|" + _NICK_SURNAME_CLS + _NICK_TITLE
+)
+# 括号全名联动：老李（李国栋）/王总（王海东，…）——昵称命中处紧邻
+# 括号内的 2-3 字全名按高分 PERSON 登记（互证关系）。
+RE_NICK_PAREN = re.compile(
+    r"(?<![一-龥])(?:(?:老|小)" + _NICK_SURNAME_CLS
+    + r"|[一-龥]" + _NICK_TITLE + r")[（(]([一-龥]{2,3})[，,）)]"
+)
+# r944：昵称专属停用词——「姓恰好入词」的固定搭配（fuzz 600 轮实证
+# 「小康社会」的「小康」FP=14；「伙/贩/师」等非姓字天然不命中）。
+_NICK_STOPWORDS = frozenset({"小康", "小麦"})
+
 # 执法人员姓名：上下文关键词/职务词后紧跟的人名。
 # r943（J-0332）：词表跨域扩充后必须长词优先排序——「书记员」「申请人」
 # 「主治医师」类短前缀词若排在「书记」「申请执行人」等前面，Python 字面
@@ -1001,6 +1027,38 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 if any(h.start < _e and h.end > _s for h in hits):
                     continue  # 与既有候选重叠，不重复登记
                 hits.append(RuleHit("PERSON", _s, _e, folded[_s:_e], _h.score))
+        # r944（J-0332 借鉴项 2）：昵称/称呼形态（老李/小张/王总/李姐）。
+        # 与 ORG/ADDRESS 区间重叠让位（公司名内「X总」形态不当地址人名）。
+        # 分数双轨：老/小分支 0.6（压主路径跨词误抓「李今天」），称谓分支
+        # 0.55（低于主路径 0.58——「王立章同志」的「章同志」截断让位整名，
+        # r452 实测；无主路径候选时「李姐/王总」照常命中）。
+        # 常用词守卫（r486 同款）：「小康社会」的「小康」类固定词不抓
+        # （fuzz 600 轮 FP=14 全为此类）。
+        for m in RE_NICKNAME.finditer(folded):
+            s, e = m.start(), m.end()
+            if any(not (e <= cs or s >= ce)
+                   for cs, ce in org_ranges + addr_ranges):
+                continue
+            nick = folded[s:e]
+            if nick in _NICK_STOPWORDS:
+                continue
+            if nick in _common_words_active() or nick[:2] in _common_words_active():
+                continue
+            score = 0.60 if nick[0] in "老小" else 0.55
+            hits.append(RuleHit("PERSON", s, e, nick, score))
+        # 括号全名联动：老李（李国栋）——括号内全名按高分登记
+        # （昵称+全名互证，强于人名形态主路径的先验）。
+        for m in RE_NICK_PAREN.finditer(folded):
+            name = m.group(1)
+            if not is_plausible_person_name(name):
+                continue
+            s, e = m.start(1), m.end(1)
+            if any(not (e <= cs or s >= ce)
+                   for cs, ce in org_ranges + addr_ranges):
+                continue
+            if any(h.start < e and h.end > s for h in hits):
+                continue  # 已有候选覆盖（主路径/ctx 路），不重复登记
+            hits.append(RuleHit("PERSON", s, e, name, 0.70))
         # r486 审计 P1：负责人/法定代表人栏人名确定性规则（高置信，
         # 与 NER 候选同区间时仲裁按高分胜出；与 ORG/ADDRESS 区间重叠时
         # 同样让位——表格键值行人名通常不在机构区间内，此守卫防误伤）。
