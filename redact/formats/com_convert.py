@@ -9,7 +9,9 @@ PyInstaller exe，用户机没有 Python，不能直接 spawn 它。本模块把
 ``_child_base_cmd`` 定位逻辑），从而：
 
   * COM 打开损坏文件可能永久挂住调用进程——worker 子进程超时即杀，
-    主流程不卡死（工具链 r413 教训）；
+    主流程不卡死（工具链 r413 教训）；r941：worker 连同其拉起的 WPS/Word
+    COM server 进程放同一 Job Object 一井终止（不杀会泄漏无窗口 wps.exe
+    僵尸——单日实测累积 52 个/5.6GB——且毒化后续 COM 调用）；
   * DispatchEx 启动独立 COM 实例，避免并发转换时 Dispatch 单例互相 Quit；
   * COM 瞬态错误（RPC 服务器不可用）自动重试，超时文件不重试；
   * 转换失败返回 False，调用方回退到既有字节码等长替换路径（不破坏旧行为）。
@@ -163,27 +165,256 @@ def cli_base_cmd() -> List[str]:
     return [sys.executable, "-m", "redact.cli"]
 
 
+
+# ---------------------------------------------------------------------------
+# r941（J-0315 顺带挖出的产品 bug）：worker 子进程超时 kill 后，它经 COM
+# 拉起的 WPS/Word LocalServer32 进程**不会随之退出**——实测每次转换尝试
+# 泄漏 1-2 个无窗口 wps.exe 僵尸（本机单日累积 52 个、5.6GB 内存），且
+# 挂死的 WPS 实例会毒化后续所有 COM 调用（全部超时）。
+# 修法：Windows Job Object（KILL_ON_JOB_CLOSE + 超时显式 TerminateJobObject）——
+# worker 连同其拉起的 COM server 一井终止。ctypes 标准库实现，零新依赖。
+# ---------------------------------------------------------------------------
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes as _wt
+
+    _JOB_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JobObjectExtendedLimitInformation = 9
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class _BASIC_LIMIT_INFO(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", _wt.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", _wt.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", _wt.DWORD),
+            ("SchedulingClass", _wt.DWORD)]
+
+    class _EXT_LIMIT_INFO(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BASIC_LIMIT_INFO),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    _k32 = ctypes.windll.kernel32
+
+    def _job_create_for(proc) -> object | None:
+        """把子进程放进 KILL_ON_JOB_CLOSE 的 Job；失败返回 None（退化为旧行为）。"""
+        try:
+            job = _k32.CreateJobObjectW(None, None)
+            info = _EXT_LIMIT_INFO()
+            info.BasicLimitInformation.LimitFlags |= _JOB_LIMIT_KILL_ON_JOB_CLOSE
+            if not _k32.SetInformationJobObject(
+                    job, _JobObjectExtendedLimitInformation,
+                    ctypes.byref(info), ctypes.sizeof(info)):
+                _k32.CloseHandle(job)
+                return None
+            if not _k32.AssignProcessToJobObject(job, int(proc._handle)):
+                _k32.CloseHandle(job)
+                return None
+            return job
+        except Exception:
+            return None
+
+    def _job_terminate(job) -> None:
+        try:
+            _k32.TerminateJobObject(job, 1)
+        except Exception:
+            pass
+        try:
+            _k32.CloseHandle(job)
+        except Exception:
+            pass
+
+    # ---- r941：无窗口 Office 进程清理（COM server 由 DCOM 拉起，不在
+    # worker 的 Job 内，Job terminate 杀不到——实测单日泄漏 52 个
+    # wps.exe/5.6GB。判据：无主窗口 = 挂起的 COM server；用户交互实例
+    # 必有主窗口。仅杀「本次 worker 拉起的」+「遗弃超 5 分钟的」，
+    # 不碰用户已开实例与并行转换的活跃 server。）
+    _OFFICE_IMAGES = {"wps.exe", "et.exe", "wpp.exe", "winword.exe",
+                      "wpspdf.exe"}
+    _ORPHAN_MIN_AGE_S = 300.0
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        # x64 实测布局：szExeFile 前有 4 字节隐式填充、整体 568 字节
+        # （dwSize 按 sizeof 传即可；按 560 传 Process32FirstW 报 err 24）。
+        _fields_ = [("dwSize", _wt.DWORD),
+                    ("cntUsage", _wt.DWORD),
+                    ("th32ProcessID", _wt.DWORD),
+                    ("_pad0", _wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("cntThreads", _wt.DWORD),
+                    ("th32ParentProcessID", _wt.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", _wt.DWORD),
+                    ("_pad1", _wt.DWORD),
+                    ("szExeFile", _wt.WCHAR * 260)]
+
+    _TH32CS_SNAPPROCESS = 0x2
+
+    def _all_pids_by_image() -> dict:
+        out = {}
+        snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if snap == -1 or snap == 0xFFFFFFFFFFFFFFFF:
+            return out
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            ok = _k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                out.setdefault(pe.szExeFile.lower(), []).append(pe.th32ProcessID)
+                ok = _k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            _k32.CloseHandle(snap)
+        return out
+
+    _user32 = ctypes.windll.user32
+
+    def _pid_has_main_window(pid: int) -> bool:
+        found = []
+        _WNDENUMPROC = ctypes.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
+
+        def _cb(hwnd, lparam):
+            wpid = _wt.DWORD()
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == pid and _user32.IsWindowVisible(hwnd):
+                if _user32.GetWindowTextLengthW(hwnd) > 0:
+                    found.append(hwnd)
+                    return False
+            return True
+
+        _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+        return bool(found)
+
+    def _pid_age_s(pid: int) -> float:
+        import time as _t
+        k32 = _k32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return -1.0
+        try:
+            ft_create = _wt.FILETIME()
+            ft_exit = _wt.FILETIME()
+            ft_kernel = _wt.FILETIME()
+            ft_user = _wt.FILETIME()
+            if not k32.GetProcessTimes(h, ctypes.byref(ft_create),
+                                       ctypes.byref(ft_exit),
+                                       ctypes.byref(ft_kernel),
+                                       ctypes.byref(ft_user)):
+                return -1.0
+            created = (ft_create.dwHighDateTime << 32) | ft_create.dwLowDateTime
+            now = _t.time()
+            # FILETIME 是 1601 起 100ns；转 Unix 秒
+            unix_created = created / 1e7 - 11644473600.0
+            return now - unix_created
+        finally:
+            k32.CloseHandle(h)
+
+    def _reap_orphan_office(before: set) -> int:
+        """杀掉本次新拉起 + 遗弃超时的无窗口 Office 进程，返回清理数。"""
+        killed = 0
+        now_pids = _all_pids_by_image()
+        for img in _OFFICE_IMAGES:
+            for pid in now_pids.get(img, ()):
+                if pid in before:
+                    continue  # worker 启动前已存在：用户实例或并行转换
+                if _pid_has_main_window(pid):
+                    continue  # 有主窗口 = 用户交互实例，绝杀错
+                age = _pid_age_s(pid)
+                if 0 <= age < _ORPHAN_MIN_AGE_S and pid not in before:
+                    # 新进程且无窗口：本次 worker 的 COM server
+                    h = _k32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+                    if h:
+                        _k32.TerminateProcess(h, 1)
+                        _k32.CloseHandle(h)
+                        killed += 1
+                elif age >= _ORPHAN_MIN_AGE_S:
+                    # 遗弃僵尸（非活跃转换——活跃转换 120s 内必超时）
+                    h = _k32.OpenProcess(0x0001, False, pid)
+                    if h:
+                        _k32.TerminateProcess(h, 1)
+                        _k32.CloseHandle(h)
+                        killed += 1
+        return killed
+else:  # 非 Windows：无 Job 概念，helper 置空
+    def _job_create_for(proc):
+        return None
+
+    def _job_terminate(job) -> None:
+        pass
+
+    def _reap_orphan_office(before):
+        return 0
+
+
 def _run_worker(src: str, dst: str, kind: str, timeout: float) -> str:
     """返回 ok / timeout / fail 三态（r446：超时必须与失败区分）。"""
     cmd = cli_base_cmd() + ["convert-one", "--src", src, "--dst", dst,
                             "--kind", kind]
     # r537：源码态 worker 用 -m redact.cli 定位模块，依赖 cwd 在包父目录——
     # 工程工具链脚本（real_case_e2e 等）从项目根启动时 cwd 不对，worker
-    # 必然 ModuleNotFoundError，健壮路径恒 fail 全部落到进程内 Dispatch
+    # 必然 ModuleNotFoundError，健壮路径恒 fail 全落到进程内 Dispatch
     # 兜底（王玉勇卷实测两个小 .doc 因此回退字节码路径）。cwd 固定包父目录。
     cwd = str(Path(__file__).resolve().parents[2]) if not getattr(
         sys, "frozen", False) else None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    # r941：起点快照——超时清理只杀「本次拉起」的 COM server，不碰既有实例
+    before: set = set()
+    if os.name == "nt":
+        try:
+            for img, pids in _all_pids_by_image().items():
+                if img in _OFFICE_IMAGES:
+                    before.update(p for p in pids
+                                  if not _pid_has_main_window(p))
+        except Exception:
+            before = set()
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=timeout, cwd=cwd,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            if os.name == "nt" else 0,
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", cwd=cwd,
+            creationflags=flags,
         )
-    except subprocess.TimeoutExpired:
-        return "timeout"
     except OSError:
         return "fail"
+    job = _job_create_for(proc)
+    try:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # r941：先终止整个 Job（连带杀掉 worker 直拉子进程），再清理
+            # DCOM 拉起的 WPS/Word COM server（不在 Job 内），最后确保
+            # worker 本体退出。
+            if job is not None:
+                _job_terminate(job)
+                job = None
+            try:
+                _reap_orphan_office(before)
+            except Exception:
+                pass
+            proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            return "timeout"
+    finally:
+        if job is not None:
+            try:
+                _k32.CloseHandle(job)
+            except Exception:
+                pass
     if proc.returncode != 0:
         return "fail"
     # r446 P1：仅 isfile 不足以判成功——0 字节/半写入的产物会被当成功，

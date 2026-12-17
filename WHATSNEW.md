@@ -5,6 +5,12 @@
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
 
+## v1.0.320-20261217（r941）
+
+- fast 层膨胀治理+COM 僵尸修复：test_r473 占 fast 层 79.6%（.doc COM 转换在装 WPS 机器上两次各撞 120s 超时）——修复 _run_worker 泄漏（Job Object+无窗口 Office 进程清理，实测单日 52 个 wps.exe 僵尸/5.6GB 内存归零）；r473 下沉 heavy，fast 层 265s→35s。
+- 审计证据链三件套：audit.json 加 confidence 字段与自动降 P2 机检门（_audit_gate.py）；manifest 加规则集/运行配置/语料三类 integrity 哈希；无人值守 Grace 预算护栏。GitHub 可见度：README 英文摘要+topics+description。
+
+
 ## v1.0.319-20261217（r939）
 
 - 品牌更名：不动脱敏/Acala → 走马楼/Zoumalou（走马楼吴简：中国最大古代司法文书档案；GitHub/PyPI/商业品牌三重零占用）。GUI/CLI/网页/关于页/文档/exe 与 bat 文件名全量统一。

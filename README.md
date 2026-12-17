@@ -2,6 +2,10 @@
 
 中文文档**批量脱敏工具**（英文名 Zoumalou），面向案卷、合同、公文的去标识化处理。支持 **CLI / 桌面 GUI / 浏览器网页** 三种入口，默认**完全离线**，不依赖 Word / WPS / LibreOffice 等外部软件。
 
+## English
+
+**Zoumalou** (走马楼 — named after the Zoumalou bamboo slips, China's largest excavated cache of ancient legal documents) is a **fully-offline batch redaction tool** for Chinese legal documents. It de-identifies case files, contracts and official documents across **31 formats** (DOCX, PDF, XLSX, PPTX, images, OFD, EML, SQLite, ...), replacing sensitive spans with **reversible pseudonyms** backed by an encrypted mapping table. Detection combines rules, dictionaries and jieba-based NER — **no cloud calls, no external office suites required**. Ships as CLI, desktop GUI and a local web UI.
+
 核心特点：
 
 - **真脱敏**：清除原文并重排，而非只叠遮罩层；

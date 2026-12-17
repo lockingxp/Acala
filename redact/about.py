@@ -30,6 +30,10 @@ README_DOC = r"""
 
 中文文档**批量脱敏工具**（英文名 Zoumalou），面向案卷、合同、公文的去标识化处理。支持 **CLI / 桌面 GUI / 浏览器网页** 三种入口，默认**完全离线**，不依赖 Word / WPS / LibreOffice 等外部软件。
 
+## English
+
+**Zoumalou** (走马楼 — named after the Zoumalou bamboo slips, China's largest excavated cache of ancient legal documents) is a **fully-offline batch redaction tool** for Chinese legal documents. It de-identifies case files, contracts and official documents across **31 formats** (DOCX, PDF, XLSX, PPTX, images, OFD, EML, SQLite, ...), replacing sensitive spans with **reversible pseudonyms** backed by an encrypted mapping table. Detection combines rules, dictionaries and jieba-based NER — **no cloud calls, no external office suites required**. Ships as CLI, desktop GUI and a local web UI.
+
 核心特点：
 
 - **真脱敏**：清除原文并重排，而非只叠遮罩层；
@@ -314,6 +318,12 @@ WHATSNEW_DOC = r"""
 > 压测、搜索调研）与纯清理 / 纯测试内容不记。背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
+
+## v1.0.320-20261217（r941）
+
+- fast 层膨胀治理+COM 僵尸修复：test_r473 占 fast 层 79.6%（.doc COM 转换在装 WPS 机器上两次各撞 120s 超时）——修复 _run_worker 泄漏（Job Object+无窗口 Office 进程清理，实测单日 52 个 wps.exe 僵尸/5.6GB 内存归零）；r473 下沉 heavy，fast 层 265s→35s。
+- 审计证据链三件套：audit.json 加 confidence 字段与自动降 P2 机检门（_audit_gate.py）；manifest 加规则集/运行配置/语料三类 integrity 哈希；无人值守 Grace 预算护栏。GitHub 可见度：README 英文摘要+topics+description。
+
 
 ## v1.0.319-20261217（r939）
 
