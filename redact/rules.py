@@ -1391,9 +1391,96 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 if not _CN_NUMERAL_RE.search(_m.group(0)):
                     continue
                 add("AMOUNT", _AmtNormSpan(folded[_s:_e], _s, _e), 0.50)
+    # --- 账号族（r949 J-0332 借鉴项 10）：原裸 16~25 位数字 + Veil 标签/
+    #     IM handle/@handle/连接串 user 四路。blind3 ACCOUNT 漏 40/46。
     if has_digit and "ACCOUNT" in enabled:
         for m in re.finditer(r"(?<!\d)\d{16,25}(?!\d)", folded):
+            # r949：18 位身份证形状（含校验位非法的）与 15 位旧证让位给
+            # ID_CARD/SUSPECT 流——裸账号 0.70 会压过 SUSPECT 0.45 把疑似
+            # 号直接替换掉，破坏「非法校验位进人工复核」机制。
+            if re.fullmatch(r"\d{17}[\dXx]", m.group(0)) or re.fullmatch(r"\d{15}", m.group(0)):
+                continue
             add("ACCOUNT", m, 0.70)
+    if has_alnum and "ACCOUNT" in enabled:
+        # 标签+值（对公账号 0378552190401 / Account 6230-5821-4417）
+        for m in RE_ACCT_LABELED.finditer(folded):
+            add("ACCOUNT", m, 0.90, group=1)
+        # IM handle（家长微信 momo_xu88 / WeChat kev_1993 / 钉钉找 jiangwei_dev）：
+        # 值须含 _/- 或数字（handle 形态）——排「WeChat export」类普通英文词。
+        for m in RE_IM_HANDLE.finditer(folded):
+            if not re.search(r"[_\-]", m.group(1)):
+                continue
+            add("ACCOUNT", m, 0.90, group=1)
+        # @handle（@zhangsan_ops / @ty.xu）：域名形态整段丢弃——含 TLD 子串
+        # 即滤（.combyWed 类胶连会把 TLD 吞进段内，endswith 检测失效）。
+        for m in RE_AT_HANDLE.finditer(folded):
+            _v = m.group(0).lower()
+            if any(tld in _v for tld in AT_HANDLE_TLD_SUFFIXES):
+                continue
+            add("ACCOUNT", m, 0.85)
+        # URL 查询串 user 参数（?user=svc_billing）
+        for m in RE_ACCT_USERPARAM.finditer(folded):
+            add("ACCOUNT", m, 0.90, group=1)
+        # login is 用户名（the service login is svc_lantern）
+        for m in RE_ACCT_LOGIN_IS.finditer(folded):
+            add("ACCOUNT", m, 0.90, group=1)
+        # 找+用户名（有事找 zhangwei_ops）
+        for m in RE_ACCT_FIND.finditer(folded):
+            add("ACCOUNT", m, 0.85, group=1)
+        # 引号用户名（authentication failed for user "app_rw"）
+        for m in RE_ACCT_USER_QUOTED.finditer(folded):
+            add("ACCOUNT", m, 0.90, group=1)
+        # handle 后置形态（ping xiaogao_claims on WeCom）
+        for m in RE_IM_HANDLE_AFTER.finditer(folded):
+            add("ACCOUNT", m, 0.90, group=1)
+
+    # --- 密码/密钥/验证码族（r949 J-0332 借鉴项 11）：blind3 SECRET 漏 32/41。
+    #     token 前缀族无需标签；密码标签+值；验证码；redis-cli -a；键值对；
+    #     DB 连接串 password（user 由上面 ACCOUNT 路收）。
+    if has_alnum and "SECRET" in enabled:
+        for m in RE_SECRET_TOKEN.finditer(folded):
+            add("SECRET", m, 0.95)
+        # 标签+值（折叠胶连「tokentk_…」——独立前缀路的左边界进不去）
+        for m in RE_SECRET_TOKEN_LABELED.finditer(folded):
+            add("SECRET", m, 0.95, group=1)
+        for m in RE_SECRET_PW.finditer(folded):
+            _v = m.group(1)
+            # 值须含数字或特殊字符——排「password policy」类纯英文短语；
+            # 值以 2+ 小写字母开头时前 3 字符须含数字/特殊——折叠胶连把
+            # 「pwd for the staging portal is X」的连接语吃进值（forthestaging…）
+            if not re.search(r"[0-9!@#$%^&*()_+=?~]", _v):
+                continue
+            if re.match(r"[a-z]{2,}", _v) and not re.search(r"[0-9!@#$%^&*()_+=?~]", _v[:3]):
+                continue
+            add("SECRET", m, 0.95, group=1)
+        for m in RE_SECRET_PW_GAP.finditer(folded):
+            _v = m.group(1)
+            # 间隔版更严：值须含特殊字符（间隔越长误伤风险越高）
+            if re.search(r"[!@#$%^&*()_+=?~]", _v):
+                add("SECRET", m, 0.90, group=1)
+        for m in RE_SECRET_SMS.finditer(folded):
+            add("SECRET", m, 0.95, group=1)
+        for m in RE_SECRET_REDIS.finditer(folded):
+            add("SECRET", m, 0.95, group=1)
+        for m in RE_SECRET_KV.finditer(folded):
+            add("SECRET", m, 0.90, group=1)
+        # DB 连接串：user 走 ACCOUNT（非数字走 _social 保形）、password 走 SECRET
+        class _DbUrlSpan:
+            __slots__ = ("_t", "_s", "_e")
+
+            def __init__(self, t, s, e):
+                self._t, self._s, self._e = t, s, e
+
+            def group(self, _n=0):
+                return self._t
+
+            def span(self, _n=0):
+                return (self._s, self._e)
+
+        for m in RE_DB_URL.finditer(folded):
+            _u, _p = m.group(2), m.group(3)
+            add("ACCOUNT", _DbUrlSpan(_u, m.start(2), m.end(2)), 0.90)
+            add("SECRET", _DbUrlSpan(_p, m.start(3), m.end(3)), 0.95)
 
     # --- 权属证书编号（可选，默认关；r60）
     #     关键词 C 层预筛：无证书类词的段不跑正则（match_rules 热路径）。

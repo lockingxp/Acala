@@ -1097,8 +1097,17 @@ class RedactionEngine:
                 return False
             if entity_type == "PHONE" and len(digits) < 7:
                 return False
-            if entity_type in ("BANK_CARD", "ACCOUNT") and len(digits) < 12:
+            if entity_type == "BANK_CARD" and len(digits) < 12:
                 return False
+            # r949：ACCOUNT 分形态门——纯数字（卡/账号号段）须 ≥10 位数字
+            # （「30-221-889045」11 位数字曾整条丢弃）；用户名形态
+            # （app_rw/@handle/微信号）无数字语义，只要求总长 ≥4。
+            if entity_type == "ACCOUNT":
+                if plain.isdigit():
+                    if len(digits) < 10:
+                        return False
+                elif len(plain) < 4:
+                    return False
             if entity_type == "OFFICER_ID" and len(digits) < 9:
                 return False
         if entity_type in ("PERSON", "OFFICER_NAME", "JUDICIAL_NAME") and len(plain) < 2:

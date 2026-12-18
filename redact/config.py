@@ -37,6 +37,8 @@ ENTITY_LABELS: Dict[str, str] = {
     # r946（J-0332 借鉴项 4/5）：编号族与内网主机名
     "ID_NO": "编号（病历号/工号/合同编号等）",
     "HOST": "内网主机名",
+    # r949（J-0332 借鉴项 10/11）：账号与密码族
+    "SECRET": "密码/密钥/验证码",
     "PROPERTY_CERT": "权属证书编号",
     "COORD": "经纬度坐标",
     # J-0205/J-0192：证件号族补全（默认关，需证件语境词守卫）
@@ -89,15 +91,21 @@ DEFAULT_ENABLED: List[str] = [
     "URL",
     "IP_ADDR",
     "PASSPORT",
+    # r949（J-0332 借鉴项 10）：银行/对公账号——标签+IM handle+连接串 user
+    # 三路（blind3 漏 40/46）；顺序须与 ENTITY_LABELS 声明序一致（webgui
+    # 默认勾选测试按序比对）。
+    "ACCOUNT",
     "DOC_NO",
     "SOCIAL",
     # r946（J-0332 借鉴项 4/5）：编号族（病历号/工号/合同编号等）与内网
     # 主机名——blind3 实测 ID_NO 漏 67/68、HOST 漏 54/55 的主力解药。
     "ID_NO",
     "HOST",
+    # r949（J-0332 借鉴项 11）：密码/密钥/验证码族（blind3 漏 32/41）
+    "SECRET",
 ]
 
-OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD",
+OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "PROPERTY_CERT", "COORD",
                                 # r612：司法监察系默认关（不脱敏），显式勾选才脱敏；
                                 # 自定义正则 CUSTOM 不在此列（非识别器）。
                                 "JUDICIAL_NAME",
@@ -150,6 +158,7 @@ PLACEHOLDER_LABELS: Dict[str, str] = {
     "IP_ADDR": "IP地址",
     "PASSPORT": "护照号",
     "SOCIAL": "社交账号",
+    "SECRET": "密码",
     "DATE": "日期",
     "AMOUNT": "金额",
     "COORD": "坐标",
