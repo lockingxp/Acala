@@ -954,7 +954,11 @@ _ORG_EN_STOP = frozenset({
 })
 RE_ORG_EN = re.compile(
     r"(?<![A-Za-z.&])"
-    r"(?P<name>[A-Z][A-Za-z&'\-]+(?:[ ]+[A-Z][A-Za-z&'\-]+){0,3})"
+    # r956 审计（ReDoS 探针实锤 742.8ms，O(n^2)~O(n^3)）：词内字符类
+    # possessive 化（++）——字符类不含空格/逗号，贪婪吃满后回溯产生的
+    # 子串候选必失败于后续 [ ]+/逗号需求，possessive 语义等价且消除
+    # O(n^2) 回溯（J950 ReDoS 审计同款方法论）。
+    r"(?P<name>[A-Z][A-Za-z&'\-]++(?:[ ]+[A-Z][A-Za-z&'\-]++){0,3})"
     r"(?:,)?[ ]+"
     r"(?P<suffix>" + _ORG_EN_SUFFIX_RE + r")\.?"
     r"(?![A-Za-z])"
