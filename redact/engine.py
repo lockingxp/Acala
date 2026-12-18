@@ -964,6 +964,32 @@ class RedactionEngine:
                 rule_hits.append(rules.RuleHit("PERSON", _fs, _fe, _txt, 0.62))
                 out.append(Candidate("PERSON", _fs, _fe, 0.62, "rule"))
 
+        # J955：英文机构名（raw 通道）——RE_ORG 后缀锚只有中文表，英文尾缀
+        # （Inc/Ltd/GmbH/Co.）与描述词（Bank/Hospital/Group）全漏（blind3
+        # ORG 泄漏 55 条中英文类 33 条实证）。fold_text 删拉丁空格破坏词界
+        # （r732 同款结论），须在 raw 上匹配、from_raw_span 换算。首词 stop
+        # 守卫（The Group 类虚词头）；与既有 ORG/ADDRESS 命中重叠跳过。
+        if "ORG" in (cfg.enabled or []):
+            for _m in rules.RE_ORG_EN.finditer(folded.raw):
+                _first = _m.group("name").split()[0]
+                if _first in rules._ORG_EN_STOP:
+                    continue
+                # r955：首词地名守卫——Shanghai Bank/Peking 类城市+尾缀
+                # 组合（r947 地名镜像表复用，PERSON bare 守卫同源）。
+                if _first.lower() in _EN_PLACE_NAMES_LOWER:
+                    continue
+                _fs, _fe = folded.from_raw_span(_m.start(), _m.end())
+                if _fe <= _fs:
+                    continue
+                _txt = folded.folded[_fs:_fe]
+                if not _txt:
+                    continue
+                if any(h.start < _fe and h.end > _fs for h in rule_hits
+                       if h.type in ("ORG", "ADDRESS")):
+                    continue
+                rule_hits.append(rules.RuleHit("ORG", _fs, _fe, _txt, 0.70))
+                out.append(Candidate("ORG", _fs, _fe, 0.70, "rule"))
+
         # 规则已命中的区间：传给重模型(ONNX)作排除区，省掉重复算力
         exclude = [(h.start, h.end) for h in rule_hits]
 

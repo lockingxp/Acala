@@ -880,6 +880,19 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         # r412 长者胜出自动收敛为单键。
         for m in RE_ORG_LTD_FULL.finditer(folded):
             _emit_org(m)
+        # J955：简称括注（（下称恒泰））——简称裸名按 ORG 高分登记；
+        # 与既有 ORG 命中重叠时让位（全称已覆盖时简称区间已在内）。
+        for m in RE_ORG_ABBR.finditer(folded):
+            _s, _e = m.start(1), m.end(1)
+            if any(h.start < _e and h.end > _s for h in hits):
+                continue
+            hits.append(RuleHit("ORG", _s, _e, m.group(1), 0.75))
+        # J955 记档：表格键值路（公司 华腾）已删——blind3 实测 +8 误伤
+        # 只换 -2 泄漏（键+SEP+值的裸值与表格上下文动词/碎片同形，
+        # 「公司 发布」类误抓），收益误伤比不成立；中文裸简称留 J-0339
+        # 别名归一路（「下称 X」括注路保留，那是强 cue）。
+        # J955：英文机构名走 engine 层 raw 通道（fold_text 删拉丁空格破坏
+        # 词界，r732 同款结论）——见 engine.py _RE_ORG_EN 循环。
         # r632（网络语料跨行机构名补召）：md 文书排版换行把机构名
         # 打断（「中国证券监督管\n理委员会」），RE_ORG 字符类不含换行
         # 整串不命中，产物原文保留、审计折叠后拼回成键报真残留。

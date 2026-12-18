@@ -928,6 +928,47 @@ RE_ORG_CENTER = re.compile(r"[一-龥A-Za-z0-9（）()·\-]{2,24}?(?:[一-龥]{2
 RE_ORG_LTD_FULL = re.compile(
     r"[一-龥]{2,12}股份有限公司[一-龥]{2,10}?(?:分行|支行|分公司|支公司|营业部|分中心)"
 )
+# J955：英文机构名——RE_ORG 后缀锚只有中文表（ORG_SUFFIXES），英文尾缀
+# （Inc/Ltd/GmbH/Co.）与描述词（Bank/Hospital/Group）完全不接（blind3
+# 泄漏 55 条 ORG 中英文类 33 条实证：Baltic Harbor Trading Ltd/Nordvik
+# GmbH/Yuxin Trading Co. 全部零检出）。Veil _ORG_EN 同款表（尾缀+描述词）。
+# 守卫：首词 Title+非 stop（The Group 类虚词头）；尾缀强锚本身过滤大部分
+# 普通词组合。
+_ORG_EN_SUFFIX_RE = (
+    r"(?:Inc|Ltd|LLC|LLP|L\.P\.|LP|Corp|Corporation|PLC|plc|GmbH|AG|AB|SE|NV|BV"
+    r"|S\.A\.|Pty Ltd|Co|Company|Bank|Holdings|Securities|Logistics|Hospital"
+    r"|Clinic|Fund|Pharma|Biotech|Diagnostics|Healthcare|Labs|Laboratories"
+    r"|Industries|Trading)"
+)
+# r955 收紧记录：初版含 University/College/Foundation（抓公开大学——公开
+# 机构设计内不脱，误伤）与 Capital/Group/Trust/Management/Technologies/
+# Systems/Solutions/Media/Studios/Energy/Consulting/Advisory/Associates/
+# Ventures/Labs 前的泛词组（the Group/Project Capital 类普通词组合误伤），
+# blind3 实测 +13 误伤后裁剪——只留强机构信号尾缀。
+_ORG_EN_STOP = frozenset({
+    "The", "A", "An", "And", "But", "Or", "If", "In", "On", "At", "To",
+    "Of", "For", "With", "From", "By", "As", "Is", "Was", "Are", "Be",
+    "This", "That", "These", "Those", "It", "Its", "He", "She", "They",
+    "We", "I", "You", "My", "Our", "Your", "Their", "His", "Her",
+    "All", "Any", "Some", "No", "Not", "Now", "Then", "There", "Here",
+})
+RE_ORG_EN = re.compile(
+    r"(?<![A-Za-z.&])"
+    r"(?P<name>[A-Z][A-Za-z&'\-]+(?:[ ]+[A-Z][A-Za-z&'\-]+){0,3})"
+    r"(?:,)?[ ]+"
+    r"(?P<suffix>" + _ORG_EN_SUFFIX_RE + r")\.?"
+    r"(?![A-Za-z])"
+)
+# J955：简称括注——「（下称恒泰）」「以下简称XX」法律文书全称后括注简称，
+# 全称已脱而简称裸奔（blind3 实证：浙江恒泰精密科技股份有限公司（下称恒泰）
+# 简称泄漏）。简称按 ORG 高分登记。
+RE_ORG_ABBR = re.compile(r"[（(](?:以下简称|下称|简称)([一-龥A-Za-z0-9]{2,6})[)）]")
+# J955：表格转文字键值——「公司 华腾，」「就诊医院 市三院。」表格列键+
+# 空格+裸值（无后缀锚的机构简称，RE_ORG 不接）。值限 2-6 字+后界标点。
+RE_ORG_KV = re.compile(
+    r"(?:公司|单位|机构|医院|学校|律所|事务所)[：:\s\x00]"
+    r"([一-龥A-Za-z0-9]{2,6})(?=[，,。；：\s\x00]|$)"
+)
 # r470：机构后缀匹配（含「XX中心」通用分支）——hygiene 剥后缀与
 # salvage 尾段验证共用，与 _ORG_SUFFIX_RE（纯枚举，RE_ORG 用）并行；
 # 「物流中心」类新形态不在枚举表但必须可剥。
@@ -1232,6 +1273,11 @@ __all__ = [
     "RE_ORG",
     "RE_ORG_CENTER",
     "RE_ORG_LTD_FULL",
+    "RE_ORG_EN",
+    "RE_ORG_ABBR",
+    "RE_ORG_KV",
+    "_ORG_EN_SUFFIX_RE",
+    "_ORG_EN_STOP",
     "_ORG_SUFFIX_TAIL_RE",
     "_ORG_ROOM_NOISE_RE",
     "_ENTITY_PREFIX_NOISE_RE",
