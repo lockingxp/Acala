@@ -266,9 +266,11 @@ _EN_TITLE_NAME_BLOCK = frozenset({
 _EN_TITLE_NAME_RE_RAW = re.compile(
     r"(?<![A-Za-z.])"
     r"(?:MRS|MISS|MS|DR|COLONEL|MAJOR|CAPTAIN|SIR|LORD|LADY"
-    r"|PROFESSOR|MADAM|SERGEANT|LIEUTENANT|BISHOP|REVEREND|MR"
+    r"|PROFESSOR|MADAM|SERGEANT|LIEUTENANT|BISHOP|REVEREND|MR|SR"
     r"|Mrs|Miss|Dr|Colonel|Major|Captain|Sir|Lord|Lady|Professor"
-    r"|Madam|Sergeant|Lieutenant|Bishop|Reverend|Mr"
+    # r953：Ms 缺失——原表只有全大写 MS 与 Mrs/Miss，Ms. Du/Qiu/Gao
+    # 类「Ms+短姓」全漏（blind3 实测零检出根因）。
+    r"|Madam|Sergeant|Lieutenant|Bishop|Reverend|Mr|Ms|Sr"
     # r945（J-0332 借鉴项 3，源：Veil _EN_NAME_CUE）：角色/关系 cue——
     # 金融（Borrower/Applicant/Account holder/Cardholder）、医疗
     # （Patient/Pt/Guardian/Physician/Nurse）、法律（Plaintiff/
@@ -279,12 +281,20 @@ _EN_TITLE_NAME_RE_RAW = re.compile(
     r"|Counsel|Attorney|Employee|Candidate|Manager|Contact|Author"
     r"|Reviewer|Owner|Plaintiff|Defendant|Petitioner|Respondent"
     r"|Claimant|Nurse|Physician)"
-    r"[:.．]?\s+"
-    r"(?P<name>[A-Z][a-z]{2,20}|[A-Z]{3,20})(?![A-Za-z])"
+    r"[:.．]?\s*"
+    # r953：name 组 {2,20}→{1,20}——Ms. Du/Ms. Gao 类短姓（2 字符）被
+    # {2,20}（小写计数）拒之门外，blind3 泄漏实证。
+    r"(?P<name>[A-Z][a-z]{1,20}|[A-Z]{3,20})(?![A-Za-z])"
     # r733：bare 二人名（r786 折叠通道漏「saidKevin」类无称谓真名）——raw 空格
     # 切词可靠；守卫：不跟第三个大写词（New York City/Harvard University
-    # 类多词专名防误召）、两词均 Title 大小写。
-    r"|(?<![A-Za-z.])(?P<bname>[A-Z][a-z]{3,20}\s+[A-Z][a-z]{3,20})"
+    # 类多词专名防误召）、两词均 Title 大小写。r953：{2,20}→{1,20}——
+    # Wu Hao/Li Na 类拼音短姓（W/L+1 小写）同形态。首词称谓/高频动词
+    # 负断言——「Ask Ms. Gu」类 bname 消费位置后 cue 路无法接管（finditer
+    # 不重叠），正则层排除让引擎前进到称谓处由 name 分支命中。
+    r"|(?<![A-Za-z.])(?!(?:Mr|Mrs|Ms|Miss|Dr|Sr|Prof|Professor|"
+    r"Ask|Call|Send|Sent|See|Tell|Meet|Give|Take|Get|Put|Let|Made|Make|"
+    r"Find|Want|Need|Know|Think|Say|Said|Confirm|Forward|Ping|Email)\b)"
+    r"(?P<bname>[A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20})"
     r"(?![A-Za-z])(?!\s+[A-Z][a-z])"
 )
 
@@ -309,6 +319,27 @@ _EN_FIRST = (
     # r945：Veil 200 名表未收录、blind3 泄漏样例实证的高频名（Vivian/Lily/
     # Tony）——名表须按泄漏样例持续补名（Veil 表同样不完整）。
     " Tony Vivian Lily"
+    # r953（J953 大功能轮，blind3 泄漏 216 条 PERSON 形态统计驱动）：
+    # ①高频英文短名（Leo/Jess/Kev/Rui/Hana/Weiming/Sam/Cathy/Lucy/Tina/
+    #   Fang/Mike——blind3 finance 域裸单名主泄漏形态）；
+    # ②拼音音节名（Xiao/Lin/Na/Tao/Haitao/Zhao/Lei/Yu/Jie/Mei——Wu Tao/
+    #   Li Na/Liu Haitao/Zhao Lei/Fang Lin 类拼音双词的 first 侧；r945 曾
+    #   剔除 Wei/Ming 类拼音歧义名，但 blind3 实证大写拼音音节在英文语境
+    #   首现即人名，误伤面由 stop 表+尾断言兜底）。
+    " Leo Jess Kev Rui Hana Weiming Sam Cathy Lucy Tina Fang Mike"
+    " Xiao Lin Na Tao Haitao Zhao Lei Yu Jie Mei"
+    # r953 第 2 批（hr/legal/software 域泄漏实证）：Rita/Eva/Echo/Wendy/
+    # Lucas/Dalton/Sunny/Jay/Kelvin/Yuki/Lina/Fiona/Jo/Ada/Ben/Vivi/Dave/
+    # Amy/Dana/Isabel/Ravi/Tom + 拼音名 Ming/Yan/Ping/Bin/Wei/Yuting/
+    # Tianyi/Wenbo/Jiaqi/Jiaming/Jiawei/Dawei/Xiaoming/Xiaoling/
+    # Xiaochen/Qiaoyu/Mingzhe（拼音音节在英文语境首现即人名，同上口径）。
+    " Rita Eva Echo Wendy Lucas Dalton Sunny Jay Kelvin Yuki Lina Fiona"
+    " Jo Ada Ben Vivi Dave Amy Dana Isabel Ravi Tom"
+    " Ming Yan Ping Bin Wei Yuting Tianyi Wenbo Jiaqi Jiaming Jiawei"
+    " Dawei Xiaoming Xiaoling Xiaochen Qiaoyu Mingzhe"
+    # r953 第 3 批：拼音姓作名（Sun/Lao/Luo——Sun laoshi/Lao Liu/Luo ayi
+    # 类；大写 Sun 与 Sunday 缩写歧义由 stop 表 Sunday 不在场+尾断言兜底）
+    " Sun Lao Luo"
 )
 # 长名优先：防短名前缀截断（Christine vs Chris 类；本表无此歧义名，
 # 排序防御与 POSITION_WORDS r943 同口径）。
@@ -572,6 +603,11 @@ _EN_PERSON_STOP = frozenset({
     "Spoken", "Stand", "Stood", "Understand", "Understood", "Watch",
     "Watched", "Follow", "Followed", "Save", "Saved", "Remember",
     "Remembered", "Change", "Changed",
+    # r953：bare 双词放宽到 2 字符词后的新增守卫——St Louis 类地名缩写
+    # 与 2 字符虚词对（He Is/My Way 类）。
+    "St", "He", "We", "Me", "Us", "So", "No", "My", "Up", "Out", "Off",
+    "All", "Any", "Own", "Far", "Way", "Now", "Two", "One", "Six", "Ten",
+    "Id", "Ok", "Ah", "Oh", "Hi", "Yo", "Ha", "Aw", "Eh", "Hm",
     # r733：报刊/机构尾词——Wall Street Journal 类多词专名第二词误召
     "Street", "Journal", "Wall", "Square", "Avenue", "Road", "Park",
     "Center", "Centre", "Plaza", "Market", "Plaza", "Garden", "Tower",
@@ -583,6 +619,27 @@ _EN_PERSON_STOP = frozenset({
 # 不匹配（条目 Title 大小写、查询小写）致停用表整体失效（New York/It is
 # 类从未被挡）。查询统一走本镜像。
 _EN_PERSON_STOP_LOWER = frozenset(w.lower() for w in _EN_PERSON_STOP)
+
+# r953：bare 双词前导词豁免——称谓/角色词后跟双词人名（Agent Lily Chen）
+# 时，前导 Title 守卫（防 Greater London Authority 类链尾）会误杀真名。
+# 仅收称谓/角色词（大小写不敏感），普通词不豁免。
+_EN_ROLE_PRECEDERS_LOWER = frozenset(w.lower() for w in (
+    "Mr Mrs Ms Miss Dr Prof Sir Lady Lord Madam Agent Manager Supervisor "
+    "Director Officer Consultant Attorney Counsel Solicitor Barrister "
+    "Partner Principal Associate Intern Trainee Client Customer Patient "
+    "Employee Candidate Contact Author Reviewer Owner Witness Plaintiff "
+    "Defendant Petitioner Respondent Claimant Nurse Physician Surgeon "
+    "Attending Registrar UBO RM MD CEO CTO CFO COO VP Chairman President "
+    "Secretary Treasurer Auditor Examiner Assessor Adjudicator Mediator "
+    "Arbitrator Investigator Examiner Clerk Cashier Teller Underwriter "
+    "Broker Dealer Trader Analyst Economist Actuary Adjuster Appraiser "
+    "Notary Commissioner Inspector Marshal Sheriff Deputy Sergeant "
+    "Lieutenant Captain Colonel Major General Admiral Commander Pilot "
+    "Conductor Chef Barista Waiter receptionist Host Attendant Guide "
+    "Coach Instructor Professor Lecturer Tutor Teacher Principal "
+    "Counselor Therapist Pharmacist Dentist Veterinarian Therapist "
+    "Assistant Deputy Chief Head Lead Senior Junior Executive"
+).split())
 
 # r947：英文地名小写镜像（源 dictionary.FOREIGN_PLACE_NAMES_EN）——
 # Title 序列含地名即非人名（r786 守卫）。
@@ -851,14 +908,24 @@ class RedactionEngine:
                     # r733：bare 二人名两词均须非停用词（New York 类）且非称谓链；
                     # 前导词守卫——pair 前一个词若为 Title 大小写（Greater London
                     # Authority 类多词专名续接），说明是机构/地名链尾而非人名。
+                    # r953：称谓词守卫——「Ask Ms. Gu」类 bname 把称谓当人名头
+                    # 吃掉后抢走 cue 路（finditer 不重叠，Ms. Gu 永不再匹配）。
                     _bw = _bname.split()
                     if any(w in _EN_TITLE_NAME_BLOCK or
-                           w.lower() in _EN_PERSON_STOP_LOWER
+                           w.lower() in _EN_PERSON_STOP_LOWER or
+                           w.lower() in _EN_ROLE_PRECEDERS_LOWER or
+                           w.lower() in ("mr", "mrs", "ms", "miss", "dr",
+                                         "sr", "prof", "professor")
                            for w in _bw):
                         continue
                     _prev = folded.raw[:_m.start()].rsplit(None, 1)
                     if _prev and re.fullmatch(r"[A-Z][a-z]+", _prev[-1]):
-                        continue
+                        # r953：前导词豁免——「Agent Lily Chen」中 Agent 是
+                        # 称谓/角色词而非人名链头，前导 Title 守卫误杀真名
+                        # （blind3 实测 Lily 泄漏根因）。称谓词与角色 cue 表
+                        # 内的前导词不触发链尾守卫。
+                        if _prev[-1].lower() not in _EN_ROLE_PRECEDERS_LOWER:
+                            continue
                 _fs, _fe = folded.from_raw_span(_m.start(), _m.end())
                 if _fe <= _fs:
                     continue

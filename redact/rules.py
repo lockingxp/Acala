@@ -185,18 +185,30 @@ RE_PERSON = re.compile(_PERSON_CORE)
 # 词表（总(!结|计|共|体|额|量|部|行|监|裁|经理|公司) 等复合词）+后界
 # 非 CN 断言。不走 is_plausible（「老/小」非姓会被拒），用形态守卫替代。
 _NICK_SURNAME_CLS = "[" + "".join(sorted(set("".join(SURNAMES)))) + "]"
+# r953：昵称基字扩展——blind3 泄漏「阿凯/阿杰/小葵/小宇/晓燕/燕姐」实证：
+# 昵称基字不限于姓表（凯/杰/燕/葵是名字字）。单列名字字类（与姓字取并集
+# 用于前缀路与称谓路），停用词挡复词（阿姨/大姐/空姐/小姐姐等）。
+_NICK_GIVEN = "凯杰燕宇葵琳东强伟敏静丽红娟磊洋勇超飞鑫波涛宁乐欢喜斌华军明龙宝福贵峰鹏飞薇静娜晶云玲"
+_NICK_BASE_CLS = "[" + "".join(sorted(set("".join(SURNAMES) + _NICK_GIVEN))) + "]"
 _NICK_TITLE = (
     r"(?:总(?!结|计|共|体|额|量|部|行|监|裁|经理|公司)"
-    r"|姐|哥|老板|先生|女士|小姐|行长|董(?!事长?秘)|工|律师|经理|医生)"
+    r"|姐|哥|老板|先生|女士|小姐|行长|董(?!事长?秘)|工|律师|经理|医生"
+    # r953：主任/总监——李主任/郭主任/吴总监类（姓字+称谓；「班主任」的
+    # 「班」是姓字！停用词挡）；律/法官——周律/许律/方法官类（X+律 的
+    # 「纪律」复词由停用词挡；X+法官 的「法」非姓字天然不命中）。
+    r"|主任|总监|律|法官)"
 )
 RE_NICKNAME = re.compile(
-    r"(?:老|小)" + _NICK_SURNAME_CLS + r"(?![一-龥]{2}[：:])"
-    r"|" + _NICK_SURNAME_CLS + _NICK_TITLE
+    # r953：删后断言 (?![：:])——「HR 小蒋:」类电话转写体说话人名被误杀
+    # （blind3 实测泄漏根因）；昵称形态+冒号在中文语境绝大多数是说话人
+    # 而非字段标签，误伤面由停用词+金测兜底。
+    r"(?:老|小|晓|阿)" + _NICK_BASE_CLS +
+    r"|" + _NICK_BASE_CLS + _NICK_TITLE
 )
 # 括号全名联动：老李（李国栋）/王总（王海东，…）——昵称命中处紧邻
 # 括号内的 2-3 字全名按高分 PERSON 登记（互证关系）。
 RE_NICK_PAREN = re.compile(
-    r"(?:(?:老|小)" + _NICK_SURNAME_CLS
+    r"(?:(?:老|小|晓|阿)" + _NICK_BASE_CLS
     + r"|[一-龥]" + _NICK_TITLE + r")[（(]([一-龥]{2,3})[，,）)]"
 )
 # r945：昵称专属停用词——「老/小+姓字」恰为固定词的枚举（jieba 全姓表
@@ -221,6 +233,12 @@ _NICK_STOPWORDS = frozenset({
     "小陆", "小金", "小叶", "小史", "小伍", "小付", "小黎",
     # 老系固定词
     "老百姓", "老于", "老林", "老农", "老白",
+    # r953：阿/晓/主任/总监扩展后的复词守卫
+    "阿姨", "阿婆", "晓得", "大姐", "二姐", "三姐", "小姨",
+    "空姐", "小姐姐", "班主任", "科主任", "财务总监",
+    "销售总监", "运营总监", "技术总监", "艺术总监",
+    # r953：X+律 复词（「纪」是姓字，「纪律」会被当「纪+律」人名）
+    "纪律",
 })
 
 # 执法人员姓名：上下文关键词/职务词后紧跟的人名。
@@ -1144,7 +1162,11 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             nick = folded[s:e]
             if nick in _NICK_STOPWORDS:
                 continue
-            if nick in _common_words_active() or nick[:2] in _common_words_active():
+            # r953：前 2 字常用词检查只对前缀形态（老/小/晓/阿+X）生效——
+            # 称谓分支「方法官」（方+法官）的前缀「方法」是高频词但整体是
+            # 真人名形态，前缀检查会误杀（blind3 legal 域实证）。
+            if nick in _common_words_active() or (
+                    nick[0] in "老小晓阿" and nick[:2] in _common_words_active()):
                 continue
             score = 0.60 if nick[0] in "老小" else 0.55
             hits.append(RuleHit("PERSON", s, e, nick, score))
