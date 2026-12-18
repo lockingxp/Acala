@@ -527,7 +527,7 @@ class MainWindow(QMainWindow):
         _ico = _asset_path("app_icon.png")
         if _ico:
             self.setWindowIcon(QIcon(_ico))
-        self.setWindowTitle(f"走马楼  v{_PKG_VERSION}")
+        self.setWindowTitle(f"走马楼 · 文书脱敏 v{_PKG_VERSION}")
         # r616（双视图模式）：首次运行进精简 1024×560；完整模式 1180×800。
         # 偏好存 QSettings（用户配置目录，仅一条 view_mode，非明文业务数据）。
         self._settings = QSettings("Zoumalou", "RedactView")
