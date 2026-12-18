@@ -146,7 +146,7 @@ RE_IM_HANDLE = re.compile(
 # IM handle 后置形态（ping xiaogao_claims on WeCom）：handle 在台词条之前，
 # 折叠胶连「onWeCom」——值+on+平台词。值须含 _ 或 - 分隔（排普通英文词）。
 RE_IM_HANDLE_AFTER = re.compile(
-    r"(?i)(?<![a-z0-9])([a-z][a-z0-9]*(?:[_\-][a-z0-9]+)+)\s*on\s*"
+    r"(?i)(?<![a-z0-9])([a-z][a-z0-9]*(?:[_\-][a-z0-9]+){1,4})\s*on\s*"
     r"(?:WeChat|WeCom|Slack|Discord|Telegram|Teams|Skype)\b"
 )
 
@@ -547,10 +547,10 @@ RE_ID_NO_LABELED = re.compile(
 # ②角色主机名：前缀-角色-编号（oa-app01 / mysql-db02）。
 # 分数 0.70 让位 URL（0.85，URL 里的 host 由整段 URL 承接）。
 RE_HOST = re.compile(
-    r"[a-z0-9][a-z0-9\-]{1,30}(?:\.[a-z0-9\-]+)*"
+    r"[a-z0-9][a-z0-9\-]{1,30}(?:\.[a-z0-9\-]+){0,6}"
     r"\.(?:internal|corp|intra|local|lan|priv|svc\.cluster\.local)(?![A-Za-z0-9_\-])"
-    r"|(?:[a-z0-9\-]+\.)+(?:int|intra|internal|corp|priv|private)\.[a-z0-9\-]+\.[a-z]{2,}(?![A-Za-z0-9_\-])"
-    r"|(?:[a-z0-9\-]+\.)+[a-z0-9]+-(?:inner|internal|intra|corp|office)\.[a-z]{2,}(?![A-Za-z0-9_\-])"
+    r"|(?:[a-z0-9\-]{1,30}\.){1,6}(?:int|intra|internal|corp|priv|private)\.[a-z0-9\-]+\.[a-z]{2,}(?![A-Za-z0-9_\-])"
+    r"|(?:[a-z0-9\-]{1,30}\.){1,6}[a-z0-9]+-(?:inner|internal|intra|corp|office)\.[a-z]{2,}(?![A-Za-z0-9_\-])"
     r"|(?<![A-Za-z0-9_.\-])[a-z]{2,10}(?:-[a-z0-9]{1,10}){0,3}"
     r"-(?:app|db|web|api|srv|svc|node|cache|redis|mq|kafka|es|gw|lb|vm|nas|fs|bastion|jump|proxy|mysql|pg)-?\d{1,3}(?![A-Za-z0-9_\-])"
 )

@@ -396,6 +396,37 @@ def _drop_contained_fragments(cands: Sequence[Candidate]) -> List[Candidate]:
     return [c for i, c in enumerate(cands) if i not in drop]
 
 
+def _drop_contained_cross_type(cands: Sequence[Candidate]) -> List[Candidate]:
+    """丢弃被**任意类型**更长候选严格包含的候选（J950 审计）。
+
+    背景：折叠胶连「sheettoic-secretariat@…」使 EMAIL 候选超长（吞并前后
+    词），其区间包含 IP_ADDR 命中——按分数仲裁 IP(0.9) 胜出、EMAIL(0.85)
+    整条丢弃 → GT 邮箱「ic-」前缀泄漏（blind3 EMAIL 1 条实测）。包含关系
+    下包含者覆盖面大，保它不会漏（under-mask 原则）；被包含者只是长候选
+    的子段，无独立信息量。等跨（同 span 跨类型竞争）不删——「不同分高分
+    优先」的既有仲裁语义由测试守卫，保持不变。与同类型版
+    _drop_contained_fragments（r412）同思路、跨类型推广。
+    """
+    if len(cands) < 2:
+        return list(cands)
+    items = sorted(((c.start, c.end, i) for i, c in enumerate(cands)),
+                   key=lambda x: (x[0], -x[1]))
+    drop: set = set()
+    max_end = -1
+    max_start = -1
+    for start, end, idx in items:
+        if start == max_start:
+            continue  # 同起点（等跨/头部对齐）：交回原分数仲裁
+        if end < max_end:
+            # 严格内含（起点在长者之内、终点在长者终点之前）——r488 实测
+            # 尾部对齐（end 相等，如 LICENSE_NO 与 CASE_NO 同实体类型竞争）
+            # 不算包含，须交回分数仲裁（0.9 胜 0.8），否则证号类型判错
+            drop.add(idx)
+            continue
+        max_end, max_start = end, start
+    return [c for i, c in enumerate(cands) if i not in drop]
+
+
 def _drop_person_in_org(cands: Sequence[Candidate]) -> List[Candidate]:
     """丢弃被 ORG 区间**严格包含**的 PERSON/OFFICER_NAME 候选（r435/r009）。
 
@@ -1150,6 +1181,11 @@ class RedactionEngine:
         # 关系下长者胜出，与分数无关。
         if len(cands) > 1:
             cands = _drop_contained_fragments(cands)
+        # J950 审计：跨类型包含收敛——EMAIL 超掩命中包含 IP 时按分数仲裁
+        # 会丢掉 EMAIL 致 GT 泄漏（ic-secretariat 实测）。包含关系下长者
+        # 胜出与分数无关（under-mask 原则），等跨竞争不在此列。
+        if len(cands) > 1:
+            cands = _drop_contained_cross_type(cands)
         # r435（r009 审计 P2）：ORG 区间内的 PERSON/OFFICER_NAME 碎片让位
         # （「车行」在「大屯海聪车行」内被 NER 当人名、0.80 胜出致机构名
         # 特征段泄漏）。

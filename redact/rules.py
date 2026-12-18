@@ -1398,7 +1398,15 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # r949：18 位身份证形状（含校验位非法的）与 15 位旧证让位给
             # ID_CARD/SUSPECT 流——裸账号 0.70 会压过 SUSPECT 0.45 把疑似
             # 号直接替换掉，破坏「非法校验位进人工复核」机制。
-            if re.fullmatch(r"\d{17}[\dXx]", m.group(0)) or re.fullmatch(r"\d{15}", m.group(0)):
+            # J950 审计修正：让位须以「ID_CARD/SUSPECT 流确实接得住」为
+            # 前提——原实现按形状无条件让位，而 RE_ID_CARD 有年码（19|20）
+            # 结构门，工单号 240618123529920006（第 7-10 位 1235）过不了门，
+            # ID_CARD/SUSPECT 都不接 → 两侧全漏（案卷实测 4 处工单号泄漏）。
+            # 改为：合法证号（ID_CARD 接）或结构匹配（SUSPECT 接）才让位。
+            _raw = m.group(0)
+            if is_valid_id_card(_raw) or re.fullmatch(
+                    r"[1-9]\d{5}(?:19|20)\d{2}\d{2}\d{2}\d{3}[\dXx]", _raw) \
+                    or re.fullmatch(r"[1-9]\d{5}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}", _raw):
                 continue
             add("ACCOUNT", m, 0.70)
     if has_alnum and "ACCOUNT" in enabled:
