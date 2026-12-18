@@ -566,6 +566,10 @@ class PseudonymGenerator:
         if entity_type == "USCC":
             return self._fake_uscc(plain, seq)
         if entity_type in ("BANK_CARD", "ACCOUNT"):
+            # r948：IBAN（含字母的银行账号）走同形态等长假名（字母位换字母、
+            # 数字位换数字，保国家码+校验位形态）；纯数字卡号仍走 Luhn 假卡。
+            if any(c.isalpha() for c in plain):
+                return self._social(plain, seq)
             return self._fake_luhn(plain, seq)
         if entity_type in ("CASE_NO", "DOC_NO", "PROPERTY_CERT"):
             return self._case_no(plain, seq)

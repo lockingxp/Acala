@@ -110,6 +110,14 @@ RE_BANK_CARD_SP = re.compile(
     r"(?<!\d)[1-9](?:[ \u00b7\-]?\d){12,18}(?!\d)"
 )
 
+# r948：IBAN（ISO 13616 国际银行账号，BANK_CARD 族的字母形态）。
+# folded 已删字母间空白（"FR18 6826 1710..." -> "FR1868261710..."），故
+# folded 里 IBAN 是连续字母数字串。不加左右边界——标签/前后词胶连
+# （"throughIBANNL25...settles"）是常态，由 match_rules 的「对齐点+定长窗
+# mod-97」扫描截断；本正则只框候选 run（2 字母+2 数字头 + 11~32 字母数字
+# 体，总长 15~36）。
+RE_IBAN = re.compile(r"[A-Za-z]{2}[0-9]{2}[0-9A-Za-z]{11,32}")
+
 RE_OFFICER_ID_CTX = re.compile(
     r"(?:" + "|".join(OFFICER_ID_KEYWORDS) + r")"
     r"[\x00\s:：是为]*"
@@ -983,6 +991,7 @@ __all__ = [
     "_GATE_CN_RUN",
     "RE_BANK_CARD",
     "RE_BANK_CARD_SP",
+    "RE_IBAN",
     "RE_OFFICER_ID_CTX",
     "RE_OFFICER_ID_BARE",
     "RE_EMAIL",

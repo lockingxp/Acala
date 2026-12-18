@@ -22,6 +22,7 @@ __all__ = [
     "make_id_region_code",
     "is_valid_id_card",
     "is_valid_uscc",
+    "is_valid_iban",
     "luhn_ok",
     "plausible_officer_id",
     "_RE_NON_ID",
@@ -135,6 +136,29 @@ def is_valid_uscc(text: str) -> bool:
         return False
     rem = 31 - (total % 31)
     return check_val == (rem % 31)
+
+
+_IBAN_STRIP_RE = re.compile(r"[^A-Z0-9]")
+
+
+def is_valid_iban(text: str) -> bool:
+    """IBAN mod-97 校验（ISO 13616，r948）。
+
+    允许内部空格/连字符等分组分隔符（"FR18 6826 1710..." 与
+    "GB15IJKC92954327313640" 两态）；前两位须字母（国家码）+ 两位数字校验位。
+    非字母数字字符一律剔除后重排计算：右移 4 位（国家码+校验位）转 36 进制
+    求模，余 1 为合法。
+    """
+    s = _IBAN_STRIP_RE.sub("", text.upper())
+    if not 15 <= len(s) <= 34:
+        return False
+    if not (s[0].isalpha() and s[1].isalpha() and s[2].isdigit() and s[3].isdigit()):
+        return False
+    r = s[4:] + s[:4]
+    try:
+        return int("".join(str(int(c, 36)) for c in r)) % 97 == 1
+    except ValueError:
+        return False
 
 
 def luhn_ok(text: str) -> bool:

@@ -425,18 +425,33 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
 
     # --- 统一社会信用代码（校验位）
     if has_digit and "USCC" in enabled:
-        for m in RE_USCC.finditer(folded):
+        # r948：滑动重扫。折叠删字母间空白后标签与值胶连（"USCC 9126..." ->
+        # "USCC9126..."），RE_USCC 会从标签尾部错配出 18 字符窗（如
+        # "CC912699642CBMFQU8"），校验失败后 finditer 直接跳到错配窗口末尾，
+        # 真值起点永远轮不到匹配（blind3 USCC 漏 12/24 的主因）。
+        # 改为失败窗口右移 1 字符重试，pos 单调递增保证有界。
+        pos = 0
+        while True:
+            m = RE_USCC.search(folded, pos)
+            if not m:
+                break
             raw = _clean(m.group(0))
-            if not is_valid_uscc(raw):
-                continue
-            # 纯数字 18 位串约 1/31 概率碰过 GB32100 校验（借鉴 Presidio 上下文增强：
-            # 弱形态命中必须有上下文背书）。真实 USCC 第 9 位起为组织机构代码、
-            # 几乎必含字母，不受影响；纯数字候选要求附近有信用代码类关键词。
-            if raw.isdigit():
+            # GB32100：首两位为登记管理部门/机构类别，必为数字。折叠胶连时
+            # 滑动窗会从标签尾部起配（如 "C91118106J4FTDBBBK"），约 1/31 概率
+            # 恰过校验——首字数字约束直接排除这类移位窗（真值必 9/1/5 开头）。
+            ok = is_valid_uscc(raw) and raw[0].isdigit()
+            if ok and raw.isdigit():
+                # 纯数字 18 位串约 1/31 概率碰过 GB32100 校验（借鉴 Presidio
+                # 上下文增强：弱形态命中必须有上下文背书）。真实 USCC 第 9 位
+                # 起为组织机构代码、几乎必含字母，不受影响；纯数字候选要求
+                # 附近有信用代码类关键词。
                 ctx = folded[max(0, m.start() - 25): m.end() + 25]
-                if not any(k in ctx for k in ("信用代码", "纳税人", "纳税识别", "执照", "统一社会")):
-                    continue
-            add("USCC", m, 1.0)
+                ok = any(k in ctx for k in ("信用代码", "纳税人", "纳税识别", "执照", "统一社会"))
+            if ok:
+                add("USCC", m, 1.0)
+                pos = m.end()
+            else:
+                pos = m.start() + 1
 
     # --- 银行卡号（Luhn）
     if has_digit and "BANK_CARD" in enabled:
@@ -453,6 +468,42 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if len(raw) == 18 and is_valid_id_card(raw):
                 continue
             add("BANK_CARD", m, 0.95)
+        # r948：IBAN（ISO 13616，BANK_CARD 族的字母形态）。blind3 漏 9/9——
+        # 产品原先只有纯数字卡规则。folded 删字母间空白后标签/前后词与值
+        # 胶连成连续 run（"throughIBANNL25VPKK4975986661settles"），真值
+        # 起点与终点都未必对齐 run 边界，故在 run 内枚举「2 字母+2 数字」
+        # 对齐点、向后试 15~34 定长窗，mod-97 通过才收（校验即截断）。
+        class _IbanSpan:
+            __slots__ = ("_t", "_s", "_e")
+
+            def __init__(self, t, s, e):
+                self._t, self._s, self._e = t, s, e
+
+            def group(self, _n=0):
+                return self._t
+
+            def span(self, _n=0):
+                return (self._s, self._e)
+
+        _iban_until = -1  # 已收窗口的 folded 终点：跳过其内部对齐点防重叠
+        for _m in RE_IBAN.finditer(folded):
+            _run = _m.group(0)
+            _n = len(_run)
+            for _s0 in range(0, _n - 14):
+                if not (_run[_s0].isalpha() and _run[_s0 + 1].isalpha()
+                        and _run[_s0 + 2].isdigit() and _run[_s0 + 3].isdigit()):
+                    continue
+                _abs = _m.start() + _s0
+                if _abs < _iban_until:
+                    continue
+                # 从长到短试：真值是最长合法窗（短前缀约 1/97 概率碰过
+                # mod-97，先短后长会把真值尾部截在外面）。
+                for _L in range(min(34, _n - _s0), 14, -1):
+                    _cand = _run[_s0:_s0 + _L]
+                    if is_valid_iban(_cand):
+                        add("BANK_CARD", _IbanSpan(_cand, _abs, _abs + _L), 0.95)
+                        _iban_until = _abs + _L
+                        break
 
     # --- 执法证号：上下文优先
     if has_digit and "OFFICER_ID" in enabled:
