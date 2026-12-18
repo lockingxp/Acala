@@ -1963,6 +1963,22 @@ class RedactionEngine:
         from .rules import build_loose_pattern
 
         covered = [(s.f_start, s.f_end) for s in spans]
+        # r951 压测：重叠/包含查询排序加速。covered 与 spans 平行（删除
+        # 同步），另维护按起点排序的视图（_ov_starts/_ov_ends/_ov_cidx，
+        # _ov_cidx 指回 covered 下标）。covered 无重叠（仲裁后 span 本就
+        # 无重叠；追加路径先查重叠）时区间端点随起点单调，包含/重叠查询
+        # 可二分化；一旦出现重叠（包含分支补召可能部分压到别的 span）置
+        # _ov_dirty 单向退回线性扫描——语义与原线性扫描逐位一致。
+        # r534c 首 2 字快筛之后本函数仍是 dense 文档最大热点（J951 压测
+        # 实测占引擎 80%：any() 生成器 358 万次恢复 + m.start/end 1080 万
+        # 次调用，O(匹配数×covered 数) 平方复杂度）。
+        _ov_order = sorted(range(len(covered)), key=lambda _i: covered[_i])
+        _ov_starts = [covered[_i][0] for _i in _ov_order]
+        _ov_ends = [covered[_i][1] for _i in _ov_order]
+        _ov_cidx = list(_ov_order)
+        _ov_dirty = any(_ov_ends[_j] > _ov_ends[_j + 1]
+                        or _ov_starts[_j + 1] < _ov_ends[_j]
+                        for _j in range(len(_ov_starts) - 1))
         # r013：类型范围从 ORG/ADDRESS 扩展到全部长键——AMOUNT「160元」、
         # DATE「2023年8月30日」、长数字单号等识别漏网之鱼同样需要字面
         # 召回（rescan 的源值字面检索会报、替换层必须能补）。CASE_NO 走
@@ -2016,30 +2032,58 @@ class RedactionEngine:
             # 召回是字面检索必须自带）。CJK 键无此约束（中文无词界）。
             _edge_l = _c0.isascii() and _c0.isalnum()
             _edge_r = _c1.isascii() and _c1.isalnum()
-            for m in pattern.finditer(folded.folded):
-                if _edge_l and m.start() > 0:
-                    _nb = folded.folded[m.start() - 1]
+            _ff = folded.folded
+            _ff_len = len(_ff)
+            for m in pattern.finditer(_ff):
+                ms = m.start()
+                me = m.end()
+                if _edge_l and ms > 0:
+                    _nb = _ff[ms - 1]
                     if _nb.isascii() and _nb.isalnum():
                         continue
-                if _edge_r and m.end() < len(folded.folded):
-                    _nb = folded.folded[m.end()]
+                if _edge_r and me < _ff_len:
+                    _nb = _ff[me]
                     if _nb.isascii() and _nb.isalnum():
                         continue
                 # r523：数字延续守卫（与 output_audit._boundary_hit 同款）——
                 # 键缘为数字时，外侧「.数字」/「数字.」是同一长数字串的
                 # 延续（版本号/构建号「2052-12.1.0」折叠后与金额键
                 # 「205212.1」前缀碰撞），不得召回替换（会改坏原串）。
-                if (_edge_l and _c0.isdigit() and m.start() >= 2
-                        and folded.folded[m.start() - 1] == "."
-                        and folded.folded[m.start() - 2].isdigit()):
+                if (_edge_l and _c0.isdigit() and ms >= 2
+                        and _ff[ms - 1] == "."
+                        and _ff[ms - 2].isdigit()):
                     continue
                 if (_edge_r and _c1.isdigit()
-                        and m.end() + 1 < len(folded.folded)
-                        and folded.folded[m.end()] == "."
-                        and folded.folded[m.end() + 1].isdigit()):
+                        and me + 1 < _ff_len
+                        and _ff[me] == "."
+                        and _ff[me + 1].isdigit()):
                     continue
-                contained = [i for i, (cs, ce) in enumerate(covered)
-                             if m.start() < cs and ce < m.end()]
+                # r951：包含/重叠查询——covered 排序视图二分；_ov_dirty
+                #（covered 出现重叠，无重叠不变量破坏）时退回线性扫描。
+                # 无重叠不变量下端点随起点单调：包含=起点二分∩终点二分，
+                # 重叠=前缀最大终点>ms。语义与原线性扫描逐位一致。
+                contained = None
+                _p = bisect_left(_ov_starts, me)
+                if _p == 0:
+                    pass  # 无 cs < me → 包含与重叠皆空，直接补召
+                elif not _ov_dirty:
+                    _lo = bisect_right(_ov_starts, ms)
+                    _hi = min(_p, bisect_left(_ov_ends, me))
+                    if _lo < _hi:
+                        contained = [_ov_cidx[_j] for _j in range(_lo, _hi)]
+                    elif _ov_ends[_p - 1] > ms:
+                        continue
+                else:
+                    contained = [i for i, (cs, ce) in enumerate(covered)
+                                 if ms < cs and ce < me]
+                    if not contained:
+                        _ov_hit = False
+                        for cs, ce in covered:
+                            if not (me <= cs or ms >= ce):
+                                _ov_hit = True
+                                break
+                        if _ov_hit:
+                            continue
                 if contained:
                     # 整体键覆盖局部误切：移除被严格包含的已有 span
                     # （等区间不算包含——主识别已覆盖该区间，召回重加会
@@ -2070,22 +2114,37 @@ class RedactionEngine:
                                     removed.source, removed.score))
                             except ValueError:
                                 pass
-                elif any(not (m.end() <= cs or m.start() >= ce)
-                         for cs, ce in covered):
-                    continue
-                text = folded.folded[m.start(): m.end()]
+                    # r951：删除后 covered 下标整体移位，排序视图重建
+                    _ov_order = sorted(range(len(covered)),
+                                       key=lambda _i: covered[_i])
+                    _ov_starts = [covered[_i][0] for _i in _ov_order]
+                    _ov_ends = [covered[_i][1] for _i in _ov_order]
+                    _ov_cidx = list(_ov_order)
+                    _ov_dirty = any(_ov_ends[_j] > _ov_ends[_j + 1]
+                                    or _ov_starts[_j + 1] < _ov_ends[_j]
+                                    for _j in range(len(_ov_starts) - 1))
+                text = _ff[ms: me]
                 plain = strip_separators(text)
                 if not plain:
                     continue
                 value = self._resolve_value(etype, plain, mapping)
-                raw_s, raw_e = folded.to_raw_span(m.start(), m.end())
+                raw_s, raw_e = folded.to_raw_span(ms, me)
                 raw_text = folded.raw[raw_s:raw_e]
                 replacement = self._rebuild(raw_text, value, etype)
                 spans.append(
-                    Span(m.start(), m.end(), etype, text, replacement,
+                    Span(ms, me, etype, text, replacement,
                          "known", 1.0)
                 )
-                covered.append((m.start(), m.end()))
+                covered.append((ms, me))
+                _pos = bisect_right(_ov_starts, ms)
+                _ov_starts.insert(_pos, ms)
+                _ov_ends.insert(_pos, me)
+                _ov_cidx.insert(_pos, len(covered) - 1)
+                if not _ov_dirty and (
+                        (_pos > 0 and _ov_ends[_pos - 1] > ms)
+                        or (_pos + 1 < len(_ov_starts)
+                            and _ov_starts[_pos + 1] < me)):
+                    _ov_dirty = True
                 self.stats[etype] = self.stats.get(etype, 0) + 1
                 bucket = self.detected.setdefault(etype, [])
                 if len(bucket) < 200:
@@ -2127,8 +2186,20 @@ class RedactionEngine:
                     e = _v_pos[m.end() - 1] + 1
                     if "\n" not in folded.folded[s:e]:
                         continue  # 普通形态主路径已覆盖
-                    if any(not (e <= cs or s >= ce) for cs, ce in covered):
-                        continue  # 与既有 span 重叠跳过
+                    # r951：重叠查询排序二分（同主循环口径，dirty 回退线性）
+                    _p = bisect_left(_ov_starts, e)
+                    if _p > 0:
+                        if not _ov_dirty:
+                            if _ov_ends[_p - 1] > s:
+                                continue
+                        else:
+                            _ov_hit = False
+                            for cs, ce in covered:
+                                if not (e <= cs or s >= ce):
+                                    _ov_hit = True
+                                    break
+                            if _ov_hit:
+                                continue  # 与既有 span 重叠跳过
                     text = folded.folded[s:e]
                     plain = strip_separators(text)
                     if not plain:
@@ -2140,6 +2211,15 @@ class RedactionEngine:
                     spans.append(
                         Span(s, e, etype, text, replacement, "known", 1.0))
                     covered.append((s, e))
+                    _pos = bisect_right(_ov_starts, s)
+                    _ov_starts.insert(_pos, s)
+                    _ov_ends.insert(_pos, e)
+                    _ov_cidx.insert(_pos, len(covered) - 1)
+                    if not _ov_dirty and (
+                            (_pos > 0 and _ov_ends[_pos - 1] > s)
+                            or (_pos + 1 < len(_ov_starts)
+                                and _ov_starts[_pos + 1] < e)):
+                        _ov_dirty = True
                     self.stats[etype] = self.stats.get(etype, 0) + 1
                     bucket = self.detected.setdefault(etype, [])
                     if len(bucket) < 200:
