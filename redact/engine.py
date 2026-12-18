@@ -39,6 +39,7 @@ from .textnorm import (
 from .rules import (is_plausible_person_name, RE_SECURITY_CODE_BARE, RE_SECURITY_CODE_BOND,
                     RE_SECURITY_CODE_SUFFIXED, _BOND_CONTEXT_WORDS,
                     _ENTITY_PREFIX_NOISE_RE, _ORG_ROOM_NOISE_RE)
+from .rules_person import SURNAMES as _CN_SURNAMES
 from .public_figures import is_public_figure
 from . import material, wordlist
 from .pseudonym import (  # noqa: F401
@@ -260,14 +261,60 @@ _EN_TITLE_NAME_RE_RAW = re.compile(
     r"(?:MRS|MISS|MS|DR|COLONEL|MAJOR|CAPTAIN|SIR|LORD|LADY"
     r"|PROFESSOR|MADAM|SERGEANT|LIEUTENANT|BISHOP|REVEREND|MR"
     r"|Mrs|Miss|Dr|Colonel|Major|Captain|Sir|Lord|Lady|Professor"
-    r"|Madam|Sergeant|Lieutenant|Bishop|Reverend|Mr)"
-    r"[.．]?\s+"
+    r"|Madam|Sergeant|Lieutenant|Bishop|Reverend|Mr"
+    # r945（J-0332 借鉴项 3，源：Veil _EN_NAME_CUE）：角色/关系 cue——
+    # 金融（Borrower/Applicant/Account holder/Cardholder）、医疗
+    # （Patient/Pt/Guardian/Physician/Nurse）、法律（Plaintiff/
+    # Defendant/Petitioner/Respondent/Claimant/Witness/Counsel/
+    # Attorney）、通用（Client/Customer/Contact/Employee/Candidate/
+    # Manager/Author/Reviewer/Owner）。cue 后允许冒号或空格。
+    r"|Client|Customer|Borrower|Applicant|Patient|Pt|Guardian|Witness"
+    r"|Counsel|Attorney|Employee|Candidate|Manager|Contact|Author"
+    r"|Reviewer|Owner|Plaintiff|Defendant|Petitioner|Respondent"
+    r"|Claimant|Nurse|Physician)"
+    r"[:.．]?\s+"
     r"(?P<name>[A-Z][a-z]{2,20}|[A-Z]{3,20})(?![A-Za-z])"
     # r733：bare 二人名（r786 折叠通道漏「saidKevin」类无称谓真名）——raw 空格
     # 切词可靠；守卫：不跟第三个大写词（New York City/Harvard University
     # 类多词专名防误召）、两词均 Title 大小写。
     r"|(?<![A-Za-z.])(?P<bname>[A-Z][a-z]{3,20}\s+[A-Z][a-z]{3,20})"
     r"(?![A-Za-z])(?!\s+[A-Z][a-z])"
+)
+
+# r945：英文常用名表（源：Veil _EN_FIRST 200 名，剔除 Wei/Ming 类拼音歧义名
+# 与 Tomas 类带变音符名）。裸单名形态（Kevin/Vivian/Lily 后跟小写词或标点，
+# bare 双词与称谓路均不接）与中英混合（Tony 王/Kevin 张）的解药。
+_EN_FIRST = (
+    "James John Robert Michael William David Richard Joseph Thomas Charles Christopher Daniel Matthew Anthony Mark "
+    "Donald Steven Paul Andrew Joshua Kenneth Kevin Brian George Timothy Ronald Edward Jason Jeffrey Ryan Jacob Gary "
+    "Nicholas Eric Jonathan Stephen Larry Justin Scott Brandon Benjamin Samuel Gregory Alexander Frank Patrick Raymond "
+    "Jack Dennis Jerry Tyler Aaron Jose Adam Nathan Henry Douglas Zachary Peter Kyle Ethan Walter Noah Jeremy Christian "
+    "Keith Roger Terry Gerald Harold Sean Austin Carl Arthur Lawrence Dylan Jesse Jordan Bryan Billy Joe Bruce Gabriel "
+    "Logan Albert Willie Alan Juan Wayne Elijah Randy Roy Vincent Ralph Eugene Russell Bobby Mason Philip Louis Marcus "
+    "Owen Theodore Carlos Luis Miguel Raj Arjun Rahul Omar Ali Ahmed Ivan Dmitri Lars Hans "
+    "Mary Patricia Jennifer Linda Elizabeth Barbara Susan Jessica Sarah Karen Lisa Nancy Betty Margaret Sandra Ashley "
+    "Kimberly Emily Donna Michelle Carol Amanda Dorothy Melissa Deborah Stephanie Rebecca Sharon Laura Cynthia Kathleen "
+    "Amy Angela Shirley Anna Brenda Pamela Emma Nicole Helen Samantha Katherine Christine Debra Rachel Carolyn Janet "
+    "Catherine Maria Heather Diane Ruth Julie Olivia Joyce Virginia Victoria Kelly Lauren Christina Joan Evelyn Judith "
+    "Megan Andrea Cheryl Hannah Jacqueline Martha Gloria Teresa Ann Sara Madison Frances Kathryn Janice Jean Abigail "
+    "Alice Judy Sophia Grace Denise Amber Doris Marilyn Danielle Beverly Isabella Theresa Diana Natalie Brittany "
+    "Charlotte Marie Kayla Alexis Lori Eleanor Nina Priya Elena Sofia Chloe Zoe Maya"
+    # r945：Veil 200 名表未收录、blind3 泄漏样例实证的高频名（Vivian/Lily/
+    # Tony）——名表须按泄漏样例持续补名（Veil 表同样不完整）。
+    " Tony Vivian Lily"
+)
+# 长名优先：防短名前缀截断（Christine vs Chris 类；本表无此歧义名，
+# 排序防御与 POSITION_WORDS r943 同口径）。
+_EN_FIRST_RE = "|".join(sorted(set(_EN_FIRST.split()), key=len, reverse=True))
+# 名表裸命中：first（必选）+ 可选中名缩写 + 可选尾词（英文姓或单个中文姓）。
+# 尾断言 (?![A-Za-z]) 防子串（Kevin 不吃 Kevinson）；尾词为中文姓时后界
+# 排除称谓字（「王总/李经理」的称谓尾不吞）——不能用 (?![一-龥])，
+# 「Tony 王要求」的动词尾会被误排（r945 实测）。
+_RE_EN_FIRST_RAW = re.compile(
+    r"(?<![A-Za-z.])(?P<first>" + _EN_FIRST_RE + r")"
+    r"(?:\s+(?P<mid>[A-Z]\.))?"
+    r"(?:\s+(?P<last>[A-Z][a-z]{1,20}|[一-龥](?![总经师姐哥妹律师医生教授老师])))?"
+    r"(?![A-Za-z])"
 )
 
 
@@ -776,6 +823,35 @@ class RedactionEngine:
                     continue
                 rule_hits.append(rules.RuleHit("PERSON", _fs, _fe, _txt, 0.58))
                 out.append(Candidate("PERSON", _fs, _fe, 0.58, "rule"))
+            # r945：名表裸命中路（Kevin/Vivian/Lily 单名 + 中英混合 Tony 王）。
+            # 守卫：①首词入 stop 表跳过（Will/May 类名/助词歧义——bare 守卫
+            # 同源）；②命中串含中文姓时校验姓表（Tony 王 vs Tony 在）；
+            # ③与已登记候选重叠则跳过（称谓路/bare 路已覆盖）。
+            for _m in _RE_EN_FIRST_RAW.finditer(folded.raw):
+                _first = _m.group("first")
+                if _first in _EN_PERSON_STOP or _first.lower() in _EN_PERSON_STOP_LOWER:
+                    continue
+                _fs, _fe = folded.from_raw_span(_m.start(), _m.end())
+                if _fe <= _fs:
+                    continue
+                _txt = folded.folded[_fs:_fe]
+                if not _txt:
+                    continue
+                # 中英混合（Tony 王）时中文姓须在姓氏表——「Tony 在」类
+                # 介词误接挡掉。不能走 is_plausible_person_name（中文名
+                # 校验拒拼音串，「Tony王」整体必 False，r945 实测）。
+                # 姓校验失败不弃整个命中：回退单名（Kevin 已核过 → Kevin，
+                # r945 实测「已」介词被当姓候选整段丢弃的教训）。
+                if re.search(r"[一-龥]", _txt):
+                    _cn = re.search(r"[一-龥]", _txt).group()
+                    if _cn not in _CN_SURNAMES:
+                        _fs, _fe = folded.from_raw_span(
+                            _m.start("first"), _m.end("first"))
+                        _txt = folded.folded[_fs:_fe]
+                if any(h.start < _fe and h.end > _fs for h in rule_hits):
+                    continue
+                rule_hits.append(rules.RuleHit("PERSON", _fs, _fe, _txt, 0.62))
+                out.append(Candidate("PERSON", _fs, _fe, 0.62, "rule"))
 
         # 规则已命中的区间：传给重模型(ONNX)作排除区，省掉重复算力
         exclude = [(h.start, h.end) for h in rule_hits]
