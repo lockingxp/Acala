@@ -571,6 +571,13 @@ class PseudonymGenerator:
             return self._case_no(plain, seq)
         if entity_type == "SOCIAL":
             return self._social(plain, seq)
+        # r946（J-0332 借鉴项 4/5）：编号族与内网主机名——字母位换字母、
+        # 数字位换数字、-_/. 结构保留（格式保真：HT-2024-0371 假名仍是
+        # 字母数字-连字符形态）。
+        if entity_type == "ID_NO":
+            return self._social(plain, seq)
+        if entity_type == "HOST":
+            return self._fake_host(plain, seq)
         # J-0205/J-0192：证件号族复用「同形态等长」生成（字母位→字母、数字位→数字、
         # 结构字符保留），保持与 SOCIAL 一致的可读形态，不残留原文。
         if entity_type in ("DRIVER_LICENSE", "TAX_ID", "MEDICAL_ID", "PROFESSIONAL_ID",
@@ -930,6 +937,34 @@ class PseudonymGenerator:
             else:
                 out.append(tx)                  # 括号/类别词/其他字符保留
         return "".join(out)
+
+    def _fake_host(self, plain: str, seq: int) -> str:
+        """内网主机名假名（r946）：主机段字母换字母、数字换数字，
+        点结构与最右 TLD（.internal/.corp/.local 等）保真——假名仍是
+        「xxx-yyy01.internal」形态，网管可读、机器可解析。"""
+        parts = plain.split(".")
+        if len(parts) >= 2:
+            head, tail = parts[:-1], parts[-1]
+        else:
+            head, tail = parts, ""
+        out = []
+        for seg in head:
+            buf = []
+            for i, ch in enumerate(seg):
+                if ch.isdigit():
+                    buf.append(self._digits(1, seq + i, first_nonzero=False))
+                elif "a" <= ch <= "z":
+                    buf.append(chr(ord("a") + (seq + i) % 26))
+                elif "A" <= ch <= "Z":
+                    buf.append(chr(ord("A") + (seq + i) % 26))
+                else:
+                    buf.append(ch)
+            out.append("".join(buf))
+        result = ".".join(out + [tail]) if tail else ".".join(out)
+        # 极端兜底：全数字主机段等长数字
+        if result == plain and any(c.isdigit() for c in plain):
+            result = self._digits(len(plain), seq)
+        return result
 
     def _social(self, plain: str, seq: int) -> str:
         """社交通信账号：字母位换字母、数字位换数字、_-/ 结构保留，等长。

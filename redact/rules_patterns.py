@@ -368,6 +368,53 @@ RE_SOCIAL = re.compile(
     r"(?![A-Za-z0-9_\-])"
 )
 
+# --- r946（J-0332 借鉴项 4，源：Veil detect.py ID_NO 标签族）编号族 ---
+# 病历号/工号/学号/合同编号等标签 + 值（字母数字+连字符/点）。
+# blind3 实测 ID_NO 漏 67/68（98.5%），是规则层最大未落地泄漏源。
+# 精度要点：①标签全为强语义编号词（「编号」裸词不收——太泛）；
+# ②长词优先（「会员编号」列「会员号」前；「案号」不收——CASE_NO 专管）；
+# ③值后界 (?![A-Za-z0-9]) 防吞后续；④与 PHONE 重叠（「医保号
+# 13800138000」电话形态）由仲裁高分 PHONE 胜出。
+_ID_NO_LABELS = (
+    "病历号|病案号|住院号|门诊号|就诊卡号|就诊号|医保卡号|医保号|社保卡号|社保号|健康卡号|床号"
+    "|工号|员工编号|员工号|职工号|人员编号|学号|考生号|护照号码?|港澳通行证号?|驾驶证号|执业证号|执业证书编号|律师证号|会员编号|会员号"
+    "|合同编号|协议编号|合同号|保单号|理赔号|报案号|赔案号|立案编号|案件编号|档案号|客户号|坐席号?"
+    "|工牌号|胸卡号|胸牌号|门禁卡号|饭卡号"
+    "|工单号|运维单号|事件单号|问题单号|变更单号"
+    "|投资者编号|投资编号|资金账号|股东代码"
+    "|问诊单号|诊疗卡号|挂号号|处方号|检查号|检验号|影像号|病理号|体检号"
+)
+# 英文标签（folded 无空格，标签与值粘连：passportE7731904K / empno.E20419）
+_RE_ID_NO_EN = (
+    r"(?:passport|employee|staff|badge|member|patient|policy|student|"
+    r"empno|empno\.|employeeno|staffid|memberid|patientid|mrn)"
+    r"(?:no\.?|number|id)?"
+)
+RE_ID_NO_LABELED = re.compile(
+    r"(?i)(?:" + _ID_NO_LABELS + r")[:：号为是]?\s*"
+    r"(?=[一-龥A-Za-z0-9\-_.]{2,20}\d)"
+    r"(?P<val>"
+    r"[一-龥]{1,4}-[A-Za-z0-9][A-Za-z0-9\-_.]{1,18}"
+    r"|[A-Za-z0-9][A-Za-z0-9\-_.]{2,19}"
+    r")"
+    r"(?![A-Za-z0-9])"
+    r"|" + _RE_ID_NO_EN + r"[:#]?\s*"
+    r"(?P<val2>[A-Za-z0-9][A-Za-z0-9\-_.]{2,19})(?![A-Za-z0-9])"
+)
+# --- r946（J-0332 借鉴项 5，源：Veil detect.py HOST 五条收敛为两条）内网主机名 ---
+# ①内网 TLD：xxx.internal / xxx.corp / xxx.local 等（blind3 HOST 漏 54/55
+#   的主力形态：legal-oa.hongde.local、pay-admin.int.r... 类）；
+# ②角色主机名：前缀-角色-编号（oa-app01 / mysql-db02）。
+# 分数 0.70 让位 URL（0.85，URL 里的 host 由整段 URL 承接）。
+RE_HOST = re.compile(
+    r"[a-z0-9][a-z0-9\-]{1,30}(?:\.[a-z0-9\-]+)*"
+    r"\.(?:internal|corp|intra|local|lan|priv|svc\.cluster\.local)(?![A-Za-z0-9_\-])"
+    r"|(?:[a-z0-9\-]+\.)+(?:int|intra|internal|corp|priv|private)\.[a-z0-9\-]+\.[a-z]{2,}(?![A-Za-z0-9_\-])"
+    r"|(?:[a-z0-9\-]+\.)+[a-z0-9]+-(?:inner|internal|intra|corp|office)\.[a-z]{2,}(?![A-Za-z0-9_\-])"
+    r"|(?<![A-Za-z0-9_.\-])[a-z]{2,10}(?:-[a-z0-9]{1,10}){0,3}"
+    r"-(?:app|db|web|api|srv|svc|node|cache|redis|mq|kafka|es|gw|lb|vm|nas|fs|bastion|jump|proxy|mysql|pg)-?\d{1,3}(?![A-Za-z0-9_\-])"
+)
+
 # --- r488 产品名/证号（默认关，用户 2026-11-27 令） ---
 # 产品名两条识别路：
 #   A) 引号品牌名 + 邻接品类词：「草克星」除草剂、「高产 888」玉米种子——
@@ -993,6 +1040,8 @@ __all__ = [
     "RE_DOC_NO",
     "RE_DOC_NO_BARE",
     "RE_SOCIAL",
+    "RE_ID_NO_LABELED",
+    "RE_HOST",
     "_PAREN_CLOSE",
     "_PAREN_OPEN",
     "_match_open_paren",

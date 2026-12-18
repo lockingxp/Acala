@@ -678,6 +678,24 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if m.group(1) and m.group(1).strip():
                 add("SOCIAL", m, 0.82, group=1)
 
+    # --- 编号族 ID_NO（r946 J-0332 借鉴项 4，源 Veil）：病历号/工号/合同
+    #     编号等强语义标签+值。分数 0.75：与 CASE_NO（0.80，案件编号语义
+    #     更专）/DOC_NO（0.85）/PHONE（0.85，医保号后接手机号形态）重叠时
+    #     让位；无重叠时独立命中。
+    if has_alnum and "ID_NO" in enabled:
+        for m in RE_ID_NO_LABELED.finditer(folded):
+            val = m.group("val") or m.group("val2")
+            if not val:
+                continue
+            s, e = m.span("val") if m.group("val") else m.span("val2")
+            hits.append(RuleHit("ID_NO", s, e, val, 0.75))
+
+    # --- 内网主机名 HOST（r946 J-0332 借鉴项 5，源 Veil）：内网 TLD 与
+    #     角色主机名。分数 0.70：URL（0.85）覆盖的 host 让位由 URL 承接。
+    if has_alnum and "HOST" in enabled:
+        for m in RE_HOST.finditer(folded):
+            add("HOST", m, 0.70)
+
     # --- 机构（实体必含机构后缀，无后缀词的块直接跳过 finditer）
     if has_org_suf and "ORG" in enabled:
         # r470：主循环原始匹配区间——中心循环的重叠判据（主循环 salvage

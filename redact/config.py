@@ -34,6 +34,9 @@ ENTITY_LABELS: Dict[str, str] = {
     "AMOUNT": "金额",
     "DOC_NO": "文书/证据编号",
     "SOCIAL": "微信/QQ/社交账号",
+    # r946（J-0332 借鉴项 4/5）：编号族与内网主机名
+    "ID_NO": "编号（病历号/工号/合同编号等）",
+    "HOST": "内网主机名",
     "PROPERTY_CERT": "权属证书编号",
     "COORD": "经纬度坐标",
     # J-0205/J-0192：证件号族补全（默认关，需证件语境词守卫）
@@ -88,6 +91,10 @@ DEFAULT_ENABLED: List[str] = [
     "PASSPORT",
     "DOC_NO",
     "SOCIAL",
+    # r946（J-0332 借鉴项 4/5）：编号族（病历号/工号/合同编号等）与内网
+    # 主机名——blind3 实测 ID_NO 漏 67/68、HOST 漏 54/55 的主力解药。
+    "ID_NO",
+    "HOST",
 ]
 
 OPTIONAL_ENTITIES: List[str] = ["DATE", "AMOUNT", "ACCOUNT", "PROPERTY_CERT", "COORD",
