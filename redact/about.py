@@ -30,6 +30,14 @@ README_DOC = r"""
 
 中文文档**批量脱敏工具**（英文名 Zoumalou），面向案卷、合同、公文的去标识化处理。支持 **CLI / 桌面 GUI / 浏览器网页** 三种入口，默认**完全离线**，不依赖 Word / WPS / LibreOffice 等外部软件。
 
+## 关于名字
+
+**走马楼，本是「案卷」的名字。** 1996 年长沙走马楼出土十余万枚三国孙吴简牍——迄今规模最大的古代文书档案群，户籍、契约、司法文书俱全，堪称最早的案卷。本工具从事案卷与公文的去标识化，取「文书治理，一脉相承」之意。
+
+走马楼亦为江南民居中环天井而建、可骑马回环而行的楼层，取「四通八达、遍览无余」——即全篇扫描、不留死角的检测形态。
+
+英文名 **Zoumalou** 即音译。
+
 ## English
 
 **Zoumalou** (走马楼 — named after the Zoumalou bamboo slips, China's largest excavated cache of ancient legal documents) is a **fully-offline batch redaction tool** for Chinese legal documents. It de-identifies case files, contracts and official documents across **31 formats** (DOCX, PDF, XLSX, PPTX, images, OFD, EML, SQLite, ...), replacing sensitive spans with **reversible pseudonyms** backed by an encrypted mapping table. Detection combines rules, dictionaries and jieba-based NER — **no cloud calls, no external office suites required**. Ships as CLI, desktop GUI and a local web UI.
@@ -318,6 +326,11 @@ WHATSNEW_DOC = r"""
 > 压测、搜索调研）与纯清理 / 纯测试内容不记。背景、根因与实测数据见项目迭代日志。
 > 版本号规则：`1.0.<修订号>-<日期>`，修订号只增不减；个别修订号可能无功能条目
 > （属零改动轮，不在此罗列）。
+
+## v1.0.329-20261218（r950）
+
+- J950 审计轮：r943~949 变更面四项缺陷修复——ReDoS 无上限重复组、COMMON_WORDS 补「双方」、仲裁跨类型包含收敛（EMAIL 泄漏+误伤 -5）、工单号 18 位让位条件收紧（案卷 LONG-NUM 4→0）——blind3 泄漏 25.42→25.35、误伤 70→65、CLUENER 逐位一致
+
 
 ## v1.0.328-20261218（r949）
 
