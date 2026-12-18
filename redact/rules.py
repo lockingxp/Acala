@@ -47,6 +47,7 @@ from .textnorm import cn_digits_to_arabic
 # 初始化的门面状态炸 NameError / 静默丢符号）。现网全部经门面导入，
 # 无触发路径；新代码一律 `from redact.rules import X`。
 from .rules_person import *  # noqa: F401,F403
+from .public_figures import is_public_org  # noqa: E402  r947 公开机构白名单
 
 
 
@@ -772,6 +773,14 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 return
             if name in JUDICIAL_STOPWORDS:
                 return
+            # r947（J-0332 借鉴项 8，Veil PUBLIC_ORGS）：公开机构白名单——
+            # 法院/仲裁委/国有大行等公共机构名非个人信息不脱敏。
+            if is_public_org(name):
+                return
+            # r947：业务单据词混入（「缺少费用明细清单和银行」类跨词
+            # 命中，机构名不含清单/明细/流水等单据词素）。
+            if _ORG_DOCWORD_RE.search(name):
+                return
             # r006：法规固定搭配（县级以上人民政府等）不作为机构命中
             if legal_protected and _overlaps_any(s, e, legal_protected):
                 return
@@ -900,6 +909,10 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             # r435（r008 遗留 P2）：后处理落到机关尾字（「烟台市农业农村局」
             # ——的截断+尾动词截断后的剩余）是机构名而非地址，转 ORG 走
             # 机构假名；同跨度已有 ORG 候选时仲裁合并，语义正确不再误当地址。
+            # r947：公开机构白名单（Veil PUBLIC_ORGS 口径）——法院/仲裁委等
+            # 公共机构名非个人信息不脱敏，ORG/ADDRESS 两路一并跳过。
+            if is_public_org(name):
+                continue
             if _ADDR_ORG_TAIL_RE.search(name):
                 hits.append(RuleHit("ORG", s, e, name, 0.62))
                 continue

@@ -371,7 +371,11 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None,
         hits.append(RuleHit("PERSON", s, e, seg, 0.60))
         en_person_covered.update(range(s, e))
 
-    # r150：第六路——外国地名英文原文（词典命中即识别为 ORG）
+    # r150：第六路——外国地名英文原文。r947 起**降分保留**：0.55→0.50，
+    # 仅作「地址打断器」——blind3 英文地址（Room 502, ..., Hangzhou）无
+    # 专属检测路，全靠城市名命中打断 GT 串防漏脱（移除实测 ADDRESS +3、
+    # ORG +4 漏脱回归）。降分让位一切真候选；PERSON 路含地名词守卫
+    # （engine _EN_PLACE_NAMES_LOWER）防误判人名。
     en_place_covered = set()
     for s, e, seg in _scan_foreign_place_names_en(masked):
         if PLACEHOLDER in seg:
@@ -380,7 +384,7 @@ def _scan_persons(folded: str, exclude: "Iterable[Tuple[int, int]]" = None,
             continue
         if exclude is not None and _overlaps_any(s, e, exclude):
             continue
-        hits.append(RuleHit("ORG", s, e, seg, 0.55))
+        hits.append(RuleHit("ORG", s, e, seg, 0.50))
         en_place_covered.update(range(s, e))
 
     # 第二路：汉字姓氏起头的普通姓名

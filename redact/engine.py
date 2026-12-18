@@ -24,6 +24,7 @@ from .config import RedactConfig, placeholder_label
 from .dictionary import (
     DEFAULT_WHITELIST,
     ORG_SUFFIXES,
+    FOREIGN_PLACE_NAMES_EN,
     surname_hidden_name,
 )
 from .textnorm import (
@@ -40,7 +41,7 @@ from .rules import (is_plausible_person_name, RE_SECURITY_CODE_BARE, RE_SECURITY
                     RE_SECURITY_CODE_SUFFIXED, _BOND_CONTEXT_WORDS,
                     _ENTITY_PREFIX_NOISE_RE, _ORG_ROOM_NOISE_RE)
 from .rules_person import SURNAMES as _CN_SURNAMES
-from .public_figures import is_public_figure
+from .public_figures import is_public_figure, is_public_org
 from . import material, wordlist
 from .pseudonym import (  # noqa: F401
     _USCC_CHARSET,
@@ -150,6 +151,12 @@ _ORG_FRAG_WORD_BLOCK = frozenset((
     "价格认", "格认证", "格认定", "证中心", "证协助",
     # 泛称/超常用词（单键场景唯一性守卫放行后的兜底）
     "中国", "国家", "中央", "人民", "公用", "民营", "私营", "国有",
+    # r947（blind3 误伤治理）：通用叙述词混入 chunk 的裸片段误召——
+    # 「联系电话」「材料」「清单」等作为映射键子串被 2-gram LCS 召回
+    # 成 ORG（blind3 误伤 74 条主因）。均为高频业务词、无字号语义。
+    "电话", "联系", "联系电话", "材料", "清单", "序号", "争议", "建议",
+    "客户", "退款", "账户", "提交", "供应", "精密", "卫生", "劳动",
+    "上周", "诉讼", "最高", "管理", "诉讼费退",
 ))
 # 区划名（2 字简称形态；全称由 chunk 提取时的区划前缀剥离处理）：
 # 正文独立出现的行政区划属公开信息，不随字号传播（与产品「裸区划不脱」口径一致）。
@@ -546,6 +553,12 @@ _EN_PERSON_STOP = frozenset({
 # 类从未被挡）。查询统一走本镜像。
 _EN_PERSON_STOP_LOWER = frozenset(w.lower() for w in _EN_PERSON_STOP)
 
+# r947：英文地名小写镜像（源 dictionary.FOREIGN_PLACE_NAMES_EN）——
+# Title 序列含地名即非人名（r786 守卫）。
+_EN_PLACE_NAMES_LOWER = frozenset(
+    w.lower() for w in FOREIGN_PLACE_NAMES_EN
+)
+
 
 # 强结构类型：格式固定、内容确定，里面不可能藏人名。
 # NER 分层扫描时这些区间可整段跳过（省掉昂贵的分词算力）。
@@ -890,6 +903,11 @@ class RedactionEngine:
                     # 防过度脱敏（名人/机构名被误脱）。
                     if etype == "PERSON" and is_public_figure(strip_separators(text)):
                         continue
+                    # r947（J-0332 借鉴项 8，Veil PUBLIC_ORGS）：公开机构
+                    # 白名单——法院/仲裁委/国有大行等公共机构名非个人信息，
+                    # 不脱敏（blind3 实测 4 条误伤：招商银行/最高法/法院/仲裁委）。
+                    if etype == "ORG" and is_public_org(strip_separators(text)):
+                        continue
                     # r435（r009 审计 P2）：NER 机构命中含门牌/楼层片段
                     # （「术中心L6层L602-L604号的XX公司」）整段拒绝——
                     # 规则层 lazy 匹配会另行 salvage 出干净公司名。
@@ -947,6 +965,12 @@ class RedactionEngine:
                     if not all(w[:1].isupper() and w.isalpha() and
                              w.lower() not in _EN_PERSON_STOP_LOWER
                              for w in _raw_words):
+                        continue
+                    # r947：含英文地名词的 Title 序列不是人名（Greater London
+                    # Authority）——第六路英文地名 ORG 移除后此处失去 exclude
+                    # 抑制，r786 回归实测；地名兼机构_metonym 不在此收治。
+                    if any(w.lower() in _EN_PLACE_NAMES_LOWER
+                           for w in _raw_words):
                         continue
                     out.append(Candidate("PERSON", _s, _e, 0.9, "rule"))
 

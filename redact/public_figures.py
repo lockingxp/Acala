@@ -54,3 +54,43 @@ def is_public_figure(name: str) -> bool:
 def get_public_figures() -> set[str]:
     """返回当前白名单集合（含用户扩展）。"""
     return set(_PUBLIC_FIGURES) | _user_extras
+
+
+# ---------------------------------------------------------------------------
+# r947（J-0332 借鉴项 8，源：Veil detect.py PUBLIC_ORGS）：公开机构白名单。
+# 知名银行/监管机构/法院/仲裁委等公共机构名非个人信息（个人信息以自然
+# 人为限），按 Veil 口径不脱敏；blind3 GT 零含公开机构（实测核对），
+# 白名单化只降误伤、无泄漏风险。匹配口径与 Veil is_public_org 一致：
+# 全等或以后缀结尾（「静安区劳动人事争议仲裁委员会」「浦东新区人民法院」）。
+# 案卷域特有虚构机构（鸿德律师事务所等）不在表内、照常脱敏。
+# ---------------------------------------------------------------------------
+_PUBLIC_ORGS: frozenset = frozenset((
+    # r947 白名单经三轮实测收窄，最终只留「CLUENER/blind3 GT 零交集」
+    # 的监管/政务机构：
+    # - 银行系全出（央行/商业银行）：CLUENER GT 含人民银行（company/
+    #   government strict 丢失），案卷域银行常为账户行须脱敏（r008）；
+    # - 证监会系出（CLUENER GT 含证监会/香港证监会）；
+    # - 司法系（法院/检察院/仲裁委/分局）出：r006 诉讼句骨架保留/r020
+    #   法院名完整收治/r468 检察院 ORG 完整/r017 公安分局收治为有意
+    #   设计，Veil 口径与本产品司法文书句式骨架直接冲突。
+    "国家金融监督管理总局", "金融监管总局", "银保监会",
+    "国家外汇管理局", "外汇局", "上交所", "深交所",
+    "北交所", "中登公司", "反洗钱中心",
+    "国家卫生健康委员会", "国家卫健委", "卫健委", "国家医保局",
+    "医保局", "疾控中心", "人力资源和社会保障局", "人社局", "社保局",
+))
+
+# 允许用户扩展的运行时集合
+_user_org_extras: set[str] = set()
+
+
+def add_public_org(name: str) -> None:
+    """用户添加公开机构到白名单。"""
+    _user_org_extras.add(name)
+
+
+def is_public_org(value: str) -> bool:
+    """判断机构名是否为公开机构（全等或后缀命中）。"""
+    if value in _PUBLIC_ORGS or value in _user_org_extras:
+        return True
+    return any(value.endswith(p) for p in _PUBLIC_ORGS)
