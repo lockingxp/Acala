@@ -19,6 +19,8 @@ select = [
 "desensitizer/tests/run.py" = ["F821"]
 # 门面 re-export：import * 与延迟 import 是刻意设计（保持外部调用点零改动）。
 "desensitizer/redact/rules.py" = ["F401", "F403", "F405", "E402"]
+# validators 转发 import（r942 校验函数族迁出，保持测试引用路径不变）。
+"desensitizer/redact/rules_person.py" = ["E402"]
 "desensitizer/redact/formats/__init__.py" = ["F401", "E402"]
 # 延迟导入（函数内 import 避循环/降冷启动）——模块级符号在 TYPE_CHECKING 下声明。
 "desensitizer/redact/ledger.py" = ["E402"]

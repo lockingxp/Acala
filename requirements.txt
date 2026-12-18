@@ -2,6 +2,7 @@
 # 文档格式处理
 lxml>=4.9.0              # docx/xlsx 的 XML 处理，保留原格式
 openpyxl>=3.1.0          # xlsx 单元格定位辅助
+olefile>=0.47            # OLE2 .doc/.wps 容器解析（Linux 纯 Python 重建 docx 用，BSD，114KB 纯 Python）
 # PDF
 # 安全下限：pypdfium2>=5.15.2（内嵌 PDFium 8149，关闭 CVE-2026-110155/118345/113022/121113 四条 CVSS 8.8 漏洞；
 # 注意 5.15.1 已被上游撤回（退出时对象释放 bug），5.15.2 内嵌同一 build 8149 且未被撤回，故下限取 5.15.2）。

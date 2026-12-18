@@ -644,7 +644,6 @@ class PseudonymGenerator:
         li = [i for i, c in enumerate(plain) if c.isascii() and c.isalpha()]
         if not li:
             return self._fit("", len(plain))
-        n = len(li)
         # 人名：首字母大写其余小写；地名/机构同理
         for pos, i in enumerate(li):
             c = plain[i]
@@ -654,7 +653,6 @@ class PseudonymGenerator:
             else:
                 letter = "abcdefghijklmnopqrstuvwxyz"[_idx(pos + 7, 26)]
             out.append(letter.upper() if upper else letter)
-            last = i
         res = "".join(out)
         # 重组回原文结构（非字母位保留原文）
         rebuilt = list(plain)
@@ -1274,7 +1272,7 @@ class PseudonymGenerator:
                         f"{sep2}{_s[2]:0{len(m.group(5))}d}{tail}")
         # 年：在 [1920, 2025] 内确定性漂移，保持 4 位。
         # r392（P1，IMA 噪声）：上界原为 2099，假生日会漂出「2094 年出生」
-        # 这类未来值；r398（协作机复核）：上界不得随 date.today() 变化，
+        # 这类未来值；r398（John 机复核）：上界不得随 date.today() 变化，
         # 否则同一原文同一 seq 跨日得不同假年，击穿确定性派生。固定常数 2025。
         y_hi = 2025
         y_span = max(2, y_hi - 1920 + 1)

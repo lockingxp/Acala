@@ -1422,69 +1422,95 @@ def _dispatch(src: str, dst: str, engine, mapping, cfg, log,
             res.replaced = docx_handler.redact_docx(src, dst, engine, mapping, cfg, log)
             res.ok = True
         elif kind == "word_ole":
-            if cfg.use_com and ole_handler.try_com_convert(src, dst + ".tmp.docx", log):
-                tmp_docx = dst + ".tmp.docx"
-                tmp_out = dst + ".tmp2.docx"
-                try:
-                    n = docx_handler.redact_docx(
-                        tmp_docx, tmp_out, engine, mapping, cfg, log)
-                    if getattr(cfg, "doc_keep_legacy", False):
-                        # r535 原路径保留：用户要求输出 .doc 原格式时，转回
-                        # OLE .doc（dst 名随 OUTPUT_EXT_MAP 是 .docx，此处
-                        # 换 .doc 后缀，产物名实一致）。
-                        dst_doc = os.path.splitext(dst)[0] + ".doc"
-                        if ole_handler.try_com_convert_back(tmp_out, dst_doc, log):
-                            res.replaced = n
-                            res.ok = True
-                            res.output = dst_doc
-                            res.notes.append("经本机 WPS/Word 转换处理（保留 .doc 原格式）")
+            # 2026-12-18 用户令「强制转 docx」：Linux 无 COM，用 ole_to_docx
+            # 纯 Python 重建 docx 后交 docx 管线——文本走 process_xml、内嵌
+            # 图片走 image_handler OCR 涂黑（等长替换路径无法脱敏图片）。
+            # 重建失败才回退既有字节码等长替换；Windows COM 路径完全不变。
+            _linux_rebuilt = False
+            if os.name != "nt":
+                from .formats import ole_to_docx
+                _tmp_rebuild = dst + ".rebuild.docx"
+                if ole_to_docx.convert(src, _tmp_rebuild, log):
+                    try:
+                        # 中间 docx 含原文，必须在同流程内脱敏落位，绝不外发。
+                        res.replaced = docx_handler.redact_docx(
+                            _tmp_rebuild, dst, engine, mapping, cfg, log)
+                        res.ok = True
+                        res.output = dst
+                        res.notes.append(
+                            "Linux 纯 Python 重建 docx 处理（文本脱敏 + 内嵌图片 OCR 涂黑）")
+                        _linux_rebuilt = True
+                    finally:
+                        try:
+                            if os.path.isfile(_tmp_rebuild):
+                                os.remove(_tmp_rebuild)
+                        except OSError as exc:
+                            res.notes.append(
+                                f"中间 docx 清理失败：{os.path.basename(_tmp_rebuild)}（{exc}）")
+            if not _linux_rebuilt:
+                if cfg.use_com and ole_handler.try_com_convert(src, dst + ".tmp.docx", log):
+                    tmp_docx = dst + ".tmp.docx"
+                    tmp_out = dst + ".tmp2.docx"
+                    try:
+                        n = docx_handler.redact_docx(
+                            tmp_docx, tmp_out, engine, mapping, cfg, log)
+                        if getattr(cfg, "doc_keep_legacy", False):
+                            # r535 原路径保留：用户要求输出 .doc 原格式时，转回
+                            # OLE .doc（dst 名随 OUTPUT_EXT_MAP 是 .docx，此处
+                            # 换 .doc 后缀，产物名实一致）。
+                            dst_doc = os.path.splitext(dst)[0] + ".doc"
+                            if ole_handler.try_com_convert_back(tmp_out, dst_doc, log):
+                                res.replaced = n
+                                res.ok = True
+                                res.output = dst_doc
+                                res.notes.append("经本机 WPS/Word 转换处理（保留 .doc 原格式）")
+                            else:
+                                os.replace(tmp_out, dst)
+                                res.replaced = n
+                                res.ok = True
+                                res.notes.append(
+                                    "转回 .doc 失败，已输出 .docx 内容")
                         else:
+                            # r535 默认：产物保留现代 .docx 格式（dst 已随
+                            # OUTPUT_EXT_MAP 映射为 .docx，直接落位，不再转回
+                            # 旧格式二次有损转换）。
                             os.replace(tmp_out, dst)
                             res.replaced = n
                             res.ok = True
-                            res.notes.append(
-                                "转回 .doc 失败，已输出 .docx 内容")
-                    else:
-                        # r535 默认：产物保留现代 .docx 格式（dst 已随
-                        # OUTPUT_EXT_MAP 映射为 .docx，直接落位，不再转回
-                        # 旧格式二次有损转换）。
-                        os.replace(tmp_out, dst)
-                        res.replaced = n
-                        res.ok = True
-                        res.notes.append("经本机 WPS/Word 转换处理，已输出 .docx")
-                finally:
-                    # r94：异常路径也必须清理。tmp_docx 是转换后的原始
-                    # .docx，含未脱敏原文，残留会污染输出目录并泄露原文。
-                    for p in (tmp_docx, tmp_out):
-                        try:
-                            if os.path.isfile(p):
-                                os.remove(p)
-                        except OSError as exc:
-                            res.notes.append(
-                                f"临时文件清理失败：{os.path.basename(p)}（{exc}）")
-            else:
-                # r612：.doc 默认已走 COM 转换→docx 路径；本机无 WPS/Word
-                # 回退 OLE 字节码时，apply_spans_to_chars 默认
-                # pad_equal_length=True 会把占位值等长补齐（截断/填＊），
-                # OLE 偏移表不受影响——故占位符模式**不再 fail-closed**。
-                # 代价：该回退分支的占位值可能被截断（如「人名1」→「人＊」），
-                # 可读性下降但产物可交付、结构安全；note 明确告知。
-                # r535：本机无 WPS/Word（或转换超时）回退字节码等长替换——
-                # 产物是 OLE .doc 内容，dst 名随映射表是 .docx，改名 .doc
-                # 保持名实一致；res.output 同步指向实际产物（r443 outputs
-                # 登记与 find_output 回退链均按实际落点识别）。
-                dst_ole = os.path.splitext(dst)[0] + ".doc"
-                n, notes = ole_handler.redact_ole(src, dst_ole, engine, mapping,
-                                                  cfg, log)
-                res.replaced = n
-                res.notes.extend(notes)
-                if getattr(cfg, "strategy", "") == "placeholder":
-                    res.notes.append(
-                        "本机无 WPS/Word，.doc 走等长字节码回退；"
-                        "占位符值已按原文长度补齐（可能被截断），如需完整"
-                        "占位形态请先转存 .docx 或启用 WPS/Word 转换")
-                res.ok = True
-                res.output = dst_ole
+                            res.notes.append("经本机 WPS/Word 转换处理，已输出 .docx")
+                    finally:
+                        # r94：异常路径也必须清理。tmp_docx 是转换后的原始
+                        # .docx，含未脱敏原文，残留会污染输出目录并泄露原文。
+                        for p in (tmp_docx, tmp_out):
+                            try:
+                                if os.path.isfile(p):
+                                    os.remove(p)
+                            except OSError as exc:
+                                res.notes.append(
+                                    f"临时文件清理失败：{os.path.basename(p)}（{exc}）")
+                else:
+                    # r612：.doc 默认已走 COM 转换→docx 路径；本机无 WPS/Word
+                    # 回退 OLE 字节码时，apply_spans_to_chars 默认
+                    # pad_equal_length=True 会把占位值等长补齐（截断/填＊），
+                    # OLE 偏移表不受影响——故占位符模式**不再 fail-closed**。
+                    # 代价：该回退分支的占位值可能被截断（如「人名1」→「人＊」），
+                    # 可读性下降但产物可交付、结构安全；note 明确告知。
+                    # r535：本机无 WPS/Word（或转换超时）回退字节码等长替换——
+                    # 产物是 OLE .doc 内容，dst 名随映射表是 .docx，改名 .doc
+                    # 保持名实一致；res.output 同步指向实际产物（r443 outputs
+                    # 登记与 find_output 回退链均按实际落点识别）。
+                    dst_ole = os.path.splitext(dst)[0] + ".doc"
+                    n, notes = ole_handler.redact_ole(src, dst_ole, engine, mapping,
+                                                      cfg, log)
+                    res.replaced = n
+                    res.notes.extend(notes)
+                    if getattr(cfg, "strategy", "") == "placeholder":
+                        res.notes.append(
+                            "本机无 WPS/Word，.doc 走等长字节码回退；"
+                            "占位符值已按原文长度补齐（可能被截断），如需完整"
+                            "占位形态请先转存 .docx 或启用 WPS/Word 转换")
+                    res.ok = True
+                    res.output = dst_ole
         elif kind == "sheet":
             # .xlsx 走 XML 直改；.xlsm 含宏，保留宏部件（vbaProject）不处理
             res.replaced = xlsx_handler.redact_xlsx(src, dst, engine, mapping, cfg, log)
@@ -1764,7 +1790,9 @@ def _default_workers() -> int:
     """
     cpu = os.cpu_count() or 1
     if cpu <= 4:
-        return min(cpu, 3)
+        from .cpu_tier import scale_workers
+
+        return scale_workers(min(cpu, 3))
     total_gb = 16.0
     try:
         import ctypes
@@ -1786,7 +1814,9 @@ def _default_workers() -> int:
         total_gb = stat.ullTotalPhys / (2**30)
     except Exception:
         pass
-    return min(cpu, 8 if total_gb <= 16 else 12)
+    from .cpu_tier import scale_workers
+
+    return scale_workers(min(cpu, 8 if total_gb <= 16 else 12))
 
 
 def _apply_ort_thread_tuning(workers: int) -> None:
