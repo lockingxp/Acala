@@ -114,7 +114,14 @@ class DictionaryNER:
 
     # ---- 机构
     def _xl_org_ends(self, folded: str) -> set:
-        """J965（J-0347）：去换行视图上跨行机构匹配的 folded 结束位置集。"""
+        """J965（J-0347）：去换行视图上「整串 _post_org 拒绝」的跨行匹配终点集。
+
+        仅收救济句式/裸泛称家族（整串不是机构，行首碎片必为伪键）；
+        整串被 docword/部委/公开机构等内容守卫拒绝时行首碎片可能是合法
+        机构尾段，不让位（与 rules.py ORG 主路径同口径）。
+        """
+        from .rules import _post_org
+        from .textnorm import strip_separators
         chars, pos = [], []
         for i, ch in enumerate(folded):
             if ch in "\r\n":
@@ -128,7 +135,8 @@ class DictionaryNER:
             s, e = pos[s0], pos[e0 - 1] + 1
             if "\n" not in folded[s:e]:
                 continue
-            ends.add(e)
+            if _post_org(strip_separators(folded[s:e])) is None:
+                ends.add(e)
         return ends
 
     def _orgs(self, folded: str) -> List[Tuple[str, int, int, float]]:

@@ -923,9 +923,12 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         # J965（J-0347）：跨行孤 fragment 守卫——视图前置构建。去换行视图
         # 上 RE_ORG 的跨行匹配（原文区间含换行）按 folded 结束位置建索引；
         # 主路径行首命中若与某跨行匹配同终点，即它是跨行整串的后缀碎片
-        # （「并依⏎法申请人民法院」的行首「法申请人民法院」），不独立
-        # 注册，让位给下方 r632 整串路：整串 trim 拒绝则整体不注册（救
-        # 济句式不是机构），整串合法则整串注册（机构名跨行断开的真名）。
+        # （「并依⏎法申请人民法院」的行首「法申请人民法院」）。让位条件
+        # 收窄：仅当整串 _post_org 即拒绝（救济句式/裸泛称/计数短语家族
+        # ——整串不是机构，碎片必为伪键）才让位；整串被 docword/部委/
+        # 公开机构等内容守卫拒绝时行首碎片可能是合法机构尾段（「费用
+        # 明细清单和⏎银行股份有限公司」），保持主路径独立注册（旧行为）。
+        # 整串合法则由 r632 注册整串（机构名跨行断开的真名）。
         _org_xl_ends = set()
         _org_xl_pairs = []
         if "\n" in folded:
@@ -941,11 +944,12 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 _s, _e = _org_pos[_s0], _org_pos[_e0 - 1] + 1
                 if "\n" not in folded[_s:_e]:
                     continue
-                _org_xl_ends.add(_e)
                 _org_xl_pairs.append((_s, _e))
+                if _post_org(_clean(folded[_s:_e])) is None:
+                    _org_xl_ends.add(_e)
 
         for m in RE_ORG.finditer(folded):
-            # J965（J-0347）：行首孤 fragment 不独立注册（见上方视图注释）
+            # J965（J-0347）：行首孤 fragment 让位（见上方视图注释）
             if _org_xl_ends and m.start() > 0 \
                     and folded[m.start() - 1] == "\n" and m.end() in _org_xl_ends:
                 continue
