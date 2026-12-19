@@ -1160,6 +1160,25 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 if any(h.start < _e and h.end > _s for h in hits):
                     continue  # 与既有候选重叠，不重复登记
                 hits.append(RuleHit("PERSON", _s, _e, folded[_s:_e], _h.score))
+        # J958（J-0343，噪声 rj957 实证）：段落换行切断的「X某」形态
+        # 补召——J762 短行门控外的长行切断场景（「司\n某」5 处全漏：
+        # 金融执法文书匿名形态「司某/王某」被排版换行拆开，fold 保留
+        # CJK 间换行、RE_PERSON 字符类不含换行检测层不接，与 r632 ORG
+        # 同构）。误连守卫：第二字锚定「某」——司法匿名化强模式
+        # （X某/X某X），非「某」结尾的 2 字跨行不补（r016 风险不破）。
+        # 性能：正则级扫描（不做全量 _scan_persons 去换行视图，J761
+        # 实测 -55% 教训），仅 folded 含换行时执行，无换行零开销。
+        # 分数对齐主路 2 字人名 0.60；与既有候选重叠让位。
+        if "\n" in folded:
+            for _m in re.finditer(r"([一-龥])\r?\n(某)", folded):
+                _s, _e = _m.start(), _m.end()
+                if any(h.start < _e and h.end > _s for h in hits):
+                    continue  # 与既有候选重叠，不重复登记
+                if folded[_s:_e].replace("\n", "").replace(
+                        "\r", "") in _common_words_active():
+                    continue  # 去换行后恰为常用词（误连守卫）
+                hits.append(RuleHit("PERSON", _s, _e,
+                                    folded[_s:_e], 0.60))
         # r944（J-0332 借鉴项 2）：昵称/称呼形态（老李/小张/王总/李姐）。
         # 与 ORG/ADDRESS 区间重叠让位（公司名内「X总」形态不当地址人名）。
         # 分数双轨：老/小分支 0.6（压主路径跨词误抓「李今天」），称谓分支
