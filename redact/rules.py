@@ -1173,12 +1173,15 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             for _m in re.finditer(r"([一-龥])\r?\n(某)", folded):
                 _s, _e = _m.start(), _m.end()
                 if any(h.start < _e and h.end > _s for h in hits):
-                    continue  # 与既有候选重叠，不重复登记
-                if folded[_s:_e].replace("\n", "").replace(
-                        "\r", "") in _common_words_active():
-                    continue  # 去换行后恰为常用词（误连守卫）
+                    continue  # 与既有候选重叠，不重复登记（r959 审计：
+                    # 幂等防御——删后重复候选被 engine 仲裁消解，行为层
+                    # 不可区分；保留为性能优化少生成候选）
                 hits.append(RuleHit("PERSON", _s, _e,
                                     folded[_s:_e], 0.60))
+                # r959 审计记档：常用词守卫（去换行后 in _common_words_active）
+                # 已删——X某 2 字形态在常用词表中为零（守卫条件永假死代码）；
+                # 「某」字尾组合不产生常用词（某些/某天为某开头），r016 误连
+                # 面由「某」锚本身约束。
         # r944（J-0332 借鉴项 2）：昵称/称呼形态（老李/小张/王总/李姐）。
         # 与 ORG/ADDRESS 区间重叠让位（公司名内「X总」形态不当地址人名）。
         # 分数双轨：老/小分支 0.6（压主路径跨词误抓「李今天」），称谓分支
