@@ -13,7 +13,7 @@ from .dictionary import (ADDR_SUFFIX_RE, ADDR_VILLAGE_ORIENT_RE,
                          CASE_PROC_CHARS, OFFICER_ID_KEYWORDS, ORG_SUFFIXES,
                          _PROVINCE_CODES, _valid_birth_date)
 from .rules_person import (GS, GX, PLACEHOLDER, _D0, _D1, _D2, _DCN,
-                           _alt_pattern)
+                           _alt_pattern, is_plausible_person_name)
 from .textnorm import cn_digits_to_arabic, strip_separators
 
 
@@ -761,6 +761,12 @@ def _extend_case_prefix(folded: str, s: int, limit: int = 16) -> int:
                 break
             if any(c in inner for c in "。！？；，、："):
                 break
+            # J965（J-0348）：括注内是人名（文书标题括注「（古志鹏）」）
+            # 时停止跨越——人名括注是标题成分不是机关代字，跨过去会把
+            # 整个标题行卷进案号脱敏区（rebuild 只伪名化机关前缀与序号，
+            # 括注内人名明文保留）。「（肥料）」类机关代字括注不受影响。
+            if is_plausible_person_name(inner[1:-1]):
+                break
             run += ls - op
             ls = op
             continue
@@ -776,6 +782,31 @@ def _extend_case_prefix(folded: str, s: int, limit: int = 16) -> int:
         ls -= 1
         run += 1
     return ls
+
+
+def _case_trim_head_bracket(folded: str, s: int) -> int:
+    """J965（J-0348）：案号 group(1) 头部括注是人名注记时剥出脱敏区。
+
+    RE_CASE_NO 的可选前置机关名槽 [（(]…[）)] 会把文书标题的人名括注
+    （「决定书（古志鹏）〔2023〕39号」）当机关名吃进 group(1)，左延展
+    再把整行标题卷入脱敏区，rebuild 只伪名化机关前缀与序号、括注内
+    人名明文保留。头部括注内容是人名时，脱敏区从括注之后（年份括号）
+    起算；「（肥料）」类机关代字括注不受影响，原样保留。
+    """
+    if s < len(folded) and folded[s] in _PAREN_OPEN:
+        depth = 0
+        for i in range(s, min(len(folded), s + 14)):
+            c = folded[i]
+            if c in _PAREN_OPEN:
+                depth += 1
+            elif c in _PAREN_CLOSE:
+                depth -= 1
+                if depth == 0:
+                    core = folded[s + 1:i]
+                    if core and is_plausible_person_name(core):
+                        return i + 1
+                    break
+    return s
 
 RE_DATE = re.compile(
     r"(?:19|20)\d{2}\s*[年\-/\.]\s*\d{1,2}\s*[月\-/\.]\s*\d{1,2}\s*日?"
@@ -1256,6 +1287,7 @@ __all__ = [
     "_PAREN_OPEN",
     "_match_open_paren",
     "_extend_case_prefix",
+    "_case_trim_head_bracket",
     "RE_DATE",
     "RE_DATE_EN",
     "RE_DATE_RANGE",

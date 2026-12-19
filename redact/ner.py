@@ -113,11 +113,39 @@ class DictionaryNER:
         return res
 
     # ---- 机构
+    def _xl_org_ends(self, folded: str) -> set:
+        """J965（J-0347）：去换行视图上跨行机构匹配的 folded 结束位置集。"""
+        chars, pos = [], []
+        for i, ch in enumerate(folded):
+            if ch in "\r\n":
+                continue
+            chars.append(ch)
+            pos.append(i)
+        norm = "".join(chars)
+        ends = set()
+        for m in self._org_re.finditer(norm):
+            s0, e0 = m.span()
+            s, e = pos[s0], pos[e0 - 1] + 1
+            if "\n" not in folded[s:e]:
+                continue
+            ends.add(e)
+        return ends
+
     def _orgs(self, folded: str) -> List[Tuple[str, int, int, float]]:
         from .rules import _apply_post, _post_org
         import re as _re
         res = []
+        # J965（J-0347）：跨行孤 fragment 守卫（与 rules.py ORG 主路径同
+        # 口径）——「并依⏎法申请人民法院」的行首「法申请人民法院」是跨行
+        # 整串的后缀碎片，独立注册会产出 0.70 伪机构键污染映射表。惰性建
+        # 去换行视图：非行首命中零额外开销。
+        _xl_ends = None
         for m in self._org_re.finditer(folded):
+            if m.start() > 0 and folded[m.start() - 1] == "\n":
+                if _xl_ends is None and "\n" in folded:
+                    _xl_ends = self._xl_org_ends(folded)
+                if _xl_ends and m.end() in _xl_ends:
+                    continue
             r = _apply_post(m.group(0), m, _post_org, 4)
             if r is None:
                 continue

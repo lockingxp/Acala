@@ -370,6 +370,25 @@ def judicial_name_ranges(folded: str) -> List[Tuple[int, int]]:
     return out
 
 
+def _org_trim_tail_start(folded: str, s: int, e: int, tail_len: int) -> int:
+    """J965（J-0347）：trim 后尾段在 folded 区间内的起点（分隔符感知）。
+
+    r632 跨行命中的 span 含换行，而 name 长度不含换行——原
+    `s = e - len(name)` 会把起点右移 N 个换行位，name 与 span 文本错位
+    （注册键变成移位伪串「法申请人民法院」）。从右往左数第 tail_len 个
+    非分隔符字符即正确起点；仅收窄、不扩大。
+    """
+    seen = 0
+    i = e - 1
+    while i >= s:
+        if folded[i] not in _SEP_CHARS:
+            seen += 1
+            if seen == tail_len:
+                return i
+        i -= 1
+    return s
+
+
 def match_rules(folded: str, cfg) -> List[RuleHit]:
     """
     在折叠文本上跑全部启用的规则，返回候选命中。
@@ -715,6 +734,11 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
             if not (m.group(1) and m.group(1).strip()):
                 continue
             s, e = m.span(1)
+            # J965（J-0348）：头部括注是人名注记时剥出脱敏区——机关名槽
+            # 会把标题括注「（古志鹏）」当机关名吃进 group(1)，左延展再
+            # 把整行标题卷入，rebuild 只伪名化机关前缀与序号、括注内人
+            # 名明文保留。
+            s = _case_trim_head_bracket(folded, s)
             # 向左延展机构简称前缀（烟农肥料交 / 烟蓬农（肥料）罚告）：
             # 逐字守卫挡掉句首动词（避免「当事人收到…」整段吞入），
             # 且能成对跨过括号，使「（肥料）」这类夹在类型里的括号留在脱敏区内。
@@ -739,6 +763,8 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                     continue
                 _s0, _e0 = _m.span(1)
                 _s, _e = _case_pos[_s0], _case_pos[_e0 - 1] + 1
+                # J965（J-0348）：与主路径同口径——头部人名括注剥出脱敏区
+                _s = _case_trim_head_bracket(folded, _s)
                 _raw = folded[_s:_e]
                 if "\n" not in _raw:
                     continue  # 普通形态已由上面的主路径覆盖
@@ -824,7 +850,7 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 _clean_org = _org_strip_room_noise(name)
                 if _clean_org is None:
                     return
-                s = e - len(_clean_org)
+                s = _org_trim_tail_start(folded, s, e, len(_clean_org))
                 name = _clean_org
             # r020 审计 P1：边界吞字——lazy 左端把「执行人/申请执行人/
             # 民事判决确定的」等角色词前缀卷进机构名（「执行人刘震与被
@@ -837,7 +863,7 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 _clean_org = _org_strip_prefix_noise(name)
                 if _clean_org is None:
                     return
-                s = e - len(_clean_org)
+                s = _org_trim_tail_start(folded, s, e, len(_clean_org))
                 name = _clean_org
             # r469 审计 P2：键卫生复核（详见 _ORG_CORE_TAIL_JUNK 注）——
             # r021 中心类后缀扩容后 prose 脏键（「车辆归他的管理中心」类）
@@ -850,7 +876,7 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 _clean_org = _org_strip_hygiene_noise(name)
                 if _clean_org is None:
                     return
-                s = e - len(_clean_org)
+                s = _org_trim_tail_start(folded, s, e, len(_clean_org))
                 name = _clean_org
             # r016：括号不成对的 ORG 命中拒绝——ORG 正则字符类含「（）()」，
             # 「笔录(于瑞莲」类左括号会被卷进机构名（右括号是边界），建立
@@ -894,7 +920,35 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                     hits.append(RuleHit("ADDRESS", s - len(atail), s,
                                         atail, 0.63))
 
+        # J965（J-0347）：跨行孤 fragment 守卫——视图前置构建。去换行视图
+        # 上 RE_ORG 的跨行匹配（原文区间含换行）按 folded 结束位置建索引；
+        # 主路径行首命中若与某跨行匹配同终点，即它是跨行整串的后缀碎片
+        # （「并依⏎法申请人民法院」的行首「法申请人民法院」），不独立
+        # 注册，让位给下方 r632 整串路：整串 trim 拒绝则整体不注册（救
+        # 济句式不是机构），整串合法则整串注册（机构名跨行断开的真名）。
+        _org_xl_ends = set()
+        _org_xl_pairs = []
+        if "\n" in folded:
+            _org_chars, _org_pos = [], []
+            for _i, _ch in enumerate(folded):
+                if _ch in "\r\n":
+                    continue
+                _org_chars.append(_ch)
+                _org_pos.append(_i)
+            _org_norm = "".join(_org_chars)
+            for _m in RE_ORG.finditer(_org_norm):
+                _s0, _e0 = _m.span()
+                _s, _e = _org_pos[_s0], _org_pos[_e0 - 1] + 1
+                if "\n" not in folded[_s:_e]:
+                    continue
+                _org_xl_ends.add(_e)
+                _org_xl_pairs.append((_s, _e))
+
         for m in RE_ORG.finditer(folded):
+            # J965（J-0347）：行首孤 fragment 不独立注册（见上方视图注释）
+            if _org_xl_ends and m.start() > 0 \
+                    and folded[m.start() - 1] == "\n" and m.end() in _org_xl_ends:
+                continue
             _org_raw_spans.append(m.span())
             _emit_org(m)
         # J848（J-0289）：股份类机构全称补召——r632 同范式（第二循环）。
@@ -924,15 +978,9 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
         # 与 r623 案号同范式：仅在 folded 含换行时构造去换行视图补召，
         # 只登记「原文区间含换行」的新候选；替身 match 的 group(0) 用
         # folded 原文区间（_apply_post 的 _SEP_CHARS 含 \n，坐标一致）。
-        if "\n" in folded:
-            _org_chars, _org_pos = [], []
-            for _i, _ch in enumerate(folded):
-                if _ch in "\r\n":
-                    continue
-                _org_chars.append(_ch)
-                _org_pos.append(_i)
-            _org_norm = "".join(_org_chars)
-
+        # J965（J-0347）：视图构建已前置到主循环之前（孤 fragment 守卫
+        # 复用同一份），此处只消费 _org_xl_pairs。
+        if _org_xl_pairs:
             class _NormSpan:
                 def __init__(self, text, s, e):
                     self._t, self._s, self._e = text, s, e
@@ -946,11 +994,7 @@ def match_rules(folded: str, cfg) -> List[RuleHit]:
                 def end(self, _n=0):
                     return self._e
 
-            for _m in RE_ORG.finditer(_org_norm):
-                _s0, _e0 = _m.span()
-                _s, _e = _org_pos[_s0], _org_pos[_e0 - 1] + 1
-                if "\n" not in folded[_s:_e]:
-                    continue  # 普通形态已由主路径覆盖
+            for _s, _e in _org_xl_pairs:
                 if any(h.start < _e and h.end > _s for h in hits):
                     continue  # 与既有候选重叠，不重复登记
                 _emit_org(_NormSpan(folded[_s:_e], _s, _e))
