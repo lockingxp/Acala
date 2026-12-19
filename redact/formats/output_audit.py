@@ -397,6 +397,27 @@ def _valid_positions(folded: str, key: str) -> list:
         start = pos + 1
 
 
+def _pseudo_cover_map(folded: str, ctx: AuditContext) -> bytearray:
+    """产物内全部假名出现区间的逐字符覆盖标记（r969/J-0344）。
+
+    返回 bytearray：1 = 该字符落在某个假名出现区间内。联合覆盖
+    供「键的出现横跨多个相邻假名接缝」的判定使用（单假名包含是
+    其特例）。
+    """
+    cover = bytearray(len(folded))
+    for p in ctx.all_pseudos:
+        if not p:
+            continue
+        start = 0
+        while True:
+            i = folded.find(p, start)
+            if i < 0:
+                break
+            cover[i:i + len(p)] = b"\x01" * len(p)
+            start = i + 1
+    return cover
+
+
 def _covering_pseudos(ctx: AuditContext, key: str) -> tuple:
     """包含 key 的假名列表（r585，惰性构建、跨产物缓存）。
 
@@ -411,14 +432,13 @@ def _covering_pseudos(ctx: AuditContext, key: str) -> tuple:
     return cached
 
 
-def _fully_covered(folded: str, ctx: AuditContext, key: str,
-                   positions: list) -> bool:
-    """key 的全部合法出现都落在某个假名出现区间内部（r585）。
+def _covered_strict(folded: str, ctx: AuditContext, key: str,
+                    positions: list) -> bool:
+    """r585 严格口径：key 的全部合法出现都完整落在单个假名出现区间内。
 
-    成立时该键在**本产物**里没有独立存在——命中的每个位置都是
-    「别人假名」的字面（如「物科技有限公司」落在假名
-    「江城半岛生物科技有限公司」里），不是原文残留，不计命中。
-    任一出现未被覆盖即维持命中（保守：真残留宁可误报不可放过）。
+    供 collision_keys 使用（键自身是某假名值）：该出现可能是
+    「别人的假名」，不得用联合覆盖清零，须保留 collision 降级
+    suspect 的路径（r755 语义）。
     """
     if not positions:
         return False
@@ -443,12 +463,65 @@ def _fully_covered(folded: str, ctx: AuditContext, key: str,
     return True
 
 
+def _fully_covered(folded: str, ctx: AuditContext, key: str,
+                   positions: list, cover: bytearray | None = None) -> bool:
+    """key 的全部合法出现的每个字符都落在假名出现区间内（r585/r969）。
+
+    成立时该键在**本产物**里没有独立存在——命中的每个位置都是
+    「别人假名」的字面，不是原文残留，不计命中。
+
+    r969（J-0344）升级为逐字符联合覆盖：键的出现可横跨两个相邻
+    假名的接缝（「淮河能源股份公司潘集发电公司」替换出的
+    「云澜京州康州公司＋某某某某公司」中「司某」切片，两假名都不
+    真包含该键）——只要每个字符都落在某假名区间内即视为伪名字面。
+    真残留的明文字符不可能落在替换区间内（替换即覆盖该处原文），
+    故无误降面。collision_keys（键自身是某假名值）退回 r585 严格
+    单包含口径，保留 r755 降级 suspect 路径。
+    任一出现存在未覆盖字符即维持命中（保守：真残留宁可误报不可放过）。
+    """
+    if not positions:
+        return False
+    if key in ctx.collision_keys:
+        return _covered_strict(folded, ctx, key, positions)
+    if cover is None:
+        cover = _pseudo_cover_map(folded, ctx)
+    for pos in positions:
+        end = pos + len(key)
+        if not all(cover[c] for c in range(pos, end)):
+            return False
+    return True
+
+
+def _all_positions_covered(folded: str, ctx: AuditContext, key: str,
+                          cover: bytearray | None = None) -> bool:
+    """key 在 folded 中的全部出现都被伪名覆盖（r969/J-0350）。
+
+    伪名「在场」不等于「覆盖」：同键多出现场景下部分明文泄漏
+    （rj962 batch-04 标题行残留因别处假名在场被降级遮蔽）必须按
+    出现位置逐一判定。供 ocr_sidecar 写盘前自检等未走
+    find_residual_keys 的简易路径复用；cover 由调用方构建一次后
+    复用（每键重建是 O(伪名数×文本长)，短键多时是热点）。
+    """
+    positions = []
+    start = 0
+    while True:
+        i = folded.find(key, start)
+        if i < 0:
+            break
+        positions.append(i)
+        start = i + 1
+    if not positions:
+        return False
+    return _fully_covered(folded, ctx, key, positions, cover)
+
+
 def find_residual_keys(folded: str, ctx: AuditContext) -> list:
     """归一化产物文本里的「真残留」原文键列表（r585 共用核心）。
 
     三层判定，全部只依赖归一化文本与自检索引：
       1. 边界守卫（r498/r523）——独立片段才计；
-      2. 假名覆盖（r585）——全部出现都落在假名内部的不计；
+      2. 假名覆盖（r585/r969）——全部出现的每个字符都落在假名
+         区间内（单假名包含或跨假名接缝）的不计；
       3. 其余照计（真残留宁可误报不可放过）。
     audit_output（产物五态自检）与 audit_verify（CLI 审计报告第一重）
     都走本函数，两条路径的命中口径永不漂移。
@@ -464,6 +537,7 @@ def find_residual_keys(folded: str, ctx: AuditContext) -> list:
         for _k1 in ctx.keys:
             if len(_k2) > len(_k1) and _k2.startswith(_k1):
                 _ext.setdefault(_k1, set()).add(_k2[len(_k1)])
+    cover = None  # r969：逐字符联合覆盖标记，首个非碰撞键时惰性构建
     for key in ctx.keys:
         positions = _valid_positions(folded, key)
         if not positions:
@@ -485,7 +559,13 @@ def find_residual_keys(folded: str, ctx: AuditContext) -> list:
                                  and folded[pos + len(key)] in "%‰")]
             if not positions:
                 continue
-        if _fully_covered(folded, ctx, key, positions):
+        if key not in ctx.collision_keys:
+            if cover is None:
+                # r969：首个非碰撞键触发构建，全循环共享
+                cover = _pseudo_cover_map(folded, ctx)
+            if _fully_covered(folded, ctx, key, positions, cover):
+                continue
+        elif _fully_covered(folded, ctx, key, positions):
             continue
         hits.append(key)
     return hits
@@ -637,18 +717,16 @@ def audit_output(dst: str, kind: str, mapping, cfg,
     if not hits:
         return AuditResult("pass", 0, "未发现已替换原文残留")
 
-    # 假名同在 = 该文件确实发生过该实体的替换，短键复现更可能是结构词
-    # 保留 / 归一化拼接 / 同址另一处写法；长键或假名不在则优先当真残留。
-    # r98：同一 key 可能对应多个假名，只要**任一**假名出现就算「同在」，
-    # 不再因单值字典覆盖而误升级为醒目告警。
     # r498：碰撞键降级——命中的原文键若同时是 DATE/AMOUNT 类型产出的
     # 假名，产物里的这串文本是「别人的假名」，不是「自己的原文残留」。
     # 长键守卫同样让位（日期/金额原文键可能很长，如「2023年8月15日10时」）。
-    high = [key for key in hits
-            if key not in ctx.collision_keys
-            and (len(key) >= _HIGH_CONFIDENCE_KEY_LEN
-                 or not any(pseudo in folded
-                            for pseudo in ctx.pseudos.get(key, ())))]
+    # r969（J-0350）：移除旧「短键且假名在场即降 suspect」——伪名在场
+    # 不等于覆盖（同键多出现场景部分明文泄漏被遮蔽：rj962 batch-04
+    # 标题行残留因别处假名在场逃过审计）。覆盖判定已由
+    # find_residual_keys 的逐字符联合覆盖（r585/r969）完成，能走到
+    # 这里的键必有未被伪名覆盖的明文出现，一律按残留处理
+    # （真残留宁可误报不可放过）。
+    high = [key for key in hits if key not in ctx.collision_keys]
     if high:
         # 只回数量与固定文案：原文片段绝不进入报告 / 日志 / 映射表。
         return AuditResult("residual", len(high),

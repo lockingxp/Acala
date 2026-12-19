@@ -31,7 +31,9 @@ from ..engine import apply_spans_to_chars
 from ..textnorm import FoldedText, normalize_for_key
 # 口径单一来源：与 r97 产物残留自检共用同一套索引与高置信阈值，
 # 不在这里另写一份归一化/分级的规则，避免两处结论互相矛盾。
-from .output_audit import _HIGH_CONFIDENCE_KEY_LEN, build_audit_context
+from .output_audit import (_HIGH_CONFIDENCE_KEY_LEN,
+                            _all_positions_covered, _pseudo_cover_map,
+                            build_audit_context)
 
 OCR_SUFFIX = "_OCR.txt"
 PageLines = Tuple[Optional[int], Sequence[str]]
@@ -92,10 +94,20 @@ def check_leak(lines: Sequence[str], mapping) -> SidecarCheck:
     if not hits:
         return SidecarCheck(0, 0, "写盘前自检未发现原文残留")
 
-    high = [key for key in hits
-            if len(key) >= _HIGH_CONFIDENCE_KEY_LEN
-            or not any(pseudo in folded
-                       for pseudo in ctx.pseudos.get(key, ()))]
+    # r969（J-0350）：伪名在场不等于覆盖——短键降级须「全部出现位置
+    # 都被伪名覆盖」，部分明文泄漏（同键多出现场景）不再被遮蔽。
+    # 覆盖判定与产物残留自检同源（_fully_covered 逐字符联合覆盖）；
+    # cover map 每文件只构建一次（惰性，全键复用）。
+    cover = None
+    high = []
+    for key in hits:
+        if len(key) >= _HIGH_CONFIDENCE_KEY_LEN:
+            high.append(key)
+            continue
+        if cover is None:
+            cover = _pseudo_cover_map(folded, ctx)
+        if not _all_positions_covered(folded, ctx, key, cover):
+            high.append(key)
     suspect = len(hits) - len(high)
     if suspect:
         note = (f"写盘前自检：高置信 {len(high)} 处、"
